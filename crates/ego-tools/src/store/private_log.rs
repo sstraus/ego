@@ -200,12 +200,88 @@ fn private_parent(root: &Path) -> &Path {
 }
 
 fn private_directory(root: &Path) -> io::Result<File> {
-    match open_directory(root, false) {
+    match open_published(root) {
         Ok(directory) => return Ok(directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     fs::create_dir_all(private_parent(root))?;
+    #[cfg(windows)]
+    {
+        publish_hardened_directory(root)?;
+        open_published(root)
+    }
+    #[cfg(not(windows))]
+    {
+        create_directory(root)
+    }
+}
+
+/// Windows creates a directory with an inherited DACL and hardens it only
+/// afterwards. A concurrent opener that validated the new path in between saw
+/// a directory that was not owner-only yet and refused it. Harden a uniquely
+/// named sibling first and rename it into place, so the path only ever names
+/// an owner-only directory; a creator that loses the rename uses the winner's.
+#[cfg(windows)]
+fn publish_hardened_directory(root: &Path) -> io::Result<()> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|_| io::Error::other("private name unavailable"))?;
+    let leaf = root
+        .file_name()
+        .ok_or_else(|| io::Error::other("private log root has no name"))?;
+    let staging = private_parent(root).join(format!(
+        ".{}.{:032x}.tmp",
+        leaf.to_string_lossy(),
+        u128::from_ne_bytes(random)
+    ));
+    fs::DirBuilder::new().create(&staging)?;
+    // Close the hardened handle before the rename: it does not share DELETE.
+    let hardened = open_directory(&staging, true).map(drop);
+    let published = hardened.and_then(|()| rename_into_place(&staging, root));
+    match published {
+        Ok(()) => Ok(()),
+        Err(_) if root.is_dir() => {
+            let _ = fs::remove_dir(&staging);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_dir(&staging);
+            Err(error)
+        }
+    }
+}
+
+/// Rename a freshly hardened directory into place.
+///
+/// A virus scanner or indexer can hold a handle on a directory that was just
+/// created, and Windows then refuses its rename with an access or sharing
+/// error for a few milliseconds. Retry that refusal a bounded number of times;
+/// a creator that finds the path already published stops at once.
+#[cfg(windows)]
+fn rename_into_place(staging: &Path, root: &Path) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        match fs::rename(staging, root) {
+            Err(error)
+                if attempt < 20
+                    && !root.exists()
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION)
+                    ) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn create_directory(root: &Path) -> io::Result<File> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -327,16 +403,47 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
         SecurityInformation::Dacl,
     )?;
     let sid = current_process_sid()?;
-    let inheritance = if directory { "OICI" } else { "" };
+    let entry = crate::privacy::owner_only_entry(
+        &sid,
+        if directory {
+            crate::privacy::PrivatePathKind::Directory
+        } else {
+            crate::privacy::PrivatePathKind::File
+        },
+    )
+    .map_err(|_| invalid())?;
     let dacl = descriptor.dacl().ok_or_else(invalid)?;
     let sddl = descriptor.as_sddl()?.to_string_lossy().into_owned();
-    if !sddl.starts_with("D:P")
-        || dacl.len() != 1
-        || !sddl.ends_with(&format!("(A;{inheritance};FA;;;{sid})"))
-    {
+    if !sddl.starts_with("D:P") || dacl.len() != 1 || !sddl.ends_with(&entry) {
         return Err(invalid());
     }
     Ok(())
+}
+
+/// Open the published private directory.
+///
+/// The pinned handle does not share DELETE. A concurrent creator's rename keeps
+/// a DELETE handle on the directory it just published until the rename
+/// returns, and Windows refuses every open in that window with a sharing
+/// violation. Retry that refusal a bounded number of times.
+#[cfg(windows)]
+fn open_published(root: &Path) -> io::Result<File> {
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        match open_directory(root, false) {
+            Err(error) if attempt < 20 && error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_published(root: &Path) -> io::Result<File> {
+    open_directory(root, false)
 }
 
 #[cfg(test)]
@@ -388,5 +495,32 @@ mod owner_tests {
         }
         assert_eq!(fs::read(victim).unwrap(), b"unchanged");
         assert_eq!(fs::read(root.join("regular")).unwrap(), b"unchanged");
+    }
+
+    // Catches: a concurrent creator refused as unavailable while another
+    // creator's rename still holds the published directory with DELETE access.
+    #[cfg(windows)]
+    #[test]
+    fn opening_the_private_directory_waits_out_a_transient_delete_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("private");
+        drop(private_directory(&root).unwrap());
+        // DELETE access with full sharing, as the rename holds it; backup
+        // semantics open a directory.
+        let holder = fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(0x0200_0000)
+            .open(&root)
+            .unwrap();
+        let refused = open_directory(&root, false).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(32), "{refused}");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(holder);
+        });
+        private_directory(&root).unwrap();
+        release.join().unwrap();
     }
 }

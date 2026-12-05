@@ -6,11 +6,11 @@ use crate::ceiling::Ceilings;
 use crate::event::id::{GoalId, Seq, TurnId};
 use crate::store::evidence::EvidenceRef;
 
+/// Automatic work pauses at this allowance until the operator resumes it.
+pub const AUTOMATIC_CONTINUATION_LIMIT: u32 = 20;
+
 /// Consecutive distinct-turn observations needed to block an active goal.
 pub const BLOCKER_OBSERVATION_LIMIT: u64 = 5;
-
-/// Default number of automatic work turns for a goal identity.
-pub const DEFAULT_CONTINUATION_BUDGET: u32 = 20;
 
 /// Authority responsible for a goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,17 +29,26 @@ pub enum GoalState {
     Active,
     Achieved,
     Blocked,
+    Cancelled,
 }
 
 /// An observation that may change a goal's reduced state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GoalTransition {
+    /// End continuation without attesting achievement or changing ownership.
+    Cancelled {
+        cancelled_by: GoalOwner,
+    },
     /// Operator grants more automatic work without replacing the goal.
     AllowanceExtended {
         turns: u32,
     },
-    /// A checked condition requires operator action, not another work turn.
+    /// A known dependency defers automatic continuation until an inbound event.
+    Waiting {
+        reason: String,
+    },
+    /// This condition requires operator action, not another work turn.
     Blocked {
         reason: String,
     },
@@ -56,11 +65,15 @@ pub enum GoalTransition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalRefusal {
     NoActiveGoal,
+    StaleGoal,
     InvalidExtension,
+    AutomaticNotPaused,
     AlreadyTerminal(GoalState),
     ActiveGoalExists,
+    IndependentWorkRemains,
+    AutomaticWorkPaused,
     EvidenceRequired,
-    AttestationWouldWiden,
+    CancellationWouldWiden,
 }
 
 impl std::fmt::Display for GoalRefusal {
@@ -69,20 +82,101 @@ impl std::fmt::Display for GoalRefusal {
             Self::InvalidExtension => formatter.write_str(
                 "goal extension requires a positive turn count and must not overflow the allowance",
             ),
+            Self::AutomaticNotPaused => {
+                formatter.write_str("only an exhausted active automatic goal can be resumed")
+            }
             Self::NoActiveGoal => formatter.write_str("session has no active goal"),
+            Self::StaleGoal => formatter.write_str("goal_id does not name the current goal"),
             Self::AlreadyTerminal(state) => write!(formatter, "goal is already {state:?}"),
             Self::ActiveGoalExists => formatter.write_str("session already has an active goal"),
+            Self::IndependentWorkRemains => formatter.write_str(
+                "independent worklist actions remain; mark only the dependent action blocked and continue authorized work",
+            ),
+            Self::AutomaticWorkPaused => formatter.write_str(
+                "the operator stopped automatic work for this request, so a goal cannot be created now; finish or answer the request without a goal, and retrying unchanged cannot help until a new user request or an explicit operator goal arrives",
+            ),
             Self::EvidenceRequired => {
                 formatter.write_str("automated goal achievement requires evidence")
             }
-            Self::AttestationWouldWiden => {
-                formatter.write_str("goal achievement would widen automated authority")
-            }
+            Self::CancellationWouldWiden => formatter
+                .write_str("the model may cancel only an automatic (model-owned) goal; operator goals require the operator"),
         }
     }
 }
 
 impl std::error::Error for GoalRefusal {}
+
+/// A model request has one explicit operation and never replaces an active goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoalRequest {
+    Create { objective: String },
+    Cancel { goal_id: GoalId },
+    Complete { goal_id: GoalId, evidence: String },
+    Wait { goal_id: GoalId, reason: String },
+    NeedsOperator { goal_id: GoalId, reason: String },
+}
+
+impl GoalRequest {
+    pub(crate) fn parse(value: serde_json::Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Arguments {
+            operation: Operation,
+            objective: Option<String>,
+            goal_id: Option<GoalId>,
+            reason: Option<String>,
+            evidence: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Operation {
+            Create,
+            Cancel,
+            Complete,
+            Wait,
+            NeedsOperator,
+        }
+        let args: Arguments = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let valid_note = |text: &str| {
+            !text.trim().is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
+        };
+        match (args.operation, args.objective, args.goal_id, args.reason, args.evidence) {
+            (Operation::Create, Some(objective), None, None, None) if !objective.trim().is_empty() => {
+                Ok(Self::Create { objective })
+            }
+            (Operation::Cancel, None, Some(goal_id), None, None) => Ok(Self::Cancel { goal_id }),
+            (Operation::Complete, None, Some(goal_id), None, Some(evidence)) if valid_note(&evidence) => {
+                Ok(Self::Complete { goal_id, evidence })
+            }
+            (Operation::Wait, None, Some(goal_id), Some(reason), None) if valid_note(&reason) => {
+                Ok(Self::Wait { goal_id, reason })
+            }
+            (Operation::NeedsOperator, None, Some(goal_id), Some(reason), None) if valid_note(&reason) => {
+                Ok(Self::NeedsOperator { goal_id, reason })
+            }
+            _ => Err("create requires only a nonempty objective; cancel requires only goal_id; complete requires goal_id and evidence; wait and needs_operator require goal_id and reason. Evidence and reasons must be nonempty, at most 4096 bytes, and contain no control characters.".into()),
+        }
+    }
+}
+
+pub(crate) fn descriptor() -> crate::generator::types::ToolDescriptor {
+    crate::generator::types::ToolDescriptor {
+        name: "goal".into(),
+        description: "Create an automatic goal only for a requested work-and-verification cycle, not for simple answers. Use create with objective (the outcome and verification, not a worklist). For an active goal use its exact goal_id. After auditing its acceptance evidence, report success with complete and a short evidence summary. Use wait with a concrete in-flight dependency or external event when no independent authorized work remains; do not poll or spend turns confirming a known wait. Use needs_operator with the action the operator must take when no independent authorized work remains. Do not use these operations for intermediate updates. Use cancel only on a model-owned goal; do not replace an active goal or change its text or ownership. Cancellation preserves the journal and worklist and does not kill tools or children. Automatic continuations are bounded.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "required": ["operation"],
+            "additionalProperties": false,
+            "properties": {
+                "operation": {"type": "string", "enum": ["create", "cancel", "complete", "wait", "needs_operator"]},
+                "objective": {"type": ["string", "null"], "minLength": 1},
+                "goal_id": {"type": ["string", "null"], "description": "Exact current goal identity from the active-goal block or creation result."},
+                "evidence": {"type": ["string", "null"], "description": "For complete: evidence that the objective was met."},
+                "reason": {"type": ["string", "null"], "description": "For wait: what event is pending. For needs_operator: what action is required."}
+            }
+        }),
+    }
+}
 
 /// Immutable goal facts plus the current blocker audit projected by replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,25 +194,54 @@ pub struct GoalRecord {
     pub continuation_budget: Option<u32>,
     #[serde(default)]
     pub check_stop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
     pub blocker_reason: Option<String>,
     pub blocker_observations: u64,
     pub achieved_by: Option<GoalOwner>,
     pub achievement_evidence: Option<EvidenceRef>,
+    /// An operator stop pauses automatic work until a new user request or an
+    /// explicit operator goal. Replay derives it, so resume and compaction keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_work_paused: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) blocker_turns: Vec<TurnId>,
 }
 
 impl GoalRecord {
+    pub(crate) fn admits_cancellation_by(&self, actor: GoalOwner) -> Result<(), GoalRefusal> {
+        if actor == GoalOwner::Operator
+            || (actor == GoalOwner::Automated && self.owner == GoalOwner::Automated)
+        {
+            Ok(())
+        } else {
+            Err(GoalRefusal::CancellationWouldWiden)
+        }
+    }
+
+    /// The first admission may honor a smaller operator limit, never widen an automatic one.
+    pub(crate) fn may_configure_allowance(&self, turns: u32) -> bool {
+        self.continuation_budget.is_none()
+            || (self.owner == GoalOwner::Automated
+                && self.continuation_turns == 0
+                && self
+                    .continuation_budget
+                    .is_some_and(|current| turns < current))
+    }
+
     /// Check whether this record may accept a transition without widening its authority.
     pub fn admits(&self, transition: &GoalTransition) -> Result<(), GoalRefusal> {
         if self.state != GoalState::Active {
             return Err(GoalRefusal::AlreadyTerminal(self.state));
         }
+        if let GoalTransition::Cancelled { cancelled_by } = transition {
+            self.admits_cancellation_by(*cancelled_by)?;
+        }
         if let GoalTransition::AllowanceExtended { turns } = transition
             && (*turns == 0
                 || self
                     .continuation_budget
-                    .unwrap_or(DEFAULT_CONTINUATION_BUDGET)
+                    .unwrap_or(20) // Legacy extension events replay against the historical allowance.
                     .checked_add(*turns)
                     .is_none())
         {
@@ -129,15 +252,15 @@ impl GoalRecord {
             evidence,
         } = transition
             && *attested_by != GoalOwner::Operator
+            && evidence.is_none()
         {
-            if *attested_by == GoalOwner::Automated && self.owner != GoalOwner::Automated {
-                return Err(GoalRefusal::AttestationWouldWiden);
-            }
-            if evidence.is_none() {
-                return Err(GoalRefusal::EvidenceRequired);
-            }
+            return Err(GoalRefusal::EvidenceRequired);
         }
         Ok(())
+    }
+
+    pub(crate) fn release_wait(&mut self) {
+        self.waiting_on = None;
     }
 
     pub(crate) fn observe_blocker(&mut self, turn: TurnId, reason: &str) {

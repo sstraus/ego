@@ -22,7 +22,9 @@ transport authentication (`EGO_ACP_TOKEN`) at `/acp`, not a custom token preface
 on newline JSON-RPC.
 
 Launch options include `-C`, `--session-dir`, `--profile`, `--instructions`,
-`--system`, `--append-system`, `--bare`, `--tools`/`--no-tools`, and `--allow`/`--deny`. `--sandbox` is
+`--system`, `--append-system`, `--output-style`, `--bare`, `--tools`/`--no-tools`,
+`--no-hooks`, `--read-only-dir`, `--allow`/`--deny`, `--exclusive-read-only` and
+`--env-allow`. `docs/reference/cli.md` lists every option of the installed build. `--sandbox` is
 the weakest confinement a session may choose, not an unconditional host grant.
 `--allow-public-bind` alone does not establish network authentication.
 
@@ -124,6 +126,8 @@ still have returned `end_turn`. For a cancelled run, agent → host:
   silently omitted. When audio is advertised, `audio` blocks accept explicit
   `audio/wav` with valid base64 WAV bytes, at most four clips and 10 MiB total.
   Mixed audio/image prompts are refused; the selected model must support audio.
+  Existing attachment fixtures are in
+  [prompt tests](../../crates/ego-acp/tests/it/prompt.rs).
 - Keep one prompt in flight per session. Wait for its response before the next
   ordinary prompt; do not treat write completion as turn completion. Dispatch
   cancellation and permission responses independently while a prompt runs.
@@ -147,6 +151,12 @@ still have returned `end_turn`. For a cancelled run, agent → host:
   requests, drain the prompt settlement, then close stdin and reap the process.
   Do not use EOF as a substitute for a correlated cancellation response.
 
+The offline [headless stdio tests](../../crates/ego-cli/tests/it/acp_headless_stream.rs)
+launch the real `ego acp` process against the existing local provider fixture:
+multiple turns, embedded text, malformed parameters, and EOF. The existing
+[settlement tests](../../crates/ego-cli/tests/it/acp_settlement.rs) cover permission
+answers, cancellation, and another prompt after a cancelled streaming turn.
+These fixtures use no paid calls and do not prove live host compatibility.
 The CLI's stdio composition uses the SDK `Stdio` transport in
 [acp.rs](../../crates/ego-cli/src/acp.rs).
 
@@ -163,7 +173,7 @@ capability-negotiated controls. εgo extensions are versioned under `_ego`; read
 what initialization advertises rather than guessing from a product version.
 `ego doctor --json` reports the local ACP surface without opening a hosted run.
 
-The `_ego/compact` extension identifies the successor and makes it available to
+The `_it.straus.ego/compact` extension identifies the successor and makes it available to
 the next standard session prompt. Standard tip forks and εgo's CLI completed-message
 fork selector have different surfaces; do not assume all CLI flags are ACP fields.
 Subscription usage is reported without pretending that an unknown monetary rate
@@ -175,16 +185,30 @@ The response to `session/prompt`, not a streamed text chunk or a successful pipe
 write, is the turn settlement. A completed run returns `end_turn`; cancellation
 returns `cancelled`. A known execution/provider failure or uncertain result
 returns a correlated JSON-RPC error rather than pretending the host cancelled.
-A held or newly paused prompt uses error code `-32011`; resume it through the
-advertised `_ego/resume` control. Context overflow reports an error with
-`_ego/compact` guidance, not a fabricated normal completion.
+A held or newly paused prompt uses error code `1011`; resume it through the
+advertised `_it.straus.ego/resume` control. Context overflow reports an error with
+`_it.straus.ego/compact` guidance, not a fabricated normal completion.
 
-Use live integration checks for host-specific behavior.
+Source owners: [prompt dispatch](../../crates/ego-acp-durable/src/serve/prompt_turn.rs),
+[durable settlement mapping](../../crates/ego-acp-durable/src/serve/run.rs), and
+[ACP stop-reason projection](../../crates/ego-acp-durable/src/project/v1_projection.rs).
+[Packaged stdio tests](../../crates/ego-cli/tests/it/acp_settlement.rs) cover
+cancellation during a permission wait or stream, durable holds after reconnect,
+a known HTTP 400 followed by another prompt, and restart after a killed
+generation. This documentation change reads those tests; it does not rerun them
+or replace the live host matrix.
 
 ## Host verification boundary
 
-Validate a host integration through its actual protocol connection and backend.
-Deterministic adapter tests do not establish every host's behavior or UI rendering.
+The accepted TUICommander proof boundary is the packaged production backend API
+and its named instance, not a hand-written client fixture or a screenshot. Source
+and deterministic adapter tests document behavior, but this documentation task
+does not complete the outstanding final host/product proof.
+
+Sources: [ACP composition](../../crates/ego-cli/src/acp.rs),
+[ACP adapter crate](../../crates/ego-acp/src/),
+[permission adapter](../../crates/ego-cli/src/acp_permission.rs),
+and [host proof tests](../../crates/ego-cli/tests/tuicommander_host_094.rs).
 
 ## Session profile ceiling
 
@@ -194,7 +218,7 @@ import `.tuic.json`. The host passes the names from that file and its machine
 selection:
 
 ```json
-{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/repo","mcpServers":[],"_meta":{"ego":{"profile":"repo","ceilingProfile":"machine"}}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/repo","mcpServers":[],"_meta":{"it.straus.ego/profile":"repo","it.straus.ego/ceilingProfile":"machine"}}}
 ```
 
 `profile` overrides the launch profile for this session. `ceilingProfile` is
@@ -211,12 +235,12 @@ bound becomes read-only. Additional executable read roots are also bounded.
 The workspace remains admitted. Administrator ceilings in `/etc/ego/config.toml`
 still apply above the host clamp and retain their existing refusal semantics.
 
-A successful result includes `_meta.ego` with the selected names, effective
+A successful result includes the `it.straus.ego/*` `_meta` keys with the selected names, effective
 values and warnings. For a repository profile with `mode="yolo"`, `sandbox="off"`
 and an extra root outside a workspace-only machine profile:
 
 ```json
-{"sessionId":"<uuid>","_meta":{"ego":{"profile":"repo","ceilingProfile":"machine","effective":{"mode":"default","sandbox":"workspace","roots":[],"execPaths":[]},"warnings":["mode yolo exceeds profile ceiling default; using default","sandbox off exceeds profile ceiling workspace; using workspace","root /outside exceeds profile ceiling; dropped"]}}}
+{"sessionId":"<uuid>","_meta":{"it.straus.ego/profile":"repo","it.straus.ego/ceilingProfile":"machine","it.straus.ego/effective":{"mode":"default","sandbox":"workspace","roots":[],"execPaths":[]},"it.straus.ego/warnings":["mode yolo exceeds profile ceiling default; using default","sandbox off exceeds profile ceiling workspace; using workspace","root /outside exceeds profile ceiling; dropped"]}}
 ```
 
 Warnings are strings in request-field order (mode, sandbox, roots, executable
@@ -246,7 +270,7 @@ The agent identity and runtime facts retain the existing CLI behavior.
 A host can select a prompt for one `session/new` request:
 
 ```json
-{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/repo","mcpServers":[],"_meta":{"ego":{"systemPrompt":{"mode":"append","text":"Use concise answers"},"bare":true}}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/repo","mcpServers":[],"_meta":{"it.straus.ego/systemPrompt":{"mode":"append","text":"Use concise answers"},"it.straus.ego/bare":true}}}
 ```
 
 `systemPrompt` requires `mode` (`append` or `replace`) and string `text`.

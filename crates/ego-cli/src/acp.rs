@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_client_protocol::{ByteStreams, Client, ConnectTo, ConnectionTo};
 use agent_client_protocol_schema::v1;
-use ego_acp::auth::Credential;
-use ego_acp::serve::{
+use ego_acp_durable::auth::Credential;
+use ego_acp_durable::serve::{
     AcpRunBindingsBuilder, McpAdmissionContext, McpSessionAdmissionError,
     McpSessionAdmissionFuture, McpSessionAdmitter, RunBindingsBuilder, SessionConfinementAdmission,
     SessionMcpAdmission, SessionTrustAdmission,
@@ -37,7 +37,9 @@ use ego_mcp::{
     McpServerAdmission, McpTransportMaterial, RegistryScope, RegistryTrigger,
 };
 use ego_tools::clock::SystemClock;
-use ego_tools::credentials::{OsGenerationPolicyCaptureStore, SessionResumeKey};
+use ego_tools::credentials::{
+    OsGenerationPolicyCaptureStore, SelectedCredentialBackend, SessionResumeKey,
+};
 use ego_tools::exec::{ExecLimits, RunEffectPorts};
 use ego_tools::mcp::{RunMcpDuplexEffectsFactory, RunMcpHttpEffects};
 use ego_tools::mcp_continuation::JsonlContinuationJournal;
@@ -47,6 +49,7 @@ use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp_confinement::CliSessionConfinementAdmission;
@@ -225,10 +228,14 @@ struct AcpMcpSessionAdmitter {
     timeout: Duration,
     failed_admissions: Arc<Mutex<HashMap<[u8; 32], AdmissionRetry>>>,
     connections: Arc<Mutex<HashMap<String, Weak<CliAcpMcpEffects>>>>,
+    /// The exclusive read-only policy: a host that supplies any MCP server is refused.
+    refuse_all: bool,
 }
 
 struct CliAcpMcpEffects {
     connection: ConnectionTo<Client>,
+    /// The ACP session whose work sends every `mcp/message` request.
+    session: String,
     active: Arc<Mutex<Vec<String>>>,
     cancelled: watch::Sender<u64>,
     workspace: Mutex<Option<String>>,
@@ -301,7 +308,7 @@ impl CliAcpMcpEffects {
     async fn refresh_resource(&self, connection_id: String, uri: String) {
         let params = serde_json::json!({"uri":uri}).as_object().cloned();
         let result = self
-            .request(connection_id, "resources/read".to_owned(), params)
+            .request(connection_id, "resources/read".to_owned(), params, None)
             .await;
         match result {
             Ok(read) => {
@@ -368,19 +375,14 @@ impl McpAcpEffects for CliAcpMcpEffects {
         &self,
         server_id: String,
     ) -> ego_mcp::McpFuture<'static, Result<String, ego_mcp::McpError>> {
-        let connection = self.connection.clone();
+        // MCP-over-ACP addresses a declared server by its id on every
+        // `mcp/message`; there is no connect handshake. The local channel id
+        // keeps two sessions that declare the same server apart.
+        let connection_id = local_channel_id(&server_id);
         let active = Arc::clone(&self.active);
         let connections = Arc::clone(&self.connections);
         let self_ref = self.self_ref.clone();
         Box::pin(async move {
-            let connection_id = connection
-                .send_request(v1::ConnectMcpRequest::new(server_id))
-                .block_task()
-                .await
-                .map(|response| response.connection_id.0.to_string())
-                .map_err(|error| {
-                    ego_mcp::McpError::new(ego_mcp::McpFailure::Transport, error.to_string())
-                })?;
             let mut active = active.lock().map_err(|_| {
                 ego_mcp::McpError::new(
                     ego_mcp::McpFailure::Transport,
@@ -393,12 +395,6 @@ impl McpAcpEffects for CliAcpMcpEffects {
                     "ACP MCP connection routes are unavailable",
                 )
             })?;
-            if routes.get(&connection_id).and_then(Weak::upgrade).is_some() {
-                return Err(ego_mcp::McpError::new(
-                    ego_mcp::McpFailure::Transport,
-                    "ACP MCP host reused an active connection ID",
-                ));
-            }
             routes.insert(connection_id.clone(), self_ref);
             active.push(connection_id.clone());
             Ok(connection_id)
@@ -410,11 +406,20 @@ impl McpAcpEffects for CliAcpMcpEffects {
         connection_id: String,
         method: String,
         params: Option<serde_json::Map<String, serde_json::Value>>,
+        tool_call: Option<String>,
     ) -> ego_mcp::McpFuture<'static, Result<serde_json::Value, ego_mcp::McpError>> {
         let connection = self.connection.clone();
         let mut cancelled = self.cancelled.subscribe();
+        let session = self.session.clone();
         Box::pin(async move {
-            let request = v1::MessageMcpRequest::new(connection_id, method).params(params);
+            let request = v1::MessageMcpRequest::new(
+                channel_server(&connection_id),
+                next_inner_request_id(),
+                method,
+            )
+            .params(params)
+            .session_id(v1::SessionId::new(session))
+            .tool_call_id(tool_call.map(v1::ToolCallId::new));
             let sent = connection.send_request(request);
             let response = tokio::select! {
                 response = sent.block_task() => response,
@@ -423,7 +428,20 @@ impl McpAcpEffects for CliAcpMcpEffects {
                 }
             }
                 .map_err(|error| ego_mcp::McpError::new(ego_mcp::McpFailure::Transport, error.to_string()))?;
-            serde_json::from_str(response.0.get()).map_err(Into::into)
+            match response {
+                v1::MessageMcpResponse::Result { result, .. } => Ok(result),
+                v1::MessageMcpResponse::Error { error, .. } => Err(ego_mcp::McpError::new(
+                    ego_mcp::McpFailure::Protocol,
+                    format!(
+                        "the ACP-hosted MCP server answered error {}: {}",
+                        error.code, error.message
+                    ),
+                )),
+                _ => Err(ego_mcp::McpError::new(
+                    ego_mcp::McpFailure::InvalidResponse,
+                    "the ACP-hosted MCP server answered an unknown response shape",
+                )),
+            }
         })
     }
 
@@ -435,7 +453,12 @@ impl McpAcpEffects for CliAcpMcpEffects {
     ) -> Result<(), ego_mcp::McpError> {
         self.connection
             .send_notification(
-                v1::MessageMcpNotification::new(connection_id, method).params(params),
+                v1::MessageMcpNotification::new(
+                    channel_server(&connection_id),
+                    next_inner_request_id(),
+                    method,
+                )
+                .params(params),
             )
             .map_err(|error| {
                 ego_mcp::McpError::new(ego_mcp::McpFailure::Transport, error.to_string())
@@ -446,7 +469,6 @@ impl McpAcpEffects for CliAcpMcpEffects {
         &self,
         connection_id: String,
     ) -> ego_mcp::McpFuture<'static, Result<(), ego_mcp::McpError>> {
-        let connection = self.connection.clone();
         let active = Arc::clone(&self.active);
         let connections = Arc::clone(&self.connections);
         let self_ref = self.self_ref.clone();
@@ -461,17 +483,35 @@ impl McpAcpEffects for CliAcpMcpEffects {
             {
                 routes.remove(&connection_id);
             }
-            connection
-                .send_request(v1::DisconnectMcpRequest::new(connection_id))
-                .block_task()
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    ego_mcp::McpError::new(ego_mcp::McpFailure::Transport, error.to_string())
-                })
+            Ok(())
         })
     }
 }
+
+/// Separates the declared server id from the per-session suffix.
+const CHANNEL_SEPARATOR: char = '#';
+
+static CHANNEL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn local_channel_id(server_id: &str) -> String {
+    let sequence = CHANNEL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{server_id}{CHANNEL_SEPARATOR}{sequence}")
+}
+
+fn channel_server(connection_id: &str) -> String {
+    connection_id
+        .rsplit_once(CHANNEL_SEPARATOR)
+        .map_or(connection_id, |(server, _)| server)
+        .to_owned()
+}
+
+fn next_inner_request_id() -> String {
+    let sequence = CHANNEL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("ego-{sequence}")
+}
+
+#[cfg(test)]
+mod tests;
 
 const MAX_FAILED_ADMISSIONS: usize = 64;
 const INITIAL_ADMISSION_BACKOFF: Duration = Duration::from_secs(60);
@@ -500,6 +540,7 @@ impl AdmissionAttempt {
     async fn begin(
         state: Arc<Mutex<HashMap<[u8; 32], AdmissionRetry>>>,
         key: [u8; 32],
+        explicit_retry: bool,
     ) -> Result<Self, McpSessionAdmissionError> {
         loop {
             let reservation = {
@@ -528,7 +569,7 @@ impl AdmissionAttempt {
                 });
                 if let Some(active) = retry.active.clone() {
                     AdmissionReservation::Wait(active)
-                } else if now < retry.retry_after {
+                } else if !explicit_retry && now < retry.retry_after {
                     return Err(safe_mcp_error(format!(
                         "{}; retry later",
                         retry
@@ -622,7 +663,13 @@ impl AcpMcpSessionAdmitter {
             timeout,
             failed_admissions: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            refuse_all: false,
         }
+    }
+
+    fn refusing_all(mut self) -> Self {
+        self.refuse_all = true;
+        self
     }
 }
 
@@ -637,24 +684,38 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
         };
         let method = value["method"].as_str();
         let uri = value["params"]["uri"].as_str();
-        let connection_id = value["connectionId"].as_str();
+        let server_id = value["serverId"].as_str();
         if method != Some("notifications/resources/updated") {
             return None;
         }
         let Some(uri @ ("tuic://workspace" | "tuic://inbox")) = uri else {
             return None;
         };
-        let connection_id = connection_id?;
-        let effects = self
+        let server_id = server_id?;
+        // Every session that declared this server reads the update.
+        let targets: Vec<(String, Arc<CliAcpMcpEffects>)> = self
             .connections
             .lock()
-            .ok()
-            .and_then(|routes| routes.get(connection_id).and_then(Weak::upgrade));
-        let connection_id = connection_id.to_owned();
+            .ok()?
+            .iter()
+            .filter(|(connection_id, _)| channel_server(connection_id) == server_id)
+            .filter_map(|(connection_id, owner)| {
+                owner
+                    .upgrade()
+                    .map(|effects| (connection_id.clone(), effects))
+            })
+            .filter(|(_, effects)| effects.schedule_refresh(uri))
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
         let uri = uri.to_owned();
-        let effects = effects.filter(|effects| effects.schedule_refresh(&uri))?;
         Some(Box::pin(async move {
-            effects.refresh_until_quiet(connection_id, uri).await;
+            for (connection_id, effects) in targets {
+                effects
+                    .refresh_until_quiet(connection_id, uri.clone())
+                    .await;
+            }
         }))
     }
 
@@ -667,12 +728,20 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
         if servers.is_empty() {
             return Box::pin(async { Ok(None) });
         }
+        if self.refuse_all {
+            return Box::pin(async {
+                Err(safe_mcp_error(
+                    "this session is exclusive read-only: it accepts no MCP server",
+                ))
+            });
+        }
         let private_diagnostic_root = self.private_diagnostic_root.clone();
         let http_management = Arc::clone(&self.http_management);
         let max_sse_event_size = self.max_sse_event_size;
         let timeout = self.timeout;
         let failed_admissions = Arc::clone(&self.failed_admissions);
         let connections = Arc::clone(&self.connections);
+        let session = context.session.to_string();
         Box::pin(async move {
             let serialized = serde_json::to_vec(&servers)
                 .map_err(|_| safe_mcp_error("the supplied MCP servers could not be identified"))?;
@@ -684,6 +753,7 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
             let acp_effects = connection.map(|connection| {
                 Arc::new_cyclic(|self_ref| CliAcpMcpEffects {
                     connection,
+                    session: session.clone(),
                     active: Arc::new(Mutex::new(Vec::new())),
                     cancelled: watch::channel(0).0,
                     workspace: Mutex::new(None),
@@ -696,7 +766,8 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
             let acp_management = acp_effects
                 .as_ref()
                 .map(|effects| Arc::clone(effects) as Arc<dyn McpAcpEffects>);
-            let attempt = AdmissionAttempt::begin(failed_admissions, key).await?;
+            let attempt =
+                AdmissionAttempt::begin(failed_admissions, key, context.explicit_retry).await?;
             let cleanup_effects = acp_effects.clone();
             let result = async {
                 let refresh = McpRegistryRefresh::new(
@@ -709,6 +780,11 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
                     .map_err(|_| safe_mcp_error("ACP MCP session storage could not be created"))?;
                 let registry_root = storage.path().join("registry");
                 let continuation_root = storage.path().join("continuations");
+                let backend =
+                    SelectedCredentialBackend::from_environment(storage.path().join("secrets"))
+                        .map_err(|_| {
+                            safe_mcp_error("MCP credential backend selection is invalid")
+                        })?;
                 let registry_journal =
                     Arc::new(JsonlMcpRegistryJournal::with_private_diagnostic_root(
                         registry_root,
@@ -747,7 +823,7 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
                     McpRegistryRuntime::new_with_acp(
                         registry_journal,
                         continuation_journal,
-                        Arc::new(OsGenerationPolicyCaptureStore::default()),
+                        Arc::new(OsGenerationPolicyCaptureStore::new(backend)),
                         http_management,
                         stdio_management,
                         Arc::new(SessionResumeKey::generate().map_err(|_| {
@@ -757,6 +833,8 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
                         max_sse_event_size,
                         timeout,
                         acp_management,
+                        // DEFERRED (2026-11-05) — MCP Tasks in ACP sessions; v1 serves `ego run` only.
+                        false,
                     )
                     .map_err(|_| safe_mcp_error("ACP MCP runtime could not be created"))?,
                 );
@@ -876,6 +954,8 @@ fn map_mcp_servers(
                         .map(|header| (header.name, header.value)),
                     ego_core::config::McpHttpProfile::LegacySse,
                 )?,
+                // Stateless MCP-over-ACP on v1 and v2: the priority channel
+                // to TUICommander (R#36).
                 v1::McpServer::Acp(server) => {
                     let name = server_name(&server.name)?;
                     let config = McpServerConfig::Acp {
@@ -941,6 +1021,12 @@ async fn prepare_listener(args: &AcpArgs) -> Result<Option<AcpListener>, RunTerm
     let bound = ego_listen::bind(&admitted)
         .await
         .map_err(|error| failed(format!("the ACP endpoint could not be opened: {error}")))?;
+    // A local socket in an ordinary directory lives in a private child, so
+    // the endpoint a host must use can differ from the requested one.
+    let advertised = bound
+        .advertised()
+        .map_err(|error| failed(format!("the ACP endpoint has no address: {error}")))?;
+    eprintln!("ego acp: listening on {advertised}");
     Ok(Some(AcpListener {
         admitted,
         bound,
@@ -953,25 +1039,25 @@ fn failed(message: String) -> RunTermination {
     RunTermination::Failed { message }
 }
 
-fn confinement_ceiling(
-    args: &AcpArgs,
-    configured: Option<Confinement>,
-    endpoint: Option<&Admitted>,
-) -> Confinement {
-    let selected = args.sandbox.or(configured).unwrap_or_default();
-    endpoint.map_or(selected, |endpoint| endpoint.cap_confinement(selected))
+fn confinement_ceiling(args: &AcpArgs, configured: Option<Confinement>) -> Confinement {
+    args.sandbox.or(configured).unwrap_or_default()
 }
 
 async fn session_catalogue(
     http: &Arc<dyn ego_ai::http::Http>,
+    effective: &ego_core::config::Effective,
 ) -> Option<ego_ai::catalogue::ModelCatalogueSnapshot> {
-    match crate::models::build_catalogue_snapshot(
+    match crate::models::build_captured_catalogue_snapshot(
         &crate::cli::ModelsArgs {
-            provider: None,
+            set_purpose: None,
+            account: None,
+            connection: effective.connection.clone(),
+            provider: crate::models::selected_instance_provider(effective).map(str::to_owned),
             refresh: false,
             json: false,
         },
         http,
+        effective,
     )
     .await
     {
@@ -1011,7 +1097,7 @@ impl RunBindingsBuilder for ShutdownBindings {
         &self,
         connection: ConnectionTo<Client>,
         session: v1::SessionId,
-        capabilities: ego_acp::question::CapabilityCapture,
+        capabilities: ego_acp_durable::question::CapabilityCapture,
         root: &RunRoot,
         session_approval: Arc<std::sync::atomic::AtomicBool>,
     ) -> ego_core::run::RunExecutionBindings {
@@ -1029,6 +1115,10 @@ impl RunBindingsBuilder for ShutdownBindings {
         bindings
     }
 
+    fn rate_limits(&self) -> Option<Arc<dyn ego_core::quota::RateLimitsReader>> {
+        self.inner.rate_limits()
+    }
+
     fn end_session(&self, session: &v1::SessionId) {
         self.inner.end_session(session);
         self.turns
@@ -1044,7 +1134,6 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
         Ok(listener) => listener,
         Err(termination) => return termination,
     };
-    let admitted = listener.as_ref().map(|listener| &listener.admitted);
     let root = match run::workspace(args.directory.as_ref()) {
         Ok(root) => root,
         Err(error) => {
@@ -1063,12 +1152,96 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     };
     let private_diagnostic_root = store_root.join("mcp-private-diagnostics");
     let store = Arc::new(session::jsonl(store_root, root.clone()));
-    let executor = Arc::new(run::CliRunExecutor::for_acp(
-        args.session_dir.clone(),
-        args.shape.clone(),
-        Arc::clone(&store),
-        Arc::clone(&evidence),
-    ));
+    let mcp_cancel = CancelToken::new();
+    let mcp_effects = match CommandHttpScope::online(mcp_cancel.clone()).await {
+        Ok(effects) => effects,
+        Err(error) => {
+            return RunTermination::Failed {
+                message: format!("the ACP MCP effect scope could not be created: {error}"),
+            };
+        }
+    };
+    let http_management: Arc<dyn McpHttpEffects> =
+        Arc::new(RunMcpHttpEffects::new(Arc::clone(mcp_effects.ports())));
+    let admitter = AcpMcpSessionAdmitter::new(
+        private_diagnostic_root,
+        http_management,
+        MCP_DEFAULT_MAX_SSE_EVENT_SIZE,
+        MCP_DEFAULT_OPERATION_TIMEOUT,
+    );
+    let mcp_admitter: Arc<dyn McpSessionAdmitter> = Arc::new(if args.shape.exclusive_read_only {
+        admitter.refusing_all()
+    } else {
+        admitter
+    });
+
+    // The connected host is this connection's operator seat, so it gets the
+    // picker a terminal seat gets. `run.rs` builds the catalogue only where
+    // there is a human, and the ACP client is one. Discovery reuses the HTTP
+    // scope this server already opened rather than a second egress: an `ego
+    // acp` invocation is online by construction, so this adds no reach it did
+    // not already have.
+    let (controls, ceiling, rule_target, agent_catalogue) =
+        match run::protocol_effective(root.as_path(), args.session_dir.clone(), args.shape.clone())
+        {
+            Ok(effective) => {
+                if let Err(message) = crate::models::configured_catalogue_rows(
+                    &effective.auth,
+                    &effective.providers,
+                    &effective.connections,
+                ) {
+                    return RunTermination::UsageError { message };
+                }
+                crate::config::report_discarded(root.as_path(), &effective, &crate::output::Stderr);
+                let http = Arc::new(ProviderHttpAdapter::new(Arc::clone(mcp_effects.ports())))
+                    as Arc<dyn ego_ai::http::Http>;
+                let catalogue = session_catalogue(&http, &effective).await;
+                let agent_catalogue = catalogue
+                    .as_ref()
+                    .filter(|_| effective.connections.is_empty())
+                    .and_then(|snapshot| {
+                        crate::models::catalogue_snapshot_view(snapshot, &effective.auth).ok()
+                    })
+                    .map(Arc::new);
+                // The flag wins over the configuration, and the configuration
+                // over the default. A host that was started at `--sandbox ro`
+                // is capped there whatever any layer says, which is the whole
+                // reason the flag exists: the layer an operator would have
+                // reached for is the one an untrusted headless resolution
+                // discards.
+                let ceiling = confinement_ceiling(args, effective.sandbox);
+                let rule_target = match permission_rule_target(&effective) {
+                    Ok(target) => target,
+                    Err(termination) => return termination,
+                };
+                (
+                    Arc::new(
+                        AcpSessionControls::new(&effective, ceiling, catalogue)
+                            .with_store(Arc::clone(&store)),
+                    ),
+                    ceiling,
+                    rule_target,
+                    agent_catalogue,
+                )
+            }
+            Err(error) => {
+                return RunTermination::UsageError {
+                    message: format!(
+                        "the ACP confinement configuration could not be resolved: {error}"
+                    ),
+                };
+            }
+        };
+
+    let executor = Arc::new(
+        run::CliRunExecutor::for_acp(
+            args.session_dir.clone(),
+            args.shape.clone(),
+            Arc::clone(&store),
+            Arc::clone(&evidence),
+        )
+        .with_acp_controls(Arc::clone(&controls)),
+    );
     let compaction: Arc<dyn ego_core::compact::CompactionCommand> =
         Arc::new(run::CliCompactionCommand::for_protocol(
             root.clone(),
@@ -1092,67 +1265,6 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
         run_lifecycle,
         clock,
     ));
-
-    let mcp_cancel = CancelToken::new();
-    let mcp_effects = match CommandHttpScope::online(mcp_cancel.clone()).await {
-        Ok(effects) => effects,
-        Err(error) => {
-            return RunTermination::Failed {
-                message: format!("the ACP MCP effect scope could not be created: {error}"),
-            };
-        }
-    };
-    let http_management: Arc<dyn McpHttpEffects> =
-        Arc::new(RunMcpHttpEffects::new(Arc::clone(mcp_effects.ports())));
-    let mcp_admitter: Arc<dyn McpSessionAdmitter> = Arc::new(AcpMcpSessionAdmitter::new(
-        private_diagnostic_root,
-        http_management,
-        MCP_DEFAULT_MAX_SSE_EVENT_SIZE,
-        MCP_DEFAULT_OPERATION_TIMEOUT,
-    ));
-
-    // The connected host is this connection's operator seat, so it gets the
-    // picker a terminal seat gets. `run.rs` builds the catalogue only where
-    // there is a human, and the ACP client is one. Discovery reuses the HTTP
-    // scope this server already opened rather than a second egress: an `ego
-    // acp` invocation is online by construction, so this adds no reach it did
-    // not already have.
-    let (controls, ceiling, rule_target) =
-        match run::protocol_effective(root.as_path(), args.session_dir.clone(), args.shape.clone())
-        {
-            Ok(effective) => {
-                crate::config::report_discarded(root.as_path(), &effective, &crate::output::Stderr);
-                let http = Arc::new(ProviderHttpAdapter::new(Arc::clone(mcp_effects.ports())))
-                    as Arc<dyn ego_ai::http::Http>;
-                let catalogue = session_catalogue(&http).await;
-                // The flag wins over the configuration, and the configuration
-                // over the default. A host that was started at `--sandbox ro`
-                // is capped there whatever any layer says, which is the whole
-                // reason the flag exists: the layer an operator would have
-                // reached for is the one an untrusted headless resolution
-                // discards.
-                let ceiling = confinement_ceiling(args, effective.sandbox, admitted);
-                let rule_target = match permission_rule_target(&effective) {
-                    Ok(target) => target,
-                    Err(termination) => return termination,
-                };
-                (
-                    Arc::new(
-                        AcpSessionControls::new(&effective, ceiling, catalogue)
-                            .with_store(Arc::clone(&store)),
-                    ),
-                    ceiling,
-                    rule_target,
-                )
-            }
-            Err(error) => {
-                return RunTermination::UsageError {
-                    message: format!(
-                        "the ACP confinement configuration could not be resolved: {error}"
-                    ),
-                };
-            }
-        };
 
     let reporter = Arc::new(Reporter::new(Arc::new(crate::output::Stderr)));
     if listener.is_some() {
@@ -1194,17 +1306,17 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     }
 
     let control_port: Arc<dyn SessionControls> = controls.clone();
-    let permission_rules: Option<Arc<dyn ego_acp::permission::PermissionRuleWriter>> =
+    let permission_rules: Option<Arc<dyn ego_acp_durable::permission::PermissionRuleWriter>> =
         crate::config::ego_home().map(|home| {
             Arc::new(CliAcpPermissionRules::new(
                 home.join("config.toml"),
                 rule_target,
-            )) as Arc<dyn ego_acp::permission::PermissionRuleWriter>
+            )) as Arc<dyn ego_acp_durable::permission::PermissionRuleWriter>
         });
-    let sandbox_grants: Option<Arc<dyn ego_acp::sandbox::SandboxGrantStore>> =
+    let sandbox_grants: Option<Arc<dyn ego_acp_durable::sandbox::SandboxGrantStore>> =
         crate::config::ego_home().map(|home| {
             Arc::new(crate::acp_sandbox_grants::FileSandboxGrants::new(home))
-                as Arc<dyn ego_acp::sandbox::SandboxGrantStore>
+                as Arc<dyn ego_acp_durable::sandbox::SandboxGrantStore>
         });
     let confinement_port: Arc<dyn SessionConfinementAdmission> = Arc::new(
         CliSessionConfinementAdmission::with_reporter(
@@ -1221,6 +1333,11 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     // the answer it helps ask is carried by the run selection rather than by
     // anything this adapter remembers.
     let trust = CliSessionTrustAdmission::new(crate::config::ego_home());
+    let trust = if args.shape.exclusive_read_only {
+        trust.without_commands()
+    } else {
+        trust
+    };
     let trust = if args.shape.profile.is_some()
         && args.shape.profile_source == Some(ego_core::config::Source::Flags)
     {
@@ -1230,7 +1347,10 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     };
     let trust_port: Arc<dyn SessionTrustAdmission> = Arc::new(trust);
 
-    let notices = ego_acp::serve::AcpNotices::default();
+    let notices = ego_acp_durable::serve::AcpNotices::default();
+    notices.set_auth(Arc::new(crate::auth::AcpAuth::new(
+        crate::config::ego_home(),
+    )));
     let notice_store = Arc::clone(&store);
     notices.set_delivery_recorder(Arc::new(move |session, notice| {
         notice_store
@@ -1243,7 +1363,7 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     let shutdown_turns = Arc::clone(&turns);
     let shutdown_lifecycle = Arc::clone(&lifecycle);
     let factory = move || {
-        ego_acp::serve::durable_agent_with_compaction(
+        ego_acp_durable::serve::durable_agent_with_compaction(
             Arc::clone(&controller),
             Arc::clone(&lifecycle),
             roots.clone(),
@@ -1251,6 +1371,11 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
             ids.clone(),
             Arc::new(ShutdownBindings {
                 inner: AcpRunBindingsBuilder::with_controls(Some(Arc::clone(&control_port)))
+                    .with_model_catalogue(agent_catalogue.clone())
+                    .with_rate_limits(crate::config::ego_home().map(|home| {
+                        Arc::new(crate::quota::CurrentQuotaReader(home))
+                            as Arc<dyn ego_core::quota::RateLimitsReader>
+                    }))
                     .with_permission_rules(permission_rules.clone())
                     .with_sandbox_store(sandbox_grants.clone()),
                 turns: Arc::clone(&turns),
@@ -1265,7 +1390,7 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     };
     let serving = async {
         match listener {
-            Some(listener) => ego_acp::serve::serve_on(
+            Some(listener) => ego_acp_durable::serve::serve_on(
                 listener.bound,
                 &listener.admitted,
                 listener.credential,
@@ -1344,7 +1469,6 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
 mod confinement_ceiling_tests {
     use super::{confinement_ceiling, map_mcp_servers};
     use crate::cli::{self, AcpArgs, Invocation};
-    use ego_core::endpoint::Admitted;
     use ego_core::permit::Confinement;
 
     fn args(sandbox: Option<Confinement>) -> AcpArgs {
@@ -1359,51 +1483,32 @@ mod confinement_ceiling_tests {
     }
 
     #[test]
-    fn resolves_flag_then_config_then_default_and_caps_only_admitted_public() {
-        let local = Admitted::Local {
-            name: "listener-test.sock".to_owned(),
-        };
-        let loopback = Admitted::Loopback("127.0.0.1:8080".parse().unwrap());
-        let public = Admitted::Public("0.0.0.0:8080".parse().unwrap());
-
+    fn resolves_flag_then_config_then_default_without_an_endpoint_cap() {
         assert_eq!(
-            confinement_ceiling(&args(Some(Confinement::Ro)), Some(Confinement::Off), None),
+            confinement_ceiling(&args(Some(Confinement::Ro)), Some(Confinement::Off)),
             Confinement::Ro,
             "the CLI flag wins over configuration"
         );
+        for configured in Confinement::ALL {
+            assert_eq!(
+                confinement_ceiling(&args(None), Some(configured)),
+                configured,
+                "configuration applies when the CLI does not name a ceiling"
+            );
+            assert_eq!(
+                confinement_ceiling(&args(Some(configured)), Some(Confinement::Off)),
+                configured,
+                "the CLI selects the ceiling"
+            );
+        }
         assert_eq!(
-            confinement_ceiling(&args(None), Some(Confinement::Ro), None),
-            Confinement::Ro,
-            "configuration wins when the CLI does not name a ceiling"
-        );
-        assert_eq!(
-            confinement_ceiling(&args(None), None, None),
+            confinement_ceiling(&args(None), None),
             if cfg!(target_os = "macos") {
                 Confinement::Adaptive
             } else {
                 Confinement::Workspace
             },
             "the default applies when neither flag nor configuration names a ceiling"
-        );
-        assert_eq!(
-            confinement_ceiling(&args(None), Some(Confinement::Off), Some(&public)),
-            Confinement::Workspace,
-            "an admitted public endpoint caps unconfined ACP at workspace"
-        );
-        assert_eq!(
-            confinement_ceiling(&args(None), Some(Confinement::Off), None),
-            Confinement::Off,
-            "stdio has no endpoint cap"
-        );
-        assert_eq!(
-            confinement_ceiling(&args(None), Some(Confinement::Off), Some(&local)),
-            Confinement::Off,
-            "a local endpoint adds no confinement cap"
-        );
-        assert_eq!(
-            confinement_ceiling(&args(None), Some(Confinement::Off), Some(&loopback)),
-            Confinement::Off,
-            "a loopback endpoint adds no confinement cap"
         );
     }
 
@@ -1474,11 +1579,11 @@ mod poisoned_active_connections_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod admission_concurrency_tests {
     use std::sync::Arc;
 
-    use ego_acp::serve::{McpAdmissionContext, McpSessionAdmitter};
+    use ego_acp_durable::serve::{McpAdmissionContext, McpSessionAdmitter};
     use ego_core::event::id::SessionId;
     use ego_core::run::RunRoot;
     use ego_core::turn::CancelToken;
@@ -1526,6 +1631,7 @@ for line in sys.stdin:
             MCP_DEFAULT_OPERATION_TIMEOUT,
         );
         let context = || McpAdmissionContext {
+            explicit_retry: false,
             session: SessionId::new(),
             root: RunRoot::new(std::env::current_dir().expect("workspace")).expect("root"),
             confinement: None,

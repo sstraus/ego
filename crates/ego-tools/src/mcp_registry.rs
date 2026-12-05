@@ -11,7 +11,7 @@ use ego_core::turn::{
 use fd_lock::RwLock;
 use serde::{Deserialize, Serialize};
 
-use crate::store::{AtomicReplacePublication, PrivateLogWriter, StoreIo};
+use crate::store::{AtomicReplacePublication, PrivateLogWriter, StoreIo, committed_jsonl_prefix};
 
 const JOURNAL_FILE: &str = "registry.jsonl";
 const LOCK_FILE: &str = "registry.lock";
@@ -111,7 +111,7 @@ impl JsonlMcpRegistryJournal {
         bytes: &[u8],
         operation: McpRegistryJournalOperation,
     ) -> Result<(), McpRegistryJournalError> {
-        let committed_len = committed_prefix(bytes).len();
+        let committed_len = committed_jsonl_prefix(bytes).len();
         if committed_len == bytes.len() {
             return Ok(());
         }
@@ -133,15 +133,20 @@ impl JsonlMcpRegistryJournal {
         event: McpRegistryEvent,
         operation: McpRegistryJournalOperation,
     ) -> Result<(), McpRegistryJournalError> {
-        if let Some(bytes) = self
-            .io
-            .read(&self.path)
-            .map_err(|_| Self::error(operation, McpRegistryJournalErrorKind::Unavailable))?
-        {
-            decode_committed(committed_prefix(&bytes), operation)?;
-            self.recover_torn_tail(&bytes, operation)?;
-        }
+        let bytes = self.read_journal(operation)?;
+        decode_committed(committed_jsonl_prefix(&bytes), operation)?;
+        self.recover_torn_tail(&bytes, operation)?;
 
+        self.append_record(event, operation)
+    }
+
+    // The caller holds the lock and has validated the committed prefix and
+    // repaired any torn tail before adding a new record.
+    fn append_record(
+        &self,
+        event: McpRegistryEvent,
+        operation: McpRegistryJournalOperation,
+    ) -> Result<(), McpRegistryJournalError> {
         let line = serde_json::to_vec(&Record {
             version: RECORD_VERSION,
             event,
@@ -159,15 +164,18 @@ impl JsonlMcpRegistryJournal {
         &self,
         operation: McpRegistryJournalOperation,
     ) -> Result<Vec<McpRegistryEvent>, McpRegistryJournalError> {
-        let Some(bytes) = self
-            .io
-            .read(&self.path)
-            .map_err(|_| Self::error(operation, McpRegistryJournalErrorKind::Unavailable))?
-        else {
-            return Ok(Vec::new());
-        };
+        let bytes = self.read_journal(operation)?;
+        decode_committed(committed_jsonl_prefix(&bytes), operation)
+    }
 
-        decode_committed(committed_prefix(&bytes), operation)
+    fn read_journal(
+        &self,
+        operation: McpRegistryJournalOperation,
+    ) -> Result<Vec<u8>, McpRegistryJournalError> {
+        self.io
+            .read(&self.path)
+            .map(Option::unwrap_or_default)
+            .map_err(|_| Self::error(operation, McpRegistryJournalErrorKind::Unavailable))
     }
 }
 
@@ -221,8 +229,8 @@ impl McpRegistryJournal for JsonlMcpRegistryJournal {
     ) -> Result<u64, McpRegistryJournalError> {
         let operation = McpRegistryJournalOperation::BeginRefresh;
         self.with_lock(operation, || {
-            let next = self
-                .replay_locked(operation)?
+            let bytes = self.read_journal(operation)?;
+            let next = decode_committed(committed_jsonl_prefix(&bytes), operation)?
                 .into_iter()
                 .filter_map(|event| match event {
                     McpRegistryEvent::RefreshRequested {
@@ -234,7 +242,8 @@ impl McpRegistryJournal for JsonlMcpRegistryJournal {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| Self::error(operation, McpRegistryJournalErrorKind::Exhausted))?;
-            self.append_locked(
+            self.recover_torn_tail(&bytes, operation)?;
+            self.append_record(
                 McpRegistryEvent::RefreshRequested {
                     request_id,
                     trigger,
@@ -252,13 +261,6 @@ impl McpRegistryJournal for JsonlMcpRegistryJournal {
             self.replay_locked(McpRegistryJournalOperation::Replay)
         })
     }
-}
-
-fn committed_prefix(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(&[][..], |last| &bytes[..=last])
 }
 
 fn decode_committed(

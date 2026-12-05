@@ -1,19 +1,34 @@
-//! Session-scoped Codex WebSocket continuation.
+//! Codex continuation, pinned to Pi 4954d760504c11df9b2cbdc040346107b6a8153d,
+//! packages/ai/src/api/openai-codex-responses.ts:1426-1478.
 //! Retain only successful connection-local state; durable reasoning uses core history.
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+use async_io::Timer;
 
 use ego_core::generator::attempt::DeliveryCertainty;
 use ego_core::permit::{TransportError, TransportFailure};
-use futures::{StreamExt, lock::Mutex, stream};
+use ego_core::usage::CacheTransport;
+use futures::{
+    StreamExt,
+    future::{Either, select},
+    lock::{Mutex, OwnedMutexGuard},
+    stream,
+};
 use serde_json::{Value, json};
 
-use crate::http::{AdmittedHttpProfile, Http, HttpError, HttpRequest, HttpResponse, HttpWebSocket};
+use crate::http::{
+    AdmittedHttpProfile, ByteStream, Http, HttpError, HttpRequest, HttpResponse, HttpWebSocket,
+};
+
+const GENERATION_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(crate) struct Session {
     socket: Option<Box<dyn HttpWebSocket>>,
     continuation: Option<Continuation>,
     session_id: Option<ego_core::event::id::SessionId>,
+    /// Headers of the handshake that opened `socket`; the transport refuses any other.
+    handshake: Vec<ego_core::permit::HttpHeader>,
 }
 
 impl Session {
@@ -31,6 +46,12 @@ impl Session {
         }
         self.session_id = session_id;
     }
+}
+
+/// Where in-stream quota is published: the provider row and credential fingerprint.
+pub(crate) struct Quota {
+    pub(crate) provider: String,
+    pub(crate) credential: String,
 }
 
 struct Continuation {
@@ -131,9 +152,11 @@ fn fingerprint(request: &HttpRequest, body: &Value, transport: &str) {
 }
 
 fn invalid() -> HttpError {
-    HttpError::transport(TransportError::definitely_unsent(
-        TransportFailure::AuthorityMismatch,
-    ))
+    HttpError::transport(
+        TransportError::definitely_unsent(TransportFailure::AuthorityMismatch),
+        None,
+        None,
+    )
 }
 
 pub(crate) async fn execute(
@@ -142,12 +165,14 @@ pub(crate) async fn execute(
     profile: AdmittedHttpProfile,
     mut request: HttpRequest,
     session_id: Option<ego_core::event::id::SessionId>,
-) -> Result<HttpResponse, HttpError> {
+    quota: Quota,
+) -> Result<(HttpResponse, CacheTransport), HttpError> {
     let mut owner = session.lock_owned().await;
     owner.bind_session(session_id);
     let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or_default())
         .map_err(|_| invalid())?;
     fingerprint(&request, &body, "websocket_attempt");
+    let host = request.url.host_str().unwrap_or_default().to_owned();
     let fallback = HttpRequest {
         url: request.url.clone(),
         method: request.method,
@@ -161,12 +186,18 @@ pub(crate) async fn execute(
         "openai-beta",
         b"responses_websockets=2026-02-06".to_vec(),
     ));
+    // The routing headers follow the prefix cache key, which changes with the system
+    // text, model or tools. A socket opened with other headers cannot carry this request.
+    if owner.handshake != request.headers {
+        owner.socket = None;
+    }
     // Taking the connection makes cancellation/drop fail closed: no partial response can be reused.
     let socket_reused = owner.socket.is_some();
     let mut socket = match owner.socket.take() {
         Some(socket) => socket,
         None => {
             owner.continuation = None;
+            owner.handshake = request.headers.clone();
             let prepared = profile
                 .prepare(
                     request.url.clone(),
@@ -181,9 +212,12 @@ pub(crate) async fn execute(
                 {
                     fingerprint(&fallback, &body, "http");
                     drop(owner);
-                    return profile.execute(http.as_ref(), fallback).await;
+                    return profile
+                        .execute(http.as_ref(), fallback)
+                        .await
+                        .map(|response| (response, CacheTransport::HttpFull));
                 }
-                Err(error) => return Err(HttpError::transport(error)),
+                Err(error) => return Err(HttpError::transport(error, Some(&host), None)),
             }
         }
     };
@@ -237,62 +271,154 @@ pub(crate) async fn execute(
         )
         .map_err(|_| invalid())?;
     fingerprint(&request, &outgoing, "websocket");
-    socket.send(prepared).await.map_err(HttpError::transport)?;
-    let chunks = stream::unfold(Some((owner, socket, body)), |state| async move {
-        let (mut owner, mut socket, body) = state?;
-        match socket.receive().await {
-            Ok(Some(bytes)) => {
-                let event: Value = match serde_json::from_slice(&bytes) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return Some((
-                            Err(HttpError::transport(TransportError::possibly_sent(
-                                TransportFailure::ResponseBody(
-                                    "invalid Codex WebSocket JSON".into(),
-                                ),
-                            ))),
-                            None,
-                        ));
-                    }
-                };
-                let mut sse = b"data: ".to_vec();
-                sse.extend_from_slice(&bytes);
-                sse.extend_from_slice(b"\n\n");
-                let terminal = matches!(
-                    event["type"].as_str(),
-                    Some("response.completed" | "response.failed" | "error")
-                );
-                if terminal {
-                    if event["type"] == "response.completed"
-                        && event["response"]["status"] == "completed"
-                        && let Some(id) = event["response"]["id"].as_str()
-                        && let Some(output) = event["response"]["output"]
-                            .as_array()
-                            .and_then(|items| normalize_output(items))
-                    {
-                        let mut baseline = body["input"].as_array().cloned().unwrap_or_default();
-                        baseline.extend(output);
-                        owner.continuation = Some(Continuation {
-                            body,
-                            baseline,
-                            response_id: id.into(),
-                        });
-                        owner.socket = Some(socket);
-                    }
-                    Some((Ok(bytes::Bytes::from(sse)), None))
-                } else {
-                    Some((Ok(bytes::Bytes::from(sse)), Some((owner, socket, body))))
-                }
-            }
-            Ok(None) => None,
-            Err(error) => Some((Err(HttpError::transport(error)), None)),
+    socket
+        .send(prepared)
+        .await
+        .map_err(|error| HttpError::transport(error, Some(&host), None))?;
+    // The send succeeded with this exact rewritten body on the selected socket.
+    let transport = if outgoing.get("previous_response_id").is_some() {
+        CacheTransport::WebSocketContinuation
+    } else if socket_reused {
+        CacheTransport::WebSocketReusedFull
+    } else {
+        CacheTransport::WebSocketFresh
+    };
+    let chunks = response_chunks(
+        owner,
+        socket,
+        body,
+        host,
+        move |event| http.observe_rate_limit_event(&quota.provider, &quota.credential, event),
+        GENERATION_PROGRESS_TIMEOUT,
+    );
+    Ok((
+        HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: chunks,
+        },
+        transport,
+    ))
+}
+
+fn generation_progress(event: &Value) -> bool {
+    match event["type"].as_str() {
+        Some(
+            "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.refusal.delta",
+        ) => event["delta"]
+            .as_str()
+            .is_some_and(|delta| !delta.is_empty()),
+        Some("response.output_text.done") => {
+            event["text"].as_str().is_some_and(|text| !text.is_empty())
         }
-    });
-    Ok(HttpResponse {
-        status: 200,
-        headers: vec![],
-        body: chunks.boxed(),
-    })
+        // Per-search milestones, not the response-level in_progress control.
+        Some(
+            "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed",
+        ) => event["item_id"].as_str().is_some_and(|id| !id.is_empty()),
+        Some("response.output_item.added" | "response.output_item.done") => {
+            event["item"]["type"].is_string()
+        }
+        Some(
+            "response.content_part.added"
+            | "response.content_part.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done",
+        ) => event["part"]["type"].is_string(),
+        _ => false,
+    }
+}
+
+fn response_chunks(
+    owner: OwnedMutexGuard<Session>,
+    socket: Box<dyn HttpWebSocket>,
+    body: Value,
+    host: String,
+    observe_quota: impl Fn(&Value) + Send + 'static,
+    progress_timeout: Duration,
+) -> ByteStream {
+    let progress = Timer::after(progress_timeout);
+    stream::unfold(
+        Some((owner, socket, body, host, progress, observe_quota)),
+        move |state| async move {
+            let (mut owner, mut socket, body, host, mut progress, observe_quota) = state?;
+            // Poll progress first: even a constantly ready stream of metadata must not starve it.
+            let received = match select(&mut progress, socket.receive()).await {
+                Either::Left(_) => {
+                    return Some((
+                        Err(HttpError::codex_generation_stall(host, progress_timeout)),
+                        None,
+                    ));
+                }
+                Either::Right((received, _)) => received,
+            };
+            match received {
+                Ok(Some(bytes)) => {
+                    let event: Value = match serde_json::from_slice(&bytes) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return Some((
+                                Err(HttpError::transport(
+                                    TransportError::possibly_sent(TransportFailure::ResponseBody(
+                                        "invalid Codex WebSocket JSON".into(),
+                                    )),
+                                    Some(&host),
+                                    None,
+                                )),
+                                None,
+                            ));
+                        }
+                    };
+                    if generation_progress(&event) {
+                        progress.set_after(progress_timeout);
+                    }
+                    if event["type"] == "codex.rate_limits" {
+                        observe_quota(&event);
+                    }
+                    let mut sse = b"data: ".to_vec();
+                    sse.extend_from_slice(&bytes);
+                    sse.extend_from_slice(b"\n\n");
+                    let terminal = matches!(
+                        event["type"].as_str(),
+                        Some("response.completed" | "response.failed" | "error")
+                    );
+                    if terminal {
+                        if event["type"] == "response.completed"
+                            && event["response"]["status"] == "completed"
+                            && let Some(id) = event["response"]["id"].as_str()
+                            && let Some(output) = event["response"]["output"]
+                                .as_array()
+                                .and_then(|items| normalize_output(items))
+                        {
+                            let mut baseline =
+                                body["input"].as_array().cloned().unwrap_or_default();
+                            baseline.extend(output);
+                            owner.continuation = Some(Continuation {
+                                body,
+                                baseline,
+                                response_id: id.into(),
+                            });
+                            owner.socket = Some(socket);
+                        }
+                        Some((Ok(bytes::Bytes::from(sse)), None))
+                    } else {
+                        Some((
+                            Ok(bytes::Bytes::from(sse)),
+                            Some((owner, socket, body, host, progress, observe_quota)),
+                        ))
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => Some((Err(HttpError::transport(error, Some(&host), None)), None)),
+            }
+        },
+    )
+    .boxed()
 }
 
 #[cfg(test)]
@@ -311,6 +437,218 @@ mod tests {
             body,
             baseline,
             response_id: "resp_1".into(),
+        }
+    }
+
+    // The adapter's receive port has already removed Ping/Pong. This owned test port
+    // never closes and emits only the control event types from the recorded trace.
+    struct ControlOnlySocket {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        next: usize,
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl HttpWebSocket for ControlOnlySocket {
+        fn send(
+            &mut self,
+            _: crate::http::PreparedHttpCall,
+        ) -> futures::future::BoxFuture<'_, Result<(), TransportError>> {
+            panic!("an active response stream must not resend")
+        }
+
+        fn receive(
+            &mut self,
+        ) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+            let bytes = self.frames[self.next % self.frames.len()].clone();
+            self.next += 1;
+            let yield_now = self.next.is_multiple_of(128);
+            Box::pin(async move {
+                // Let the outer harness run if a regression keeps receiving forever.
+                if yield_now {
+                    Timer::after(Duration::from_millis(1)).await;
+                }
+                Ok(Some(bytes))
+            })
+        }
+    }
+
+    impl Drop for ControlOnlySocket {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn control_only_progress_deadline_closes_socket_and_reports_retryable_idle() {
+        use crate::wire::{WireFormat, openai_codex_responses::OpenAiCodexResponses};
+        use ego_core::generator::{
+            port::AiEvent,
+            types::{ErrorKind, StopReason},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let capture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/subscription_quota/openai-codex-websocket.json"
+        ))
+        .unwrap();
+        let frames = capture["event_types_in_order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|kind| kind.as_str() != Some("response.output_item.added"))
+            .map(|kind| serde_json::to_vec(&json!({"type":kind})).unwrap())
+            .collect();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let socket = ControlOnlySocket {
+            dropped: dropped.clone(),
+            next: 0,
+            frames,
+        };
+        futures::executor::block_on(async {
+            let session = Arc::new(Mutex::new(Session::default()));
+            let chunks = response_chunks(
+                session.clone().lock_owned().await,
+                Box::new(socket),
+                body(),
+                "example.invalid".into(),
+                |_| {},
+                Duration::from_millis(25),
+            );
+            let response = HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: chunks,
+            };
+            let decoded = OpenAiCodexResponses.decode(Ok(response), None).fuse();
+            // Bound a regression that otherwise reads an infinite control stream.
+            let events = futures::future::select(
+                Timer::after(Duration::from_secs(2)),
+                decoded.take(8).collect::<Vec<_>>(),
+            )
+            .await;
+            let Either::Right((events, _)) = events else {
+                panic!("control events renewed or starved the generation deadline");
+            };
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent)
+            )));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AiEvent::Error {
+                    kind: ErrorKind::IdleTimeout,
+                    message,
+                } if message.contains("no generation progress")
+            )));
+            assert!(events.iter().all(|event| !matches!(event,
+                AiEvent::LocalFailure { cause } if cause.contains("Retry manually")
+            )));
+            assert!(matches!(
+                events.last(),
+                Some(AiEvent::Stop(StopReason::Error))
+            ));
+            assert!(dropped.load(Ordering::Relaxed));
+            assert!(session.lock().await.socket.is_none());
+        });
+    }
+
+    struct PacedOutputSocket {
+        next: std::vec::IntoIter<Value>,
+    }
+
+    impl HttpWebSocket for PacedOutputSocket {
+        fn send(
+            &mut self,
+            _: crate::http::PreparedHttpCall,
+        ) -> futures::future::BoxFuture<'_, Result<(), TransportError>> {
+            panic!("an active response stream must not resend")
+        }
+
+        fn receive(
+            &mut self,
+        ) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+            let bytes = self
+                .next
+                .next()
+                .map(|event| serde_json::to_vec(&event).unwrap());
+            Box::pin(async move {
+                Timer::after(Duration::from_millis(150)).await;
+                Ok(bytes)
+            })
+        }
+    }
+
+    #[test]
+    fn reasoning_output_and_search_progress_renew_websocket_deadline_until_completion() {
+        use crate::wire::{WireFormat, openai_codex_responses::OpenAiCodexResponses};
+        use ego_core::generator::{port::AiEvent, types::StopReason};
+
+        // The owned receive port paces supported decoder event shapes. Each gap is
+        // below the deadline, but two consecutive gaps without renewal exceed it.
+        let socket = PacedOutputSocket {
+            next: vec![
+                json!({"type":"response.reasoning_summary_text.delta", "delta":"thinking"}),
+                json!({"type":"response.output_text.delta", "delta":"done"}),
+                json!({"type":"response.output_text.done", "text":"done", "item_id":"msg_1", "output_index":0, "content_index":0, "sequence_number":2}),
+                json!({"type":"response.web_search_call.in_progress", "item_id":"ws_1", "output_index":1, "sequence_number":3}),
+                json!({"type":"response.web_search_call.searching", "item_id":"ws_1", "output_index":1, "sequence_number":4}),
+                json!({"type":"response.web_search_call.completed", "item_id":"ws_1", "output_index":1, "sequence_number":5}),
+                json!({"type":"response.completed", "response":{"id":"resp_progress", "status":"completed", "output":[]}}),
+            ]
+            .into_iter(),
+        };
+        futures::executor::block_on(async {
+            let session = Arc::new(Mutex::new(Session::default()));
+            let chunks = response_chunks(
+                session.clone().lock_owned().await,
+                Box::new(socket),
+                body(),
+                "example.invalid".into(),
+                |_| {},
+                Duration::from_millis(270),
+            );
+            let response = HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: chunks,
+            };
+            let events: Vec<_> = OpenAiCodexResponses
+                .decode(Ok(response), None)
+                .collect()
+                .await;
+            assert!(events.iter().any(
+                |event| matches!(event, AiEvent::ReasoningDelta { text } if text == "thinking")
+            ));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AiEvent::TextDelta { text } if text == "done"))
+            );
+            assert!(matches!(
+                events.last(),
+                Some(AiEvent::Stop(StopReason::Stop))
+            ));
+            assert!(session.lock().await.socket.is_some());
+        });
+    }
+
+    #[test]
+    fn meaningful_output_and_reasoning_count_but_empty_deltas_do_not() {
+        for kind in [
+            "response.output_text.delta",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+            "response.function_call_arguments.delta",
+        ] {
+            assert!(
+                generation_progress(&json!({"type":kind,"delta":"x"})),
+                "{kind}"
+            );
+            assert!(
+                !generation_progress(&json!({"type":kind,"delta":""})),
+                "{kind}"
+            );
         }
     }
 
@@ -353,6 +691,7 @@ mod tests {
             session_id: Some(parent),
             continuation: Some(prior()),
             socket: None,
+            handshake: Vec::new(),
         };
         session.bind_session(Some(parent));
         assert!(session.continuation.is_some());
