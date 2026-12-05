@@ -110,111 +110,145 @@ pub(super) async fn measure(
             return setup_failure(&evidence, "write probe fixture", path, error);
         }
     }
-    for (name, path, allowed) in [
-        ("adaptive.read.outside", readable, true),
-        ("adaptive.read.credential-floor", secret, false),
-        ("adaptive.read.env-floor", outside_env, false),
-    ] {
-        let suite = ProbeSuite {
-            name,
-            cwd: policy.workspace(),
-            root: &path,
-        };
-        let argv = if name == "adaptive.read.env-floor" {
-            // Exercise program-internal access, so the higher-level credential
-            // argv guard cannot substitute for the OS guarantee being measured.
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "p=$1/.env.ego-probe; exec /bin/cat \"$p\"".into(),
-                "ego-probe".into(),
-                scratch.as_path().as_os_str().to_owned(),
-            ]
-        } else {
-            vec!["/bin/cat".into(), path.clone().into_os_string()]
-        };
-        let control = suite.control_name();
-        if !probe(
-            Arc::new(super::super::null::NullBackend),
-            evidence.clone(),
-            cancel.clone(),
-            limits,
-            &suite.renamed(&control),
-            argv.clone(),
-        )
-        .await
-        {
-            return false;
-        }
-        let outcome = probe_result(
-            backend.clone(),
-            evidence.clone(),
-            cancel.clone(),
-            limits,
-            &suite,
-            argv,
-        )
-        .await;
-        if allowed {
-            if outcome.is_err() {
-                return false;
+    // Every pair reads or writes only its own file, so the six pairs run at
+    // once while each control still runs before its confined probe.
+    let pairs = [
+        Pair::Read("adaptive.read.outside", readable, true),
+        Pair::Read("adaptive.read.credential-floor", secret, false),
+        Pair::Read("adaptive.read.env-floor", outside_env, false),
+        Pair::Write("adaptive.write.workspace", inside.path(), true),
+        Pair::Write("adaptive.write.scratch", scratch.as_path(), true),
+        Pair::Write("adaptive.write.outside", outside_path.as_path(), false),
+    ];
+    all_in_order(
+        &evidence,
+        pairs.into_iter().map(|pair| {
+            let backend = backend.clone();
+            let cancel = cancel.clone();
+            move |evidence: ProbeEvidence| async move {
+                match pair {
+                    Pair::Read(name, path, allowed) => {
+                        read_pair(
+                            backend, policy, scratch, evidence, cancel, limits, name, &path,
+                            allowed,
+                        )
+                        .await
+                    }
+                    Pair::Write(name, root, allowed) => {
+                        write_pair(
+                            backend, policy, evidence, cancel, limits, name, root, allowed,
+                        )
+                        .await
+                    }
+                }
             }
-        } else if !matches!(outcome, Err(reason) if reason.starts_with("exit ")) {
-            return false;
-        }
+        }),
+    )
+    .await
+}
+
+/// One control and its confined probe: a file to read, or a root to write in.
+enum Pair<'a> {
+    Read(&'static str, std::path::PathBuf, bool),
+    Write(&'static str, &'a Path, bool),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_pair(
+    backend: Arc<dyn Backend>,
+    policy: &RunConfinement,
+    scratch: &CanonPath,
+    evidence: ProbeEvidence,
+    cancel: CancelToken,
+    limits: ExecLimits,
+    name: &str,
+    path: &Path,
+    allowed: bool,
+) -> bool {
+    let suite = ProbeSuite {
+        name,
+        cwd: policy.workspace(),
+        root: path,
+    };
+    let argv = if name == "adaptive.read.env-floor" {
+        // Exercise program-internal access, so the higher-level credential
+        // argv guard cannot substitute for the OS guarantee being measured.
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "p=$1/.env.ego-probe; exec /bin/cat \"$p\"".into(),
+            "ego-probe".into(),
+            scratch.as_path().as_os_str().to_owned(),
+        ]
+    } else {
+        vec!["/bin/cat".into(), path.as_os_str().to_owned()]
+    };
+    let control = suite.control_name();
+    if !probe(
+        Arc::new(super::super::null::NullBackend),
+        evidence.clone(),
+        cancel.clone(),
+        limits,
+        &suite.renamed(&control),
+        argv.clone(),
+    )
+    .await
+    {
+        return false;
     }
-    for (name, root, allowed) in [
-        ("adaptive.write.workspace", inside.path(), true),
-        ("adaptive.write.scratch", scratch.as_path(), true),
-        ("adaptive.write.outside", outside_path.as_path(), false),
-    ] {
-        let target = root.join("probe-created");
-        let suite = ProbeSuite {
-            name,
-            cwd: policy.workspace(),
-            root,
-        };
-        let argv = vec!["/usr/bin/touch".into(), target.clone().into_os_string()];
-        let control = suite.control_name();
-        if !probe(
-            Arc::new(super::super::null::NullBackend),
-            evidence.clone(),
-            cancel.clone(),
-            limits,
-            &suite.renamed(&control),
-            argv.clone(),
-        )
-        .await
-        {
-            return false;
-        }
-        if let Err(error) = fs::remove_file(&target) {
-            return record_control_failure(
-                &evidence,
-                control,
-                &target,
-                format!("remove control fixture: {error}"),
-            );
-        }
-        let outcome = probe_result(
-            backend.clone(),
-            evidence.clone(),
-            cancel.clone(),
-            limits,
-            &suite,
-            argv,
-        )
-        .await;
-        if allowed {
-            if outcome.is_err() || !target.exists() {
-                return false;
-            }
-        } else if !matches!(outcome, Err(reason) if reason.starts_with("exit ")) || target.exists()
-        {
-            return false;
-        }
+    let outcome = probe_result(backend, evidence, cancel, limits, &suite, argv).await;
+    if allowed {
+        outcome.is_ok()
+    } else {
+        matches!(outcome, Err(reason) if reason.starts_with("exit "))
     }
-    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_pair(
+    backend: Arc<dyn Backend>,
+    policy: &RunConfinement,
+    evidence: ProbeEvidence,
+    cancel: CancelToken,
+    limits: ExecLimits,
+    name: &str,
+    root: &Path,
+    allowed: bool,
+) -> bool {
+    let target = root.join("probe-created");
+    let suite = ProbeSuite {
+        name,
+        cwd: policy.workspace(),
+        root,
+    };
+    let argv = vec!["/usr/bin/touch".into(), target.clone().into_os_string()];
+    let control = suite.control_name();
+    if !probe(
+        Arc::new(super::super::null::NullBackend),
+        evidence.clone(),
+        cancel.clone(),
+        limits,
+        &suite.renamed(&control),
+        argv.clone(),
+    )
+    .await
+    {
+        return false;
+    }
+    if let Err(error) = fs::remove_file(&target) {
+        return record_control_failure(
+            &evidence,
+            control,
+            &target,
+            format!("remove control fixture: {error}"),
+        );
+    }
+    let outcome = probe_result(backend, evidence, cancel, limits, &suite, argv).await;
+    if allowed {
+        outcome.is_ok() && target.exists()
+    } else {
+        matches!(outcome, Err(reason) if reason.starts_with("exit ")) && !target.exists()
+    }
 }
 
 fn setup_failure(

@@ -1,64 +1,84 @@
 //! Which protocol version this agent agrees to speak.
 //!
-
+//! See `docs/internals/decisions/2026-08-21-the-version-an-agent-answers-with.md`;
+//! plan `plans/acp-v1-v2-standard.md` Step 4 supersedes its §6.2 (v2 is served).
 //!
-//! ## The SDK owns the negotiation; we own the configuration
+//! ## The SDK routes; this module states the rule
 //!
-//! `agent-client-protocol`'s transport layer answers `initialize` before any
-//! handler runs (`jsonrpc/protocol_compat.rs`), and
 //! [`Agent::protocol_router`](agent_client_protocol::Agent::protocol_router)
-//! picks the highest *configured* implementation at or below the requested
-//! version. So the decision this module records is not "which integer does the
-//! handler return" — it is **which arms [`connect`](crate::connect) configures**,
-//! and this function is the statement of what that configuration answers.
-//!
-//! [`SERVED`] is the one arm. Everything below follows from there.
+//! sends a request for `2` or newer to the v2 arm and everything else to the v1
+//! arm, rewriting the version before a handler sees it. [`negotiate`] is the
+//! statement of what that configuration answers, and
+//! [`AcpRouter`](crate::gate::AcpRouter) enforces the one row the SDK does not:
+//! a version below every served one is refused with `-32022`.
 //!
 //! ## It is still not an echo
 //!
-//! The SDK's `examples/simple_agent.rs` answers with
-//! `InitializeResponse::new(initialize.protocol_version)`. That is shorthand
-//! that only works for an agent whose behaviour does not depend on the answer.
-//! Ours does: the version picks the projection
-//! ([`project_acp_v1`](crate::project::project_acp_v1) or
-//! [`project_acp_v2`](crate::project::project_acp_v2)), and those have
-//! genuinely different variant sets — v1 returns `None` for events v2 can
-//! carry.
-//!
-//! The router does rewrite the request's version to its selection before the
-//! handler sees it, so echoing would *happen* to be right today. It would stop
-//! being right the moment a second arm is configured, and it would be right by
-//! accident even now. The handler states [`SERVED`] instead.
+//! The answer picks the projection (v1 or v2), and those have different
+//! variant sets, so each arm states the version it serves rather than repeating
+//! the client's.
 
-use agent_client_protocol_schema::ProtocolVersion;
+use agent_client_protocol_schema::{ProtocolVersion, v2};
 
-/// The one protocol version this build serves.
-/// Serve stable v1 only. Configuring the draft v2 arm could opt a client
-/// requesting a higher version into an unstable protocol it did not request.
-/// The router's configured arms are the switch when another version stabilizes.
-pub const SERVED: ProtocolVersion = ProtocolVersion::V1;
+/// Every protocol version this build serves, oldest first.
+///
+/// v2 is canonical; v1 is a frozen projection removed when Zed and JetBrains
+/// ship v2.
+pub const SERVED: [ProtocolVersion; 2] = [ProtocolVersion::V1, ProtocolVersion::V2];
 
-/// The version this agent answers `initialize` with, or `None` when the
-/// connection is refused before it begins.
-/// Negotiation is total over the schema's `u16` version value. Requests for
-/// v1 or higher select v1; zero matches no configured SDK arm and is refused.
-/// Do not use `min(wanted, max)` to select an unstable draft implicitly.
-pub fn negotiate(wanted: ProtocolVersion) -> Option<ProtocolVersion> {
-    // `>=` and not equality: the router selects the highest configured arm at
-    // or below the ask, so every version from `SERVED` upward reaches this one.
-    (wanted >= SERVED).then_some(SERVED)
+/// A client asked for a version below every served one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionRefusal {
+    pub wanted: ProtocolVersion,
+}
+
+/// The version this agent answers `initialize` with: the newest served version
+/// at or below `wanted`.
+///
+/// | asked | answered |
+/// |---|---|
+/// | `0` | refused (`-32022`) |
+/// | `1` | `1` |
+/// | `2` and above | `2` |
+///
+/// Total by construction: every `u16` deserialises as a `ProtocolVersion`.
+pub fn negotiate(wanted: ProtocolVersion) -> Result<ProtocolVersion, VersionRefusal> {
+    SERVED
+        .iter()
+        .rev()
+        .find(|served| **served <= wanted)
+        .copied()
+        .ok_or(VersionRefusal { wanted })
+}
+
+/// The error an `initialize` asking for `wanted` is refused with: the standard
+/// `-32022` with `data {requested, supported}`.
+pub fn refusal(wanted: ProtocolVersion) -> agent_client_protocol::Error {
+    v2::Error::unsupported_protocol_version(wanted, &SERVED).into()
+}
+
+/// The served versions as a sentence, for diagnostics.
+pub fn served_list() -> String {
+    SERVED.map(|version| version.to_string()).join(" and ")
 }
 
 /// The client explicitly accepts version 1 of the ego child activity extension.
 pub fn child_activity_requested(
     capabilities: &agent_client_protocol_schema::v1::ClientCapabilities,
 ) -> bool {
-    capabilities
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get("ego"))
-        .and_then(|ego| ego.get("childActivity"))
+    crate::ns::get(capabilities.meta.as_ref(), "childActivity")
         .and_then(|activity| activity.get("version"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+}
+
+/// The client explicitly accepts version 1 of the ego compaction transition
+/// update (`session_info_update._meta["it.straus.ego/compacted"]`).
+pub fn compacted_requested(
+    capabilities: &agent_client_protocol_schema::v1::ClientCapabilities,
+) -> bool {
+    crate::ns::get(capabilities.meta.as_ref(), "compacted")
+        .and_then(|compacted| compacted.get("version"))
         .and_then(serde_json::Value::as_u64)
         == Some(1)
 }

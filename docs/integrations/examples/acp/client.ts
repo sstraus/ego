@@ -32,18 +32,18 @@ try {
       console.log("initialize", init.protocolVersion);
       const caps = init.agentCapabilities;
       const session = await ctx.request("session/new", {
-        cwd, mcpServers: [], _meta: { ego: { bare: true } },
+        cwd, mcpServers: [], _meta: { "it.straus.ego/bare": true },
       });
       const sessionId = session.sessionId;
       console.log("session/new ok");
       // Request extensions use their full wire name; no SDK fork is needed.
-      const hold = caps._meta?.ego as { hold?: { version?: number } } | undefined;
-      if (hold?.hold?.version === 1) {
-        const result = await ctx.request<{ state: string }>("_ego/pause", {
+      const meta = caps._meta as Record<string, { version?: number } | undefined> | undefined;
+      if (meta?.["it.straus.ego/hold"]?.version === 1) {
+        const result = await ctx.request<{ state: string }>("_it.straus.ego/pause", {
           v: 1, sessionId, requestId: randomUUID(),
         });
-        console.log("_ego/pause", result.state);
-        await ctx.request("_ego/resume", { v: 1, sessionId, requestId: randomUUID() });
+        console.log("_it.straus.ego/pause", result.state);
+        await ctx.request("_it.straus.ego/resume", { v: 1, sessionId, requestId: randomUUID() });
       }
       // No daemon is listening at port 1: exercise error settlement, not generation.
       try {

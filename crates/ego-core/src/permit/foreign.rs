@@ -838,6 +838,7 @@ pub struct ResolvedConnect {
     route: HttpRoute,
     selected: IpAddr,
     request_digest: HttpRequestDigest,
+    browser_profile: bool,
 }
 
 impl ResolvedConnect {
@@ -858,6 +859,7 @@ impl ResolvedConnect {
             route,
             selected,
             request_digest: connect.request_digest,
+            browser_profile: false,
         })
     }
 
@@ -873,6 +875,7 @@ impl ResolvedConnect {
             route,
             selected,
             request_digest: connect.request_digest,
+            browser_profile: false,
         })
     }
 
@@ -887,6 +890,11 @@ impl ResolvedConnect {
     }
     pub fn request_digest(&self) -> &HttpRequestDigest {
         &self.request_digest
+    }
+
+    /// The admitted tool and scheme select the fixed browser profile.
+    pub fn browser_profile(&self) -> bool {
+        self.browser_profile
     }
 }
 
@@ -945,10 +953,13 @@ impl HttpHeader {
 }
 
 fn validate_header(name: &str, value: &[u8]) -> Result<(), ForeignValueError> {
+    // A field name is an RFC 9110 token: providers send names such as
+    // `anthropic-ratelimit-unified-7d_oi-utilization`. Separators, spaces and
+    // control bytes stay refused.
     if name.is_empty()
         || !name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
         || value.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
     {
         return Err(ForeignValueError::InvalidTransport);
@@ -1236,29 +1247,37 @@ impl GuardedHttp {
         })
     }
 
-    /// Public web requests reject special-use destinations before opening a socket.
-    pub fn execute_public_admitted(
+    /// Web requests reject special-use destinations before opening a socket.
+    /// An exact owner endpoint grant (`owner_endpoint`) also admits loopback,
+    /// private, link-local and shared-address-space destinations, never
+    /// unspecified, broadcast or multicast ones.
+    pub(crate) fn execute_web_admitted(
         &self,
         route: HttpRoute,
         connect: PreparedConnect,
         request: HttpRequest,
         deadline: std::time::Instant,
+        owner_endpoint: bool,
+        browser_profile: bool,
     ) -> BoxFuture<'static, Result<OneHopResponse, TransportError>> {
         if route.target != connect.target || !connect.matches(&request) {
             return Box::pin(futures::future::ready(Err(authority_mismatch())));
         }
         let resolver = Arc::clone(&self.resolver);
         let one_hop = Arc::clone(&self.one_hop);
+        let admits = move |address| {
+            if owner_endpoint {
+                owner_web_address(address)
+            } else {
+                public_web_address(address)
+            }
+        };
         Box::pin(async move {
-            let resolved = if connect.target.ip().is_some() {
+            let mut resolved = if connect.target.ip().is_some() {
                 ResolvedConnect::literal(route, connect)?
             } else {
                 let resolution = resolver.resolve(connect.target.clone(), deadline).await?;
-                if resolution
-                    .addresses
-                    .iter()
-                    .any(|address| !public_web_address(*address))
-                {
+                if resolution.addresses.iter().any(|address| !admits(*address)) {
                     return Err(authority_mismatch());
                 }
                 let selected = resolution
@@ -1268,9 +1287,10 @@ impl GuardedHttp {
                     .ok_or_else(authority_mismatch)?;
                 ResolvedConnect::from_resolution(route, connect, resolution, selected)?
             };
-            if !public_web_address(resolved.selected()) {
+            if !admits(resolved.selected()) {
                 return Err(authority_mismatch());
             }
+            resolved.browser_profile = browser_profile;
             one_hop.execute(resolved, request, deadline).await
         })
     }
@@ -1323,6 +1343,7 @@ pub enum TransportFailure {
     Connect(String),
     Exchange(String),
     ResponseBody(String),
+    IdleTimeout,
     Cancelled,
     TimedOut,
 }
@@ -1512,6 +1533,18 @@ mod windows_native_codec_tests {
             decode_native(&base64url_encode(&[0x41, 0x00, 0x42])),
             Err("invalid native string encoding")
         );
+    }
+}
+
+/// Addresses an exact owner endpoint grant may reach: everything routable to
+/// one host, including loopback, LAN and CGNAT (Tailscale) space.
+fn owner_web_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(ip) => owner_web_address(IpAddr::V4(ip)),
+            None => !(ip.is_unspecified() || ip.is_multicast()),
+        },
     }
 }
 
