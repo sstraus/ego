@@ -1,4 +1,5 @@
-//! Catalogue service-tier policy. Unknown support fails closed.
+//! Catalogue policy from verified provider documentation.
+//! See docs/internals/fast-service-tier.md. Unknown support fails closed.
 
 use ego_core::budget::PricingQuote;
 use ego_core::cost::Amount;
@@ -10,20 +11,42 @@ pub enum ServiceTier {
     #[default]
     Standard,
     Fast,
+    Ultrafast,
 }
 
 impl ServiceTier {
+    pub fn from_model_slug(slug: &str) -> Self {
+        tiered_model(slug).map_or(Self::Standard, |(_, tier)| tier)
+    }
+
+    pub fn support(self, slug: &str) -> Option<FastSupport> {
+        match self {
+            Self::Standard => None,
+            Self::Fast => fast_support(slug),
+            Self::Ultrafast => ultrafast_support(slug, time::OffsetDateTime::now_utc()),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
         }
     }
 
     pub fn validate(self, slug: &str) -> Result<(), String> {
-        if self == Self::Fast && fast_support(slug).is_none() {
+        if self != Self::Standard && self.support(slug).is_none() {
+            if self == Self::Fast
+                && (slug.contains("claude-opus-4-8") || slug.contains("claude-opus-4.8"))
+            {
+                return Err(format!(
+                    "fast is withdrawn for {slug}: Anthropic removes it on 2026-11-30; use Opus 5.5 for fast, or standard"
+                ));
+            }
             return Err(format!(
-                "fast is unavailable for {slug}: the catalogue has no verified fast tier and price; use standard"
+                "{tier} is unavailable for {slug}: the catalogue has no verified {tier} tier and price; use standard",
+                tier = self.as_str()
             ));
         }
         Ok(())
@@ -42,21 +65,82 @@ pub struct FastSupport {
     pub beta_header: Option<&'static str>,
 }
 
+/// Split a verified model variant into its canonical provider slug and speed.
+pub fn tiered_model(slug: &str) -> Option<(&str, ServiceTier)> {
+    [ServiceTier::Fast, ServiceTier::Ultrafast]
+        .into_iter()
+        .find_map(|tier| {
+            let (base, name) = slug.rsplit_once('-')?;
+            (name == tier.as_str() && tier.support(base).is_some()).then_some((base, tier))
+        })
+}
+
+fn ultrafast_support(slug: &str, now: time::OffsetDateTime) -> Option<FastSupport> {
+    let (provider, model) = slug.split_once('/')?;
+    let eligible_for_promotion = match model {
+        "gpt-6.2-astra" | "gpt-6.2-sol" => true,
+        "gpt-6-astra" | "gpt-6.1-sol" => false,
+        _ => return None,
+    };
+    let (source, included_usage_multiplier, account_requirement) = match provider {
+        "openai" => (
+            "https://developers.openai.com/api/docs/guides/ultrafast-mode",
+            None,
+            "subject to API organization rate limits and regional availability",
+        ),
+        "openai-codex" => (
+            "https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=ultrafast",
+            Some(if eligible_for_promotion { "6" } else { "8" }),
+            if model == "gpt-6.2-sol" {
+                "ChatGPT Pro 200 in Codex, Pro 500, or eligible Enterprise/Edu workspace"
+            } else {
+                "ChatGPT Pro 500 or eligible Enterprise/Edu workspace"
+            },
+        ),
+        _ => return None,
+    };
+    // Published promotion ends at midnight Pacific on March 1, 2027 (08:00 UTC).
+    const ULTRAFAST_FULL_RATE_START: i64 = 1_803_888_000;
+    Some(FastSupport {
+        token_price_multiplier: if eligible_for_promotion
+            && now.unix_timestamp() < ULTRAFAST_FULL_RATE_START
+        {
+            3
+        } else {
+            6
+        },
+        included_usage_multiplier,
+        source,
+        account_requirement,
+        wire_field: "service_tier",
+        wire_value: "ultrafast",
+        beta_header: None,
+    })
+}
+
 /// Shared by catalogue consumers, selection validation, pricing, and transport.
 pub fn fast_support(slug: &str) -> Option<FastSupport> {
     let (provider, model) = slug.split_once('/')?;
     let openai_model = matches!(
         model,
-        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-sol" | "gpt-6-luna"
+        "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6-astra"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
     );
-    let anthropic_model = matches!(
-        model,
-        "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8"
-    );
+    // Opus 4.8 fast is retired upstream on 2026-11-30 and errors with no fallback.
+    let anthropic_model = matches!(model, "claude-opus-5-5" | "claude-opus-5");
     match provider {
         "openai" | "openai-codex" if openai_model => Some(FastSupport {
             token_price_multiplier: 2,
-            included_usage_multiplier: (provider == "openai-codex").then_some("2.5"),
+            included_usage_multiplier: match (provider, model) {
+                ("openai-codex", "gpt-6.2-astra" | "gpt-6.2-sol") => Some("2"),
+                ("openai-codex", _) => Some("2.5"),
+                _ => None,
+            },
             source: if provider == "openai-codex" {
                 "https://learn.chatgpt.com/docs/agent-configuration/speed"
             } else {
@@ -64,7 +148,12 @@ pub fn fast_support(slug: &str) -> Option<FastSupport> {
             },
             account_requirement: "subject to account, model and regional availability",
             wire_field: "service_tier",
-            wire_value: "fast",
+            // Codex exposes Fast as a setting, but its Responses route uses priority.
+            wire_value: if provider == "openai-codex" {
+                "priority"
+            } else {
+                "fast"
+            },
             beta_header: None,
         }),
         "anthropic" if anthropic_model => Some(FastSupport {
@@ -90,9 +179,9 @@ pub fn fast_support(slug: &str) -> Option<FastSupport> {
                     )
                 })
                 .or_else(|| {
-                    model.strip_prefix("anthropic/").filter(|m| {
-                        matches!(*m, "claude-opus-5.5" | "claude-opus-5" | "claude-opus-4.8")
-                    })
+                    model
+                        .strip_prefix("anthropic/")
+                        .filter(|m| matches!(*m, "claude-opus-5.5" | "claude-opus-5"))
                 })?;
             Some(FastSupport {
                 token_price_multiplier: 2,
@@ -128,13 +217,90 @@ pub fn fast_quote(quote: &PricingQuote, support: &FastSupport) -> Result<Pricing
             .checked_mul(&multiplier)
             .ok_or("fast token price overflow")?;
     }
-    quote.revision.0.push_str("+fast-2026-10-16");
+    let revision = if support.wire_value == "ultrafast" {
+        match support.token_price_multiplier {
+            3 => "+ultrafast-promo-2026-12-01",
+            _ => "+ultrafast-2027-03-01",
+        }
+    } else {
+        "+fast-2026-10-16"
+    };
+    quote.revision.0.push_str(revision);
     Ok(quote)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: Sol Fast is refused, uses the API wire spelling on Codex, or inherits the
+    // earlier generation's 2.5x included usage rate.
+    #[test]
+    fn codex_sol_6_2_accepts_fast_at_the_documented_rates() {
+        let slug = "openai-codex/gpt-6.2-sol";
+        ServiceTier::Fast.validate(slug).unwrap();
+        let support = fast_support(slug).unwrap();
+        assert_eq!(support.included_usage_multiplier, Some("2"));
+        assert_eq!(support.token_price_multiplier, 2);
+        assert_eq!(support.wire_field, "service_tier");
+        assert_eq!(support.wire_value, "priority");
+
+        let api = fast_support("openai/gpt-6.2-sol").unwrap();
+        assert_eq!(api.token_price_multiplier, 2);
+        assert_eq!(api.included_usage_multiplier, None);
+        assert_eq!(api.wire_field, "service_tier");
+        assert_eq!(api.wire_value, "fast");
+    }
+
+    #[test]
+    fn ultrafast_promotion_and_included_usage_depend_on_the_model() {
+        let start = time::OffsetDateTime::from_unix_timestamp(1_803_888_000).unwrap();
+        for (model, promotional, included, pro_200) in [
+            ("gpt-6.2-astra", 3, "6", false),
+            ("gpt-6.2-sol", 3, "6", true),
+            ("gpt-6-astra", 6, "8", false),
+            ("gpt-6.1-sol", 6, "8", false),
+        ] {
+            for provider in ["openai", "openai-codex"] {
+                let slug = format!("{provider}/{model}");
+                let early = ultrafast_support(&slug, start - time::Duration::SECOND).unwrap();
+                let late = ultrafast_support(&slug, start).unwrap();
+                let expected_included = (provider == "openai-codex").then_some(included);
+                assert_eq!(early.wire_value, "ultrafast", "{slug}");
+                assert_eq!(early.token_price_multiplier, promotional, "{slug}");
+                assert_eq!(late.token_price_multiplier, 6, "{slug}");
+                assert_eq!(early.included_usage_multiplier, expected_included, "{slug}");
+                assert_eq!(late.included_usage_multiplier, expected_included, "{slug}");
+                assert_eq!(
+                    early.account_requirement.contains("Pro 200"),
+                    provider == "openai-codex" && pro_200,
+                    "{slug}"
+                );
+            }
+        }
+        for slug in [
+            "openai/gpt-6.1-terra",
+            "openai-codex/gpt-6-sol",
+            "openrouter/openai/gpt-6.2-astra",
+        ] {
+            assert!(ultrafast_support(slug, start).is_none(), "{slug}");
+        }
+    }
+
+    // Catch missing Fast rows or a 6.2 allowance copied to Terra.
+    #[test]
+    fn astra_6_2_and_terra_6_1_accept_fast_at_their_documented_rates() {
+        for (model, included) in [("gpt-6.2-astra", "2"), ("gpt-6.1-terra", "2.5")] {
+            let codex = fast_support(&format!("openai-codex/{model}")).unwrap();
+            assert_eq!(codex.wire_value, "priority");
+            assert_eq!(codex.token_price_multiplier, 2);
+            assert_eq!(codex.included_usage_multiplier, Some(included));
+            let api = fast_support(&format!("openai/{model}")).unwrap();
+            assert_eq!(api.wire_value, "fast");
+            assert_eq!(api.token_price_multiplier, 2);
+            assert_eq!(api.included_usage_multiplier, None);
+        }
+    }
 
     #[test]
     fn fast_contract_catches_support_inferred_from_provider_name() {
@@ -180,6 +346,7 @@ mod tests {
             cache_write_extended: Some("0.000004".parse().unwrap()),
             output: Some("0.00001".parse().unwrap()),
             web_search: Some("0.01".parse().unwrap()),
+            long_context: Vec::new(),
         };
         let fast = fast_quote(&quote, &fast_support("openai/gpt-6.1-sol").unwrap()).unwrap();
         assert_eq!(fast.uncached_input.unwrap().to_string(), "0.000004");
@@ -200,7 +367,6 @@ mod tests {
             "openai-gpt-6-luna",
             "anthropic-claude-opus-5-5",
             "anthropic-claude-opus-5",
-            "anthropic-claude-opus-4-8",
         ] {
             let capture: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(root.join(format!("{model}-endpoints.json"))).unwrap(),

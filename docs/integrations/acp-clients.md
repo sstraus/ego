@@ -35,8 +35,8 @@ in a production client to pin transitive dependencies as well.
 | Concern | TypeScript 1.9.0 | Python 0.12.1 | Rust 3.4.0 |
 | --- | --- | --- | --- |
 | Connect and receive updates | `client(...).onNotification(...).connectWith(ndJsonStream(...), ...)` | Subclass `Client`; `connect_to_agent` drives `session_update` callbacks | `Client.builder().on_receive_notification(...).connect_with(AcpAgent, ...)` |
-| Send ego extension | `ctx.request("_ego/pause", params)`; the full wire name is unchanged | `conn.ext_method("ego/pause", params)`; the SDK **prepends `_`** | `send_request(UntypedMessage::new("_ego/pause", params)?)`; or implement `JsonRpcMessage` and `JsonRpcRequest` for an application-owned typed payload |
-| Attach custom metadata | `_meta: { ego: {...} }` in a standard request | `ego={...}` keyword extras on generated helpers become `_meta.ego`; received metadata is `field_meta` | Standard request's `meta` field serializes as `_meta` |
+| Send ego extension | `ctx.request("_it.straus.ego/pause", params)`; the full wire name is unchanged | `conn.ext_method("ego/pause", params)`; the SDK **prepends `_`** | `send_request(UntypedMessage::new("_it.straus.ego/pause", params)?)`; or implement `JsonRpcMessage` and `JsonRpcRequest` for an application-owned typed payload |
+| Attach custom metadata | `_meta: { "it.straus.ego/<name>": ... }` in a standard request | keyword extras such as `**{"it.straus.ego/<name>": ...}` on generated helpers become `_meta` keys; received metadata is `field_meta` | Standard request's `meta` field serializes as `_meta` |
 | Answer permissions | Register `session/request_permission` with `onRequest`; reply with `outcome` | Implement `request_permission`; return `RequestPermissionResponse` | Register `RequestPermissionRequest` with `on_receive_request`; respond through its responder |
 | Resume and fork | `ctx.request("session/resume", ...)`, generic `ctx.request("session/fork", ...)` | `resume_session`, `fork_session` | `ResumeSessionRequest`, `ForkSessionRequest`; fork needs `unstable_session_fork` |
 
@@ -45,7 +45,7 @@ Important API differences:
 - TypeScript's generic `request`/`notify` methods accept custom method names and
   payload types. `ClientSideConnection` and its `extMethod` helper remain present
   but are deprecated at this pin. The example uses the current builder API.
-- Python's `ext_method("_ego/pause", ...)` sends **`__ego/pause`**, which is wrong.
+- Python's `ext_method("_it.straus.ego/pause", ...)` sends **`__it.straus.ego/pause`**, which is wrong.
   Pass `ego/pause`. Standard helpers use snake_case argument names; the SDK
   serializes camelCase wire fields. Construct `TextContentBlock(type="text",
   text="...")` explicitly; the discriminator is required at this pin.
@@ -58,7 +58,7 @@ Important API differences:
   Check `agentCapabilities.sessionCapabilities` before resume or fork. Check
   `loadSession` before load. An empty capability object means supported, not
   false. Do not select the v2 protocol just to get a fork helper.
-- An ordinary client can ignore `_meta.ego`. An extension-aware client checks
+- An ordinary client can ignore the `it.straus.ego/*` `_meta` keys. An extension-aware client checks
   the advertised extension version before sending its exact payload. Unknown
   methods fail; metadata does not grant permission or bypass confinement.
 
@@ -79,7 +79,7 @@ Sources:
 [isolated launcher](examples/acp/isolated.sh).
 These are standalone consumer examples, not new ego workspace packages.
 
-Each client initializes, creates a session with `_meta.ego.bare`, registers
+Each client initializes, creates a session with `_meta["it.straus.ego/bare"]`, registers
 streaming and permission handlers, calls the advertised ego pause/resume
 extension, submits a prompt, sends cancel, loads history, resumes, and forks
 when advertised. No MCP, file, or terminal capability is advertised. The
@@ -154,17 +154,21 @@ feature. It has no dependency on an ego crate. Rust SDK 3.4.0 declares Rust
 1.88.0 as its minimum version; dependency resolution can add requirements, so
 use the current project toolchain and preserve the generated lockfile.
 
-Build with the current toolchain, then run the client through the isolated launcher:
+Build it with Cargo and run it through the same launcher:
 
 ```sh
 root="$PWD"
 cargo build --manifest-path "$root/docs/integrations/examples/acp/rust/Cargo.toml"
+# Run the resulting ego-acp-client-example executable through the same launcher:
 sh "$root/docs/integrations/examples/acp/isolated.sh" /absolute/path/to/ego-acp-client-example
 ```
 
-The executable must match the operating system on which you run the launcher.
-These examples are protocol smoke checks, not full editor compatibility tests.
-Permission handling and in-flight cancellation need separate integration tests.
+Build the client on the machine where it runs; a Linux executable does not run
+on macOS. The client was built and run on both Linux and macOS against an
+installed ego, each run with its own isolated HOME. All runs exited 0 with
+initialize, new, pause/resume, expected loopback prompt refusal, idle cancel,
+load, resume, and fork. No paid provider was contacted. Permission handling and
+in-flight cancellation remain unexercised, as in the other isolated examples.
 
 ### Observed local output
 
@@ -177,7 +181,7 @@ initialize 1
 session/new ok
 update available_commands_update
 update session_info_update
-_ego/pause paused
+_it.straus.ego/pause paused
 update config_option_update
 session/prompt refused -32603
 session/cancel sent (idle)
@@ -220,11 +224,11 @@ block discriminator in the upstream-style construction; explicitly setting
   process needs the same authorized ego session store. Fork returns a **new**
   session ID: use that ID for later prompts. The examples omit IDs from logs but
   retain the original ID in memory for their operations.
-- To fork at a completed message, use `_meta.ego.atMessageId` only if the fork
+- To fork at a completed message, use `_meta["it.straus.ego/atMessageId"]` only if the fork
   capability advertises `atMessage`. Do not copy CLI `--at-message` into a
   standard request root. See the extension contract for valid UUIDs and lineage.
 - For an ego-specific method, use the extension seam in the table above, check
-  its advertised version, and send its required `v: 1`. `_ego/pause`/`_ego/resume`
+  its advertised version, and send its required `v: 1`. `_it.straus.ego/pause`/`_it.straus.ego/resume`
   are host holds, not aliases for standard prompt cancellation or
   `session/resume`. A hold can survive after the prompt finishes, so release it.
 

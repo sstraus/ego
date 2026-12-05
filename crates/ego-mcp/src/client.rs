@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ego_core::config::{McpHttpConfig, McpServerName};
+use ego_core::generator::attempt::DeliveryCertainty;
 use ego_core::generator::types::ToolDescriptor;
 use ego_core::permit::{DuplexSettlement, HttpHeader, HttpRequest};
 use futures::StreamExt;
@@ -15,14 +16,14 @@ use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
-    CancelledNotificationParam, ClientCapabilities, ClientInfo, ClientJsonRpcMessage,
+    CancelledNotificationParam, ClientCapabilities, ClientConfig, ClientJsonRpcMessage,
     ClientRequest, ElicitationCapability, FormElicitationCapability, GetPromptRequest,
     GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, ListPromptsRequest,
     ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, Prompt, ProtocolVersion,
     ReadResourceRequest, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
     RequestId, Resource, ServerCapabilities, ServerJsonRpcMessage, ServerResult,
 };
-use rmcp::service::{PeerRequestOptions, RunningService};
+use rmcp::service::{PeerRequestOptions, RunningService, ServiceError};
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransport,
@@ -37,28 +38,55 @@ use crate::http::{AdmittedMcpHttpProfile, header, path_and_query};
 use crate::stdio::SharedDuplex;
 use crate::{
     McpAcpEffects, McpDuplexEffects, McpError, McpFailure, McpHttpEffects, McpHttpEnd,
-    McpHttpPurpose, McpHttpSettlement, McpManualOutcome, McpRequestId,
+    McpHttpPurpose, McpHttpSettlement, McpManualOutcome, McpRequestId, McpTaskState,
 };
 
 pub const MCP_PROTOCOL_REVISION: &str = "2026-07-28";
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes of an HTTP error body that reach the model.
+const MAX_STATUS_BODY_BYTES: usize = 512;
 
-pub(crate) fn current_client_capabilities() -> ClientCapabilities {
-    ClientCapabilities::builder()
-        .enable_elicitation_with(
-            ElicitationCapability::new()
-                .with_form(FormElicitationCapability::new().with_schema_validation(true)),
-        )
-        .build()
+/// The capabilities ego declares. `tasks` adds the MCP Tasks extension
+/// (`io.modelcontextprotocol/tasks`); it is declared only on an HTTP session
+/// whose options ask for it.
+pub(crate) fn client_capabilities(tasks: bool) -> ClientCapabilities {
+    let builder = ClientCapabilities::builder().enable_elicitation_with(
+        ElicitationCapability::new()
+            .with_form(FormElicitationCapability::new().with_schema_validation(true)),
+    );
+    if tasks {
+        builder.enable_tasks().build()
+    } else {
+        builder.build()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct McpClientOptions {
     max_sse_event_size: usize,
     deadline: Instant,
+    tasks: bool,
+    skills: bool,
 }
 
 impl McpClientOptions {
+    /// List the server's remote skills (`skills/list`, SEP-2640) during
+    /// inventory: the owner's per-server opt-in. Nothing else is fetched.
+    #[must_use]
+    pub fn with_skills(mut self, skills: bool) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    /// Declare the MCP Tasks extension on an HTTP session. Stdio and ACP
+    /// sessions never declare it: each call there spawns and settles its own
+    /// server, so a task would be gone before its first poll.
+    #[must_use]
+    pub fn with_tasks(mut self, tasks: bool) -> Self {
+        self.tasks = tasks;
+        self
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -73,6 +101,8 @@ impl McpClientOptions {
         Ok(Self {
             max_sse_event_size,
             deadline,
+            tasks: false,
+            skills: false,
         })
     }
 }
@@ -380,6 +410,27 @@ impl StreamableHttpClient for EgoStreamableHttpClient {
             return Err(unexpected("MCP server attempted to establish a session"));
         }
         let status = response.status();
+        let auth_refusal = match status {
+            401 => Some(
+                "authentication was refused. Ask the operator to check the credentials configured for this server",
+            ),
+            403 => Some(
+                "access was refused. Ask the operator to check access to this server or operation",
+            ),
+            _ => None,
+        };
+        if let Some(reason) = auth_refusal {
+            // A refusal body or challenge may echo credentials. Use only the status.
+            drop(response);
+            guard.settle().await.map_err(StreamableHttpError::Client)?;
+            return Err(StreamableHttpError::Client(McpError::with_delivery(
+                McpFailure::Transport,
+                format!(
+                    "the server answered HTTP {status}: {reason}. Retrying unchanged will not help"
+                ),
+                DeliveryCertainty::PossiblySent,
+            )));
+        }
         if matches!(status, 202 | 204) {
             guard.settle().await.map_err(StreamableHttpError::Client)?;
             return Ok(StreamableHttpPostResponse::Accepted);
@@ -387,6 +438,9 @@ impl StreamableHttpClient for EgoStreamableHttpClient {
         let content_type = response
             .header_value("content-type")
             .map(|value| String::from_utf8_lossy(value).into_owned());
+        let retry_after = response
+            .header_value("retry-after")
+            .map(|value| plain_text(&String::from_utf8_lossy(value)));
         if content_type
             .as_deref()
             .is_some_and(|value| value.starts_with("text/event-stream"))
@@ -398,6 +452,23 @@ impl StreamableHttpClient for EgoStreamableHttpClient {
                 bounded_sse_stream(body, max_sse_event_size, self.options.deadline, guard),
                 None,
             ));
+        }
+        if !(200..300).contains(&status) {
+            // A JSON-RPC error body is the server's own answer and is kept.
+            let bytes = response
+                .into_bytes(MAX_JSON_RESPONSE_BYTES)
+                .await
+                .map_err(StreamableHttpError::Client)?;
+            let answer = serde_json::from_slice::<ServerJsonRpcMessage>(&bytes);
+            guard.settle().await.map_err(StreamableHttpError::Client)?;
+            return match answer {
+                Ok(message) => Ok(StreamableHttpPostResponse::Json(message, None)),
+                Err(_) => Err(StreamableHttpError::Client(http_status_error(
+                    status,
+                    retry_after.as_deref(),
+                    &bytes,
+                ))),
+            };
         }
         if content_type
             .as_deref()
@@ -457,6 +528,88 @@ impl StreamableHttpClient for EgoStreamableHttpClient {
 
 fn http_header(name: &str, value: Vec<u8>) -> Result<HttpHeader, StreamableHttpError<McpError>> {
     header(name, value).map_err(StreamableHttpError::Client)
+}
+
+/// The server answered an MCP request with a non-success HTTP status and no
+/// JSON-RPC body. The answer reached the server, so delivery is uncertain.
+fn http_status_error(status: u16, retry_after: Option<&str>, body: &[u8]) -> McpError {
+    let mut message = format!("the server answered HTTP {status}");
+    if let Some(wait) = retry_after {
+        message.push_str(&format!(" (Retry-After: {wait})"));
+    }
+    let excerpt = plain_text(&String::from_utf8_lossy(
+        &body[..body.len().min(MAX_STATUS_BODY_BYTES)],
+    ));
+    if !excerpt.is_empty() {
+        message.push_str(": ");
+        message.push_str(&excerpt);
+    }
+    McpError::with_delivery(
+        McpFailure::Transport,
+        message,
+        DeliveryCertainty::PossiblySent,
+    )
+}
+
+fn plain_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Turn an rmcp request failure into the sentence the model reads. The server's
+/// own words stay; rmcp's type names and wrapper text do not.
+fn service_error(error: ServiceError) -> McpError {
+    match error {
+        ServiceError::TransportSend(failure) => {
+            match failure.error.downcast::<StreamableHttpError<McpError>>() {
+                Ok(inner) => match *inner {
+                    StreamableHttpError::Client(error) => error,
+                    StreamableHttpError::Deserialize(error) => McpError::with_delivery(
+                        McpFailure::InvalidResponse,
+                        format!(
+                            "the server answered with a body that is not a valid MCP message: {error}"
+                        ),
+                        DeliveryCertainty::PossiblySent,
+                    ),
+                    other => McpError::with_delivery(
+                        McpFailure::Transport,
+                        other.to_string(),
+                        DeliveryCertainty::PossiblySent,
+                    ),
+                },
+                Err(other) => McpError::with_delivery(
+                    McpFailure::Transport,
+                    other.to_string(),
+                    DeliveryCertainty::PossiblySent,
+                ),
+            }
+        }
+        ServiceError::TransportClosed => McpError::with_delivery(
+            McpFailure::Transport,
+            "the server closed the connection before it answered",
+            DeliveryCertainty::PossiblySent,
+        ),
+        ServiceError::Timeout { timeout } => McpError::with_delivery(
+            McpFailure::Transport,
+            format!(
+                "the server did not answer within {} seconds",
+                timeout.as_secs()
+            ),
+            DeliveryCertainty::PossiblySent,
+        ),
+        ServiceError::McpError(data) => McpError::with_delivery(
+            McpFailure::Protocol,
+            format!(
+                "the server refused the call with JSON-RPC error {}: {}",
+                data.code.0, data.message
+            ),
+            DeliveryCertainty::DefinitelySent,
+        ),
+        other => McpError::new(McpFailure::Protocol, other.to_string()),
+    }
 }
 
 fn unexpected(message: &'static str) -> StreamableHttpError<McpError> {
@@ -630,7 +783,7 @@ struct AcpConnection {
 enum ClientState {
     Pending(PendingTransport),
     Running {
-        service: RunningService<RoleClient, ClientInfo>,
+        service: RunningService<RoleClient, ClientConfig>,
         duplex: Option<SharedDuplex>,
     },
     Failed {
@@ -695,6 +848,12 @@ pub(crate) struct McpClientInventory {
     pub(crate) annotations: std::collections::BTreeMap<String, serde_json::Value>,
     pub(crate) resources: Vec<Resource>,
     pub(crate) prompts: Vec<Prompt>,
+    /// Entries from `skills/list`, only when the owner opted the server in
+    /// and it declared the skills extension. Metadata only: no skill file is
+    /// read during inventory.
+    pub(crate) skills: Option<Vec<rmcp::model::Skill>>,
+    /// Why skills were not listed, or which listed entries were dropped.
+    pub(crate) skill_diagnostics: Vec<String>,
     pub(crate) expires_at: Option<Instant>,
 }
 
@@ -841,8 +1000,10 @@ impl McpClient {
         let lifecycle = ClientLifecycleMode::Discover {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         };
-        let client_info = ClientInfo::new(
-            current_client_capabilities(),
+        let tasks = self.options.tasks
+            && matches!(state, ClientState::Pending(PendingTransport::Http { .. }));
+        let client_info = ClientConfig::new(
+            client_capabilities(tasks),
             Implementation::new("ego", env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(ProtocolVersion::V_2026_07_28);
@@ -864,7 +1025,7 @@ impl McpClient {
                             Arc::clone(&self.control),
                         )
                         .await?;
-                        let info = ClientInfo::new(
+                        let info = ClientConfig::new(
                             ClientCapabilities::default(),
                             Implementation::new("ego", env!("CARGO_PKG_VERSION")),
                         )
@@ -922,7 +1083,7 @@ impl McpClient {
                     }
                     Err(error) => {
                         self.state = ClientState::Failed { duplex: None };
-                        Err(McpError::new(McpFailure::Protocol, error.to_string()))
+                        Err(discover_error(error))
                     }
                 }
             }
@@ -934,7 +1095,23 @@ impl McpClient {
                 self.state = ClientState::Failed {
                     duplex: Some(shared.clone()),
                 };
-                match serve_client_with_lifecycle(client_info, transport, lifecycle).await {
+                // Reconnection can run deep inside a tool request. Poll discovery
+                // in its own task so its stack does not add to that request's.
+                // Dropping the set aborts discovery if its owner is cancelled.
+                let mut task = tokio::task::JoinSet::new();
+                task.spawn(serve_client_with_lifecycle(
+                    client_info,
+                    transport,
+                    lifecycle,
+                ));
+                let outcome = task
+                    .join_next()
+                    .await
+                    .ok_or_else(|| {
+                        McpError::new(McpFailure::Protocol, "MCP discovery task was lost")
+                    })?
+                    .map_err(|error| McpError::new(McpFailure::Protocol, error.to_string()))?;
+                match outcome {
                     Ok(service) => {
                         self.state = ClientState::Running {
                             service,
@@ -946,7 +1123,7 @@ impl McpClient {
                         self.state = ClientState::Failed {
                             duplex: Some(shared),
                         };
-                        Err(McpError::new(McpFailure::Protocol, error.to_string()))
+                        Err(discover_error(error))
                     }
                 }
             }
@@ -966,7 +1143,7 @@ impl McpClient {
                     }
                     Err(error) => {
                         self.state = ClientState::Failed { duplex: None };
-                        Err(McpError::new(McpFailure::Protocol, error.to_string()))
+                        Err(discover_error(error))
                     }
                 }
             }
@@ -1041,14 +1218,33 @@ impl McpClient {
             CurrentList::empty()
         };
         let prompts = if capabilities.prompts.is_some() {
-            Self::list_current_prompts(service, options, control).await?
+            Self::list_current_prompts(service, options, Arc::clone(&control)).await?
         } else {
             CurrentList::empty()
+        };
+        let mut skill_diagnostics = Vec::new();
+        // Clients issue skills/list only after observing the declaration, and
+        // a declaring server must also declare resources.
+        let skills = if !options.skills {
+            None
+        } else if !capabilities.supports_skills() {
+            skill_diagnostics.push(
+                "remote skills are enabled but the server does not declare the io.modelcontextprotocol/skills extension".to_owned(),
+            );
+            None
+        } else if capabilities.resources.is_none() {
+            skill_diagnostics.push(
+                "the server declares the skills extension without the resources capability, so its skills cannot be read; none are listed".to_owned(),
+            );
+            None
+        } else {
+            Some(Self::list_current_skills(service, options, control).await?)
         };
         let minimum_ttl_ms = [
             tools.minimum_ttl_ms,
             resources.minimum_ttl_ms,
             prompts.minimum_ttl_ms,
+            skills.as_ref().and_then(|skills| skills.minimum_ttl_ms),
         ]
         .into_iter()
         .flatten()
@@ -1080,8 +1276,42 @@ impl McpClient {
             annotations,
             resources: resources.items,
             prompts: prompts.items,
+            skills: skills.map(|skills| skills.items),
+            skill_diagnostics,
             expires_at,
         })
+    }
+
+    /// One `skills/get` round (SEP-2640): the entry of the skill whose
+    /// `SKILL.md` is at `uri`, whether or not the server lists it.
+    pub async fn get_skill_once(
+        &mut self,
+        uri: &str,
+    ) -> Result<rmcp::model::GetSkillResult, McpError> {
+        self.claim_operation()?;
+        let options = self.options;
+        let control = Arc::clone(&self.control);
+        let service = self.running_service_mut()?;
+        if !service
+            .peer_info()
+            .is_some_and(|peer| peer.capabilities.supports_skills())
+        {
+            return Err(McpError::with_delivery(
+                McpFailure::Authority,
+                "skills/get: the discovered server does not declare the io.modelcontextprotocol/skills extension",
+                DeliveryCertainty::DefinitelyUnsent,
+            ));
+        }
+        let request = ClientRequest::GetSkillRequest(rmcp::model::GetSkillRequest::new(
+            rmcp::model::GetSkillRequestParams::new(uri),
+        ));
+        match Self::send_current_request(service, request, options, control).await? {
+            ServerResult::GetSkillResult(result) => Ok(result),
+            _ => Err(McpError::new(
+                McpFailure::Protocol,
+                "MCP server returned an unexpected skills/get response",
+            )),
+        }
     }
 
     /// Perform one manual tools/call round. Input-required is returned to the
@@ -1089,9 +1319,40 @@ impl McpClient {
     pub async fn call_tool_once(
         &mut self,
         params: CallToolRequestParams,
+        egress: Option<&dyn ego_core::egress::EgressFilter>,
+    ) -> Result<McpManualOutcome<CallToolResult>, McpError> {
+        self.call_tool_once_for(params, egress, None).await
+    }
+
+    /// [`Self::call_tool_once`] for the durable tool item `tool_call`. Over
+    /// MCP-over-ACP the bridge sends it as the `mcp/message` `toolCallId`;
+    /// no other transport sends it.
+    pub async fn call_tool_once_for(
+        &mut self,
+        params: CallToolRequestParams,
+        egress: Option<&dyn ego_core::egress::EgressFilter>,
+        tool_call: Option<&str>,
     ) -> Result<McpManualOutcome<CallToolResult>, McpError> {
         self.claim_operation()?;
         let wire = serde_json::to_value(&params)?;
+        if let Some(filter) = egress {
+            filter
+                .filter(ego_core::egress::EgressRequest {
+                    direction: "mcp_call",
+                    destination: self.server.as_str(),
+                    payload: wire.clone(),
+                    turn: None,
+                    scope: None,
+                })
+                .await
+                .map_err(|message| {
+                    McpError::with_delivery(
+                        McpFailure::Authority,
+                        message,
+                        ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent,
+                    )
+                })?;
+        }
         let action = identity_action(&wire);
         let gate = Arc::clone(&self.identity_retry);
         // Serialize identity reads/repairs so concurrent identical inbox calls
@@ -1114,6 +1375,10 @@ impl McpClient {
         if let Some(id) = correlation {
             tracing::info!(client_call_id = %id, server = %self.server, "MCP tool call started");
         }
+        let params = match tool_call.filter(|_| self.acp.is_some()) {
+            Some(id) => with_acp_tool_call(params, id)?,
+            None => params,
+        };
         let outcome = self.call_tool_round(params).await;
         if let Ok(McpManualOutcome::Complete(result)) = &outcome
             && let Some(blocked) = identity.as_deref_mut()
@@ -1165,14 +1430,87 @@ impl McpClient {
                     ));
                 }
             };
-            return McpManualOutcome::from_call(response);
+            return McpManualOutcome::from_call(response, false);
         }
+        let tasks = self.options.tasks;
         let service = self.running_service_mut()?;
         let response = service
             .call_tool_once(params)
             .await
+            .map_err(service_error)?;
+        McpManualOutcome::from_call(response, tasks)
+    }
+
+    /// One `tasks/get` round for a task this session created. HTTP only.
+    pub async fn get_task_once(&mut self, task_id: &str) -> Result<McpTaskState, McpError> {
+        self.claim_operation()?;
+        if !self.options.tasks {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "MCP Tasks were not declared for this client",
+            ));
+        }
+        let service = self.running_service_mut()?;
+        if !service
+            .peer_info()
+            .is_some_and(|peer| peer.capabilities.supports_tasks())
+        {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "the discovered server did not advertise MCP Tasks",
+            ));
+        }
+        let result = service
+            .get_task(rmcp::model::GetTaskParams::new(task_id))
+            .await
             .map_err(|error| McpError::new(McpFailure::Protocol, error.to_string()))?;
-        McpManualOutcome::from_call(response)
+        McpTaskState::from_rmcp(task_id, result.task)
+    }
+
+    /// Send one form response to a task this session created. The acknowledgement
+    /// is not terminal and does not imply that the next poll reflects the update.
+    pub async fn update_task_once(
+        &mut self,
+        params: rmcp::model::UpdateTaskParams,
+    ) -> Result<(), McpError> {
+        self.claim_operation()?;
+        if !self.options.tasks {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "MCP Tasks were not declared for this client",
+            ));
+        }
+        let service = self.running_service_mut()?;
+        if !service
+            .peer_info()
+            .is_some_and(|peer| peer.capabilities.supports_tasks())
+        {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "the discovered server did not advertise MCP Tasks",
+            ));
+        }
+        service
+            .update_task(params)
+            .await
+            .map_err(|error| McpError::new(McpFailure::Protocol, error.to_string()))
+    }
+
+    /// One `tasks/cancel` round for a task this session created. HTTP only.
+    /// The acknowledgement does not guarantee that the server stops the task.
+    pub async fn cancel_task_once(&mut self, task_id: &str) -> Result<(), McpError> {
+        self.claim_operation()?;
+        if !self.options.tasks {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "MCP Tasks were not declared for this client",
+            ));
+        }
+        let service = self.running_service_mut()?;
+        service
+            .cancel_task(rmcp::model::CancelTaskParams::new(task_id))
+            .await
+            .map_err(|error| McpError::new(McpFailure::Protocol, error.to_string()))
     }
 
     /// Perform one manual resources/read round without entering rmcp's MRTR
@@ -1260,7 +1598,7 @@ impl McpClient {
 
     fn running_service_mut(
         &mut self,
-    ) -> Result<&mut RunningService<RoleClient, ClientInfo>, McpError> {
+    ) -> Result<&mut RunningService<RoleClient, ClientConfig>, McpError> {
         if self.control.cancelled.load(Ordering::Acquire) {
             return Err(McpError::new(
                 McpFailure::Cancelled,
@@ -1290,7 +1628,7 @@ impl McpClient {
     }
 
     async fn list_current_tools(
-        service: &mut RunningService<RoleClient, ClientInfo>,
+        service: &mut RunningService<RoleClient, ClientConfig>,
         options: McpClientOptions,
         control: Arc<ClientControl>,
     ) -> Result<CurrentList<rmcp::model::Tool>, McpError> {
@@ -1332,7 +1670,7 @@ impl McpClient {
     }
 
     async fn list_current_resources(
-        service: &mut RunningService<RoleClient, ClientInfo>,
+        service: &mut RunningService<RoleClient, ClientConfig>,
         options: McpClientOptions,
         control: Arc<ClientControl>,
     ) -> Result<CurrentList<Resource>, McpError> {
@@ -1374,7 +1712,7 @@ impl McpClient {
     }
 
     async fn list_current_prompts(
-        service: &mut RunningService<RoleClient, ClientInfo>,
+        service: &mut RunningService<RoleClient, ClientConfig>,
         options: McpClientOptions,
         control: Arc<ClientControl>,
     ) -> Result<CurrentList<Prompt>, McpError> {
@@ -1415,8 +1753,54 @@ impl McpClient {
         }
     }
 
+    async fn list_current_skills(
+        service: &mut RunningService<RoleClient, ClientConfig>,
+        options: McpClientOptions,
+        control: Arc<ClientControl>,
+    ) -> Result<CurrentList<rmcp::model::Skill>, McpError> {
+        let mut skills = Vec::new();
+        let mut cursor = None;
+        let mut minimum_ttl_ms = None;
+        let mut cache_scope = None;
+        loop {
+            let request = ClientRequest::ListSkillsRequest(rmcp::model::ListSkillsRequest {
+                method: Default::default(),
+                params: Some(PaginatedRequestParams::default().with_cursor(cursor)),
+                extensions: Default::default(),
+            });
+            let response =
+                Self::send_current_request(service, request, options, Arc::clone(&control)).await?;
+            let ServerResult::ListSkillsResult(result) = response else {
+                return Err(McpError::new(
+                    McpFailure::Protocol,
+                    "MCP server returned an unexpected skills/list response",
+                ));
+            };
+            observe_current_list_page(
+                result.result_type.as_ref(),
+                result.ttl_ms,
+                result.cache_scope,
+                &mut minimum_ttl_ms,
+                &mut cache_scope,
+                "skills/list",
+            )?;
+            skills.extend(result.skills);
+            cursor = result.next_cursor;
+            // A listing may be arbitrarily large; ego keeps a bounded prefix
+            // and stops paging once it has more than it will show.
+            if cursor.is_none()
+                || skills.len() > ego_core::remote_skill::MAX_LISTED_SKILLS_PER_SERVER
+            {
+                return Ok(CurrentList {
+                    items: skills,
+                    minimum_ttl_ms,
+                });
+            }
+        }
+    }
+
     async fn send_current_request(
-        service: &mut RunningService<RoleClient, ClientInfo>,
+        service: &mut RunningService<RoleClient, ClientConfig>,
         request: ClientRequest,
         options: McpClientOptions,
         control: Arc<ClientControl>,
@@ -1429,15 +1813,13 @@ impl McpClient {
                 ),
             )
             .await
-            .map_err(|error| McpError::new(McpFailure::Protocol, error.to_string()))?;
+            .map_err(service_error)?;
         let request_id = handle.id.clone();
         if let Ok(mut active) = control.active_protocol_request.lock() {
             *active = Some(request_id.clone());
         }
         let result = tokio::select! {
-            response = handle.await_response() => response.map_err(|error| {
-                McpError::new(McpFailure::Protocol, error.to_string())
-            }),
+            response = handle.await_response() => response.map_err(service_error),
             () = wait_cancelled(Arc::clone(&control)) => {
                 let _ = service.notify_cancelled(CancelledNotificationParam::new(
                     Some(request_id),
@@ -1526,6 +1908,35 @@ impl McpClient {
     }
 }
 
+/// The in-process `_meta` key that carries a tool item from
+/// [`McpClient::call_tool_once_for`] to [`acp_bridge`]. The bridge removes it,
+/// so the ACP-hosted server never sees it.
+const ACP_TOOL_CALL_META: &str = "it.straus.ego/toolCallId";
+
+fn with_acp_tool_call(
+    params: CallToolRequestParams,
+    tool_call: &str,
+) -> Result<CallToolRequestParams, McpError> {
+    let mut wire = serde_json::to_value(params)?;
+    if !wire["_meta"].is_object() {
+        wire["_meta"] = serde_json::json!({});
+    }
+    wire["_meta"][ACP_TOOL_CALL_META] = serde_json::Value::from(tool_call);
+    Ok(serde_json::from_value(wire)?)
+}
+
+/// Removes the carried tool item from one outgoing request's params.
+fn take_acp_tool_call(
+    params: &mut Option<serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let meta = params.as_mut()?.get_mut("_meta")?.as_object_mut()?;
+    let tool_call = meta.remove(ACP_TOOL_CALL_META)?.as_str().map(str::to_owned);
+    if meta.is_empty() {
+        params.as_mut()?.remove("_meta");
+    }
+    tool_call
+}
+
 async fn acp_bridge(
     stream: tokio::io::DuplexStream,
     connection_id: String,
@@ -1544,7 +1955,8 @@ async fn acp_bridge(
         let Some(method) = frame["method"].as_str() else {
             continue;
         };
-        let params = frame["params"].as_object().cloned();
+        let mut params = frame["params"].as_object().cloned();
+        let tool_call = take_acp_tool_call(&mut params);
         let Some(id) = frame.get("id").cloned() else {
             acp_notification(&connection_id, method, params, effects.as_ref(), &active).await;
             continue;
@@ -1558,7 +1970,10 @@ async fn acp_bridge(
         let active_for_request = Arc::clone(&active);
         let request_key = key.clone();
         let request = tokio::spawn(async move {
-            let frame = match effects.request(connection_id, method, params).await {
+            let frame = match effects
+                .request(connection_id, method, params, tool_call)
+                .await
+            {
                 Ok(result) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
                 Err(error) => serde_json::json!({
                     "jsonrpc":"2.0","id":id,
@@ -1675,5 +2090,45 @@ impl McpClientSettlement {
 
     pub fn duplex(&self) -> Option<&DuplexSettlement> {
         self.duplex.as_ref()
+    }
+}
+
+/// Classify a failed `server/discover` startup. Only "method not found" or no
+/// shared protocol version is a version mismatch the user can act on. Any other
+/// JSON-RPC error is the server failing the request (for example, a bridge that
+/// cannot reach its backend), so it stays a protocol failure with its code. A
+/// closed or failed connection is a transport failure, and a malformed answer is
+/// an invalid response.
+fn discover_error(error: rmcp::service::ClientInitializeError) -> McpError {
+    use rmcp::model::ErrorCode;
+    use rmcp::service::ClientInitializeError;
+    match &error {
+        ClientInitializeError::JsonRpcError(data) if data.code != ErrorCode::METHOD_NOT_FOUND => {
+            McpError::new(
+                McpFailure::Protocol,
+                format!(
+                    "server failed 'server/discover' with error {}: {}",
+                    data.code.0, data.message
+                ),
+            )
+        }
+        ClientInitializeError::JsonRpcError(_)
+        | ClientInitializeError::NoCompatibleProtocolVersion { .. } => McpError::new(
+            McpFailure::ProtocolVersion,
+            format!(
+                "server does not implement MCP {MCP_PROTOCOL_REVISION} ('server/discover'): {error}"
+            ),
+        ),
+        ClientInitializeError::ConnectionClosed(_)
+        | ClientInitializeError::TransportError { .. } => {
+            McpError::new(McpFailure::Transport, error.to_string())
+        }
+        ClientInitializeError::ExpectedInitResponse(_)
+        | ClientInitializeError::ExpectedInitResult(_)
+        | ClientInitializeError::ConflictInitResponseId(..)
+        | ClientInitializeError::UncorrelatedErrorResponse { .. } => {
+            McpError::new(McpFailure::InvalidResponse, error.to_string())
+        }
+        _ => McpError::new(McpFailure::Protocol, error.to_string()),
     }
 }

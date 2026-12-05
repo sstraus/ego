@@ -229,11 +229,13 @@ pub trait McpDuplexEffectsFactory: Send + Sync {
 pub trait McpAcpEffects: Send + Sync {
     fn connect(&self, server_id: String) -> McpFuture<'static, Result<String, McpError>>;
 
+    /// `tool_call` is the durable tool item whose call sent this request.
     fn request(
         &self,
         connection_id: String,
         method: String,
         params: Option<serde_json::Map<String, serde_json::Value>>,
+        tool_call: Option<String>,
     ) -> McpFuture<'static, Result<serde_json::Value, McpError>>;
 
     fn notify(

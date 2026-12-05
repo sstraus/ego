@@ -8,8 +8,10 @@
 //! same names, same intent, and free to drift apart because nothing made them
 //! agree.
 //!
-//! These are adapters for ports owned by `ego-acp` and `ego-mcp`, not new
-//! boundaries owned by this crate. One adapter can serve both protocols.
+//! They are not ports in the sense
+//! `docs/internals/decisions/2026-09-07-a-port-needs-two-real-implementations.md` means:
+//! nothing here is a boundary this crate owns. They are the *adapters* that
+//! answer ports `ego-acp` and `ego-mcp` own, and one adapter can answer both.
 //!
 //! ## Why the root resolver keeps two error types and two sentences
 //!
@@ -29,7 +31,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use ego_acp::serve::{ExecutionSpawner, RootResolveError, RootResolver};
+use ego_acp_durable::serve::{ExecutionSpawner, RootResolveError, RootResolver};
 use ego_core::run::{IdSource, RunRoot};
 use ego_mcp::{McpError, McpFailure, McpRunExecutionSpawner, McpRunRootResolver};
 

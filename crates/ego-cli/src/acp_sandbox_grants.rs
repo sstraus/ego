@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use ego_acp::sandbox::SandboxGrantStore;
+use ego_acp_durable::sandbox::SandboxGrantStore;
 use ego_core::permit::{CanonPath, SandboxAccess, SandboxGrant};
 use serde::{Deserialize, Serialize};
 

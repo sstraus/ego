@@ -5,7 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const STREAM_IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 use ego_core::permit::{
     DnsResolution, HttpHeader, HttpRequest, HttpScheme, NetworkTarget, OneHop, OneHopResponse,
@@ -107,6 +109,8 @@ pub(crate) struct OneShotHttpTransport {
     run_deadline: Option<Instant>,
     confinement: RunConfinement,
     proxy: Option<ProviderProxy>,
+    #[cfg(test)]
+    idle_limit: std::time::Duration,
 }
 
 impl OneShotHttpTransport {
@@ -124,6 +128,19 @@ impl OneShotHttpTransport {
             run_deadline,
             confinement,
             proxy: None,
+            #[cfg(test)]
+            idle_limit: STREAM_IDLE_LIMIT,
+        }
+    }
+
+    fn idle_limit(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.idle_limit
+        }
+        #[cfg(not(test))]
+        {
+            STREAM_IDLE_LIMIT
         }
     }
 
@@ -181,8 +198,11 @@ impl Resolver for OneShotHttpTransport {
     }
 }
 
+mod browser;
+mod probe;
 mod proxy;
 mod websocket;
+pub use probe::{Layer as ProbeLayer, Reached, Unreached, probe as probe_reachability};
 pub use proxy::ProviderProxy;
 
 impl OneHop for OneShotHttpTransport {
@@ -204,15 +224,10 @@ impl OneHop for OneShotHttpTransport {
     }
 
     fn admit_mcp(&self) -> Result<(), TransportError> {
-        if self.confinement.admits_mcp_http() {
+        if self.confinement.admits_mcp() {
             return Ok(());
         }
-        let failure = if self.confinement.offline() {
-            TransportFailure::Offline
-        } else {
-            TransportFailure::AuthorityMismatch
-        };
-        Err(definitely_unsent(failure))
+        Err(definitely_unsent(TransportFailure::Offline))
     }
 
     fn begin_call(&self) -> Instant {
@@ -283,7 +298,15 @@ impl OneHop for OneShotHttpTransport {
                 }
                 None => None,
             };
-            execute_one_hop(connect, request, cancel, deadline, proxy).await
+            execute_one_hop(
+                connect,
+                request,
+                cancel,
+                deadline,
+                proxy,
+                transport.idle_limit(),
+            )
+            .await
         }));
         Box::pin(async move {
             (&mut task.0).await.map_err(|error| {
@@ -323,6 +346,7 @@ async fn execute_one_hop(
     cancel: CancelToken,
     deadline: Instant,
     proxy: Option<(ProviderProxy, SocketAddr)>,
+    idle_limit: Duration,
 ) -> Result<OneHopResponse, TransportError> {
     // Resolution can consume the entire call budget; do not open a socket then.
     if cancel.is_cancelled() {
@@ -344,6 +368,11 @@ async fn execute_one_hop(
     };
     let url = format!("{scheme}://{authority}{}", request.path());
     let selected = SocketAddr::new(connect.selected(), target.port());
+    // The socket the OS dials: the proxy when one is configured, else the provider address.
+    let dialled = DialledRoute {
+        address: proxy.as_ref().map_or(selected, |(_, socket)| *socket),
+        proxied: proxy.is_some(),
+    };
     let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -358,9 +387,56 @@ async fn execute_one_hop(
     let client = builder
         .build()
         .map_err(|error| definitely_unsent(TransportFailure::InvalidRequest(error.to_string())))?;
+    let outgoing = outgoing_request(&client, &request, url, connect.browser_profile())?;
+
+    let response = wait_for_headers(
+        async {
+            outgoing
+                .send()
+                .await
+                .map_err(|error| exchange_error(error, dialled))
+        },
+        &cancel,
+        deadline,
+    )
+    .await?;
+    let status = response.status().as_u16();
+    let headers = response_headers(response.headers())?;
+    if response.status().is_redirection()
+        && let Some(location) = response.headers().get(reqwest::header::LOCATION)
+    {
+        return Ok(OneHopResponse::redirect(
+            status,
+            headers,
+            location.as_bytes().to_vec(),
+        ));
+    }
+    let body = response.bytes_stream().map(|item| {
+        item.map(|bytes| bytes.to_vec())
+            .map_err(|error| error_chain(error.without_url()))
+    });
+    Ok(stream_response(
+        status, headers, body, cancel, deadline, idle_limit,
+    ))
+}
+
+fn outgoing_request(
+    client: &reqwest::Client,
+    request: &HttpRequest,
+    url: String,
+    browser_profile: bool,
+) -> Result<reqwest::RequestBuilder, TransportError> {
+    if browser_profile {
+        browser::admit(request)?;
+    }
     let method = reqwest::Method::from_bytes(request.method().as_bytes())
         .map_err(|error| definitely_unsent(TransportFailure::InvalidRequest(error.to_string())))?;
     let mut outgoing = client.request(method, url);
+    if browser_profile {
+        for (name, value) in browser::navigation_headers() {
+            outgoing = outgoing.header(name, value);
+        }
+    }
     for header in request.headers() {
         let name =
             reqwest::header::HeaderName::from_bytes(header.name().as_bytes()).map_err(|error| {
@@ -371,39 +447,51 @@ async fn execute_one_hop(
         })?;
         outgoing = outgoing.header(name, value);
     }
-    outgoing = outgoing.body(request.body().to_vec());
+    Ok(outgoing.body(request.body().to_vec()))
+}
 
-    let mut send = Box::pin(outgoing.send());
-    let response = loop {
+async fn wait_for_headers<T>(
+    send: impl Future<Output = Result<T, TransportError>>,
+    cancel: &CancelToken,
+    deadline: Instant,
+) -> Result<T, TransportError> {
+    tokio::pin!(send);
+    loop {
         tokio::select! {
-            result = &mut send => break result.map_err(exchange_error)?,
+            result = &mut send => return result,
             _ = deadline_elapsed(deadline) => {
                 return Err(possibly_sent(TransportFailure::TimedOut));
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {
                 if cancel.is_cancelled() {
-                    return Err(possibly_sent(cancellation_failure(&cancel)));
+                    return Err(possibly_sent(cancellation_failure(cancel)));
                 }
             }
         }
-    };
-
-    let status = response.status().as_u16();
-    let headers = response_headers(response.headers())?;
-
-    if response.status().is_redirection()
-        && let Some(location) = response.headers().get(reqwest::header::LOCATION)
-    {
-        let location = location.as_bytes().to_vec();
-        return Ok(OneHopResponse::redirect(status, headers, location));
     }
+}
 
+fn stream_response(
+    status: u16,
+    headers: Vec<HttpHeader>,
+    body: impl Stream<Item = Result<Vec<u8>, String>> + Send + 'static,
+    cancel: CancelToken,
+    deadline: Instant,
+    idle_limit: Duration,
+) -> OneHopResponse {
     let (mut sender, receiver) = futures::channel::mpsc::channel(1);
     let task = AbortOnDrop(runtime_handle().spawn(async move {
-        let mut body = response.bytes_stream();
+        tokio::pin!(body);
+        let idle = tokio::time::sleep(idle_limit);
+        tokio::pin!(idle);
         loop {
             let next = tokio::select! {
+                biased;
                 item = body.next() => item,
+                _ = &mut idle => {
+                    let _ = sender.send(Err(possibly_sent(TransportFailure::IdleTimeout))).await;
+                    return;
+                }
                 _ = deadline_elapsed(deadline) => {
                     let _ = sender.send(Err(possibly_sent(TransportFailure::TimedOut))).await;
                     return;
@@ -420,15 +508,17 @@ async fn execute_one_hop(
             };
             match next {
                 Some(Ok(chunk)) => {
-                    if sender.send(Ok(chunk.to_vec())).await.is_err() {
+                    if sender.send(Ok(chunk)).await.is_err() {
                         return;
                     }
+                    // Backpressure prevents observing incoming bytes, so do not
+                    // count time blocked on the consumer as provider silence.
+                    idle.as_mut()
+                        .reset(tokio::time::Instant::now() + idle_limit);
                 }
-                Some(Err(error)) => {
+                Some(Err(detail)) => {
                     let _ = sender
-                        .send(Err(possibly_sent(TransportFailure::ResponseBody(
-                            error.to_string(),
-                        ))))
+                        .send(Err(possibly_sent(TransportFailure::ResponseBody(detail))))
                         .await;
                     return;
                 }
@@ -436,14 +526,14 @@ async fn execute_one_hop(
             }
         }
     }));
-    Ok(OneHopResponse::streaming_response(
+    OneHopResponse::streaming_response(
         status,
         headers,
         Box::pin(OwnedResponseBody {
             receiver,
             _task: task,
         }),
-    ))
+    )
 }
 
 struct OwnedResponseBody {
@@ -474,12 +564,52 @@ fn response_headers(
         .collect()
 }
 
-fn exchange_error(error: reqwest::Error) -> TransportError {
-    let unsent = error.is_builder() || error.is_connect();
+/// The endpoint a connect attempt dials, kept so a connect failure can be attributed.
+#[derive(Clone, Copy)]
+struct DialledRoute {
+    address: SocketAddr,
+    proxied: bool,
+}
+
+impl std::fmt::Display for DialledRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let family = if self.address.is_ipv6() {
+            "IPv6"
+        } else {
+            "IPv4"
+        };
+        let proxied = if self.proxied { "yes" } else { "no" };
+        write!(f, "{} ({family}, proxy: {proxied})", self.address)
+    }
+}
+
+fn exchange_error(error: reqwest::Error, dialled: DialledRoute) -> TransportError {
+    let builder = error.is_builder();
     let connect = error.is_connect();
-    // Request URLs can contain query secrets. Only the admitted host is added
-    // by the protocol layer; retain the URL-free TCP/TLS source chain here.
-    let error = error.without_url();
+    exchange_failure(error_chain(error.without_url()), connect, builder, dialled)
+}
+
+fn exchange_failure(
+    detail: String,
+    connect: bool,
+    builder: bool,
+    dialled: DialledRoute,
+) -> TransportError {
+    let failure = if connect {
+        TransportFailure::Connect(format!("dialling {dialled}: {detail}"))
+    } else {
+        TransportFailure::Exchange(detail)
+    };
+    if builder || connect {
+        definitely_unsent(failure)
+    } else {
+        possibly_sent(failure)
+    }
+}
+
+/// Request URLs can contain query secrets. Only the admitted host is added
+/// by the protocol layer; retain the URL-free TCP/TLS source chain here.
+fn error_chain(error: impl std::error::Error) -> String {
     let mut detail = error.to_string();
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
@@ -487,16 +617,7 @@ fn exchange_error(error: reqwest::Error) -> TransportError {
         let _ = write!(detail, ": {cause}");
         source = cause.source();
     }
-    let failure = if connect {
-        TransportFailure::Connect(detail)
-    } else {
-        TransportFailure::Exchange(detail)
-    };
-    if unsent {
-        definitely_unsent(failure)
-    } else {
-        possibly_sent(failure)
-    }
+    detail
 }
 
 fn definitely_unsent(failure: TransportFailure) -> TransportError {
@@ -529,12 +650,13 @@ impl<T> Drop for AbortOnDrop<T> {
 #[derive(Debug)]
 struct DenyFallbackResolver;
 
+const DNS_FALLBACK_REFUSAL: &str = "DNS fallback is outside one-shot connect authority";
+
 impl reqwest::dns::Resolve for DenyFallbackResolver {
     fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async {
-            Err(Box::new(io::Error::other(
-                "DNS fallback is outside one-shot connect authority",
-            )) as Box<dyn std::error::Error + Send + Sync>)
+            Err(Box::new(io::Error::other(DNS_FALLBACK_REFUSAL))
+                as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }

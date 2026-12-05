@@ -43,16 +43,16 @@ async def main():
             print("initialize", init.protocol_version)
             caps = init.agent_capabilities
             # Keyword extras are placed inside _meta by this SDK, not at root.
-            session = await conn.new_session(cwd=cwd, mcp_servers=[], ego={"bare": True})
+            session = await conn.new_session(cwd=cwd, mcp_servers=[], **{"it.straus.ego/bare": True})
             sid = session.session_id
             print("session/new ok")
             meta = caps.field_meta or {}
-            if meta.get("ego", {}).get("hold", {}).get("version") == 1:
-                # Python prepends ONE underscore: pass ego/pause, NOT _ego/pause.
+            if meta.get("it.straus.ego/hold", {}).get("version") == 1:
+                # Python prepends ONE underscore: pass it.straus.ego/pause, NOT _it.straus.ego/pause.
                 result = await conn.ext_method("ego/pause", {
                     "v": 1, "sessionId": sid, "requestId": str(uuid.uuid4()),
                 })
-                print("_ego/pause", result["state"])
+                print("_it.straus.ego/pause", result["state"])
                 await conn.ext_method("ego/resume", {
                     "v": 1, "sessionId": sid, "requestId": str(uuid.uuid4()),
                 })

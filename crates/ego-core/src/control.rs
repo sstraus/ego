@@ -52,6 +52,7 @@ pub struct SessionControlState {
     /// unlike them in one way that the type cannot express: its `available`
     /// list is a ceiling the seat may narrow and never widen.
     ///
+    /// `docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`
     pub sandbox: ControlSelect<Confinement>,
 }
 
@@ -124,6 +125,17 @@ impl fmt::Display for ControlError {
 
 impl std::error::Error for ControlError {}
 
+/// What a session control port knows about audio input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioInput {
+    /// Every model asked about takes admitted PCM16 WAV audio.
+    Supported,
+    /// The named model does not take audio.
+    Unsupported { model: String },
+    /// Nobody vouches for audio input; an advertisement must not claim it.
+    Unknown,
+}
+
 /// The operator seat's generation controls, one session at a time.
 ///
 /// Session-scoped because one connection can hold several open sessions and
@@ -139,6 +151,17 @@ impl std::error::Error for ControlError {}
 pub trait SessionControls: fmt::Debug + Send + Sync {
     /// What can be changed right now, and what it is set to.
     fn state(&self, session: SessionId) -> Result<SessionControlState, ControlError>;
+
+    /// Whether the model this session would use takes audio input.
+    ///
+    /// With `Some(session)` the answer is about that session's effective
+    /// model. With `None` it is about the connection before any session
+    /// exists: `Supported` only when every selectable model takes audio, so
+    /// an `initialize` advertisement holds whichever model a host picks.
+    /// A port that cannot tell answers `Unknown`, which is never `Supported`.
+    fn audio_input(&self, _session: Option<SessionId>) -> AudioInput {
+        AudioInput::Unknown
+    }
 
     /// Stage one change and answer with the state that results.
     ///

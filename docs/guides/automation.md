@@ -1,5 +1,7 @@
 # Automation and agent files
 
+Read this page in the [hosted user guide](https://ego.tuicommander.com/docs/guides/automation.html).
+
 Headless runs put the harness into a script: an explicit prompt enters, structured
 output and an exit status leave. They never stop to ask for trust or permission.
 Choose the model, instructions, permitted effects, and limits explicitly.
@@ -49,11 +51,85 @@ inside an already-running session. They use the same bounded strict YAML envelop
 but have different lifecycles.
 
 An agent file can use `#!/usr/bin/env -S ego run --file`, standalone `---` YAML
-delimiters, and a Markdown prompt body. Its closed frontmatter keys are `model`,
-`mode`, `sandbox`, `allow` (array), `schema`, and `vars` (declared variable names).
+delimiters, and a Markdown prompt body. The frontmatter must start with
+`version: 1`; a file without it is refused. The other keys are optional:
+
+| Key | Value | Same as |
+| --- | --- | --- |
+| `model` | `provider/model` string | `--model` |
+| `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` | `--thinking` |
+| `mode` | `plan`, `default`, `auto`, `accept-edits` or `yolo` | `--mode` |
+| `sandbox` | `ro`, `workspace`, `adaptive` or `off` | `--sandbox` |
+| `allow` | List of permission rules | `--allow` |
+| `deny` | List of permission rules | `--deny` |
+| `schema` | Inline JSON Schema, or `@FILE` relative to the agent file | `--schema` |
+| `vars` | List of variable names used as `{{name}}` in the body | |
+| `tools`, `roots` | Lists; accepted only in named task definitions | |
+
+`ego run --file` refuses `tools` and `roots`; they are tool and root ceilings
+for named task definitions, which also cannot set `allow` or `schema`. Flags on
+the command line override the values in the file.
+
 `ego run --file FILE --var NAME=VALUE` supplies declared variables. The loader
-rejects unknown/duplicate fields and missing/extra variables. An argv prompt and
-`--file` conflict. Variables do not turn text into shell evaluation.
+rejects unknown and duplicate fields, and variables that are declared, used in
+the body and supplied must match exactly. An argv prompt and `--file` conflict,
+and so do `--file` and `-`; piped stdin is appended to the body as a fenced
+block of context. Variables do not turn text into shell evaluation.
+
+A complete example, `fix-tests.ego`:
+
+```markdown
+#!/usr/bin/env -S ego run --file
+---
+version: 1
+model: ollama/gemma4:e4b-mlx
+effort: medium
+mode: accept-edits
+sandbox: workspace
+allow: ["exec(cargo test *)"]
+deny: ["exec(git push *)"]
+schema: "@fix-tests.schema.json"
+vars: [package]
+---
+Run the tests of the {{package}} package, fix any failure, and report the result.
+```
+
+and `fix-tests.schema.json` next to it:
+
+```json
+{"type":"object","required":["passed","summary"],"additionalProperties":false,
+ "properties":{"passed":{"type":"boolean"},"summary":{"type":"string"}}}
+```
+
+```sh
+chmod +x fix-tests.ego
+./fix-tests.ego --var package=my-crate --output json
+```
+
+## Goals
+
+A goal keeps the same executor working at ordinary idle boundaries, within a
+continuation budget. The executor records completion with evidence, a known wait,
+or the action it needs from the operator. No separate model or command evaluates
+the goal. Intermediate progress reports do not verify it.
+
+```sh
+ego run --goal 'All tests in crates/parser pass' --goal-turns 10 \
+  --allow 'exec(cargo test *)' --output json 'Fix the failing parser tests.'
+```
+
+- `--goal TEXT` sets an operator goal. `/goal TEXT` (or `/goal set TEXT`) sets
+  one interactively and starts its first work turn.
+- `--goal-turns N` sets the initial automatic continuation limit (default 20).
+  Use `0` to stop after the first work turn. Automatic continuations also count
+  toward `--max-turns`. An exhausted model-owned goal can receive 20 more turns
+  with `/goal resume`; an operator-owned goal cannot use that operation.
+- A known wait does not spend another automatic turn. New user input or owned
+  background evidence can release it. A request for operator action stops the
+  goal; use `/goal set TEXT` to start a new goal after resolving it.
+- `/goal show`, `/goal stop` and `/goal achieve` inspect, cancel or settle the
+  goal. `ego resume ID --goal-operation show|stop|achieve` does the same without
+  starting a turn.
 
 ## CI posture
 
@@ -63,3 +139,8 @@ credential source, and pre-existing absolute session/artifact roots disjoint fro
 each other and the workspace. An admitted outcome publishes one canonical sanitized
 bundle, independently of stdout's JSONL stream. Admission failures publish none.
 Full keys and invariants are in [configuration](../reference/configuration.md).
+
+Sources: [agent-file parser](../../crates/ego-cli/src/agent_file.rs),
+[schema validator](../../crates/ego-cli/src/schema.rs),
+[prompt ownership](../../crates/ego-cli/src/prompt.rs), and
+[agent-file tests](../../crates/ego-cli/tests/it/agent_file.rs).

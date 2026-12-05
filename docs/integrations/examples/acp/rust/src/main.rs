@@ -57,21 +57,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("initialize 1");
                 let caps = serde_json::to_value(init.agent_capabilities)?;
                 let mut request = NewSessionRequest::new(&cwd);
-                request.meta = Some(serde_json::from_value(json!({"ego": {"bare": true}}))?);
+                request.meta = Some(serde_json::from_value(json!({"it.straus.ego/bare": true}))?);
                 let session = cx.send_request(request).block_task().await?;
                 let sid = session.session_id;
                 println!("session/new ok");
-                if caps["_meta"]["ego"]["hold"]["version"] == 1 {
+                if caps["_meta"]["it.straus.ego/hold"]["version"] == 1 {
                     let result = cx
                         .send_request(UntypedMessage::new(
-                            "_ego/pause",
+                            "_it.straus.ego/pause",
                             json!({"v": 1, "sessionId": sid, "requestId": Uuid::new_v4()}),
                         )?)
                         .block_task()
                         .await?;
-                    println!("_ego/pause {}", result["state"]);
+                    println!("_it.straus.ego/pause {}", result["state"]);
                     cx.send_request(UntypedMessage::new(
-                        "_ego/resume",
+                        "_it.straus.ego/resume",
                         json!({"v": 1, "sessionId": sid, "requestId": Uuid::new_v4()}),
                     )?)
                     .block_task()
