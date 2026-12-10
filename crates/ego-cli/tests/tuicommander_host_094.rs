@@ -2230,16 +2230,16 @@ fn live_regression_isolation_variables_are_not_credentials() {
 
 #[test]
 fn live_regression_actual_sdk_tool_discriminators_are_observed() {
-    let updates: Vec<Value> = include_str!("../../ego-acp/tests/golden/session_v1.jsonl")
+    let updates: Vec<Value> = include_str!("../../ego-acp-durable/tests/golden/session_v1.jsonl")
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let event = json!({"kind": "sessionUpdate", "update": updates[3]});
+    let event = json!({"kind": "sessionUpdate", "update": updates[1]});
     assert!(matches!(
         session_update(&event),
         Some(v1::SessionUpdate::ToolCall(_))
     ));
-    let event = json!({"kind": "sessionUpdate", "update": updates[4]});
+    let event = json!({"kind": "sessionUpdate", "update": updates[2]});
     assert!(matches!(
         session_update(&event),
         Some(v1::SessionUpdate::ToolCallUpdate(_))
@@ -2278,15 +2278,23 @@ mod live_contract {
     }
 
     fn golden_turn() -> Vec<Value> {
-        let golden: Vec<Value> = include_str!("../../ego-acp/tests/golden/session_v1.jsonl")
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let golden: Vec<Value> =
+            include_str!("../../ego-acp-durable/tests/golden/session_v1.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
         vec![
             frame(1, json!({"kind": "turnStarted"})),
-            update(2, golden[1].clone()),
-            update(3, golden[3].clone()),
-            update(4, golden[4].clone()),
+            // The v1 golden carries no streamed assistant chunk since durable
+            // deltas were removed (#1325-cbff); the live stream still sends one.
+            update(
+                2,
+                json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Sure"},
+                    "messageId": "00000000-0000-0000-0000-000000000005"}),
+            ),
+            update(3, golden[1].clone()),
+            update(4, golden[2].clone()),
             frame(
                 9,
                 json!({"kind": "turnSettled", "stopReason": "end_turn", "usage": null}),

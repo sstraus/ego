@@ -12,86 +12,9 @@ use ego_core::generator::types::{
 use futures::StreamExt;
 use serde_json::Value;
 
+use super::contract_fixtures::{Adapter, adapters, transcript};
 use crate::http::HttpResponse;
 use crate::tool_names::ToolNames;
-use crate::wire::{
-    WireFormat, anthropic_messages::AnthropicMessages, gemini_interactions::GeminiInteractions,
-    github_copilot_completions::GithubCopilotCompletions, nous_portal::NousPortal, ollama::Ollama,
-    openai_codex_responses::OpenAiCodexResponses, openai_completions::OpenAiCompletions,
-    openai_responses::OpenAiResponses, xai_responses::XaiResponses,
-};
-
-struct Adapter {
-    name: &'static str,
-    wire: &'static dyn WireFormat,
-    fixture: &'static str,
-    /// Whether this wire reports an input total that cache parts can exceed.
-    input_total: bool,
-}
-
-fn adapters() -> [Adapter; 9] {
-    fn adapter(
-        name: &'static str,
-        wire: &'static dyn WireFormat,
-        fixture: &'static str,
-    ) -> Adapter {
-        Adapter {
-            name,
-            wire,
-            fixture,
-            input_total: true,
-        }
-    }
-    [
-        adapter(
-            "completions",
-            &OpenAiCompletions,
-            include_str!("../../tests/goldens/chat_completions/stream/tool_calls.sse"),
-        ),
-        adapter(
-            "ollama",
-            &Ollama,
-            include_str!("../../tests/goldens/ollama_tool_call.sse"),
-        ),
-        adapter(
-            "nous",
-            &NousPortal,
-            include_str!("../../tests/goldens/profile/nous/stream/tool_calls.sse"),
-        ),
-        adapter(
-            "copilot",
-            &GithubCopilotCompletions,
-            include_str!("../../tests/goldens/profile/github-copilot/stream/tool_calls.sse"),
-        ),
-        adapter(
-            "responses",
-            &OpenAiResponses,
-            include_str!("../../tests/goldens/profile/openai/stream/tool_calls.sse"),
-        ),
-        adapter(
-            "subscription",
-            &OpenAiCodexResponses,
-            include_str!("../../tests/goldens/profile/openai-codex/stream/tool_calls.sse"),
-        ),
-        adapter(
-            "xai",
-            &XaiResponses,
-            include_str!("../../tests/goldens/xai_responses_tool.sse"),
-        ),
-        Adapter {
-            name: "anthropic",
-            wire: &AnthropicMessages,
-            fixture: include_str!("../../tests/goldens/profile/anthropic/stream/tool_calls.sse"),
-            // Anthropic reports disjoint input figures: nothing to exceed.
-            input_total: false,
-        },
-        adapter(
-            "gemini",
-            &GeminiInteractions,
-            include_str!("../../tests/goldens/profile/gemini/stream/tool_calls.sse"),
-        ),
-    ]
-}
 
 fn request() -> GenRequest {
     let tool = |name: &str| ToolDescriptor {
@@ -108,35 +31,6 @@ fn request() -> GenRequest {
         thinking: ThinkingLevel::Off,
         max_output_tokens: Some(1024),
         parallel_tool_calls: true,
-    }
-}
-
-/// Rewrite every JSON `data:` frame of `fixture`, then append `tail`.
-fn transcript(fixture: &str, rewrite: impl Fn(&mut Value), tail: &str) -> String {
-    let mut lines: Vec<String> = fixture
-        .lines()
-        .map(|line| {
-            let Some(data) = line.strip_prefix("data: ") else {
-                return line.to_owned();
-            };
-            let Ok(mut data) = serde_json::from_str::<Value>(data) else {
-                return line.to_owned();
-            };
-            walk(&mut data, &rewrite);
-            format!("data: {data}")
-        })
-        .collect();
-    lines.push(String::new());
-    lines.push(tail.to_owned());
-    lines.join("\n") + "\n\n"
-}
-
-fn walk(value: &mut Value, rewrite: &impl Fn(&mut Value)) {
-    rewrite(value);
-    match value {
-        Value::Object(fields) => fields.values_mut().for_each(|value| walk(value, rewrite)),
-        Value::Array(values) => values.iter_mut().for_each(|value| walk(value, rewrite)),
-        _ => {}
     }
 }
 
@@ -181,11 +75,11 @@ fn errors(events: &[AiEvent]) -> Vec<String> {
 #[tokio::test]
 async fn a_call_with_no_id_ends_the_generation_through_every_adapter() {
     let mut messages = Vec::new();
-    for adapter in adapters() {
+    for (adapter, fixture) in adapters() {
         let events = run(
-            &adapter,
+            adapter,
             transcript(
-                adapter.fixture,
+                fixture,
                 |value| {
                     let Value::Object(fields) = value else { return };
                     let call = matches!(
@@ -233,11 +127,11 @@ async fn a_call_with_no_id_ends_the_generation_through_every_adapter() {
 #[tokio::test]
 async fn incoherent_usage_is_discarded_with_one_notice_through_every_adapter() {
     let mut messages = Vec::new();
-    for adapter in adapters().into_iter().filter(|adapter| adapter.input_total) {
+    for (adapter, fixture) in adapters().filter(|(adapter, _)| adapter.input_total) {
         let events = run(
-            &adapter,
+            adapter,
             transcript(
-                adapter.fixture,
+                fixture,
                 |value| {
                     let Value::Object(fields) = value else { return };
                     let total = |key: &str| fields.get(key).and_then(Value::as_u64);

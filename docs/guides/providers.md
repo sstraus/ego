@@ -121,8 +121,11 @@ shortcuts to skip that choice; a noninteractive OAuth login on a dual-method
 route needs `--method oauth` or `--device` to select OAuth.
 
 Both examples register a separate account without changing your default model
-or a configured account default. For subsequent commands, use `--account N`
-if the provider has several accounts.
+or account. If the provider has several accounts, use `--account N` to choose
+one. A new interactive session remembers that choice for later interactive
+launches for the same provider. A configured connection takes precedence over
+the remembered account. Headless invocations and resumed sessions keep their
+existing account-selection rules.
 If you ran login in another terminal, an already-open session keeps its
 original account binding. In `/model`, a saved key outside that binding is
 shown with instructions to open a new session using the saved connection.
@@ -222,10 +225,10 @@ bounds and billing remain route-specific. See the [web search reference](../refe
 for admission, explicit selection and consent. A saved connection does not
 make search available on a route that lacks it.
 
-Named-account subscription image generation remains unimplemented. Such runs
-do not borrow the provider-wide subscription image credential; an explicitly
-configured API image backend remains separately paid and consent-gated. See
-[image generation](tools.md) and the [recorded design limit](../design-limits.md#subscription-image-access-is-not-bound-to-named-accounts).
+A run with a selected OpenAI subscription connection uses that login for
+`image_gen` on the standalone subscription endpoint. That call uses the
+subscription allowance. See [image generation](tools.md#image-generation-account-boundary)
+for the API-key option and its consent requirement.
 
 ## Amazon Bedrock and Google Cloud Vertex AI
 

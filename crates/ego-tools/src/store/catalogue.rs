@@ -15,10 +15,14 @@ use ego_core::session_lifecycle::CatalogueOrder;
 use ego_core::store::session_store::SessionMeta;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
+mod recent;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sessions(
         id TEXT PRIMARY KEY, cwd BLOB NOT NULL, created INTEGER NOT NULL,
         updated INTEGER NOT NULL, title TEXT, deleted INTEGER NOT NULL, lineage TEXT,
         opened INTEGER);
+    CREATE TABLE IF NOT EXISTS session_update_repairs(
+        id TEXT PRIMARY KEY, indexed INTEGER NOT NULL, observed INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS maintenance(name TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS sessions_page ON sessions(cwd, created DESC, id);
     CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created DESC, id);
@@ -61,8 +65,17 @@ impl SessionTable {
         Ok(())
     }
 
-    /// Every row, newest first: a fork is always created after its source, so
-    /// a descendant comes before its ancestors.
+    /// An absent open time is unknown. Give it a full retention interval
+    /// from the first prune that sees it, even if a listing rebuilt the row.
+    pub(super) fn defer_unknown_activity(&self, now: Timestamp) -> rusqlite::Result<()> {
+        self.0.execute(
+            "UPDATE sessions SET opened=?1 WHERE opened IS NULL",
+            [millis(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Every row with its activity and lineage. Retention orders these by dependency.
     pub(super) fn retention_rows(&self) -> rusqlite::Result<Vec<RetentionRow>> {
         let mut statement = self.0.prepare(
             "SELECT id, max(updated, coalesce(opened, 0)), lineage FROM sessions
@@ -139,13 +152,18 @@ impl SessionTable {
     ) -> rusqlite::Result<()> {
         let transaction = self.0.transaction()?;
         for (meta, deleted) in rows {
-            upsert(&transaction, meta, deleted)?;
+            upsert(&transaction, meta, deleted, None)?;
         }
         transaction.commit()
     }
 
-    pub(super) fn upsert(&self, meta: &SessionMeta, deleted: bool) -> rusqlite::Result<()> {
-        upsert(&self.0, meta, deleted)
+    pub(super) fn upsert(
+        &self,
+        meta: &SessionMeta,
+        deleted: bool,
+        opened: Option<Timestamp>,
+    ) -> rusqlite::Result<()> {
+        upsert(&self.0, meta, deleted, opened)
     }
 
     pub(super) fn remove_all<'a>(
@@ -208,7 +226,7 @@ impl SessionTable {
 /// One session as retention sees it.
 pub(super) struct RetentionRow {
     pub(super) id: SessionId,
-    /// The later of the last write and the last time a client opened it.
+    /// The later of the last write and the open time or recovery baseline.
     pub(super) last_opened: Timestamp,
     /// The session its lineage starts from, which it may replay.
     pub(super) source: Option<SessionId>,
@@ -226,7 +244,12 @@ fn parse_id(id: &str) -> rusqlite::Result<SessionId> {
     })
 }
 
-fn upsert(connection: &Connection, meta: &SessionMeta, deleted: bool) -> rusqlite::Result<()> {
+fn upsert(
+    connection: &Connection,
+    meta: &SessionMeta,
+    deleted: bool,
+    opened: Option<Timestamp>,
+) -> rusqlite::Result<()> {
     let lineage = meta.lineage.map(|lineage| {
         let (SessionLineage::Fork { source, .. } | SessionLineage::Compaction { source, .. }) =
             lineage;
@@ -234,11 +257,13 @@ fn upsert(connection: &Connection, meta: &SessionMeta, deleted: bool) -> rusqlit
     });
     connection
         .prepare_cached(
-            "INSERT INTO sessions(id, cwd, created, updated, title, deleted, lineage)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO sessions(id, cwd, created, updated, title, deleted, lineage, opened)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd, created=excluded.created,
                  updated=excluded.updated, title=excluded.title, deleted=excluded.deleted,
-                 lineage=excluded.lineage",
+                 lineage=excluded.lineage,
+                 opened=coalesce(max(sessions.opened, excluded.opened),
+                                 sessions.opened, excluded.opened)",
         )?
         .execute(params![
             meta.id.to_string(),
@@ -248,6 +273,7 @@ fn upsert(connection: &Connection, meta: &SessionMeta, deleted: bool) -> rusqlit
             meta.title,
             deleted,
             lineage,
+            opened.map(millis),
         ])?;
     Ok(())
 }

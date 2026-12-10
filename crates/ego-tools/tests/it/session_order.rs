@@ -1,14 +1,13 @@
 //! Executable contract for Story 064 physical session ordering.
+use crate::store_io::{Fault, FaultIo, Operation};
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
 use ego_core::event::time::Timestamp;
 use ego_core::run::{RunAppend, RunRevision, RunTransaction};
 use ego_core::state::SessionState;
-use ego_core::store::codec::{
-    CODEC_VERSION, Header, StoreLine, decode_line, encode_header, encode_record,
-};
+use ego_core::store::codec::{Header, StoreLine, decode_line, encode_header, encode_record};
 use ego_core::store::session_store::{SessionEntry, SessionStore, StoreError};
-use ego_tools::store::{JsonlStore, OsIo, SNAPSHOT_VERSION, Snapshot, SnapshotRejection, StoreIo};
+use ego_tools::store::{JsonlStore, OsIo, SnapshotRejection, StoreIo};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
@@ -65,49 +64,6 @@ fn records(bytes: &[u8]) -> Vec<(Seq, String)> {
             StoreLine::Header(_) | StoreLine::Unknown(_) => None,
         })
         .collect()
-}
-
-struct FailingFsyncIo {
-    inner: OsIo,
-}
-
-impl StoreIo for FailingFsyncIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> std::io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-
-    fn fsync(&self, _path: &Path) -> std::io::Result<()> {
-        Err(std::io::Error::other("simulated durability failure"))
-    }
-
-    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> std::io::Result<bool> {
-        self.inner.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> std::io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
-}
-
-#[test]
-fn codec_version_is_bumped_for_physical_positions() {
-    assert_eq!(CODEC_VERSION, 12);
 }
 
 #[test]
@@ -231,13 +187,14 @@ fn real_v6_snapshot_is_rejected_and_full_replay_uses_current_log() {
 
     let mut snapshot_state = SessionState::default();
     snapshot_state.apply(&first);
-    let mut old_snapshot = Snapshot::new(id, first.env.seq, snapshot_state);
-    old_snapshot.v = 6;
-    std::fs::write(
-        dir.path()
+    let old_snapshot = serde_json::json!({
+        "v": 6, "session": id, "source_seq": first.env.seq, "state": snapshot_state,
+    });
+    OsIo.replace_atomic_private(
+        &dir.path()
             .join(serde_json::to_string(&id).unwrap().trim_matches('"'))
             .join("snapshot.json"),
-        serde_json::to_vec(&old_snapshot).unwrap(),
+        &serde_json::to_vec(&old_snapshot).unwrap(),
     )
     .unwrap();
 
@@ -247,7 +204,6 @@ fn real_v6_snapshot_is_rejected_and_full_replay_uses_current_log() {
     let (state, rejection) = store.resume(&id).unwrap();
     assert_eq!(rejection, Some(SnapshotRejection::Version { found: 6 }));
     assert_eq!(state, expected);
-    assert_eq!(SNAPSHOT_VERSION, 15);
 }
 
 #[test]
@@ -297,6 +253,37 @@ fn adoption_wrong_root_second_initial_and_wrong_cas_preserve_log_and_manifest() 
 }
 
 #[test]
+fn cold_run_append_refuses_missing_newline_without_splicing_records() {
+    let dir = tempdir().unwrap();
+    let id = SessionId::new();
+    let initial = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
+    assert!(matches!(
+        initial.compare_and_append_run(&id, None, admitted(&id, 1, None, "/workspace")),
+        Ok(RunAppend::Committed { revision }) if revision == RunRevision::new(1)
+    ));
+    drop(initial);
+
+    let log = log_path(dir.path(), &id);
+    let manifest = manifest_path(dir.path(), &id);
+    let mut torn = std::fs::read(&log).unwrap();
+    assert_eq!(torn.pop(), Some(b'\n'));
+    std::fs::write(&log, &torn).unwrap();
+    let manifest_before = std::fs::read(&manifest).unwrap();
+    let cold = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
+
+    let error = cold
+        .compare_and_append_run(
+            &id,
+            Some(RunRevision::new(1)),
+            admitted(&id, 2, Some(1), "/workspace"),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("recover it before appending"));
+    assert_eq!(std::fs::read(&log).unwrap(), torn);
+    assert_eq!(std::fs::read(&manifest).unwrap(), manifest_before);
+}
+
+#[test]
 fn event_first_adoption_reports_uncertain_durability_after_appending_valid_record() {
     let dir = tempdir().unwrap();
     let id = SessionId::new();
@@ -306,7 +293,10 @@ fn event_first_adoption_reports_uncertain_durability_after_appending_valid_recor
     let failing = JsonlStore::new(
         dir.path(),
         "/workspace",
-        Box::new(FailingFsyncIo { inner: OsIo }),
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Fsync => Fault::Fail("simulated durability failure"),
+            _ => Fault::Pass,
+        })),
     );
     assert!(matches!(
         failing.compare_and_append_run(&id, None, admitted(&id, 1, None, "/workspace")),

@@ -457,16 +457,14 @@ fn cancelling_a_streaming_stdio_turn_leaves_the_session_able_to_run_the_next_pro
     host.write_frame(serde_json::json!({
         "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session},
     }));
-    // The notification has no reply to wait for; give the agent time to
-    // observe it while the generation is still held open.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    gate.release();
+    // Keep the stream open until the prompt's result confirms cancellation.
     let cancelled = loop {
         let frame = host.read_frame();
         if frame["id"] == prompt_id {
             break frame;
         }
     };
+    gate.release();
     assert_eq!(
         cancelled["result"]["stopReason"], "cancelled",
         "{cancelled}"

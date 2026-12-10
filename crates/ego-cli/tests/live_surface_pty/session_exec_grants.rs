@@ -84,13 +84,11 @@ fn owner_session_exec_grant_survives_compaction_for_exact_build_path() {
         "approval replayed the helper"
     );
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
     let compact = output.len();
     input.write_all(b"/compact\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, compact, "Compacting");
     until_successor_ready(&reader, &mut output, compact, "compact", &stub);
-    drain_until_quiet(&reader, &mut output);
     let next = output.len();
     input.write_all(b"run helper after compaction\r").unwrap();
     input.flush().unwrap();

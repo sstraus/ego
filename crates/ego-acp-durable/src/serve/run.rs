@@ -137,8 +137,10 @@ pub(crate) fn prompt_result(snapshot: &RunSnapshot) -> Result<v1::StopReason, St
         Some(RunSettlement::Completed) => stop_reason_v1(&ego_core::run::RunTermination::Done),
         Some(RunSettlement::ContextOverflow) => {
             stop_reason_v1(&ego_core::run::RunTermination::ContextOverflow {
-                message: "the provider context window is exhausted; invoke _it.straus.ego/compact"
-                    .to_string(),
+                message: format!(
+                    "the provider context window is exhausted; invoke {}",
+                    ego_acp::ns::COMPACT
+                ),
             })
         }
         Some(RunSettlement::Paused) => stop_reason_v1(&ego_core::run::RunTermination::Paused),
@@ -167,25 +169,6 @@ pub(crate) fn prompt_result(snapshot: &RunSnapshot) -> Result<v1::StopReason, St
             settlement,
         )),
         None => Err("the admitted turn ended without a settlement".to_string()),
-    }
-}
-
-/// The `data.kind` of a v1 prompt that failed after admission.
-///
-/// The same kinds a v2 turn ends with on `state_update idle`, so a host that
-/// serves both versions matches one table: the settlement names the cause
-/// when it can, and otherwise the last turn's exit reason does.
-pub(crate) fn turn_failure_kind_v1(
-    settlement: Option<&RunSettlement>,
-    exit: Option<ego_core::event::domain::ExitReason>,
-) -> &'static str {
-    match settlement {
-        Some(RunSettlement::ContextOverflow) => ego_acp::errors::KIND_CONTEXT_OVERFLOW,
-        Some(RunSettlement::PermissionRequired { .. }) => "permission",
-        Some(RunSettlement::Uncertain { .. }) => "uncertain",
-        _ => exit
-            .and_then(crate::project::turn_failure_kind)
-            .unwrap_or("internal"),
     }
 }
 

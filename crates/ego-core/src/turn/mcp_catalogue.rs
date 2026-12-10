@@ -15,6 +15,7 @@ pub(crate) const NAME: &str = "mcp";
 const SEARCH_LIMIT: usize = 8;
 const SEARCH_DESCRIPTION_BYTES: usize = 240;
 const INLINE_SCHEMA_BYTES: usize = 2_048;
+const INLINE_SCHEMAS_TOTAL_BYTES: usize = 4_096;
 const SIGNATURES_WIRE_BYTES: usize = 768;
 const GUIDANCE_BYTES_PER_SERVER: usize = 4_096;
 const GUIDANCE_WIRE_BYTES: usize = 24 * 1_024;
@@ -50,6 +51,16 @@ enum Request {
 
 impl Request {
     fn from_value(value: Value) -> Result<Self, String> {
+        // A call that only lacks the token needs the schema action for that tool.
+        if value["action"] == "call"
+            && value.get("schema").is_none()
+            && let Some(tool) = value["tool_name"].as_str()
+        {
+            return Err(format!(
+                "mcp call for {tool}: the schema field is missing. Retrying unchanged cannot help. Run {{\"action\":\"schema\",\"tool_name\":{}}} to get the schema token, then repeat the call with that token and the arguments.",
+                Value::from(tool)
+            ));
+        }
         serde_json::from_value(value).map_err(|error| {
             format!(
                 "mcp arguments: {error}. Retrying unchanged cannot help. Start with {{\"action\":\"search\",\"query\":\"your query\"}} or use the schema token and arguments for the exact tool."
@@ -97,7 +108,7 @@ impl McpCatalogue {
     pub(super) fn descriptor() -> ToolDescriptor {
         ToolDescriptor {
             name: NAME.to_owned(),
-            description: "Discover or call an admitted MCP tool. Search by name or capability. If search gives no schema, use the schema action. Call with its schema token and the tool's arguments. After a catalogue change, refresh an outdated schema when asked."
+            description: "Discover or call an admitted MCP tool. Search by name or capability. If search gives no schema, use the schema action. Call with its schema token and the tool's arguments. After a catalogue change, refresh an outdated schema when asked. An admitted tool may be a server discovery front end; follow its guidance in context."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -141,7 +152,8 @@ impl McpCatalogue {
         let mut note = json!({
             "revision": self.revision,
             "available_tools": self.entries.len(),
-            "server_guidance": guidance
+            "server_guidance": guidance,
+            "tool_signatures_note": "Each signature is a change indicator, not a schema token. Use mcp search or schema for a token."
         });
         if omitted > 0 {
             note["omitted_server_guidance"] = json!(omitted);
@@ -243,8 +255,18 @@ impl McpCatalogue {
             })
             .collect();
         matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        // Hits that carry their schema save a separate schema round trip,
+        // within a total budget so a broad query stays small.
+        let mut inline_bytes = 0;
         let mut results = Vec::new();
         for (_, entry) in matches.iter().take(SEARCH_LIMIT) {
+            let schema = entry.schema_result();
+            let size = schema.to_string().len();
+            if size <= INLINE_SCHEMA_BYTES && inline_bytes + size <= INLINE_SCHEMAS_TOTAL_BYTES {
+                inline_bytes += size;
+                results.push(schema);
+                continue;
+            }
             let description = &entry.definition.description;
             let end =
                 description.floor_char_boundary(description.len().min(SEARCH_DESCRIPTION_BYTES));
@@ -252,13 +274,6 @@ impl McpCatalogue {
                 "tool_name": entry.definition.name,
                 "description": &description[..end],
             }));
-        }
-        // One unambiguous small result can save a second discovery round trip.
-        if let [(_, entry)] = matches.as_slice() {
-            let schema = entry.schema_result();
-            if schema.to_string().len() <= INLINE_SCHEMA_BYTES {
-                results[0] = schema;
-            }
         }
         json!({ "matches": matches.len(), "tools": results })
     }
@@ -292,4 +307,35 @@ pub(super) fn require_schema(
     Err(format!(
         "{action} for {name}: schema token is missing, stale or invalid. Retrying unchanged cannot help. Use the mcp schema action for this tool and retry with the current token and arguments."
     ))
+}
+
+#[cfg(test)]
+mod signature_label_tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_signature_is_labelled_as_not_a_schema_token() {
+        let context = McpCatalogue::new(vec![]).context(&[]).to_string();
+        assert!(context.contains("change indicator"));
+        assert!(context.contains("not a schema token"));
+        assert!(context.contains("search or schema"));
+        assert!(
+            require_schema(
+                "call",
+                "test",
+                Some("123456789abc"),
+                "123456789abcdef012345678"
+            )
+            .is_err()
+        );
+        assert!(
+            require_schema(
+                "call",
+                "test",
+                Some("123456789abcdef012345678"),
+                "123456789abcdef012345678"
+            )
+            .is_ok()
+        );
+    }
 }

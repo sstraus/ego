@@ -12,7 +12,7 @@
     "kind": {
       "kind": "ToolCallStarted",
       "name": "exec",
-      "args": "{\"argv\":[\"bash\",\"-lc\",\"/Users/stefano.straus/Gits/personal/orchestrator/tools/agents/tuic-bg.sh /Users/stefano.straus/Gits/.tmp/critic-2386-r2-validation.log -- bash /Users/stefano.straus/Gits/.tmp/critic-2386-r2-validate.sh\"],\"cwd\":\"/Users/stefano.straus/Gits/personal/tuicommander__wt/feat-2386-ego-statusbar-usage\",\"timeout_ms\":10000,\"background\":false}",
+      "args": "{\"argv\":[\"bash\",\"-lc\",\"/Users/fixture/Gits/personal/orchestrator/tools/agents/tuic-bg.sh /Users/fixture/Gits/.tmp/critic-2386-r2-validation.log -- bash /Users/fixture/Gits/.tmp/critic-2386-r2-validate.sh\"],\"cwd\":\"/Users/fixture/Gits/personal/tuicommander__wt/feat-2386-ego-statusbar-usage\",\"timeout_ms\":10000,\"background\":false}",
       "call_id": "call_2d6ecf6f30dd4f7897eb214993044f2b"
     }
   },
@@ -76,7 +76,7 @@
       "result": {
         "content": [
           {
-            "text": "tuic bg: pid=62666 log=/Users/stefano.straus/Gits/.tmp/critic-2386-r2-validation.log wake=/Users/stefano.straus/Gits/.tmp/critic-2386-r2-validation.log.wake\ntuic-bg: you will get BG DONE; end your turn now\n",
+            "text": "tuic bg: pid=62666 log=/Users/fixture/Gits/.tmp/critic-2386-r2-validation.log wake=/Users/fixture/Gits/.tmp/critic-2386-r2-validation.log.wake\ntuic-bg: you will get BG DONE; end your turn now\n",
             "provenance": {
               "source": "process",
               "stream": "stdout",
@@ -84,7 +84,7 @@
               "truncated": false,
               "omitted_bytes": 0
             },
-            "full_output": "f878d299012858662aa8522e8ef79b594b45cda244864d8b854fd4d642f6a5f9:206"
+            "full_output": "7648186fc7cb53930228cb88adccbc34889206d96d920fecf8e61e2cfb6c78ae:192"
           },
           {
             "text": "",

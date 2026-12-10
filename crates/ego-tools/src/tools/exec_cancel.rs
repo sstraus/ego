@@ -22,11 +22,11 @@ impl TypedTool for ExecCancelTool {
     type Params = ExecCancelParams;
 
     fn name(&self) -> &str {
-        "exec_cancel"
+        ego_core::tool_catalogue::EXEC_CANCEL.name
     }
 
     fn description(&self) -> &str {
-        "Cancel one background exec owned by this session using its returned ID. This is not a general PID or process-name kill tool"
+        "Cancel one background exec owned by this session using its returned ID. This is not a general PID or process-name kill tool. To stop watching a file, cancel the watcher exec, not the producer"
     }
 
     fn prepare_typed(

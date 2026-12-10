@@ -40,6 +40,93 @@ fn write(fs: &CheckpointFs, path: &Path, contents: &[u8]) {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn checkpoint_preview_walks_the_session_chain_once() {
+    // An isolated test process can count real Git commands without changing
+    // this process's PATH or relying on a subprocess timing threshold.
+    // Rewrite the file during the second historical blob lookup: every
+    // preview for the path must still compare against the original sample.
+    const WORKSPACE: &str = "EGO_1306_CHECKPOINT_WORKSPACE";
+    if let Some(root) = std::env::var_os(WORKSPACE) {
+        let session = std::env::var("EGO_1306_CHECKPOINT_SESSION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let previews = CheckpointFs::preview(Path::new(&root), session).unwrap();
+        assert_eq!(previews.len(), 16);
+        assert!(!previews[0].conflict);
+        assert!(previews[1].already_original);
+        assert!(previews[2].conflict);
+        return;
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    let repo = repository();
+    let session = SessionId::new();
+    let adapter = CheckpointFs::new(session);
+    let path = repo.path().join("target");
+    for index in 0..16 {
+        write(&adapter, &path, if index % 2 == 0 { b"A" } else { b"B" });
+    }
+
+    let git_path = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(git_path.status.success());
+    let git_path = String::from_utf8(git_path.stdout).unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let shim = bin.path().join("git");
+    let log = bin.path().join("commands");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+case " $* " in
+    *' rev-list '*) printf 'walk\n' >> "$EGO_1306_GIT_LOG" ;;
+    *' show '*:after' '*)
+        if [ -e "$EGO_1306_GIT_LOG.after" ]; then
+            printf 'external edit' > "$EGO_1306_CHECKPOINT_WORKSPACE/target"
+        else
+            : > "$EGO_1306_GIT_LOG.after"
+        fi ;;
+esac
+exec "$EGO_1306_REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpoint_contract::checkpoint_preview_walks_the_session_chain_once",
+        ])
+        .env(WORKSPACE, repo.path())
+        .env("EGO_1306_CHECKPOINT_SESSION", session.to_string())
+        .env("EGO_1306_REAL_GIT", git_path.trim())
+        .env("EGO_1306_GIT_LOG", &log)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read(repo.path().join("target")).unwrap(),
+        b"external edit"
+    );
+    let walks = fs::read_to_string(log).unwrap().lines().count();
+    eprintln!("16 checkpoints, {walks} chain walks");
+    assert_eq!(walks, 1, "preview retraversed the session chain");
+}
+
 #[test]
 fn selective_restore_preserves_staged_unstaged_and_unrelated_files() {
     // Catches: snapshotting HEAD/index instead of the actual pre-edit dirty bytes.

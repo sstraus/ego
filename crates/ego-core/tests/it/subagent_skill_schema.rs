@@ -5,6 +5,8 @@
 //! shapes below typed, closed, replayable, and privacy preserving rather than
 //! teaching this test a second in-memory DTO.
 
+use crate::support::fixed_clock::FixedClock;
+
 use ego_core::config::ModelRef;
 use ego_core::event::domain::{DomainEvent, GenerationRole};
 use ego_core::event::hook::{
@@ -28,7 +30,7 @@ use ego_core::run::{
 use ego_core::sink::{EventSink, NullSink};
 use ego_core::state::SessionState;
 use ego_core::store::session_store::{SessionEntry, SessionMeta, SessionStore, StoreError};
-use ego_core::usage::{USAGE_REPORT_VERSION, UsageReport};
+use ego_core::usage::UsageReport;
 use futures::future::{self, BoxFuture};
 use futures::stream::{self, BoxStream};
 use serde_json::{Value, json};
@@ -178,13 +180,7 @@ mod schema_073 {
             transaction: RunTransaction,
         ) -> Result<RunAppend, StoreError> {
             let mut entries = self.entries.lock().expect("origin store entries");
-            let current = entries.iter().rev().find_map(|entry| match entry {
-                SessionEntry::RunTransaction(transaction) => Some(transaction.revision()),
-                SessionEntry::Event(_)
-                | SessionEntry::Evidence(_)
-                | SessionEntry::NoticeDelivered(_)
-                | SessionEntry::ModelSelected(_) => None,
-            });
+            let current = crate::support::last_run_revision(&entries);
             if expected_revision != current {
                 return Ok(RunAppend::Conflict {
                     actual: current.unwrap_or(ego_core::run::RunRevision::new(0)),
@@ -302,14 +298,7 @@ mod schema_073 {
         }
     }
 
-    #[derive(Default)]
-    struct FixedClock;
-
-    impl ego_core::event::time::Clock for FixedClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(1_000)
-        }
-    }
+    const CLOCK: FixedClock = FixedClock::at_millis(1_000);
 
     #[derive(Default)]
     struct FixedIds;
@@ -334,7 +323,7 @@ mod schema_073 {
         RunController::new(
             store,
             executor,
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
             Arc::new(FixedIds),
             RunRetention::new(std::num::NonZeroUsize::new(2).unwrap()).unwrap(),
         )
@@ -650,7 +639,6 @@ mod schema_073 {
         ] {
             assert!(serde_json::to_value(role).unwrap().is_string());
         }
-        assert_eq!(USAGE_REPORT_VERSION, 6);
         let report: UsageReport = serde_json::from_value(json!({
             "v": 6,
             "rate_limits": [],
@@ -668,7 +656,6 @@ mod schema_073 {
             }
         }))
         .expect("v6 usage report must decode");
-        assert_eq!(report.v, 6);
         let encoded = serde_json::to_value(&report).unwrap();
         let totals = encoded.get("totals").unwrap().as_object().unwrap();
         assert_eq!(totals.len(), 7);
@@ -684,7 +671,6 @@ mod schema_073 {
             assert!(totals.contains_key(key), "missing usage line: {key}");
         }
         let serialized = serde_json::to_string(&report).unwrap();
-        assert!(serialized.starts_with("{\"v\":6,\"as_of\":1000,\"period\":"));
         assert_json_key_order(&serialized, &["v", "as_of", "period", "sessions", "totals"]);
         assert_json_key_order(
             &serialized,

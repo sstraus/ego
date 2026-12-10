@@ -1,23 +1,13 @@
 //! Standard API equivalents, not subscription charges or budget rates.
-//! Source: official model pages; see docs/internals/codex-cost.md.
+//! Source: official model pages; see docs/guides/providers.md.
 
 use ego_core::budget::PricingQuote;
 use ego_core::cost::{CurrencyCode, EquivalentPricing, PricingRevision};
 
 pub(crate) fn standard(slug: &str) -> Option<Box<EquivalentPricing>> {
     let model = slug.strip_prefix("openai-codex/")?;
-    let (input, read, write, output) = match model {
-        "gpt-6-astra" => ("0.00001", "0.000001", "0.0000125", "0.00005"),
-        "gpt-6-luna" => ("0.0000001", "0.00000001", "0.000000125", "0.0000005"),
-        "gpt-6-sol" => ("0.000002", "0.0000002", "0.0000025", "0.00001"),
-        "gpt-6.1-sol" | "gpt-6.2-sol" => ("0.000002", "0.0000001", "0.0000025", "0.00001"),
-        _ => return None,
-    };
-    let (revision_date, extended_write) = if model == "gpt-6.2-sol" {
-        ("2026-11-20", Some("0.000005"))
-    } else {
-        ("2026-10-16", None)
-    };
+    let rates = crate::service_tier::standard_api_rates(slug)?;
+    let revision_date = &rates.revision_date;
     Some(Box::new(EquivalentPricing {
         model: slug.to_owned(),
         service_tier: "standard".to_owned(),
@@ -27,12 +17,14 @@ pub(crate) fn standard(slug: &str) -> Option<Box<EquivalentPricing>> {
                 "https://developers.openai.com/api/docs/models/{model}#standard-{revision_date}"
             )),
             currency: CurrencyCode::new("USD").expect("USD is a currency code"),
-            uncached_input: Some(input.parse().expect("verified decimal rate")),
-            cache_read: Some(read.parse().expect("verified decimal rate")),
-            cache_write: Some(write.parse().expect("verified decimal rate")),
-            cache_write_extended: extended_write
+            uncached_input: Some(rates.input.parse().expect("verified decimal rate")),
+            cache_read: Some(rates.cache_read.parse().expect("verified decimal rate")),
+            cache_write: Some(rates.cache_write.parse().expect("verified decimal rate")),
+            cache_write_extended: rates
+                .cache_write_extended
+                .as_deref()
                 .map(|rate| rate.parse().expect("verified decimal rate")),
-            output: Some(output.parse().expect("verified decimal rate")),
+            output: Some(rates.output.parse().expect("verified decimal rate")),
             long_context: Vec::new(),
         },
         long_context_threshold: 272_000,

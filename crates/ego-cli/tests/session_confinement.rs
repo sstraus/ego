@@ -12,10 +12,10 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-mod support;
+ego_cli_test_support::cli_fixture!();
 
 #[cfg(target_os = "linux")]
-#[path = "../../ego-acp/tests/support/mod.rs"]
+#[path = "../../ego-acp-durable/tests/support/mod.rs"]
 mod acp_support;
 
 use std::path::Path;

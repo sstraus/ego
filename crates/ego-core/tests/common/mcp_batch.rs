@@ -163,7 +163,7 @@ fn run_mcp_turn(
     fx: &Fixture,
     tools: Vec<Arc<dyn ego_core::permit::Tool>>,
     batch: bool,
-    task_port: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+    task_port: Option<Arc<ego_core::mcp::McpTaskLedger>>,
     settings: TestGenerationSettings,
 ) -> (ExitReason, SessionState) {
     {
@@ -184,7 +184,7 @@ fn run_mcp_turn(
         .with_resume(Arc::new(
             ego_core::suspension::ResumeSealer::new(
                 Arc::new(Key),
-                Arc::new(FixedClock(1_787_000_000_000)),
+                Arc::new(FixedClock::at_millis(1_787_000_000_000)),
                 30_000,
             )
             .expect("sealer"),
@@ -212,7 +212,7 @@ fn run_mcp_turn(
             tools,
         );
         if let Some(port) = task_port {
-            turn = turn.with_mcp_task_port(port);
+            turn = turn.with_mcp_task_ledger(port);
         }
         let outcome =
             block_on(turn.run("look things up")).expect("the store accepted every append");
@@ -912,7 +912,7 @@ fn suspension_phase(
     .with_resume(Arc::new(
         ego_core::suspension::ResumeSealer::new(
             Arc::new(Key),
-            Arc::new(FixedClock(1_787_000_000_000)),
+            Arc::new(FixedClock::at_millis(1_787_000_000_000)),
             30_000,
         )
         .expect("sealer"),

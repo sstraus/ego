@@ -1,5 +1,5 @@
 //! `PreparedCall`: canonical operations, resolved at `prepare` time — never
-//! prose, never a rendered shell string (`ARCHITECTURE.md` §3.2, §3.4).
+//! prose, never a rendered shell string (`ARCHITECTURE.md` ).
 //! This is what the policy engine classifies to mint a `Permit`, and what a
 //! judge model evaluates in `auto` mode.
 
@@ -29,11 +29,11 @@ pub(crate) fn frame(digest: &mut Sha256, bytes: &[u8]) {
 ///
 /// [`GuardedIo`](super::GuardedIo) covers both the filesystem operations and
 /// exact argv-native process execution. Network operations remain owned by
-/// their transport seams (`ARCHITECTURE.md` §3.4 axis 4).
+/// their transport seams (`ARCHITECTURE.md`  axis 4).
 ///
 /// [`Op::List`] and [`Op::Search`] exist so that a tool which walks a subtree
 /// does not have to be described as one that reads it. See
-/// `docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` §1–2:
+/// `docs/guides/sessions.md`–2:
 /// expressing a glob as `Read { path: root }` would hand it the authority to
 /// read every byte under `root`, which is not a rounding error in the
 /// description — it is a much larger grant, arrived at because no other
@@ -108,7 +108,7 @@ pub enum SessionProcessAction {
 /// edit produces are a function of the bytes already there, and the only
 /// moment that could compute them is `prepare` — which has no read authority,
 /// because it runs before a `Permit` exists. See
-/// `docs/internals/decisions/2026-08-23-an-edit-is-two-authorities-and-a-conditional-write.md`.
+/// `docs/guides/permissions.md`.
 /// What is *not* weakened is the authority granted: both reach exactly the one
 /// path the op names.
 #[derive(Debug, Clone, PartialEq, Eq)]

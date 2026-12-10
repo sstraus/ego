@@ -8,13 +8,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::channel::oneshot;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{ConfigLayer, Source, Sourced, Trust};
 use crate::digest::sha256_hex;
-use crate::event::domain::{DomainEvent, EventKind};
+use crate::event::domain::{CancelCause, DomainEvent, EventKind};
 use crate::event::hook::{
     HookActivation, HookCatalogueEntryEvidence, HookCatalogueEvidence, HookContentDigest,
     HookDecision, HookDescriptorEvidence, HookFailure, HookFeedback, HookId, HookInvocationId,
@@ -90,11 +91,6 @@ impl HookConfigEntry {
 
     pub fn with_once(mut self, once: bool) -> Self {
         self.once = once;
-        self
-    }
-
-    pub fn with_on_failure(mut self, policy: HookFailurePolicy) -> Self {
-        self.on_failure = Some(policy);
         self
     }
 
@@ -300,32 +296,81 @@ impl HookHandlerConfig {
         Duration::from_secs(configured.unwrap_or(default))
     }
 
-    fn validate(&self) -> Result<(), HookCatalogueError> {
+    /// Validate handler shape before admitting a skill declaration.
+    pub fn validate_declaration(&self) -> Result<(), HookCatalogueError> {
         let timeout = match self {
             Self::Command {
-                command,
                 args,
                 shell,
                 timeout_seconds,
+                ..
             } => {
-                validate_scalar("command", command, false)?;
                 if args.is_some() && shell.is_some() {
                     return Err(HookCatalogueError::invalid(
                         "args",
                         "command args and shell are mutually exclusive",
                     ));
                 }
+                if shell
+                    .as_deref()
+                    .is_some_and(|shell| !matches!(shell, "bash" | "powershell"))
+                {
+                    return Err(HookCatalogueError::invalid(
+                        "shell",
+                        "shell must be exactly bash or powershell",
+                    ));
+                }
+                *timeout_seconds
+            }
+            Self::McpTool {
+                input,
+                timeout_seconds,
+                ..
+            } => {
+                if !input.is_object()
+                    || match serde_json::to_vec(input) {
+                        Ok(bytes) => bytes.len() > MAX_HOOK_WIRE_BYTES,
+                        Err(_) => true,
+                    }
+                {
+                    return Err(HookCatalogueError::invalid(
+                        "input",
+                        "MCP hook input must be a JSON object of at most 64 KiB",
+                    ));
+                }
+                *timeout_seconds
+            }
+            Self::Http {
+                timeout_seconds, ..
+            }
+            | Self::Prompt {
+                timeout_seconds, ..
+            } => *timeout_seconds,
+        };
+        if timeout.is_some_and(|seconds| seconds == 0 || seconds > MAX_TIMEOUT_SECONDS) {
+            return Err(HookCatalogueError::invalid(
+                "timeout",
+                format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), HookCatalogueError> {
+        self.validate_declaration()?;
+        match self {
+            Self::Command {
+                command,
+                args,
+                shell,
+                ..
+            } => {
+                validate_scalar("command", command, false)?;
                 if let Some(args) = args {
                     validate_strings("args", args)?;
                 }
                 if let Some(shell) = shell {
                     validate_scalar("shell", shell, false)?;
-                    if !matches!(shell.as_str(), "bash" | "powershell") {
-                        return Err(HookCatalogueError::invalid(
-                            "shell",
-                            "shell must be exactly bash or powershell",
-                        ));
-                    }
                 }
                 if command.trim().is_empty() {
                     return Err(HookCatalogueError::invalid(
@@ -333,13 +378,12 @@ impl HookHandlerConfig {
                         "command handler owner is empty",
                     ));
                 }
-                *timeout_seconds
             }
             Self::Http {
                 url,
                 headers,
                 allowed_env_vars,
-                timeout_seconds,
+                ..
             } => {
                 validate_scalar("url", url, false)?;
                 let parsed = url::Url::parse(url)
@@ -372,14 +416,8 @@ impl HookHandlerConfig {
                         ));
                     }
                 }
-                *timeout_seconds
             }
-            Self::McpTool {
-                server,
-                tool,
-                input,
-                timeout_seconds,
-            } => {
+            Self::McpTool { server, tool, .. } => {
                 validate_scalar("server", server, false)?;
                 validate_scalar("tool", tool, false)?;
                 if server.trim().is_empty() {
@@ -394,37 +432,14 @@ impl HookHandlerConfig {
                         "MCP handler tool is empty",
                     ));
                 }
-                if !input.is_object()
-                    || match serde_json::to_vec(input) {
-                        Ok(bytes) => bytes.len() > MAX_HOOK_WIRE_BYTES,
-                        Err(_) => true,
-                    }
-                {
-                    return Err(HookCatalogueError::invalid(
-                        "input",
-                        "MCP hook input must be a JSON object of at most 64 KiB",
-                    ));
-                }
-                *timeout_seconds
             }
-            Self::Prompt {
-                prompt,
-                model,
-                timeout_seconds,
-            } => {
+            Self::Prompt { prompt, model, .. } => {
                 validate_scalar("prompt", prompt, false)?;
                 if let Some(model) = model {
                     validate_scalar("model", model, false)?;
                 }
-                *timeout_seconds
             }
         };
-        if timeout.is_some_and(|seconds| seconds == 0 || seconds > MAX_TIMEOUT_SECONDS) {
-            return Err(HookCatalogueError::invalid(
-                "timeout",
-                format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
-            ));
-        }
         if match serde_json::to_vec(self) {
             Ok(bytes) => bytes.len() > MAX_HOOK_WIRE_BYTES,
             Err(_) => true,
@@ -1170,8 +1185,17 @@ pub struct HookEventV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     selector: Option<String>,
     hook_event_name: HookLifecycle,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    omitted_fields: Vec<OmittedHookField>,
     #[serde(flatten)]
     context: HookInputContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OmittedHookField {
+    ToolInput,
+    ToolResponse,
 }
 
 #[derive(Deserialize)]
@@ -1187,6 +1211,8 @@ struct HookEventWire {
     #[serde(default)]
     selector: Option<String>,
     hook_event_name: HookLifecycle,
+    #[serde(default)]
+    omitted_fields: Vec<OmittedHookField>,
     #[serde(flatten)]
     context: HookInputContext,
 }
@@ -1219,6 +1245,7 @@ impl<'de> Deserialize<'de> for HookEventV1 {
             subject: wire.subject,
             selector: wire.selector,
             hook_event_name: wire.hook_event_name,
+            omitted_fields: wire.omitted_fields,
             context: wire.context,
         })
     }
@@ -1240,23 +1267,21 @@ impl HookEventV1 {
             subject: request.event.subject,
             selector: request.event.selector.clone(),
             hook_event_name: request.event.lifecycle,
+            omitted_fields: Vec::new(),
             context: request.event.context.clone(),
         };
-        value.fit_wire_size();
-        validate_wire_size(&value)?;
+        value.fit_wire_size()?;
         Ok(value)
     }
 
-    /// A large tool output must not stop the hook from running: shorten the
-    /// largest text field, with a visible marker, until the request fits.
-    fn fit_wire_size(&mut self) {
+    /// Shorten large text fields with a visible marker.
+    fn fit_wire_size(&mut self) -> Result<(), HookWireError> {
         const MARGIN: usize = 1024;
         for _ in 0..64 {
-            let Ok(bytes) = serde_json::to_vec(&*self) else {
-                return;
-            };
+            let bytes = serde_json::to_vec(&*self)
+                .map_err(|error| HookWireError::new(error.to_string()))?;
             if bytes.len() <= MAX_HOOK_WIRE_BYTES {
-                return;
+                return Ok(());
             }
             let excess = bytes.len() - MAX_HOOK_WIRE_BYTES + MARGIN;
             let context = &mut self.context;
@@ -1275,14 +1300,40 @@ impl HookEventV1 {
                 collect_strings(value, &mut fields);
             }
             let Some(largest) = fields.into_iter().max_by_key(|text| text.len()) else {
-                return;
+                break;
             };
             if largest.len() <= MARGIN {
-                return;
+                break;
             }
             let keep = largest.len().saturating_sub(excess).max(MARGIN);
             *largest = bounded_wire_text(largest, keep);
         }
+        if validate_wire_size(self).is_ok() {
+            return Ok(());
+        }
+        self.omit_tool_fields_to_fit()
+    }
+
+    fn omit_tool_fields_to_fit(&mut self) -> Result<(), HookWireError> {
+        // Prefer retaining the tool input when the response alone frees enough space.
+        if let Some(response) = self.context.tool_response.take() {
+            self.omitted_fields.push(OmittedHookField::ToolResponse);
+            if validate_wire_size(self).is_ok() {
+                return Ok(());
+            }
+            self.omitted_fields.clear();
+            self.context.tool_response = Some(response);
+        }
+        if self.context.tool_input.take().is_some() {
+            self.omitted_fields.push(OmittedHookField::ToolInput);
+            if validate_wire_size(self).is_ok() {
+                return Ok(());
+            }
+            if self.context.tool_response.take().is_some() {
+                self.omitted_fields.push(OmittedHookField::ToolResponse);
+            }
+        }
+        validate_wire_size(self)
     }
 }
 
@@ -1300,13 +1351,12 @@ fn collect_strings<'a>(value: &'a mut serde_json::Value, out: &mut Vec<&'a mut S
 }
 
 fn bounded_wire_text(text: &str, cap: usize) -> String {
-    let removed = text.len().saturating_sub(cap);
-    let marker = format!("\n[ego: {removed} bytes removed to fit the 64 KiB hook request]");
-    let mut end = cap.saturating_sub(marker.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{marker}", &text[..end])
+    const SUFFIX: &str = " bytes removed to fit the 64 KiB hook request]";
+    // Reserve room for the largest possible count before finding the retained prefix.
+    let marker = format!("\n[ego: {}{SUFFIX}", text.len());
+    let end = text.floor_char_boundary(cap.saturating_sub(marker.len()));
+    let removed = text.len() - end;
+    format!("{}\n[ego: {removed}{SUFFIX}", &text[..end])
 }
 
 /// Strict command-stdin and HTTP-body request. Runtime-only effect state and
@@ -1361,10 +1411,7 @@ pub fn bounded_hook_context(text: &str, cap: usize) -> String {
     if text.len() <= cap {
         return text.to_owned();
     }
-    let mut end = cap.saturating_sub(MARKER.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(cap.saturating_sub(MARKER.len()));
     format!("{}{}", &text[..end], MARKER)
 }
 
@@ -1710,6 +1757,7 @@ impl HookCatalogue {
     pub fn specs(&self) -> &[HookSpec] {
         &self.specs
     }
+    #[cfg(feature = "test-support")]
     pub fn is_off(&self) -> bool {
         self.off
     }
@@ -2155,7 +2203,10 @@ impl HookRunResult {
 #[derive(Clone)]
 pub struct HookRunner {
     once: Arc<Mutex<OnceAdmission>>,
+    wait_until: Arc<DeadlineWait>,
 }
+
+type DeadlineWait = dyn Fn(Instant) -> BoxFuture<'static, ()> + Send + Sync;
 
 type OnceKey = (SkillInvocationId, HookId);
 
@@ -2202,11 +2253,17 @@ impl Drop for OnceReservations {
 }
 
 impl HookRunner {
-    pub fn new() -> Self {
-        Self::new_with_durable_started(std::iter::empty())
+    /// The runtime supplies the wait for an absolute monotonic deadline.
+    pub fn new(
+        wait_until: impl Fn(Instant) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_with_durable_started(wait_until, std::iter::empty())
     }
 
-    pub fn new_with_durable_started<I>(started: I) -> Self
+    pub fn new_with_durable_started<I>(
+        wait_until: impl Fn(Instant) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+        started: I,
+    ) -> Self
     where
         I: IntoIterator<Item = HookStartedEvidence>,
     {
@@ -2222,6 +2279,7 @@ impl HookRunner {
                 consumed,
                 pending: HashMap::new(),
             })),
+            wait_until: Arc::new(wait_until),
         }
     }
 
@@ -2242,8 +2300,17 @@ impl HookRunner {
             return Ok(result);
         }
 
-        let (specs, mut reservations, skipped_once) =
-            self.reserve_plan(catalogue, &occurrence.event).await;
+        let Some((specs, mut reservations, skipped_once)) = self
+            .reserve_plan(
+                catalogue,
+                &occurrence.event,
+                &parent_cancel,
+                parent_deadline,
+            )
+            .await
+        else {
+            return Ok(result);
+        };
         result.skipped_once = skipped_once;
         let plan = match HookPlan::new(
             specs
@@ -2385,7 +2452,9 @@ impl HookRunner {
         &self,
         catalogue: &'a HookCatalogue,
         event: &HookEvent,
-    ) -> (Vec<&'a HookSpec>, OnceReservations, bool) {
+        parent_cancel: &CancelToken,
+        parent_deadline: Instant,
+    ) -> Option<(Vec<&'a HookSpec>, OnceReservations, bool)> {
         loop {
             let matching = catalogue.matching(event);
             let waiting = {
@@ -2396,6 +2465,7 @@ impl HookRunner {
                         continue;
                     };
                     if let Some(waiters) = once.pending.get_mut(&key) {
+                        waiters.retain(|waiter| !waiter.is_canceled());
                         let (sender, receiver) = oneshot::channel();
                         waiters.push(sender);
                         waiting.push(receiver);
@@ -2423,15 +2493,28 @@ impl HookRunner {
                         .collect();
                     // Reserve the complete plan before its durable reach so a
                     // concurrent occurrence cannot admit a later once spec.
-                    return (
+                    return Some((
                         specs,
                         OnceReservations::new(Arc::clone(&self.once), reservations),
                         skipped,
-                    );
+                    ));
                 }
             };
 
-            let _ = join_all(waiting).await;
+            futures::select_biased! {
+                _ = parent_cancel.cancelled().fuse() => return None,
+                () = (self.wait_until)(parent_deadline).fuse() => {
+                    parent_cancel.cancel(CancelCause::Timeout);
+                    return None;
+                }
+                _ = join_all(waiting).fuse() => {}
+            }
+            if Instant::now() >= parent_deadline {
+                parent_cancel.cancel(CancelCause::Timeout);
+            }
+            if parent_cancel.is_cancelled() {
+                return None;
+            }
         }
     }
 
@@ -2452,12 +2535,6 @@ impl HookRunner {
             self.finish_start(reservations, started);
         }
         reservations.release();
-    }
-}
-
-impl Default for HookRunner {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -2671,6 +2748,16 @@ impl<'s> SessionHookRuntime<'s> {
         producer: Producer,
         occurrence: HookOccurrence,
     ) -> Result<HookRunResult, HookRunError> {
+        self.dispatch_with_cancel(producer, occurrence, self.state.parent_cancel.clone())
+            .await
+    }
+
+    pub(crate) async fn dispatch_with_cancel(
+        &self,
+        producer: Producer,
+        occurrence: HookOccurrence,
+        parent_cancel: CancelToken,
+    ) -> Result<HookRunResult, HookRunError> {
         let mut occurrence = occurrence;
         let session = self
             .state
@@ -2747,7 +2834,7 @@ impl<'s> SessionHookRuntime<'s> {
             .dispatch(
                 &self.state.journal,
                 self.invoker.as_ref(),
-                self.state.parent_cancel.clone(),
+                parent_cancel,
                 self.state.parent_deadline,
                 producer,
                 occurrence,

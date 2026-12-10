@@ -158,19 +158,3 @@ fn a_second_definition_of_one_provider_is_refused_with_both_sources_named() {
 fn a_catalogue_refuses_two_rows_with_one_provider_id() {
     let _ = catalogue::Catalogue::new([ProviderRow::openai(), ProviderRow::openai()]);
 }
-
-#[test]
-fn final_cost_expectations_are_exhaustive_and_positive_or_no_charge() {
-    let expectations = ego_ai::conformance::final_cost_expectations()
-        .expect("the final inventory defines each provider once");
-    let ids: Vec<&str> = expectations
-        .iter()
-        .map(ego_ai::conformance::FinalCostExpectation::profile_id)
-        .collect();
-    assert_eq!(ids, FINAL_PROFILES);
-    for expectation in expectations {
-        assert!(!expectation.profile_id().is_empty());
-        let expected = expectation.expected();
-        assert!(expectation.accepts(expected));
-    }
-}

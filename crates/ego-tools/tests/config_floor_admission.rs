@@ -6,7 +6,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,45 +18,37 @@ use ego_tools::exec::{
 };
 use ego_tools::http::SystemResolver;
 
+#[path = "support/reexec.rs"]
+mod reexec;
+
 const ORIGINAL: &[u8] = b"mode = 'default'\n";
 
 /// Re-run `name` in a child whose `EGO_HOME` is `<root>/<home>`; `workspace/ego`
 /// puts the operator configuration inside the writable workspace.
 fn isolated(name: &str, home: &str, body: fn(&Path)) {
-    if std::env::var("EGO_FLOOR_CASE").as_deref() == Ok(name) {
-        body(Path::new(&std::env::var_os("EGO_FLOOR_ROOT").unwrap()));
-        return;
+    if let Some(root) = crate::reexec::run_isolated(
+        name,
+        ("EGO_FLOOR_CASE", "EGO_FLOOR_ROOT"),
+        || {
+            tempfile::Builder::new()
+                .prefix(".ego-floor-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap()
+        },
+        &[
+            "workspace",
+            "workspace/ego",
+            "workspace/other",
+            "workspace/clean",
+            "outside",
+            "tmp",
+            "home",
+        ],
+        home,
+        |_, _| {},
+    ) {
+        body(&root);
     }
-    let root = tempfile::Builder::new()
-        .prefix(".ego-floor-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    for dir in [
-        "workspace",
-        "workspace/ego",
-        "workspace/other",
-        "workspace/clean",
-        "outside",
-        "tmp",
-        "home",
-    ] {
-        std::fs::create_dir(root.path().join(dir)).unwrap();
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("EGO_FLOOR_CASE", name)
-        .env("EGO_FLOOR_ROOT", root.path())
-        .env("HOME", root.path().join("home"))
-        .env("TMPDIR", root.path().join("tmp"))
-        .env("EGO_HOME", root.path().join(home))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "isolated case failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn run_shell(
@@ -143,7 +134,7 @@ fn hardlinked_overlapping_case(root: &Path) {
 #[test]
 fn hardlinked_or_overlapping_config_does_not_block_unrelated_work() {
     isolated(
-        "hardlinked_or_overlapping_config_does_not_block_unrelated_work",
+        crate::reexec::child_test!(),
         "workspace/ego",
         hardlinked_overlapping_case,
     );
@@ -181,7 +172,7 @@ fn self_grant_case(root: &Path) {
 #[test]
 fn unapproved_config_write_cannot_self_grant_authority() {
     isolated(
-        "unapproved_config_write_cannot_self_grant_authority",
+        crate::reexec::child_test!(),
         "workspace/ego",
         self_grant_case,
     );
@@ -191,22 +182,18 @@ fn unapproved_config_write_cannot_self_grant_authority() {
 // overlap cases above fail for a reason unrelated to the configuration.
 #[test]
 fn workspace_with_config_elsewhere_runs_unrelated_work() {
-    isolated(
-        "workspace_with_config_elsewhere_runs_unrelated_work",
-        "outside",
-        |root| {
-            let (runtime, ports) = session(root);
-            let ports = ports.unwrap_or_else(|error| panic!("session refused: {error}"));
-            let unrelated = root.join("workspace/new.txt");
-            assert!(run_shell(
-                &ports,
-                &runtime,
-                "printf done > \"$1\"",
-                &unrelated
-            ));
-            assert_eq!(std::fs::read(&unrelated).unwrap(), b"done");
-        },
-    );
+    isolated(crate::reexec::child_test!(), "outside", |root| {
+        let (runtime, ports) = session(root);
+        let ports = ports.unwrap_or_else(|error| panic!("session refused: {error}"));
+        let unrelated = root.join("workspace/new.txt");
+        assert!(run_shell(
+            &ports,
+            &runtime,
+            "printf done > \"$1\"",
+            &unrelated
+        ));
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"done");
+    });
 }
 
 /// A libtest host of the Landlock helper: without this entry point the probe

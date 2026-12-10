@@ -1,7 +1,7 @@
 //! The accounting contract: exact money, priced generations, and the
 //! cumulative session cost.
 //!
-//! See `ARCHITECTURE.md` §3.1.
+//! See `ARCHITECTURE.md` .
 //!
 //! ## No floating-point money in the domain
 //!
@@ -408,7 +408,7 @@ impl Serialize for Amount {
     /// readers parse one into an `f64` and the exactness is gone before the
     /// value is ever used. A string survives any reader intact and keeps the
     /// log human-readable, which is a stated goal of the JSONL format
-    /// (`ARCHITECTURE.md` §5).
+    /// (`ARCHITECTURE.md` ).
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
     }
@@ -565,7 +565,7 @@ pub enum RateSource {
 /// *not* the same type. A `PricingRevision` names a price list; a
 /// subscription and a locally served model have none, and labelling their
 /// figures as though a table produced them is the confusion
-/// `docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §4 refused. This
+/// `docs/guides/providers.md` refused. This
 /// names the policy that says "not metered in currency" — which is
 /// checkable, where a fabricated all-zero price list is not.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -578,7 +578,7 @@ pub struct MeteringRevision(pub String);
 /// from a captured response if you know *where on the wire* it was read.
 /// `field` is data — the name of a place — never something anything
 /// dispatches on: `ego-core` cannot name a wire format
-/// (`docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §8), and every
+/// (`docs/guides/providers.md`), and every
 /// decoder that can read a cost feeds the same
 /// [`AiEvent::ProviderCost`](crate::generator::port::AiEvent::ProviderCost).
 ///
@@ -715,7 +715,7 @@ pub enum UnknownCost {
     /// confusion is worst exactly where it matters most — a free local model
     /// has a complete, honest, all-zero quote, so being told its *price* is
     /// unknown sends the reader hunting for a table that is already there.
-    /// `ARCHITECTURE.md` §3.2 requires a denial to name the fact that moved.
+    /// `ARCHITECTURE.md`  requires a denial to name the fact that moved.
     UnstatedCeiling { ceiling: Ceiling },
     /// The provider returned no usage for this generation, so the quantity
     /// to price is itself missing.
@@ -794,7 +794,7 @@ pub enum TokenCategory {
 
 /// The cost of one wire attempt.
 ///
-/// `CostDelta`, never `cost`: `ARCHITECTURE.md` §3.1 produces a
+/// `CostDelta`, never `cost`: `ARCHITECTURE.md`  produces a
 /// per-generation figure while ACP wants a cumulative session total, and a
 /// field named `cost` on an event would be read as the latter. The
 /// cumulative total is [`CumulativeCost`], derived by the reducer.

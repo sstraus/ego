@@ -21,7 +21,7 @@ the site.
 - Motion must show a real εgo behaviour. One orchestrated hero moment (five
   proposed actions crossing the permit line), then one small demo per strength
   that plays once on view. No decorative particles, glows or tilts.
-- Positioning comes from `docs/internals/point-zero/08-strengths.md` (private).
+- Positioning comes from `internals/point-zero/08-strengths.md` (private).
   Do not claim binary size, startup speed, memory figures, Windows
   confinement, A2A beyond discovery, or per-host network rules for shell commands.
 - Every demo resolves to its final state under
@@ -33,13 +33,12 @@ the site.
 
 ## Preview locally
 
-CI has no private `docs/internals/` (it is untracked). In a working checkout
-that tree can break `mdbook build`, so build the guide from a copy without it:
+The private engineering archive is outside the book source. To preview the site and guide together:
 
 ```sh
 dest=~/Gits/.tmp/ego-site book=~/Gits/.tmp/ego-book
 mkdir -p "$dest" "$book/tools" && cp -R website/. "$dest/"
-rsync -a --exclude internals --exclude book docs "$book/" && cp -R tools/docs "$book/tools/"
+rsync -a --exclude book docs "$book/" && cp -R tools/docs "$book/tools/"
 mdbook build "$book/docs" --dest-dir "$dest/docs"
 python3 -m http.server 8765 --directory "$dest"
 ```

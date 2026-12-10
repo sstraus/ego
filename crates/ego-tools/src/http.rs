@@ -73,12 +73,21 @@ pub struct InferenceHttpPorts {
 
 impl InferenceHttpPorts {
     pub fn new(confinement: RunConfinement, cancel: CancelToken, timeout: HttpCallTimeout) -> Self {
+        Self::new_scoped(confinement, cancel, timeout, None)
+    }
+
+    pub fn new_scoped(
+        confinement: RunConfinement,
+        cancel: CancelToken,
+        timeout: HttpCallTimeout,
+        deadline: Option<Instant>,
+    ) -> Self {
         Self {
             transport: Arc::new(OneShotHttpTransport::new(
                 Arc::new(SystemResolver::new()),
                 cancel,
                 timeout,
-                None,
+                deadline,
                 confinement,
             )),
         }

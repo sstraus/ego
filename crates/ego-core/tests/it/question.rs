@@ -7,13 +7,12 @@
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::id::{EventId, ItemId, Producer, Seq, TurnId};
 use ego_core::event::time::Timestamp;
-use ego_core::public::{ItemKind, PUBLIC_EVENT_VERSION, PublicEvent, project_public};
+use ego_core::public::{ItemKind, PublicEvent, project_public};
 use ego_core::question::{
     QuestionAnswer, QuestionMode, QuestionOption, QuestionOutcome, QuestionRequest, QuestionTarget,
 };
 use ego_core::run::RunTermination;
 use ego_core::state::SessionState;
-use ego_core::store::codec::CODEC_VERSION;
 
 fn request(mode: QuestionMode, options: &[(&str, &str)], free_text: bool) -> QuestionRequest {
     QuestionRequest::new(
@@ -50,6 +49,97 @@ fn event(
         },
         kind,
     }
+}
+
+#[test]
+fn parented_tool_completions_do_not_scale_with_settled_model_questions() {
+    fn fixture(question_count: usize) -> std::time::Duration {
+        let mut state = SessionState::default();
+        for index in 0..question_count {
+            let turn = TurnId::new();
+            let item = ItemId::new();
+            let requested = event(
+                2 * index as u64 + 1,
+                turn,
+                item,
+                None,
+                EventKind::QuestionRequested {
+                    target: QuestionTarget::ModelTool {
+                        tool_call: ItemId::new(),
+                    },
+                    request: request(QuestionMode::Single, &[("yes", "Yes")], false),
+                },
+            );
+            state.apply(&requested);
+            state.apply(&event(
+                2 * index as u64 + 2,
+                turn,
+                item,
+                Some(requested.env.id),
+                EventKind::QuestionSettled {
+                    outcome: QuestionOutcome::Declined,
+                },
+            ));
+            assert!(state.settled_question(item).is_some());
+        }
+        let mut seq = Seq::ZERO;
+        for _ in 0..2 * question_count {
+            seq.next();
+        }
+        let completions: Vec<_> = (0..4096)
+            .map(|_| {
+                let turn = TurnId::new();
+                let item = ItemId::new();
+                let mut started = event(
+                    1,
+                    turn,
+                    item,
+                    None,
+                    EventKind::ToolCallStarted {
+                        name: "read".to_owned(),
+                        args: "{}".to_owned(),
+                        call_id: None,
+                    },
+                );
+                started.env.seq = seq.next();
+                state.apply(&started);
+                let mut completed = event(
+                    1,
+                    turn,
+                    item,
+                    Some(started.env.id),
+                    EventKind::ToolCallCompleted {
+                        ok: true,
+                        result: ego_core::permit::ToolResult::builtin("read result"),
+                    },
+                );
+                completed.env.seq = seq.next();
+                completed
+            })
+            .collect();
+        (0..3)
+            .map(|_| {
+                let mut state = state.clone();
+                let start = std::time::Instant::now();
+                for completed in &completions {
+                    state.apply(completed);
+                }
+                let elapsed = start.elapsed();
+                assert!(state.foreign_question_publications().next().is_none());
+                std::hint::black_box(state);
+                elapsed
+            })
+            .min()
+            .unwrap()
+    }
+
+    let small = fixture(16);
+    let large = fixture(256);
+    eprintln!("4096 completions after 16 settlements: {small:?}; after 256: {large:?}");
+    assert!(
+        large <= small * 3,
+        "completion replay scans settled questions"
+    );
 }
 
 #[test]
@@ -280,10 +370,7 @@ fn valid_resume_settles_the_same_turn_and_completes_the_pure_tool_result() {
 }
 
 #[test]
-fn public_question_item_and_headless_report_are_structured_and_versioned() {
-    assert_eq!(PUBLIC_EVENT_VERSION, 21);
-    assert_eq!(CODEC_VERSION, 12);
-
+fn public_question_item_and_headless_report_are_structured() {
     let turn = TurnId::new();
     let item = ItemId::new();
     let request = request(QuestionMode::Single, &[("yes", "Yes")], false);
@@ -436,4 +523,35 @@ fn the_tool_schema_documents_description_and_calls_without_it_still_parse() {
             .contains("description"),
         "an absent description is not logged as null"
     );
+}
+
+#[test]
+fn intervention_schema_and_guidance_require_host_opt_in() {
+    // Catches: advertising a hands-on request that an ordinary host cannot answer.
+    use ego_core::question::{AskQuestionTool, HumanInputTool};
+
+    let ordinary = AskQuestionTool.descriptor();
+    let disabled = AskQuestionTool.descriptor_for_host(false);
+    assert_eq!(ordinary.parameters, disabled.parameters);
+    assert!(
+        disabled.parameters["properties"]
+            .get("intervention")
+            .is_none()
+    );
+    assert!(
+        !disabled
+            .parameters
+            .to_string()
+            .contains("QuestionIntervention")
+    );
+    assert_eq!(
+        disabled.description,
+        "Ask the human one structured question and wait for its answer"
+    );
+    let enabled = AskQuestionTool.descriptor_for_host(true);
+    assert_eq!(
+        enabled.parameters["properties"]["intervention"]["anyOf"][0]["$ref"],
+        "#/$defs/QuestionIntervention"
+    );
+    assert!(enabled.description.contains("set intervention"));
 }

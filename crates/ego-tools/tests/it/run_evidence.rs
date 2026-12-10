@@ -440,7 +440,7 @@ fn schema_v1_run_context_is_checksum_valid_but_rejected_without_rewriting_source
         matches!(
             &persisted_rebuild,
             Err(ego_core::evidence::ManifestEvidenceError::Store(message))
-                if message.contains("unknown payload in the valid session prefix")
+                if message.contains("unsupported evidence version 1; version 3 is required")
         ),
         "persisted reader must reject the stale payload before projection: {persisted_rebuild:?}"
     );
@@ -761,9 +761,6 @@ fn capabilities_diagnostics_do_not_misclassify_future_or_malformed_records() {
 
 #[test]
 fn generation_evidence_rejects_old_outer_and_inner_versions_at_every_authority() {
-    assert_eq!(EVIDENCE_SCHEMA_VERSION, 3);
-    assert_eq!(ModelCapabilities::SCHEMA_VERSION, 6);
-
     let root = tempdir().unwrap();
     let session = SessionId::new();
     let invocation = RunInvocationId::new();

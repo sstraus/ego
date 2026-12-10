@@ -97,12 +97,12 @@ pub(crate) struct TaskRequest {
 
 pub(super) fn descriptor() -> ToolDescriptor {
     ToolDescriptor {
-        name: "task".into(),
-        description: "Run an isolated child agent with your tools, permissions, sandbox, offline posture and shared budget. Children cannot delegate. Do not mix task calls with other tool calls in the same response. Returns only its bounded final answer. Set background=true for durable standalone work that must outlive this parent turn; returns an ID immediately. ".into(),
+        name: crate::tool_catalogue::TASK.name.into(),
+        description: "Run an isolated child agent with your tools, permissions, sandbox, offline posture and shared budget. Children cannot delegate. Send task calls alone; several task calls run concurrently and return together. A child sees only its prompt unless fork=true; write a self-contained brief. Returns only its bounded final answer. Set background=true for durable standalone work that must outlive this parent turn; returns an ID immediately. ".into(),
         parameters: json!({"type":"object", "additionalProperties":false,
             "required":["name","prompt"], "properties": {
                 "model":{"type":"string","minLength":1,"description":"Canonical provider/model ID from model_catalogue. Overrides named-agent and task defaults. Forks support explicit selection if the target accepts the inherited conversation. No silent model substitution."},
-                "effort":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Reasoning effort supported by the selected model, as reported by model_catalogue. Explicit values override child defaults; omitted fork values inherit the parent."},
+                "effort":{"type":"string","enum":crate::generator::types::ThinkingLevel::NAMES,"description":"Reasoning effort supported by the selected model, as reported by model_catalogue. Explicit values override child defaults; omitted fork values inherit the parent."},
                 "background":{"type":"boolean", "default":false, "description":"Launch a durable child and return its ID without waiting. Parent interruption does not cancel it."},
                 "fork":{"type":"boolean", "default":false, "description":"Start the child from this conversation instead of an empty one, so the prompt only needs the directive. Cache reuse depends on model and provider. The child runs one turn, cannot delegate, and returns only its final answer. Not valid with background or agent."},
                 "worklist_step":{"type":"string", "description":"Optional foreground-only binding to an existing durable worklist action. Omit or leave empty when unbound. Child execution marks a bound step in_progress, then completed or blocked. Background tasks do not accept a worklist binding."},
@@ -556,6 +556,10 @@ impl<'s: 't, 't> TaskExecution<'s, 't> {
             child.elicitor = self.elicitor;
             if let Some(seed) = &self.fork {
                 child.prompt_snapshot = seed.prompt_snapshot.clone();
+                TurnLoop::supply_base_identity(
+                    &mut child.prompt_snapshot,
+                    child.config.identity.as_ref(),
+                );
                 child.lineage_root = seed.lineage_root;
                 child.ancestor = seed.ancestor.clone();
                 child.single_turn = true;
@@ -563,7 +567,8 @@ impl<'s: 't, 't> TaskExecution<'s, 't> {
             // A fork inherits conversation context, not the parent's root
             // role. Every accepted internal child gets its own worker role
             // before its first model request, independent of named-agent text.
-            child.activate_internal_child_role();
+            child.set_prompt_role(PromptRole::Worker);
+            let child_started = std::time::Instant::now();
             let outcome = child.run(&request.prompt).await;
             // Storage/accounting errors can abandon a turn without TurnCompleted.
             // The actual foreground owner still retracts its admitted child once.
@@ -579,40 +584,54 @@ impl<'s: 't, 't> TaskExecution<'s, 't> {
                 .max_by_key(|item| item.seq)
                 .map(|item| item.text.clone())
                 .unwrap_or_default();
-            let text = if outcome.ok {
-                final_text
+            let (text, suffix) = if outcome.ok {
+                (final_text, String::new())
             } else {
-                format!(
-                    "Child ended: {:?}{}",
-                    outcome.exit_reason,
+                let reason = match outcome.exit_reason {
+                    ExitReason::Completed => "completed unsuccessfully",
+                    ExitReason::Cancelled(CancelCause::User) => "cancelled by the user",
+                    ExitReason::Cancelled(CancelCause::Timeout) => "timed out",
+                    ExitReason::Cancelled(CancelCause::Host) => "cancelled by the host",
+                    ExitReason::Paused => "paused",
+                    ExitReason::Budget => "budget limit reached",
+                    ExitReason::Usage => "unsupported request",
+                    ExitReason::PermissionRequired => "permission required",
+                    ExitReason::ContextOverflow => "context window exhausted",
+                    ExitReason::Provider => "provider failure",
+                    ExitReason::Guard => "generation guard stopped the child",
+                    ExitReason::Internal => "internal failure",
+                };
+                (
                     if final_text.is_empty() {
-                        String::new()
+                        "It produced no assistant text.".to_owned()
                     } else {
-                        format!("\n{final_text}")
-                    }
+                        format!("Its last assistant text follows:\n{final_text}")
+                    },
+                    format!(
+                        "\nChild ended: {reason} after {}s",
+                        child_started.elapsed().as_secs()
+                    ),
                 )
             };
             Ok((
                 outcome.ok,
                 child
                     .tools
-                    .masked_result(ToolResult::builtin(bounded_result(text))),
+                    .masked_result(ToolResult::builtin(bounded_result(text, &suffix))),
             ))
         })
     }
 }
 
-fn bounded_result(mut text: String) -> String {
-    let limit = crate::mcp::FOREIGN_VISIBLE_BYTES;
+fn bounded_result(mut text: String, suffix: &str) -> String {
+    let limit = crate::mcp::FOREIGN_VISIBLE_BYTES - suffix.len();
     let marker = "\n… [task result truncated]";
     if text.len() > limit {
-        let mut end = limit - marker.len();
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = crate::text_bound::prefix(&text, limit - marker.len());
         text.truncate(end);
         text.push_str(marker);
     }
+    text.push_str(suffix);
     text
 }
 
@@ -628,13 +647,19 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
         let mut work = Vec::new();
         let mut claimed_steps = BTreeSet::new();
         for call in pending {
+            // Earlier task admissions may have awaited. Do not start another
+            // effect after a pause or cancel reaches the batch.
+            if self.must_stop().is_some() {
+                return Ok(completed);
+            }
             if !matches!(call.selected.as_ref(), Some(Ok(RegisteredTool::Task))) {
                 continue;
             }
             call.selected.take();
             let request = self
                 .tools
-                .prepare_selected(RegisteredTool::Task, &call.args);
+                .prepare_selected(RegisteredTool::Task, &call.args)
+                .await;
             let request = match request {
                 Ok(PreparedToolCall::Task(request)) => request,
                 Ok(_) => unreachable!("task registry entry prepares a task"),
@@ -788,6 +813,9 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
                 }
             }
             if request.background {
+                if self.must_stop().is_some() {
+                    return Ok(completed);
+                }
                 // Do not silently drop named-agent policy or plan ownership on a durable run.
                 let launched = if request.agent.is_some() || request.worklist_step.is_some() {
                     Err("background task does not accept agent or worklist_step; use an explicit prompt".to_owned())
@@ -990,6 +1018,9 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
                 Ok::<_, StoreError>(item)
             });
         }
+        if self.must_stop().is_some() {
+            return Ok(completed);
+        }
         let results = await_controlled(
             &self.journal,
             &self.cancel,
@@ -1010,5 +1041,36 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
             Controlled::Interrupted => unreachable!("task batch awaits child settlement"),
         }
         Ok(completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_result;
+
+    #[test]
+    fn oversized_child_text_preserves_the_failure_reason() {
+        // Catches: head truncation discards the final failure line (1403-9b26).
+        let suffix = "\nChild ended: provider failure after 7s";
+        let result = bounded_result("é".repeat(crate::mcp::FOREIGN_VISIBLE_BYTES), suffix);
+        assert!(result.len() <= crate::mcp::FOREIGN_VISIBLE_BYTES);
+        assert!(result.ends_with(suffix));
+        assert!(result.contains("… [task result truncated]"));
+        assert_eq!(bounded_result("answer".into(), ""), "answer");
+        assert_eq!(
+            bounded_result("no text".into(), suffix),
+            format!("no text{suffix}")
+        );
+    }
+}
+
+#[cfg(test)]
+mod delegation_guidance_regression {
+    #[test]
+    fn delegation_guidance_names_history_open_not_tasks_command() {
+        let guidance = super::delegation_guidance();
+        assert!(guidance.contains("history-open"), "{guidance}");
+        assert!(guidance.contains("only the user can cancel"), "{guidance}");
+        assert!(!guidance.contains("/tasks"), "{guidance}");
     }
 }

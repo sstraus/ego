@@ -23,6 +23,9 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
+mod deadline;
+mod revisions;
+
 const RECORDING: &str = include_str!("../fixtures/lsp/gopls-0.22.0.jsonl");
 
 fn workspace() -> tempfile::TempDir {

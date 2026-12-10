@@ -1,5 +1,6 @@
 //! contracts for the S8 user operation and immutable hook catalogue seams.
 
+use crate::common::pending_hook_deadline;
 use ego_core::event::skill::{
     SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillSourceAuthority, SkillSourceLocation,
 };
@@ -53,8 +54,10 @@ fn hook_runtime_snapshot_dispatch_and_whole_replacement_share_one_generation() {
     let empty =
         ego_core::hook::HookCatalogue::admit_typed(&[], &[], ego_core::config::Trust::Trusted)
             .unwrap();
-    let dispatcher =
-        ego_core::hook::HookLifecycleDispatcher::new(ego_core::hook::HookRunner::new(), empty);
+    let dispatcher = ego_core::hook::HookLifecycleDispatcher::new(
+        ego_core::hook::HookRunner::new(pending_hook_deadline),
+        empty,
+    );
     let before = dispatcher.catalogue_snapshot().unwrap();
     let layer = ego_core::config::ConfigLayer::parse(ego_core::config::Source::User, "[[hooks]]\nevent = 'PreToolUse'\nmatcher = 'read'\n[hooks.handler]\ntype = 'prompt'\nprompt = 'ok'\n").unwrap();
     let replacement =

@@ -74,7 +74,9 @@ pub struct Selector {
     cursor_active: bool,
     selected: Vec<usize>,
     value: String,
+    #[cfg(feature = "test-support")]
     composer: (String, usize),
+    #[cfg(feature = "test-support")]
     protected_composer: bool,
     result: Option<SelectorValue>,
 }
@@ -112,7 +114,9 @@ impl Selector {
             cursor_active: true,
             selected: Vec::new(),
             value: String::new(),
+            #[cfg(feature = "test-support")]
             composer: (String::new(), 0),
+            #[cfg(feature = "test-support")]
             protected_composer: true,
             result: None,
         }
@@ -135,7 +139,9 @@ impl Selector {
             cursor_active: true,
             selected: Vec::new(),
             value: String::new(),
+            #[cfg(feature = "test-support")]
             composer: (String::new(), 0),
+            #[cfg(feature = "test-support")]
             protected_composer: true,
             result: None,
         }
@@ -148,12 +154,15 @@ impl Selector {
     pub fn value(&self) -> &str {
         &self.value
     }
+    #[cfg(feature = "test-support")]
     pub fn preserve_composer(&mut self, buffer: impl Into<String>, cursor: usize) {
         self.composer = (buffer.into(), cursor);
     }
+    #[cfg(feature = "test-support")]
     pub fn composer(&self) -> (&str, usize) {
         (&self.composer.0, self.composer.1)
     }
+    #[cfg(feature = "test-support")]
     pub fn did_not_submit_composer(&self) -> bool {
         self.protected_composer
     }

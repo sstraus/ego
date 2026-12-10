@@ -83,18 +83,6 @@ fn render(
             _ => None,
         })
         .collect();
-    // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-    // Only logs written before story 842 carry chunks; a partial without a
-    // final message is printed from them.
-    let mut last_delta = HashMap::new();
-    for (index, event) in events.iter().enumerate() {
-        if matches!(event.kind, EventKind::AssistantDelta { .. })
-            && let Some(item) = event.env.item
-        {
-            last_delta.insert(item, index);
-        }
-    }
-    let mut partials: HashMap<ItemId, String> = HashMap::new();
     let mut calls: HashMap<ItemId, (&str, &str)> = HashMap::new();
     let mut timings = HashMap::new();
     let mut tools = tool_row::ToolRows::new(workspace);
@@ -103,8 +91,8 @@ fn render(
             event.kind,
             EventKind::UserPrompt { .. }
                 | EventKind::AssistantMessage { .. }
-                | EventKind::AssistantDelta { .. }
                 | EventKind::ToolCallStarted { .. }
+                | EventKind::CommandCaptureStarted { .. }
                 | EventKind::ToolCallCompleted { .. }
         );
         if transcript && event.env.item.is_none() {
@@ -130,19 +118,8 @@ fn render(
                 tools.separate();
                 message(output, checkpoint, capabilities, workspace)
             }
-            // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-            EventKind::AssistantDelta { text } => {
-                let item = event.env.item.expect("transcript item checked above");
-                if !finals.contains_key(&item) {
-                    let partial = partials.entry(item).or_default();
-                    partial.push_str(text);
-                    if last_delta.get(&item) == Some(&index) {
-                        tools.separate();
-                        message(output, partial, capabilities, workspace);
-                    }
-                }
-            }
-            EventKind::ToolCallStarted { name, args, .. } => {
+            EventKind::ToolCallStarted { name, args, .. }
+            | EventKind::CommandCaptureStarted { name, args } => {
                 calls.insert(
                     event.env.item.expect("transcript item checked above"),
                     (name, args),
@@ -203,7 +180,7 @@ fn render(
                             result: &text,
                             result_blocks: Some(&result.content),
                             timing: timings.remove(&item),
-                            before_image: result.before_image(),
+                            before_image: None,
                         },
                         capabilities.with_current_width(),
                     );

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ego_core::config::Effective;
-use ego_core::permit::{CanonPath, PathResolver, ProfileRoot, admit_roots};
+use ego_core::permit::{CanonPath, PathResolver, ProfileRoot, RootCfg, admit_roots};
 use ego_tools::fs::OsFs;
 
 /// Resolve the roots the active profile declared against the real filesystem.
@@ -26,12 +26,9 @@ pub(crate) fn write_ceilings(
     if effective.root_ceilings.is_empty() {
         return (ego_core::permit::RootCeilings::default(), Vec::new());
     }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "root ceilings require HOME".to_owned())
-        .and_then(|home| {
-            OsFs.canonicalize(std::path::Path::new(&home))
-                .map_err(|error| error.to_string())
-        });
+    let home = ego_tools::paths::user_home()
+        .map(CanonPath::new)
+        .map_err(|error| error.to_string());
     let mut layers = Vec::new();
     let mut notes = Vec::new();
     for layer in &effective.root_ceilings {
@@ -81,7 +78,7 @@ pub(crate) fn write_ceilings(
 
 /// The nearest existing ancestor of `path`, canonical, with the missing tail
 /// appended. `None` when the path exists or no ancestor resolves.
-fn through_existing_ancestor(path: &std::path::Path) -> Option<CanonPath> {
+pub(super) fn through_existing_ancestor(path: &std::path::Path) -> Option<CanonPath> {
     if std::fs::symlink_metadata(path).is_ok() {
         return None;
     }
@@ -107,6 +104,26 @@ fn through_existing_ancestor(path: &std::path::Path) -> Option<CanonPath> {
 /// keeps restricting. A read root that cannot be resolved for another reason
 /// stays only where it restricts. Every entry that would grant authority and
 /// cannot be admitted is skipped.
+/// Refresh configured roots without dropping exact terminal approvals already
+/// verified by session re-admission. Policy and confinement must retain the same
+/// receipt semantics, not just equal root paths and access modes.
+pub(crate) fn admit_for_generation(
+    effective: &Effective,
+    confinement: &ego_core::permit::RunConfinement,
+) -> Result<(Vec<ProfileRoot>, Vec<String>), String> {
+    let (mut roots, notes) = admit_noted(effective, confinement.workspace())?;
+    for root in &mut roots {
+        if confinement
+            .roots()
+            .iter()
+            .any(|admitted| admitted == root && admitted.terminal_write())
+        {
+            *root = root.clone().with_terminal_write();
+        }
+    }
+    Ok((roots, notes))
+}
+
 pub(crate) fn admit_noted(
     effective: &Effective,
     workspace: &CanonPath,
@@ -119,12 +136,9 @@ pub(crate) fn admit_noted(
     if effective.roots.is_empty() && effective.exec_paths.is_empty() {
         return Ok((derived, notes));
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        "profile roots need HOME to resolve `~` and to keep it out of reach".to_owned()
-    })?;
-    let home = OsFs
-        .canonicalize(std::path::Path::new(&home))
-        .map_err(|error| format!("HOME cannot be resolved: {error}"))?;
+    let home = ego_tools::paths::user_home()
+        .map(CanonPath::new)
+        .map_err(|error| error.to_string())?;
     let mut skip = |configured: &ego_core::permit::RootCfg, reason: &str, effect: &str| {
         notes.push(format!(
             "configured root {} ({}) {reason}; {effect}",
@@ -155,8 +169,36 @@ pub(crate) fn admit_noted(
                     store
                         .resume(&receipt.session)
                         .map(|(state, _)| state.permanent_root_consents)
-                        .unwrap_or_default()
                 });
+            let consents = match consents {
+                Ok(consents) => consents,
+                Err(error) => {
+                    use ego_core::store::session_store::StoreError;
+                    // Decoder error text can contain private journal values.
+                    let reason = match error {
+                        StoreError::UnsupportedLog { found } => {
+                            format!("unsupported journal codec version {found}")
+                        }
+                        StoreError::Io(error) => format!("journal I/O error ({:?})", error.kind()),
+                        StoreError::NotFound => "journal not found".to_owned(),
+                        StoreError::MissingHeader => "journal header is missing".to_owned(),
+                        StoreError::UnreadableHeader { .. } => {
+                            "journal header is invalid".to_owned()
+                        }
+                        StoreError::Codec(_) => "journal record is invalid".to_owned(),
+                        StoreError::Manifest(_) => "session manifest is invalid".to_owned(),
+                        StoreError::WrongSession { .. } => {
+                            "journal session does not match".to_owned()
+                        }
+                    };
+                    skip(
+                        configured,
+                        &format!("receipt journal could not be verified: {reason}"),
+                        "skipped, no access granted; check the original session journal before removing or reapproving this root",
+                    );
+                    continue;
+                }
+            };
             let committed = consents.iter().any(|consent| {
                 consent.receipt == *receipt
                     && consent.root.path().as_path() == configured.path
@@ -296,12 +338,34 @@ pub(crate) fn clamp(
     ceiling: &Effective,
     workspace: &std::path::Path,
 ) -> Result<(), String> {
-    let home = std::env::var_os("HOME").ok_or("profile ceilings require HOME")?;
-    let home = OsFs
-        .canonicalize(std::path::Path::new(&home))
-        .map_err(|error| error.to_string())?;
     let workspace = OsFs
         .canonicalize(workspace)
+        .map_err(|error| error.to_string())?;
+    let bounds = if effective.roots.is_empty()
+        && effective.exec_paths.is_empty()
+        && ceiling.roots.is_empty()
+        && ceiling.exec_paths.is_empty()
+    {
+        Vec::new()
+    } else {
+        clamp_paths(effective, ceiling, &workspace)?
+    };
+    effective.roots_source = Some(ego_core::config::Source::Flags);
+    effective
+        .root_ceilings
+        .extend(ceiling.root_ceilings.clone());
+    // An empty layer still denies external writes.
+    effective.root_ceilings.push(bounds);
+    Ok(())
+}
+
+fn clamp_paths(
+    effective: &mut Effective,
+    ceiling: &Effective,
+    workspace: &CanonPath,
+) -> Result<Vec<RootCfg>, String> {
+    let home = ego_tools::paths::user_home()
+        .map(CanonPath::new)
         .map_err(|error| error.to_string())?;
     let mut bounds = ceiling.roots.clone();
     let roots = admit_roots(&ceiling.roots, &home, &OsFs).map_err(|error| error.to_string())?;
@@ -323,8 +387,7 @@ pub(crate) fn clamp(
     for root in &effective.roots {
         let admitted = admit_roots(std::slice::from_ref(root), &home, &OsFs)
             .map_err(|error| error.to_string())?;
-        match ego_core::permit::check_root_ceilings(&admitted, &ceilings, &home, &workspace, &OsFs)
-        {
+        match ego_core::permit::check_root_ceilings(&admitted, &ceilings, &home, workspace, &OsFs) {
             Ok(()) => {
                 kept.push(root.clone());
                 if let Some(origin) = effective
@@ -342,7 +405,7 @@ pub(crate) fn clamp(
                 )];
                 if root.access == ego_core::permit::RootAccess::ReadWrite
                     && ego_core::permit::check_root_ceilings(
-                        &read, &ceilings, &home, &workspace, &OsFs,
+                        &read, &ceilings, &home, workspace, &OsFs,
                     )
                     .is_ok()
                 {
@@ -370,7 +433,7 @@ pub(crate) fn clamp(
                                 admitted_bounds.iter().enumerate().find(|(_, bound)| {
                                     bound.access() == ego_core::permit::RootAccess::Read
                                         && bound.path().is_or_under(requested)
-                                        && !bound.path().is_or_under(&workspace)
+                                        && !bound.path().is_or_under(workspace)
                                 })
                             });
                         let ceiling_origin = limiting.and_then(|(index, _)| {
@@ -401,16 +464,13 @@ pub(crate) fn clamp(
     }
     effective.roots = kept;
     effective.root_origins = kept_origins;
-    // Keep an explicit empty perimeter empty when defaults are applied later.
-    effective.roots_source = Some(ego_core::config::Source::Flags);
     let mut kept = Vec::new();
     for path in &effective.exec_paths {
         let admitted = vec![ProfileRoot::new(
             OsFs.canonicalize(path).map_err(|error| error.to_string())?,
             ego_core::permit::RootAccess::Read,
         )];
-        match ego_core::permit::check_root_ceilings(&admitted, &ceilings, &home, &workspace, &OsFs)
-        {
+        match ego_core::permit::check_root_ceilings(&admitted, &ceilings, &home, workspace, &OsFs) {
             Ok(()) => kept.push(path.clone()),
             Err(ego_core::permit::RootsError::OutsideCeiling { .. }) => {
                 effective.profile_warnings.push(format!(
@@ -422,15 +482,11 @@ pub(crate) fn clamp(
         }
     }
     effective.exec_paths = kept;
-    effective
-        .root_ceilings
-        .extend(ceiling.root_ceilings.clone());
-    effective.root_ceilings.extend(ceilings);
-    Ok(())
+    Ok(bounds)
 }
 
 /// Report confinement warnings without adding implicit filesystem authority.
-pub(crate) fn defaults(effective: &mut Effective, _home: &std::path::Path) -> Vec<String> {
+pub(crate) fn confinement_warnings(effective: &Effective) -> Vec<String> {
     let mut warnings = Vec::new();
     if effective.sandbox == Some(ego_core::permit::Confinement::Off) {
         warnings.push(
@@ -745,16 +801,5 @@ mod portable_defaults {
             write(base.join("sibling/x.md")),
             Classification::Settled(Err(denied)) if matches!(denied, PolicyDenied::OutsideWorkspace { .. })
         ));
-    }
-
-    // Catches: a home folder name grants read-write reach without user configuration.
-    #[test]
-    fn portable_defaults_do_not_grant_home_layout_roots() {
-        let tree = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tree.path().join("Gits")).unwrap();
-        let mut effective =
-            ego_core::config::resolve(&[], ego_core::config::Trust::Untrusted, None).unwrap();
-        defaults(&mut effective, tree.path());
-        assert!(effective.roots.is_empty());
     }
 }

@@ -139,38 +139,23 @@ fn capture(no_color: bool, moves: usize) -> (vt100::Screen, String) {
         ego = ego.env("NO_COLOR", "1");
     }
     ego.file("AGENTS.md", "# picker roles fixture\n");
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows,
-            cols: 200,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-    let child = pair.slave.spawn_command(ego.pty_command()).unwrap();
-    let (mut input, responder, writer_join) = writer_owner(pair.master.take_writer().unwrap());
     let size = Arc::new(Mutex::new((rows, 200)));
-    let (reader, reader_join) = stream_with_resizable_screen(
-        pair.master.try_clone_reader().unwrap(),
-        responder,
+    let (session, mut input, reader) = PtySession::spawn(
+        ego.pty_command(),
+        (rows, 200),
         Some(Arc::clone(&size)),
+        None,
+        |reader, _| reader,
     );
-    let session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     input.write_all(b"yes\r").unwrap();
     input.flush().unwrap();
     until_post_trust_prompt(&reader, &mut output, 0);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let resize_at = output.len();
     *size.lock().unwrap() = (rows, COLS);
     session
-        .pair
         .master
         .resize(PtySize {
             rows,
@@ -183,32 +168,18 @@ fn capture(no_color: bool, moves: usize) -> (vt100::Screen, String) {
     input.write_all(b"ask\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "Esc cancels.");
-    drain_until_quiet(&reader, &mut output);
-    let mut key_events = Vec::new();
+    settle_for_absence(&reader, &mut output);
     for index in 0..moves {
         let key = if index % 2 == 0 { "\x1b[B" } else { "\x1b[A" };
-        key_events.push(serde_json::json!({"at_byte": output.len(), "key": key}));
         input.write_all(key.as_bytes()).unwrap();
         input.flush().unwrap();
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
     }
     let mut terminal = vt100::Parser::new(rows, 200, 0);
     terminal.process(&output[..resize_at]);
     terminal.screen_mut().set_size(rows, COLS);
     terminal.process(&output[resize_at..]);
     let screen = terminal.screen().clone();
-    if let Some(directory) = std::env::var_os("EGO_534_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let stem = format!(
-            "{}-{moves}-moves",
-            if no_color { "no-color" } else { "styled" }
-        );
-        std::fs::write(directory.join(format!("{stem}.ansi")), &output).unwrap();
-        std::fs::write(directory.join(format!("{stem}.json")), serde_json::to_vec_pretty(&serde_json::json!({
-            "rows": rows, "initial_cols": 200, "cols": COLS, "resize_at_byte": resize_at, "key_events": key_events,
-        })).unwrap()).unwrap();
-    }
     let done = output.len();
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();

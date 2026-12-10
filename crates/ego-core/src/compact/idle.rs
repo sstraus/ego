@@ -144,9 +144,9 @@ impl CompactionConfig {
             || state.pending_question().is_some()
             || !state.unacknowledged_prompts().is_empty()
             || !state.live_attempts.is_empty()
-            // The successor seed does not carry a detached exec or a background
-            // agent task: its result would never reach the model.
-            || state.detached_execs.values().any(Option::is_none)
+            // The successor seed does not carry a background agent task: its
+            // result would never reach the model. The interactive host hands
+            // detached execs to the successor instead.
             || state
                 .background_tasks
                 .keys()

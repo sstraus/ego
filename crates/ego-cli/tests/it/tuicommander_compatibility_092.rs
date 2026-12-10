@@ -17,7 +17,7 @@
 //! built its own router would prove what a test composed, not what ships.
 //!
 //! It is the ego half of the compatibility proof. The exact versions both sides
-//! are pinned at are in `docs/internals/03-tuicommander.md` §6; changing either end
+//! are pinned at are in `docs/integrations/acp.md`; changing either end
 //! changes this golden, which is the point.
 //!
 //! The additive `steer` v1 advertisement was reviewed deliberately: the pinned
@@ -45,7 +45,7 @@
 //! with `clientCapabilities._meta["it.straus.ego/childActivity"].version=1` enable updates.
 //! The pinned host's `capability_snapshot` reads named hold/compact entries via
 //! `ego_extensions` and ignores this extra metadata key. The recorded client
-//! request remains unchanged. See `docs/internals/800-acp-child-capability.md`.
+//! request remains unchanged. See `docs/integrations/acp.md`.
 
 //! Steer accepts images since commit 2756e055e, so `steer.contentTypes` adds
 //! `image` after `text`. The pinned host ignores the `steer` entry, as reviewed
@@ -60,7 +60,7 @@ use support::Ego;
 /// The `initialize` params TUICommander sends, recorded from its client.
 ///
 /// Source: `src-tauri/src/acp/mod.rs::build_initialize_request` at the SHA in
-/// `docs/internals/03-tuicommander.md` §6, asserted there by
+/// `docs/integrations/acp.md`, asserted there by
 /// `initialize_is_v1_and_advertises_exact_client_capabilities`. `clientInfo` is
 /// absent because that client does not send one; a fixture that helpfully added
 /// it would stop being a recording.

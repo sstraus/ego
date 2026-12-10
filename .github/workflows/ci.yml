@@ -1,9 +1,8 @@
 # The gate, split into jobs that run, fail and retry on their own.
 #
-# Every step calls a `just` recipe rather than spelling out a cargo invocation:
-# a contributor running `just gate` and this workflow run the same commands, so
-# "it passed locally" and "it passed in CI" cannot come apart through a flag
-# added in one place only.
+# Shared checks call `just` recipes rather than duplicating their commands.
+# Local `just gate` is a subset: only this workflow's `gate` aggregate job
+# combines the required selected-platform, static, smoke and cross-target jobs.
 #
 # Why jobs and not one long job per platform: a formatting error used to hide
 # every lint and test result behind it, and a failure in one test binary hid
@@ -14,10 +13,8 @@
 # To run one platform only, start the workflow by hand and choose it in
 # `platform`. A push or pull request runs all three.
 #
-# The terminal suite on Windows is reported but does not block the `gate` job:
-# its harness depends on the Windows pseudo-console and the product's native
-# Windows confinement and process ownership (stories 110-8301, 111-4e26) are
-# still open. The job still shows red, so the gap stays visible.
+# Windows PTY runs as a diagnostic: the `gate` job neither waits for it nor
+# uses its result. The diagnostic reports its own outcome in the run summary.
 
 name: gate
 
@@ -51,6 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.os.outputs.os }}
+      pty_os: ${{ steps.os.outputs.pty_os }}
     steps:
       - id: os
         env:
@@ -58,8 +56,14 @@ jobs:
         run: |
           if [ -z "$CHOICE" ] || [ "$CHOICE" = all ]; then
             echo 'os=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'pty_os=["ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
           else
             echo "os=[\"$CHOICE\"]" >> "$GITHUB_OUTPUT"
+            if [ "$CHOICE" = windows-latest ]; then
+              echo 'pty_os=[]' >> "$GITHUB_OUTPUT"
+            else
+              echo "pty_os=[\"$CHOICE\"]" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   # Text-only checks: no toolchain, one platform.
@@ -71,6 +75,25 @@ jobs:
       - uses: extractions/setup-just@v2
       - run: just portable-paths-check
       - run: just catalogue-check
+      - run: just discord-changelog-check
+      - name: Keep the shipped fixture ledger append-only
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+        env:
+          FIXTURE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$FIXTURE_BASE"
+          python3 - "$FIXTURE_BASE" <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          ledger = 'tests/fixtures/shipped/SHA256SUMS'
+          base = sys.argv[1]
+          if subprocess.check_output(['git', 'ls-tree', '--name-only', base, '--', ledger]):
+              previous = subprocess.check_output(['git', 'show', f'{base}:{ledger}'])
+              if not Path(ledger).read_bytes().startswith(previous):
+                  sys.exit(f'{ledger}: existing entries must stay byte-for-byte unchanged')
+          PY
 
   fmt:
     name: fmt
@@ -116,24 +139,43 @@ jobs:
           cache-key: test
       - run: just test-rest
 
-  # The terminal suite, alone because it is the slowest and the most sensitive
-  # to the platform's pseudo-console.
+  # The required terminal suite. Windows is a separate job so its diagnostic
+  # can still be running when the aggregate publishes its verdict.
   pty:
     name: pty (${{ matrix.os }})
     needs: plan
+    if: needs.plan.outputs.pty_os != '[]'
     runs-on: ${{ matrix.os }}
-    # Visible as a red job, but not part of the `gate` verdict. See the header.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.plan.outputs.os) }}
+        os: ${{ fromJSON(needs.plan.outputs.pty_os) }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: pty
       - run: just test-pty
+
+  pty-windows:
+    name: pty (windows-latest)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.os), 'windows-latest')
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: pty
+      - run: just test-pty
+      - name: Summarize Windows PTY result
+        if: always()
+        shell: bash
+        env:
+          PTY_STATUS: ${{ job.status }}
+        run: |
+          printf 'Windows PTY (nonblocking): **%s**\n' "$PTY_STATUS" >> "$GITHUB_STEP_SUMMARY"
 
   # The live check, and the only provider that is free and credential-less.
   # Where Ollama is not installed this reports a skip in the job summary rather
@@ -198,8 +240,8 @@ jobs:
           # The policy is `deny.toml`, committed next to the manifest.
           command: check
 
-  # The one verdict a branch rule or a release check reads. It fails when any
-  # job it waits for failed or was skipped, whatever the order they finished in.
+  # The one verdict a branch rule or a release check reads. Every required job
+  # must succeed, except that Windows-only runs have no required PTY lanes.
   gate:
     name: gate
     if: always()
@@ -207,10 +249,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          RESULTS: ${{ toJSON(needs) }}
+          PTY_OS: ${{ needs.plan.outputs.pty_os }}
         run: |
-          echo "$RESULTS"
-          if echo "$RESULTS" | grep -Eq 'failure|cancelled|skipped'; then
+          if ! jq -e --arg pty_os "$PTY_OS" '
+            map_values(.result)
+            | del(.pty | select($pty_os == "[]" and . == "skipped"))
+            | all(.[]; . == "success")
+          ' <<< "$RESULTS"; then
+            echo "$RESULTS" >&2
             echo 'a gate job did not succeed' >&2
             exit 1
           fi

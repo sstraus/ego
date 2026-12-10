@@ -1,9 +1,12 @@
 //! What `initialize` advertises for a durable connection.
 
+use super::handlers::{ExtensionPorts, extension_capabilities};
 use super::*;
-use agent_client_protocol_schema::v2;
+use agent_client_protocol_schema::{ProtocolVersion, v2};
+use ego_acp::ns;
+use serde_json::json;
 
-/// What `durable_agent_with_compaction` puts in its `initialize` answer.
+/// What a fully configured production router advertises in its v1 answer.
 ///
 /// Exposed so a local surface can say what this build advertises without
 /// connecting to it. Story 092 is why: TUICommander read the pause extension
@@ -12,10 +15,7 @@ use agent_client_protocol_schema::v2;
 /// only way to find the mismatch was to run a second implementation and watch
 /// it fail.
 ///
-/// `true, true` is a fact of the signature it mirrors and not a guess:
-/// [`durable_agent_with_compaction`] takes `compaction` and `lifecycle` as
-/// plain `Arc`s rather than `Option`s, so it passes `Some` for both on every
-/// path there is.
+/// The CLI composes the production router with both compaction and lifecycle.
 pub fn durable_advertisement() -> v1::AgentCapabilities {
     capabilities(true, true, true, true)
 }
@@ -62,45 +62,24 @@ pub(crate) fn capabilities(
     } else {
         capabilities
     };
-    // Built entry by entry rather than as one literal, so an extension is
-    // advertised exactly when the port that serves it exists. A host that
-    // negotiated a build with lifecycle and no compaction is told about
-    // `_it.straus.ego/pause` and not `_it.straus.ego/compact`, which is the truth; a single
-    // literal gated on one flag would have made the two stand or fall
-    // together and one of the two claims would always be a lie.
-    let mut ego = ego_acp::ns::Meta::new();
-    ego.insert(ego_acp::ns::key("childActivity"), serde_json::json!({"version":1,"update":"session_info_update","field":"_meta[it.straus.ego/childActivity]"}));
-    ego.insert(ego_acp::ns::key("steer"),
-        serde_json::json!({"version": 1, "method": "_it.straus.ego/steer", "contentTypes": ["text", "image"]}),
-    );
-    ego.insert(
-        ego_acp::ns::key("retry"),
-        serde_json::json!({"version": 1, "method": "_it.straus.ego/retry"}),
+    let mut meta = ns::one("childActivity", info("childActivity"));
+    extension_capabilities(
+        ProtocolVersion::V1,
+        ExtensionPorts {
+            compaction,
+            lifecycle,
+        },
+        &mut meta,
     );
     if compaction {
-        ego.insert(
-            ego_acp::ns::key("compact"),
-            serde_json::json!({"version": 1, "method": "_it.straus.ego/compact"}),
-        );
         // A prompt past the threshold compacts in process; this update names the successor.
-        ego.insert(ego_acp::ns::key("compacted"),
-            serde_json::json!({"version": 1, "update": "session_info_update", "field": "_meta[it.straus.ego/compacted]"}),
-        );
+        ns::set(&mut meta, "compacted", info("compacted"));
     }
-    if lifecycle {
-        ego.insert(
-            ego_acp::ns::key("hold"),
-            serde_json::json!({
-                "version": 1,
-                "pause": "_it.straus.ego/pause",
-                "resume": "_it.straus.ego/resume",
-            }),
-        );
-    }
-    if ego.is_empty() {
-        return capabilities;
-    }
-    capabilities.meta(ego)
+    capabilities.meta(meta)
+}
+
+fn info(field: &str) -> serde_json::Value {
+    json!({"version": 1, "update": "session_info_update", "field": ns::field(field)})
 }
 
 /// The v2 `capabilities.session.prompt` advertisement. The single source of
@@ -156,31 +135,17 @@ pub(crate) struct V2Ports {
 /// (`subagent_update`, `compaction_update`, `additionalDirectories`, a prompt
 /// queued during work) and are not advertised.
 pub(crate) fn extensions_v2(ports: V2Ports) -> ego_acp::ns::Meta {
-    let info = |field: &str| serde_json::json!({"version": 1, "update": "session_info_update", "field": format!("_meta[it.straus.ego/{field}]")});
-    let mut ego = ego_acp::ns::Meta::new();
-    ego.insert(
-        ego_acp::ns::key("retry"),
-        serde_json::json!({"version": 1, "method": "_it.straus.ego/retry"}),
+    let mut ego = ns::Meta::new();
+    extension_capabilities(
+        ProtocolVersion::V2,
+        ExtensionPorts {
+            compaction: ports.compaction,
+            lifecycle: ports.lifecycle,
+        },
+        &mut ego,
     );
-    ego.insert(ego_acp::ns::key("providerRetry"), info("providerRetry"));
-    if ports.compaction {
-        ego.insert(
-            ego_acp::ns::key("compact"),
-            serde_json::json!({"version": 1, "method": "_it.straus.ego/compact", "update": "compaction_update"}),
-        );
-    }
+    ns::set(&mut ego, "providerRetry", info("providerRetry"));
     if ports.lifecycle {
-        ego.insert(
-            ego_acp::ns::key("hold"),
-            serde_json::json!({
-                "version": 1,
-                "pause": "_it.straus.ego/pause",
-                "resume": "_it.straus.ego/resume",
-                "stopReason": crate::project::PAUSED_STOP_REASON,
-                "update": "session_info_update",
-                "field": "_meta[it.straus.ego/hold]",
-            }),
-        );
         ego.insert(ego_acp::ns::key("goal"), info("objective"));
         ego.insert(
             ego_acp::ns::key("sessionInfo"),

@@ -89,12 +89,12 @@ fn notice_contract(notice: &str, width: u16, busy: bool) {
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();
     if busy {
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         gate.release();
     }
     until_normalized(&reader, &mut output, start, "NOTICE-502-RECEIVED");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let rows = screen_rows(&output, 24, width);
     let capture = rows.join("\n");
     input.write_all(b"/quit\r").unwrap();

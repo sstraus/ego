@@ -81,16 +81,16 @@ impl V2Live {
                 text,
                 ..
             } => {
-                let start = ToolStart {
-                    name: name.clone(),
-                    input: tool_raw_input(text.as_deref().unwrap_or("")),
-                };
+                let start = ToolStart::new(name, text.as_deref().unwrap_or_default());
                 projected
                     .updates
                     .push(v2::SessionUpdate::ToolCallUpdate(tool_started_v2(
-                        *item, &start, root,
+                        *item,
+                        &start,
+                        root,
+                        ToolProjection::Live,
                     )));
-                if start.is_exec() {
+                if start.has_terminal() {
                     projected
                         .updates
                         .push(terminal_started_v2(*item, &start, root));
@@ -111,7 +111,7 @@ impl V2Live {
                 ..
             } => match self.tools.get(item) {
                 Some(tool) if tool.cancelled => {}
-                Some(tool) if tool.start.is_exec() => {
+                Some(tool) if tool.start.has_terminal() => {
                     projected.updates.push(terminal_output_v2(*item, text));
                 }
                 _ => projected.updates.extend(project_v2(event)),
@@ -124,7 +124,7 @@ impl V2Live {
                 ..
             } => {
                 let tool = self.tools.remove(item);
-                let exec = tool.as_ref().is_some_and(|tool| tool.start.is_exec());
+                let exec = tool.as_ref().is_some_and(|tool| tool.start.has_terminal());
                 projected.background_changed = exec;
                 if tool.as_ref().is_some_and(|tool| tool.cancelled) {
                     return projected;
@@ -140,6 +140,7 @@ impl V2Live {
                         text.as_deref(),
                         tool.as_ref().map(|tool| &tool.start),
                         root,
+                        ToolProjection::Live,
                     )));
             }
             PublicEvent::ChildLifecycle { child, phase, .. } => {
@@ -195,7 +196,7 @@ impl V2Live {
         self.tools
             .iter()
             .find(|(item, tool)| {
-                item_id_string(**item) == tool_call && tool.start.is_exec() && !tool.cancelled
+                item_id_string(**item) == tool_call && tool.start.has_terminal() && !tool.cancelled
             })
             .map(|(item, _)| *item)
     }
@@ -220,7 +221,7 @@ impl V2Live {
         let terminals = self
             .tools
             .iter()
-            .filter(|(_, tool)| tool.start.is_exec() && !tool.cancelled)
+            .filter(|(_, tool)| tool.start.has_terminal() && !tool.cancelled)
             .map(|(item, _)| {
                 v2::BackgroundWork::Terminal(v2::BackgroundTerminal::new(item_id_string(*item)))
             });

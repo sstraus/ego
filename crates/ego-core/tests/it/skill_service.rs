@@ -4,6 +4,9 @@
 //! permit, child, and hook seams. They do not define a second skill parser,
 //! authority object, or effect runner.
 
+use crate::support::fixed_clock::FixedClock;
+
+use crate::common::pending_hook_deadline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +24,7 @@ use ego_core::event::skill::{
     SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillInvocationId, SkillSourceAuthority,
     SkillSourceLocation,
 };
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::evidence::{EvidenceError, EvidenceWrite};
 use ego_core::generator::capabilities::ModelCapabilities;
 use ego_core::hook::{
@@ -249,13 +252,7 @@ impl SessionStore for RecordingSessionStore {
     }
 }
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::EPOCH
-    }
-}
+const CLOCK: FixedClock = FixedClock(Timestamp::EPOCH);
 
 struct NoProcess;
 
@@ -395,7 +392,7 @@ fn spec_with_body(
         body.to_vec(),
     )
     .expect("admitted skill spec")
-    .with_model(ModelRef("ordinary-model".to_owned()), "balanced")
+    .with_model(ModelRef("ordinary-model".to_owned()), "medium")
     .with_tool_ceiling(["read", "grep"])
     .with_fork(ChildWait::Foreground)
     .with_hook_entries(vec![
@@ -627,13 +624,13 @@ fn renderer_expands_session_effort_and_project_in_source_only() {
 #[test]
 fn active_scope_pins_model_and_narrows_effect_tools_monotonically() {
     let mut scope = ActiveSkillScope::new(["read", "grep", "write"]);
-    scope.pin_model("ordinary-model", "balanced").unwrap();
+    scope.pin_model("ordinary-model", "medium").unwrap();
     assert_eq!(scope.model(), Some("ordinary-model"));
-    assert_eq!(scope.effort(), Some("balanced"));
+    assert_eq!(scope.effort(), Some("medium"));
     scope.narrow_effect_tools(["read", "grep"]).unwrap();
     scope.narrow_effect_tools(["read"]).unwrap();
     assert_eq!(scope.effect_tools(), ["read"]);
-    assert!(scope.pin_model("other-model", "balanced").is_err());
+    assert!(scope.pin_model("other-model", "medium").is_err());
     assert!(scope.narrow_effect_tools(["read", "write"]).is_err());
 }
 
@@ -724,7 +721,7 @@ fn direct_skill_turn_is_a_user_turn_for_protocol_filter_state() {
     use ego_core::generator::filter_state::FilterStateExchange;
     let blobs = RecordingBlobStore::with_order(Arc::new(Mutex::new(Vec::new())));
     let store = RecordingSessionStore::with_order(Arc::new(Mutex::new(Vec::new())));
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let journal = SharedJournal::new(Journal::new(
         SessionId::new(),
@@ -786,7 +783,7 @@ fn durable_admission_and_rendered_blobs_are_forced_in_order_and_resume_uses_capt
     let order = Arc::new(Mutex::new(Vec::new()));
     let blobs = RecordingBlobStore::with_order(Arc::clone(&order));
     let store = RecordingSessionStore::with_order(Arc::clone(&order));
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let session = SessionId::new();
     let journal = SharedJournal::new(Journal::new(
@@ -839,10 +836,10 @@ fn durable_admission_and_rendered_blobs_are_forced_in_order_and_resume_uses_capt
     assert_eq!(admission.bytes, invocation.admission_ref().unwrap().bytes);
     assert_eq!(rendered.bytes, invocation.rendered_ref().unwrap().bytes);
     assert_eq!(model.as_deref(), Some("ordinary-model"));
-    assert_eq!(effort.as_deref(), Some("balanced"));
+    assert_eq!(effort.as_deref(), Some("medium"));
     assert_eq!(&*order.lock().unwrap(), &["blob", "blob", "event"]);
     assert_eq!(invocation.model(), Some("ordinary-model"));
-    assert_eq!(invocation.effort(), Some("balanced"));
+    assert_eq!(invocation.effort(), Some("medium"));
     assert!(invocation.admission_ref().is_some());
     assert!(invocation.rendered_ref().is_some());
     assert_eq!(blobs.committed.lock().unwrap().len(), 2);
@@ -884,7 +881,7 @@ fn durable_admission_and_rendered_blobs_are_forced_in_order_and_resume_uses_capt
 fn admitted_skill_snapshot_persists_versioned_executable_hooks_and_descriptor_evidence() {
     let blobs = RecordingBlobStore::default();
     let store = RecordingSessionStore::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let session = SessionId::new();
     let journal = SharedJournal::new(Journal::new(
@@ -942,7 +939,7 @@ fn admitted_skill_snapshot_persists_versioned_executable_hooks_and_descriptor_ev
 fn a_bare_role_is_admitted_into_the_snapshot_and_outlives_the_declaration() {
     let blobs = RecordingBlobStore::default();
     let store = RecordingSessionStore::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let session = SessionId::new();
     let journal = SharedJournal::new(Journal::new(
@@ -1012,7 +1009,7 @@ fn a_caller_can_spend_one_child_bare_without_the_role_declaring_it() {
 
     let blobs = RecordingBlobStore::default();
     let store = RecordingSessionStore::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let session = SessionId::new();
     let journal = SharedJournal::new(Journal::new(
@@ -1043,7 +1040,7 @@ fn admitted_skill_snapshot_rejects_lifecycle_only_unknown_missing_mismatched_and
 {
     let blobs = RecordingBlobStore::default();
     let store = RecordingSessionStore::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = NullSink;
     let session = SessionId::new();
     let journal = SharedJournal::new(Journal::new(
@@ -1192,13 +1189,13 @@ fn turn_batch_selection_rejects_skill_and_effect_before_either_executes() {
         ),
         ego_core::permit::CanonPath::new("/workspace"),
     );
-    let result = tools.prepare_batch([
+    let result = futures::executor::block_on(tools.prepare_batch([
         (
             "explain",
             r#"{"kind":"invoke","name":"explain","arguments":"one"}"#,
         ),
         ("fake_write", r#"{"path":"/workspace/out","contents":"x"}"#),
-    ]);
+    ]));
     let error = result.expect_err("mixed skill/effect batch must reject before execution");
     assert!(format!("{error:?}").contains("MixedAuthority"));
     assert!(
@@ -1523,7 +1520,7 @@ impl SkillInvocationPort for ChildServiceInvocationPort {
                 invocation.model().map(|model| ModelRef(model.to_owned())),
                 invocation
                     .effort()
-                    .and_then(ego_core::skill::parse_skill_effort),
+                    .and_then(ego_core::generator::types::ThinkingLevel::parse_name),
                 None,
                 None,
                 invocation.profile().map(str::to_owned),
@@ -1584,7 +1581,7 @@ fn real_child_service() -> RealChildFixture {
     let controller = Arc::new(RunController::new(
         Arc::new(RecordingSessionStore::default()),
         Arc::new(ChildExecutor),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
         Arc::new(FixedIds),
         RunRetention::new(std::num::NonZeroUsize::new(4).expect("retention")).expect("retention"),
     ));
@@ -1600,7 +1597,7 @@ fn real_child_service() -> RealChildFixture {
     let parent_run = RunId::new(SessionId::new(), uuid::Uuid::now_v7());
     let ports = ChildServicePorts::new(parent_run, Arc::new(child_host));
     let journal_store: &'static ChildJournalFixture = Box::leak(Box::new(child_journal));
-    let clock: &'static FixedClock = Box::leak(Box::new(FixedClock));
+    let clock: &'static FixedClock = Box::leak(Box::new(CLOCK));
     let sink: &'static NullSink = Box::leak(Box::new(NullSink));
     let shared = SharedJournal::new(Journal::new(
         parent_run.session_id(),
@@ -1640,7 +1637,7 @@ fn real_child_service() -> RealChildFixture {
     }
     let parent_state = SessionHookState::new(
         HookLifecycleDispatcher::new(
-            HookRunner::new(),
+            HookRunner::new(pending_hook_deadline),
             HookCatalogue::admit_typed(&[], &[], Trust::Trusted).expect("empty hook catalogue"),
         ),
         shared,

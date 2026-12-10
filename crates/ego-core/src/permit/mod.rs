@@ -15,6 +15,7 @@ mod foreign;
 mod fs;
 mod grant;
 pub mod judge;
+mod outside_path;
 mod owner_administration;
 mod path;
 mod prepared_call;
@@ -71,7 +72,7 @@ pub use spawn::{
     DetachedExecOutcome, DetachedExecSnapshot, EnvName, EnvNameError, EnvPolicy, ExecCaps,
     ExecObservation, ExecRequirements, ExplicitEnvBinding, ExplicitEnvValueError, MissingExecCaps,
     MonitoredLine, PolicyDigest, PolicyDigestError, ProcessError, ProcessExecutor, RunConfinement,
-    RunConfinementError, SessionOutputObservation, SpawnSpec, SpawnSpecError,
+    RunConfinementError, SpawnSpec, SpawnSpecError,
 };
 pub(crate) use tool::ToolResultProvenance;
 pub use tool::{
@@ -80,7 +81,7 @@ pub use tool::{
     ToolDescriptor, ToolError, ToolOutputEncoding, ToolOutputProvenance, ToolResult, Typed,
     TypedTool,
 };
-pub use write_floor::GIT_CONTROLS;
+pub use write_floor::{GIT_CONTROLS, is_skills_root};
 
 mod terminal_text;
 pub use terminal_text::{TerminalSafe, shell_word, terminal_output_safe, terminal_safe};

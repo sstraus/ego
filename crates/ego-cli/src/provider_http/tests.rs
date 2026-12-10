@@ -872,7 +872,7 @@ mod codex_real_recovery {
             policy_source: Arc::new(policy),
             gate: SharedBudgetGate::new(BudgetGate::unlimited(CurrencyCode::new("USD").unwrap())),
             config: TurnConfig {
-                cache: CacheRetention::Short,
+                cache: Some(CacheRetention::Short),
                 system: None,
                 identity: None,
                 token_ceiling: None,

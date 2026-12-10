@@ -202,7 +202,12 @@ async fn linux_bwrap_udp_isolation_rests_on_a_private_loopback_only_namespace() 
     let policy = RunConfinement::new(Confinement::Off, true, cwd.clone()).expect("policy");
     let scratch = tempfile::tempdir().expect("scratch");
     let scratch = CanonPath::new(scratch.path().canonicalize().expect("scratch path"));
-    let backend = match crate::exec::bwrap::BwrapBackend::prepare(&policy, &scratch, &[]) {
+    let backend = match crate::exec::bwrap::BwrapBackend::prepare(
+        &policy,
+        &scratch,
+        &[],
+        &crate::exec::dev_roots::DevRoots::default(),
+    ) {
         Ok(backend) => Arc::new(backend),
         Err(error) => {
             eprintln!("note: bwrap unavailable here, Linux observation skipped: {error}");

@@ -1,14 +1,21 @@
-//! The durable backend: ego's sessions, run controller, trust and sandbox
-//! behind the kernel's [`AcpBackend`] port. One module per method family.
+//! ACP requests over Ego's durable sessions, run controller, trust and sandbox.
 
 use super::*;
 
+mod attach_v1;
 mod auth;
+mod close_delete;
 mod controls;
 mod extensions_v2;
 mod fork;
+mod new_session;
+mod open_session;
+use open_session::{AttachmentInput, OpenRoot, PreparedAttachment, Replay, attachment_busy};
 mod prompt;
 mod resume;
+mod router;
+pub(super) use router::routes;
+pub(in crate::serve) use router::{ExtensionPorts, extension_capabilities};
 mod session;
 mod sessions_v2;
 
@@ -31,6 +38,7 @@ where
     confinement: Option<Arc<dyn SessionConfinementAdmission>>,
     trust: Option<Arc<dyn SessionTrustAdmission>>,
     notices: AcpNotices,
+    auth: Option<Arc<dyn crate::auth::AuthPort>>,
     sessions: Sessions,
     unadmitted: UnadmittedSessions,
     client_capabilities: Arc<Mutex<ClientInit>>,
@@ -61,6 +69,7 @@ where
         confinement: Option<Arc<dyn SessionConfinementAdmission>>,
         trust: Option<Arc<dyn SessionTrustAdmission>>,
         notices: AcpNotices,
+        auth: Option<Arc<dyn crate::auth::AuthPort>>,
     ) -> Self {
         let sessions = Sessions::new(controller.retention().completed_receipts());
         let unadmitted = UnadmittedSessions {
@@ -99,6 +108,7 @@ where
             confinement,
             trust,
             notices,
+            auth,
             sessions,
             unadmitted,
             client_capabilities,
@@ -125,7 +135,7 @@ where
     }
 }
 
-impl<S, E, C, I> AcpBackend for DurableBackend<S, E, C, I>
+impl<S, E, C, I> DurableBackend<S, E, C, I>
 where
     S: SessionStore + 'static,
     E: RunExecutor + 'static,
@@ -149,14 +159,6 @@ where
 
     fn agent_info(&self) -> v1::Implementation {
         v1::Implementation::new("ego", env!("CARGO_PKG_VERSION"))
-    }
-
-    fn auth_methods(&self) -> Vec<ego_acp::backend::AuthChoice> {
-        self.auth_methods_durable()
-    }
-
-    fn authenticate(&self, method_id: String) -> ego_acp::backend::AuthFuture {
-        self.authenticate_durable(method_id)
     }
 
     fn capabilities_v2(&self) -> agent_client_protocol_schema::v2::AgentCapabilities {
@@ -210,7 +212,7 @@ where
         // A custom capability lives in `_meta`; accepted on the capabilities
         // object and on the request itself.
         let declared = |meta: Option<&serde_json::Map<String, serde_json::Value>>| {
-            meta.and_then(|meta| meta.get(crate::project::CARD_REPLAY_CAPABILITY))
+            meta.and_then(|meta| meta.get(ego_acp::ns::CARD_REPLAY))
                 .and_then(|card| card.get("version"))
                 .and_then(serde_json::Value::as_u64)
                 == Some(1)
@@ -218,125 +220,6 @@ where
         client.card_replay =
             declared(request.capabilities.meta.as_ref()) || declared(request.meta.as_ref());
         client.session_fork = fork::session_fork_declared(request.capabilities.meta.as_ref());
-    }
-
-    fn close_session_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::CloseSessionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::CloseSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.close_session_v2_durable(request, responder, connection)
-    }
-
-    fn delete_session_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::DeleteSessionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::DeleteSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.delete_session_v2_durable(request, responder, connection)
-    }
-
-    fn set_config_option_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::SetSessionConfigOptionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::SetSessionConfigOptionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.set_config_option_v2_durable(request, responder, connection)
-    }
-
-    fn fork_session_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::ForkSessionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::ForkSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.fork_session_v2_durable(request, responder, connection)
-    }
-
-    fn list_sessions_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::ListSessionsRequest,
-        responder: Responder<agent_client_protocol_schema::v2::ListSessionsResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.list_sessions_v2_durable(request, responder, connection)
-    }
-
-    fn cancel_tool_call_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::CancelToolCallRequest,
-        responder: Responder<agent_client_protocol_schema::v2::CancelToolCallResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.cancel_tool_call_v2_durable(request, responder, connection)
-    }
-
-    fn resume_session_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::ResumeSessionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::ResumeSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.resume_session_v2_durable(request, responder, connection)
-    }
-
-    fn new_session_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::NewSessionRequest,
-        responder: Responder<agent_client_protocol_schema::v2::NewSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.new_session_v2_durable(request, responder, connection)
-    }
-
-    fn prompt_v2(
-        &self,
-        request: agent_client_protocol_schema::v2::PromptRequest,
-        responder: Responder<agent_client_protocol_schema::v2::PromptResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.prompt_v2_durable(request, responder, connection)
-    }
-
-    fn retry_v2(
-        &self,
-        request: AcpRetryRequest,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        // The same control on both versions: the wire session id names the
-        // turn whose provider backoff ends.
-        self.retry_v1(request, responder, connection)
-    }
-
-    fn compact_v2(
-        &self,
-        request: AcpCompactRequest,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.compact_v2_durable(request, responder, connection)
-    }
-
-    fn pause_v2(
-        &self,
-        request: AcpHoldRequest<false>,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.hold_v2(request, responder, connection)
-    }
-
-    fn release_v2(
-        &self,
-        request: AcpHoldRequest<true>,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.hold_v2(request, responder, connection)
     }
 
     fn cancel_v2(
@@ -363,147 +246,5 @@ where
             name: info.name.clone(),
             version: info.version.clone(),
         });
-    }
-
-    fn new_session(
-        &self,
-        request: v1::NewSessionRequest,
-        responder: Responder<v1::NewSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.new_session_v1(request, responder, connection)
-    }
-
-    fn list_sessions(
-        &self,
-        request: v1::ListSessionsRequest,
-        responder: Responder<v1::ListSessionsResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.list_sessions_v1(request, responder, connection)
-    }
-
-    fn load_session(
-        &self,
-        request: v1::LoadSessionRequest,
-        responder: Responder<v1::LoadSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.load_session_v1(request, responder, connection)
-    }
-
-    fn resume_session(
-        &self,
-        request: v1::ResumeSessionRequest,
-        responder: Responder<v1::ResumeSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.resume_session_v1(request, responder, connection)
-    }
-
-    fn fork_session(
-        &self,
-        request: v1::ForkSessionRequest,
-        responder: Responder<v1::ForkSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.fork_session_v1(request, responder, connection)
-    }
-
-    fn delete_session(
-        &self,
-        request: v1::DeleteSessionRequest,
-        responder: Responder<v1::DeleteSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.delete_session_v1(request, responder, connection)
-    }
-
-    fn close_session(
-        &self,
-        request: v1::CloseSessionRequest,
-        responder: Responder<v1::CloseSessionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.close_session_v1(request, responder, connection)
-    }
-
-    fn mcp_message(
-        &self,
-        notification: v1::MessageMcpNotification,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.mcp_message_v1(notification, connection)
-    }
-
-    fn cancel(
-        &self,
-        notification: v1::CancelNotification,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.cancel_v1(notification, connection)
-    }
-
-    fn prompt(
-        &self,
-        request: v1::PromptRequest,
-        responder: Responder<v1::PromptResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.prompt_v1(request, responder, connection)
-    }
-
-    fn steer(
-        &self,
-        request: AcpSteerRequest,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.steer_v1(request, responder, connection)
-    }
-
-    fn retry(
-        &self,
-        request: AcpRetryRequest,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.retry_v1(request, responder, connection)
-    }
-
-    fn compact(
-        &self,
-        request: AcpCompactRequest,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.compact_v1(request, responder, connection)
-    }
-
-    fn pause(
-        &self,
-        request: AcpHoldRequest<false>,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.pause_v1(request, responder, connection)
-    }
-
-    fn release(
-        &self,
-        request: AcpHoldRequest<true>,
-        responder: Responder<serde_json::Value>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.release_v1(request, responder, connection)
-    }
-
-    fn set_config_option(
-        &self,
-        request: v1::SetSessionConfigOptionRequest,
-        responder: Responder<v1::SetSessionConfigOptionResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> BackendFuture {
-        self.set_config_option_v1(request, responder, connection)
     }
 }

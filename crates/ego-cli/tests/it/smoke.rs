@@ -1,6 +1,6 @@
 //! The one check no fixture can make: the provider accepted the body.
 //!
-//! `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §9
+//! `ARCHITECTURE.md`
 //! splits "the same contract" into five checks. Four are offline and live in
 //! `crates/ego-ai/tests/it/conformance.rs`, which replays committed transcripts. The fifth
 //! cannot be made offline **at all**, and that asymmetry is the honest core of
@@ -26,13 +26,9 @@
 //!
 //! # What bounds the spend
 //!
-//! [`BudgetGate`], and nothing invented here. Every smoke generation reserves
-//! against a session limit of a few cents with an output ceiling of tens of
-//! tokens, a fixed short prompt and thinking off. If the reservation exceeds the limit
-//! the gate refuses and the test fails **without sending anything**, which is
-//! the fail-closed direction — and it has a second pleasant property: a smoke
-//! that could overspend is a budget-gate bug, found by the test that was
-//! trying not to spend.
+//! Fixed short prompts, explicit output ceilings, and operator review of
+//! the requested models and prices before opting in. The product's budget
+//! gate records actual spend; it is not a pre-send price ceiling.
 //!
 //! # `EGO_SMOKE_RECORD=1` closes the loop
 //!
@@ -72,8 +68,9 @@ use futures::future::BoxFuture;
 mod profiles;
 use profiles::{
     ANTHROPIC, BEDROCK, DEEPSEEK, GEMINI, GITHUB_COPILOT, MINIMAX_OAUTH, NOUS, OLLAMA, OPENAI,
-    OPENAI_CODEX, OPENROUTER, Profile, TOOL_CEILING, VERTEX, XAI_OAUTH, built, canonical,
-    request_fixture, tool_calling, write,
+    OPENAI_CODEX, OPENROUTER, OPENROUTER_DEEPSEEK, OPENROUTER_GLM, OPENROUTER_KIMI,
+    OPENROUTER_QWEN, Profile, VERTEX, XAI_OAUTH, built, canonical, request_fixture, tool_calling,
+    write,
 };
 
 /// The variable that turns any of this on, and the only thing it is for.
@@ -110,12 +107,7 @@ fn usd(decimal: &str) -> Money {
     )
 }
 
-/// A price list deliberately above every real one, so the reservation the gate
-/// admits is an over-estimate of what this run can cost.
-///
-/// Over-reserving is the safe direction for a bound: the gate refuses too
-/// often and never too rarely. A quote copied from a vendor's page would be a
-/// number that goes stale in the direction that spends money.
+/// A synthetic quote for the generation attempt; not a provider-side cap.
 fn pessimistic_quote() -> PricingQuote {
     let rate = |d: &str| Some(d.parse::<Amount>().expect("a valid rate"));
     PricingQuote {
@@ -131,23 +123,16 @@ fn pessimistic_quote() -> PricingQuote {
     }
 }
 
-/// Capabilities that bound a reservation and claim nothing else.
-///
-/// A smoke does not resolve a model — resolution is what the *product* does,
-/// and this file is about the bytes — so the context window here is only what
-/// `BudgetGate::admit` needs to compute an upper bound.
-///
-/// The output ceiling is the **largest** any smoke request asks for, not the
-/// smallest: `budget::ceilings` takes `requested.min(max)`, so a capability
-/// that undercut a request would quietly bound the reservation below what the
-/// provider may actually emit — an under-estimate, which is the one direction
-/// a spending bound must never err in.
+/// Capabilities for binding the test attempt. The smoke does not resolve a model.
 fn caps() -> ModelCapabilities {
     ModelCapabilities {
         schema_version: ModelCapabilities::SCHEMA_VERSION,
         audio_input: ego_core::generator::capabilities::AudioInputSupport::Unknown,
         max_context_tokens: Some(8_192),
-        max_output_tokens: Some(TOOL_CEILING),
+        max_output_tokens: profiles::ALL
+            .iter()
+            .map(|profile| profile.ceilings.tool)
+            .max(),
         max_tools: Some(8),
         supports_parallel_tool_calls: false,
         reasoning_carryover: ReasoningCarryover::Unsupported,
@@ -159,24 +144,6 @@ fn caps() -> ModelCapabilities {
         image_input: ImageInputSupport::Unknown,
         default_reasoning_effort: None,
     }
-}
-
-/// Prove the spend is bounded *before* anything is sent.
-///
-/// The reservation is the product's own gate, not a second mechanism: if this
-/// request could cost more than a few cents the gate refuses here, and no
-/// socket is opened.
-fn bounded(req: &GenRequest, metering: &Metering) {
-    let quote = pessimistic_quote();
-    let quote = match metering {
-        Metering::Unmetered { .. } => None,
-        _ => Some(quote),
-    };
-    let mut gate = BudgetGate::new(usd("0.05"));
-    gate.admit(metering, quote.as_ref(), req, &caps())
-        .unwrap_or_else(|refused| {
-            panic!("a smoke request must fit in five cents, and this one does not: {refused:?}")
-        });
 }
 
 /// The observed response remains a test concern; the adapter still owns the
@@ -275,18 +242,18 @@ fn attempt_for(gate: &mut BudgetGate, req: &GenRequest, metering: &Metering) -> 
         Metering::Unmetered { .. } => None,
         _ => Some(pessimistic_quote()),
     };
-    let reservation = gate
+    let admission = gate
         .admit(metering, quote.as_ref(), req, &caps())
         .unwrap_or_else(|err| panic!("smoke request was not admitted: {err:?}"));
     GenerationAttempt::new(
         ego_core::event::id::GenerationId::new(),
-        reservation,
+        admission,
         metering,
         quote.as_ref(),
         req,
         &caps(),
     )
-    .expect("attempt matches its reservation")
+    .expect("attempt matches its admission")
 }
 
 /// One request, sent through the final generator/adapter boundary, with the
@@ -329,7 +296,7 @@ async fn send(
 ///
 /// SSE reserves a line beginning `:` for comments and every decoder skips
 /// them, so provenance travels *inside* the evidence rather than in a README
-/// beside it — which is the gap `docs/internals/12-cline-provider-survey.md:749-760`
+/// beside it — which is the gap `internals/12-cline-provider-survey.md:749-760`
 /// found in the harness it studied.
 fn transcript_fixture(profile: &Profile, model: &str, when: &str, transcript: &str) -> String {
     format!(
@@ -353,14 +320,14 @@ async fn smoke(profile: &Profile, when: &str) {
     }
     let row = (profile.row)();
     let transport = SmokeTransport::new().await;
-    let creds = ego_cli::auth::request_credentials(profile.id, transport.http.as_ref())
+    // The row's id, not the profile's: several profiles can share one row.
+    let creds = ego_cli::auth::request_credentials(row.id(), transport.http.as_ref())
         .await
         .unwrap_or_else(|err| panic!("{} credential preparation failed: {err}", profile.id));
     let http = Arc::clone(&transport.http);
 
     // --- check 5, for the canonical body ---
     let req = canonical(profile);
-    bounded(&req, &profile.metering());
     let (status, transcript, events, request_json) = send(
         &row,
         profile.wire,
@@ -413,7 +380,6 @@ async fn smoke(profile: &Profile, when: &str) {
 
     // --- the tool-calling transcript ---
     let tools = tool_calling(profile);
-    bounded(&tools, &profile.metering());
     let (status, tool_transcript, _, _) = send(
         &row,
         profile.wire,
@@ -457,6 +423,17 @@ async fn smoke(profile: &Profile, when: &str) {
         "{} answered 200 for a model that does not exist",
         profile.id
     );
+    // The gateway's authenticated error body can include the account identifier.
+    let error_body = if row.id() == "openrouter" {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&error_body).expect("OpenRouter refusal to be JSON");
+        body.as_object_mut()
+            .expect("OpenRouter refusal to be a JSON object")
+            .remove("user_id");
+        body.to_string()
+    } else {
+        error_body
+    };
     write(
         profile,
         "error",
@@ -624,6 +601,30 @@ async fn openrouter_accepts_the_body_this_build_sends() {
 }
 
 #[tokio::test]
+#[ignore = "sends a real, billable request; set EGO_SMOKE=openrouter-deepseek"]
+async fn openrouter_deepseek_accepts_the_body_this_build_sends() {
+    smoke(&OPENROUTER_DEEPSEEK, &today()).await;
+}
+
+#[tokio::test]
+#[ignore = "sends a real, billable request; set EGO_SMOKE=openrouter-glm"]
+async fn openrouter_glm_accepts_the_body_this_build_sends() {
+    smoke(&OPENROUTER_GLM, &today()).await;
+}
+
+#[tokio::test]
+#[ignore = "sends a real, billable request; set EGO_SMOKE=openrouter-kimi"]
+async fn openrouter_kimi_accepts_the_body_this_build_sends() {
+    smoke(&OPENROUTER_KIMI, &today()).await;
+}
+
+#[tokio::test]
+#[ignore = "sends a real, billable request; set EGO_SMOKE=openrouter-qwen"]
+async fn openrouter_qwen_accepts_the_body_this_build_sends() {
+    smoke(&OPENROUTER_QWEN, &today()).await;
+}
+
+#[tokio::test]
 #[ignore = "sends a real, billable request; set EGO_SMOKE=gemini"]
 async fn gemini_accepts_the_body_this_build_sends() {
     smoke(&GEMINI, &today()).await;
@@ -653,40 +654,25 @@ fn a_provider_that_was_not_named_is_not_smoked() {
     assert!(!named("true", "openai"));
 }
 
-/// Every current profile has a smoke here; retired xAI Chat does not.
-///
-/// Check 5 — that the provider *accepts* the body check 1 pinned — is the one
-/// `tests/conformance.rs` says cannot be made offline, and this file is where
-/// it lives. A profile with four offline families and no smoke has four
-/// answers and no way to ask the fifth question, which for a **candidate** is
-/// the whole of what stands between it and membership: the smoke is not a
-/// nicety it lacks, it is the mechanism by which it would stop being a
-/// candidate.
-///
-/// Read off this file's own source because Rust cannot enumerate its test
-/// functions. Anchored on the `#[ignore]` reason rather than the function
-/// name: the reason is what tells an operator which provider to name in
-/// `EGO_SMOKE`, so a smoke that is present but unrunnable-by-instruction fails
-/// here too.
+// Catches: a current profile is missing its compiled, opt-in smoke case, or
+// the retired API-key case becomes available to run against the old endpoint.
 #[test]
 fn every_current_profile_has_a_smoke_and_retired_xai_does_not() {
-    let source = include_str!("smoke.rs");
+    let tests = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--list", "--ignored", "smoke::"])
+        .output()
+        .expect("list the binary's ignored smoke cases");
+    assert!(tests.status.success(), "{tests:?}");
+    let listing = std::str::from_utf8(&tests.stdout).expect("test listing is UTF-8");
+    let registered = |name: &str| listing.lines().any(|line| line.ends_with(name));
     for profile in profiles::ALL {
-        let instruction = format!("set {OPT_IN}={}", profile.id);
-        if profile.id == "xai" {
-            assert!(
-                !source.contains("set EGO_SMOKE=xai\"]"),
-                "the API-key xAI fixture targets the retired Chat endpoint and must not be live-smoked"
-            );
-            continue;
-        }
-        assert!(
-            source.contains(&instruction),
-            "{} has offline fixtures and no smoke, so check 5 can never be \
-             asked of it. Add one calling `smoke(&{}, &today())`, ignored with \
-             `{instruction}`.",
-            profile.id,
-            profile.id.to_uppercase()
+        let smoke_name = format!(
+            "smoke::{}_accepts_the_body_this_build_sends: test",
+            profile.id.replace('-', "_")
         );
+        assert!(registered(&smoke_name), "{smoke_name}\n{listing}");
     }
+    assert!(!registered(
+        "smoke::xai_accepts_the_body_this_build_sends: test"
+    ));
 }

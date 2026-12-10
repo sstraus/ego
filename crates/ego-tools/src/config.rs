@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 
 use ego_core::config::{
     ConfigLayer, ManagedConfigKey, ManagedConfigValue, ManagedRuleEffect, McpHttpAuth,
-    McpLayerEntry, McpServerConfig, RuleMutation, RuleSnapshot, Source, UserConfigBatch,
-    UserConfigEditHandle, UserConfigEditResult, UserConfigError, UserConfigMutation,
-    UserConfigMutationResult, UserConfigPublication, UserConfigSnapshot, UserConfigStore,
-    UserConfigTarget,
+    McpLayerEntry, McpServerConfig, RuleMutation, RuleSnapshot, Source, UserConfigEditResult,
+    UserConfigError, UserConfigMutation, UserConfigMutationResult, UserConfigPublication,
+    UserConfigSnapshot, UserConfigStore, UserConfigTarget,
 };
 use ego_core::permit::rule::{Rule, RuleId};
 use fd_lock::RwLock;
@@ -18,7 +17,7 @@ use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value, value};
 
-use crate::privacy::{PrivatePathKind, harden_private_path};
+use crate::privacy::{PrivatePathKind, validate_private_path};
 use crate::store::{AtomicReplacePublication, StoreIo};
 
 /// The real filesystem adapter for one user `config.toml` authority.
@@ -193,54 +192,35 @@ where
             candidate_cleanup_warning: None,
         })
     }
-
-    pub fn prepare_edit(&self) -> Result<Box<dyn UserConfigEditHandle>, UserConfigError> {
-        <Self as UserConfigStore>::prepare_edit(self)
-    }
-
-    pub fn publish_edit(
-        &self,
-        edit: Box<dyn UserConfigEditHandle>,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        <Self as UserConfigStore>::publish_edit(self, edit)
-    }
-
-    pub fn discard_edit(&self, edit: Box<dyn UserConfigEditHandle>) -> Result<(), UserConfigError> {
-        <Self as UserConfigStore>::discard_edit(self, edit)
-    }
 }
 
-struct OsUserConfigEdit {
+/// A private sibling candidate, consumed when editing is published or discarded.
+pub struct OsUserConfigEdit {
     candidate_path: PathBuf,
     authority_digest: [u8; 32],
 }
 
-impl UserConfigEditHandle for OsUserConfigEdit {
-    fn candidate_path(&self) -> &Path {
+impl OsUserConfigEdit {
+    pub fn candidate_path(&self) -> &Path {
         &self.candidate_path
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
-        self
     }
 }
 
-struct OsUserConfigBatch {
+/// A preview of one setup transaction, bound to its source file.
+pub struct OsUserConfigBatch {
     path: PathBuf,
     before: String,
     candidate: String,
     changes: Vec<UserConfigMutation>,
 }
 
-impl UserConfigBatch for OsUserConfigBatch {
-    fn before(&self) -> &str {
+impl OsUserConfigBatch {
+    pub fn before(&self) -> &str {
         &self.before
     }
-    fn candidate(&self) -> &str {
+
+    pub fn candidate(&self) -> &str {
         &self.candidate
-    }
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
-        self
     }
 }
 
@@ -375,15 +355,23 @@ where
             publication,
         })
     }
+}
 
-    fn managed_batch(
+impl<I> OsUserConfigStore<I>
+where
+    I: std::ops::Deref + Send + Sync,
+    I::Target: StoreIo,
+{
+    /// Validate and publish up to 64 managed operations to one target.
+    pub fn managed_batch(
         &self,
         changes: Vec<UserConfigMutation>,
     ) -> Result<UserConfigEditResult, UserConfigError> {
         self.managed_transaction(changes, None)
     }
 
-    fn managed_batch_conditional(
+    /// Compare and publish under the same cross-process lock as every writer.
+    pub fn managed_batch_conditional(
         &self,
         changes: Vec<UserConfigMutation>,
         expected: &str,
@@ -391,7 +379,8 @@ where
         self.managed_transaction(changes, Some(expected))
     }
 
-    fn revision_snapshot(
+    /// Capture an opaque target-bound revision with its stored projection.
+    pub fn revision_snapshot(
         &self,
         target: UserConfigTarget,
     ) -> Result<(UserConfigSnapshot, String), UserConfigError> {
@@ -403,10 +392,11 @@ where
         Ok((snapshot, revision))
     }
 
-    fn prepare_batch(
+    /// Preview without creating a lock, directory, or candidate.
+    pub fn prepare_batch(
         &self,
         changes: Vec<UserConfigMutation>,
-    ) -> Result<Box<dyn UserConfigBatch>, UserConfigError> {
+    ) -> Result<OsUserConfigBatch, UserConfigError> {
         if changes.is_empty()
             || changes
                 .iter()
@@ -418,30 +408,28 @@ where
         }
         let (before, _) = read_user_config(&*self.io, &self.path)?;
         let candidate = batch_candidate(&before, &changes)?;
-        Ok(Box::new(OsUserConfigBatch {
+        Ok(OsUserConfigBatch {
             path: self.path.clone(),
             before,
             candidate,
             changes,
-        }))
+        })
     }
 
-    fn publish_batch(
+    /// Compare and publish the exact preview once.
+    pub fn publish_batch(
         &self,
-        batch: Box<dyn UserConfigBatch>,
+        batch: OsUserConfigBatch,
     ) -> Result<UserConfigEditResult, UserConfigError> {
         self.publish_batch_checked(batch, &|| Ok(()))
     }
 
-    fn publish_batch_checked(
+    /// Recheck the reviewed inputs while holding the publication lock.
+    pub fn publish_batch_checked(
         &self,
-        batch: Box<dyn UserConfigBatch>,
+        batch: OsUserConfigBatch,
         check: &dyn Fn() -> Result<(), UserConfigError>,
     ) -> Result<UserConfigEditResult, UserConfigError> {
-        let batch = batch
-            .into_any()
-            .downcast::<OsUserConfigBatch>()
-            .map_err(|_| UserConfigError::new("setup batch does not belong to OS config store"))?;
         if batch.path != self.path {
             return Err(UserConfigError::new("setup batch target changed"));
         }
@@ -483,29 +471,27 @@ where
         })
     }
 
-    fn prepare_edit(&self) -> Result<Box<dyn UserConfigEditHandle>, UserConfigError> {
+    /// Copy the current user document into a private sibling candidate.
+    pub fn prepare_edit(&self) -> Result<OsUserConfigEdit, UserConfigError> {
         let bytes = read_user_config_bytes(&*self.io, &self.path)?;
         parse_user_config_bytes(&bytes, "user config")?;
         let authority_digest = sha256(&bytes);
         let candidate_path = create_edit_candidate(&self.path, &bytes)?;
-        Ok(Box::new(OsUserConfigEdit {
+        Ok(OsUserConfigEdit {
             candidate_path,
             authority_digest,
-        }))
+        })
     }
 
-    fn publish_edit(
+    /// Validate and compare-and-publish the prepared candidate.
+    pub fn publish_edit(
         &self,
-        edit: Box<dyn UserConfigEditHandle>,
+        edit: OsUserConfigEdit,
     ) -> Result<UserConfigEditResult, UserConfigError> {
-        let edit = edit
-            .into_any()
-            .downcast::<OsUserConfigEdit>()
-            .map_err(|_| {
-                UserConfigError::new("edit handle does not belong to the OS config store")
-            })?;
         validate_candidate_path(&self.path, &edit.candidate_path)?;
-        validate_candidate_file(&edit.candidate_path)?;
+        validate_private_path(&edit.candidate_path, PrivatePathKind::File).map_err(|error| {
+            UserConfigError::new(format!("user config edit candidate: {error}"))
+        })?;
         let candidate = self
             .io
             .read(&edit.candidate_path)
@@ -562,13 +548,8 @@ where
         }
     }
 
-    fn discard_edit(&self, edit: Box<dyn UserConfigEditHandle>) -> Result<(), UserConfigError> {
-        let edit = edit
-            .into_any()
-            .downcast::<OsUserConfigEdit>()
-            .map_err(|_| {
-                UserConfigError::new("edit handle does not belong to the OS config store")
-            })?;
+    /// Remove only the candidate named by the prepared edit.
+    pub fn discard_edit(&self, edit: OsUserConfigEdit) -> Result<(), UserConfigError> {
         validate_candidate_path(&self.path, &edit.candidate_path)?;
         self.io
             .remove_file(&edit.candidate_path)
@@ -668,6 +649,21 @@ fn apply(
         UserConfigMutation::NumberAccounts => {
             write_account_numbers(document, parsed, assign_account_numbers(parsed, None)?)
         }
+        UserConfigMutation::RememberAccount { id } => {
+            let connection = parsed
+                .connections
+                .get(&id)
+                .ok_or_else(|| UserConfigError::new("the selected account is no longer saved"))?;
+            if parsed.last_accounts.get(&connection.vendor) == Some(&id) {
+                return Ok(false);
+            }
+            set_table_path(
+                document.as_table_mut(),
+                &["last_accounts", &connection.vendor],
+                value(id),
+            )?;
+            Ok(true)
+        }
         UserConfigMutation::RemoveConnection { id, expected } => {
             if parsed.connections.get(&id) != Some(&expected) {
                 return Err(UserConfigError::new(
@@ -691,6 +687,13 @@ fn apply(
                 .remove(&id);
             if parsed.connection.as_deref() == Some(&id) {
                 document.as_table_mut().remove("connection");
+            }
+            if parsed.last_accounts.get(&expected.vendor) == Some(&id)
+                && let Some(table) = document
+                    .get_mut("last_accounts")
+                    .and_then(Item::as_table_like_mut)
+            {
+                table.remove(&expected.vendor);
             }
             Ok(true)
         }
@@ -1127,183 +1130,15 @@ fn managed_value(
     key: &ManagedConfigKey,
     document: &DocumentMut,
 ) -> Option<ManagedConfigValue> {
-    match target {
-        UserConfigTarget::Base => match key {
-            ManagedConfigKey::ExecPaths => {
-                parsed.exec_paths.clone().map(ManagedConfigValue::ExecPaths)
-            }
-            ManagedConfigKey::AuthHeaders(provider) => {
-                document
-                    .get("auth")?
-                    .as_table_like()?
-                    .get(provider)?
-                    .as_table_like()?
-                    .get("headers")?;
-                Some(ManagedConfigValue::AuthHeaders(
-                    parsed.auth.get(provider)?.headers.clone(),
-                ))
-            }
-            ManagedConfigKey::AuthCredentialCommand(provider) => parsed
-                .auth
-                .get(provider)?
-                .credential_command
-                .clone()
-                .map(ManagedConfigValue::AuthCredentialCommand),
-            ManagedConfigKey::Roots => parsed.roots.clone().map(ManagedConfigValue::Roots),
-            ManagedConfigKey::Model => parsed.model.clone().map(ManagedConfigValue::Model),
-            ManagedConfigKey::Thinking => parsed.thinking.map(ManagedConfigValue::Thinking),
-            ManagedConfigKey::Mode => parsed.mode.map(ManagedConfigValue::Mode),
-            ManagedConfigKey::Sandbox => parsed.sandbox.map(ManagedConfigValue::Sandbox),
-            ManagedConfigKey::ExecEnv => parsed
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env)
-                .map(ManagedConfigValue::ExecEnv),
-            ManagedConfigKey::ExecEnvAllowlist => parsed
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env_allowlist.clone())
-                .map(ManagedConfigValue::ExecEnvAllowlist),
-            ManagedConfigKey::Network => parsed.network.map(ManagedConfigValue::Network),
-            ManagedConfigKey::WebPrivateNetwork => parsed
-                .web_private_network
-                .map(ManagedConfigValue::WebPrivateNetwork),
-            ManagedConfigKey::Budget => parsed.budget.clone().map(ManagedConfigValue::Budget),
-            ManagedConfigKey::Bare => parsed.bare.map(ManagedConfigValue::Bare),
-            ManagedConfigKey::Memory => parsed.memory.map(ManagedConfigValue::Memory),
-            ManagedConfigKey::Checkpoints => {
-                parsed.checkpoints.map(ManagedConfigValue::Checkpoints)
-            }
-            ManagedConfigKey::Tools => parsed.tools.clone().map(ManagedConfigValue::Tools),
-            ManagedConfigKey::SessionsCompress => parsed
-                .sessions
-                .as_ref()
-                .and_then(|sessions| sessions.compress)
-                .map(ManagedConfigValue::SessionsCompress),
-            ManagedConfigKey::Cache => parsed.cache.map(ManagedConfigValue::Cache),
-            ManagedConfigKey::CompactionIdleMarginSeconds => parsed
-                .compaction
-                .and_then(|compaction| compaction.idle_margin_seconds)
-                .map(ManagedConfigValue::CompactionIdleMarginSeconds),
-            ManagedConfigKey::CompactionIdleThreshold => parsed
-                .compaction
-                .and_then(|compaction| compaction.idle_threshold)
-                .map(ManagedConfigValue::CompactionIdleThreshold),
-            ManagedConfigKey::InstructionsMaxFiles => parsed
-                .instructions
-                .as_ref()
-                .and_then(|instructions| instructions.max_files)
-                .and_then(std::num::NonZeroUsize::new)
-                .map(ManagedConfigValue::InstructionsMaxFiles),
-            ManagedConfigKey::Lsp => parsed.lsp.map(ManagedConfigValue::Lsp),
-            ManagedConfigKey::BuildRecipes => {
-                parsed.build_recipes.map(ManagedConfigValue::BuildRecipes)
-            }
-            ManagedConfigKey::McpTasks => parsed.mcp_tasks.map(ManagedConfigValue::McpTasks),
-            ManagedConfigKey::Keybindings => parsed
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.keybindings.clone())
-                .map(ManagedConfigValue::Keybindings),
-            ManagedConfigKey::Vim => parsed
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.vim)
-                .map(ManagedConfigValue::Vim),
-            ManagedConfigKey::CompactionIdle => parsed
-                .compaction
-                .and_then(|compaction| compaction.idle)
-                .map(ManagedConfigValue::CompactionIdle),
-            ManagedConfigKey::CompactionHeadless => parsed
-                .compaction
-                .and_then(|compaction| compaction.headless)
-                .map(ManagedConfigValue::CompactionHeadless),
-            ManagedConfigKey::DoctorNetwork => {
-                parsed.doctor_network.map(ManagedConfigValue::DoctorNetwork)
-            }
-            ManagedConfigKey::RecapEnabled => parsed
-                .recap
-                .and_then(|recap| recap.enabled)
-                .map(ManagedConfigValue::RecapEnabled),
-            ManagedConfigKey::RecapAfterMinutes => parsed
-                .recap
-                .and_then(|recap| recap.after_minutes)
-                .map(ManagedConfigValue::RecapAfterMinutes),
-            ManagedConfigKey::PermissionsJudge => parsed
-                .permissions
-                .as_ref()
-                .and_then(|permissions| permissions.judge.clone())
-                .map(ManagedConfigValue::PermissionsJudge),
-            ManagedConfigKey::StatuslineTemplate => parsed
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.statusline.as_ref())
-                .and_then(|statusline| statusline.template.clone())
-                .map(ManagedConfigValue::StatuslineTemplate),
-            ManagedConfigKey::SessionDir | ManagedConfigKey::ArtifactDir => None,
-        },
-        UserConfigTarget::Profile(name) => {
-            let profile = parsed.profile.get(name.as_str())?;
-            match key {
-                ManagedConfigKey::ExecPaths => profile
-                    .exec_paths
-                    .clone()
-                    .map(ManagedConfigValue::ExecPaths),
-                ManagedConfigKey::AuthHeaders(_) | ManagedConfigKey::AuthCredentialCommand(_) => {
-                    None
-                }
-                ManagedConfigKey::Roots => profile.roots.clone().map(ManagedConfigValue::Roots),
-                ManagedConfigKey::Model => profile.model.clone().map(ManagedConfigValue::Model),
-                ManagedConfigKey::Thinking => profile.thinking.map(ManagedConfigValue::Thinking),
-                ManagedConfigKey::Mode => profile.mode.map(ManagedConfigValue::Mode),
-                ManagedConfigKey::Sandbox => profile.sandbox.map(ManagedConfigValue::Sandbox),
-                ManagedConfigKey::ExecEnv => profile
-                    .exec
-                    .as_ref()
-                    .and_then(|exec| exec.env)
-                    .map(ManagedConfigValue::ExecEnv),
-                ManagedConfigKey::ExecEnvAllowlist => profile
-                    .exec
-                    .as_ref()
-                    .and_then(|exec| exec.env_allowlist.clone())
-                    .map(ManagedConfigValue::ExecEnvAllowlist),
-                ManagedConfigKey::Network => profile.network.map(ManagedConfigValue::Network),
-                ManagedConfigKey::Budget => profile.budget.clone().map(ManagedConfigValue::Budget),
-                ManagedConfigKey::PermissionsJudge => profile
-                    .permissions
-                    .as_ref()
-                    .and_then(|permissions| permissions.judge.clone())
-                    .map(ManagedConfigValue::PermissionsJudge),
-                ManagedConfigKey::SessionDir => {
-                    profile.session_dir.clone().map(ManagedConfigValue::Path)
-                }
-                ManagedConfigKey::ArtifactDir => {
-                    profile.artifact_dir.clone().map(ManagedConfigValue::Path)
-                }
-                ManagedConfigKey::Bare
-                | ManagedConfigKey::WebPrivateNetwork
-                | ManagedConfigKey::StatuslineTemplate
-                | ManagedConfigKey::Keybindings
-                | ManagedConfigKey::Vim
-                | ManagedConfigKey::CompactionIdle
-                | ManagedConfigKey::CompactionIdleMarginSeconds
-                | ManagedConfigKey::CompactionIdleThreshold
-                | ManagedConfigKey::Cache
-                | ManagedConfigKey::Tools
-                | ManagedConfigKey::Checkpoints
-                | ManagedConfigKey::SessionsCompress
-                | ManagedConfigKey::InstructionsMaxFiles
-                | ManagedConfigKey::CompactionHeadless
-                | ManagedConfigKey::DoctorNetwork
-                | ManagedConfigKey::RecapEnabled
-                | ManagedConfigKey::RecapAfterMinutes
-                | ManagedConfigKey::Memory
-                | ManagedConfigKey::Lsp
-                | ManagedConfigKey::BuildRecipes
-                | ManagedConfigKey::McpTasks => None,
-            }
-        }
+    if let ManagedConfigKey::AuthHeaders(provider) = key {
+        document
+            .get("auth")?
+            .as_table_like()?
+            .get(provider)?
+            .as_table_like()?
+            .get("headers")?;
     }
+    parsed.managed(key, target.profile().map(|name| name.as_str()))
 }
 
 fn statusline_matches(parsed: &ConfigLayer, template: &str) -> bool {
@@ -1729,20 +1564,7 @@ fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(path)?;
-    if let Err(error) = harden_private_path(path, PrivatePathKind::File) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(file)
+    crate::privacy::create_private_file(path, false)
 }
 
 fn validate_candidate_path(authority: &Path, candidate: &Path) -> Result<(), UserConfigError> {
@@ -1768,25 +1590,6 @@ fn validate_candidate_path(authority: &Path, candidate: &Path) -> Result<(), Use
         return Err(UserConfigError::new(
             "user config edit candidate name is malformed",
         ));
-    }
-    Ok(())
-}
-
-fn validate_candidate_file(path: &Path) -> Result<(), UserConfigError> {
-    let metadata = fs::symlink_metadata(path).map_err(transaction_error)?;
-    if !metadata.file_type().is_file() {
-        return Err(UserConfigError::new(
-            "user config edit candidate is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o777 != 0o600 {
-            return Err(UserConfigError::new(
-                "user config edit candidate permissions are not mode 0600",
-            ));
-        }
     }
     Ok(())
 }

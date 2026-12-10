@@ -3,9 +3,7 @@ use super::*;
 // Catches: strict runtime roots admit Git's config but omit its default ignore.
 #[test]
 fn workspace_git_global_ignore_is_readable_without_opening_its_directory() {
-    let Some(root) = isolated(
-        "pnpm_11_layout::workspace_git_global_ignore_is_readable_without_opening_its_directory",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let git = root.join("home/.config/git");
@@ -90,8 +88,7 @@ fn pnpm_11_live_exec_uses_the_installed_engine_under_adaptive() {
 // instead opens every private file beneath it in strict workspace confinement.
 #[test]
 fn workspace_git_ignore_directory_does_not_become_a_runtime_root() {
-    let name = "pnpm_11_layout::workspace_git_ignore_directory_does_not_become_a_runtime_root";
-    let Some(root) = isolated(name) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let ignore = root.join("home/.config/git/ignore");
@@ -118,8 +115,7 @@ fn workspace_git_ignore_directory_does_not_become_a_runtime_root() {
 // pnpm environment, even though the approved contract opens the whole home.
 #[test]
 fn pnpm_home_is_writable_for_workspace_and_adaptive_without_discovery() {
-    let name = "pnpm_11_layout::pnpm_home_is_writable_for_workspace_and_adaptive_without_discovery";
-    let Some(root) = isolated(name) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let pnpm = root.join("home/Library/pnpm");
@@ -150,8 +146,6 @@ fn pnpm_home_is_writable_for_workspace_and_adaptive_without_discovery() {
 #[test]
 #[ignore = "live installed pnpm@11.15.1 and APFS clone prerequisite; run explicitly"]
 fn pnpm_11_live_dead_selector_lock_matches_unsandboxed_behavior() {
-    const NAME: &str =
-        "pnpm_11_layout::pnpm_11_live_dead_selector_lock_matches_unsandboxed_behavior";
     if let Some(root) = std::env::var_os("EGO_PNPM_STALE_ROOT") {
         let root = PathBuf::from(root);
         let workspace = root.join("workspace");
@@ -248,16 +242,10 @@ fn pnpm_11_live_dead_selector_lock_matches_unsandboxed_behavior() {
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("adaptive_admission::{NAME}"),
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("EGO_PNPM_STALE_ROOT", root.path())
-        .env("PNPM_HOME", &pnpm)
-        .output()
-        .unwrap();
-    reexec::assert_one_child_test(&output);
+    reexec::run_child(crate::reexec::child_test!(), |command| {
+        command
+            .arg("--ignored")
+            .env("EGO_PNPM_STALE_ROOT", root.path())
+            .env("PNPM_HOME", &pnpm);
+    });
 }

@@ -11,10 +11,10 @@ use crate::operation::stdio_spawn_spec;
 use crate::registry::McpToolSchemaAdmission;
 use crate::{
     McpAcpEffects, McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission,
-    McpCandidateError, McpCandidateIdentity, McpCandidateInventory, McpCandidateRequest,
-    McpCapabilities, McpClient, McpClientOptions, McpCollapsedBootstrap, McpContinuationOwner,
-    McpDuplexEffectsFactory, McpFuture, McpHttpEffects, McpHttpOperationFactory,
-    McpOperationFactory, McpStdioOperationFactory,
+    McpCandidateIdentity, McpCandidateInventory, McpCandidateRequest, McpCapabilities, McpClient,
+    McpClientOptions, McpCollapsedBootstrap, McpContinuationOwner, McpDuplexEffectsFactory,
+    McpError, McpFailure, McpFuture, McpHttpEffects, McpHttpOperationFactory, McpOperationFactory,
+    McpStdioOperationFactory,
 };
 
 pub const MCP_DEFAULT_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
@@ -63,19 +63,18 @@ impl McpRuntimeCandidateAdmission {
         self
     }
 
-    fn options(&self) -> Result<McpClientOptions, McpCandidateError> {
+    fn options(&self) -> Result<McpClientOptions, McpError> {
         let deadline = Instant::now()
             .checked_add(self.timeout.min(MCP_DEFAULT_ADMISSION_TIMEOUT))
             .ok_or_else(|| invalid_candidate("MCP candidate admission deadline overflowed"))?;
         McpClientOptions::new(self.max_sse_event_size, deadline)
-            .map_err(|error| invalid_candidate(error.to_string()))
     }
 
     fn operation_factory(
         &self,
         config: &McpServerConfig,
         bootstrap: Option<McpCollapsedBootstrap>,
-    ) -> Result<Arc<dyn McpOperationFactory>, McpCandidateError> {
+    ) -> Result<Arc<dyn McpOperationFactory>, McpError> {
         match config {
             McpServerConfig::Http(_) => McpHttpOperationFactory::runtime(
                 Arc::clone(&self.continuations),
@@ -84,8 +83,9 @@ impl McpRuntimeCandidateAdmission {
                 bootstrap,
                 Arc::clone(&self.schemas),
             )
-            .map(|factory| Arc::new(factory.with_tasks(self.tasks)) as Arc<dyn McpOperationFactory>)
-            .map_err(|error| invalid_candidate(error.to_string())),
+            .map(|factory| {
+                Arc::new(factory.with_tasks(self.tasks)) as Arc<dyn McpOperationFactory>
+            }),
             McpServerConfig::Stdio(_) => McpStdioOperationFactory::runtime(
                 Arc::clone(&self.continuations),
                 self.max_sse_event_size,
@@ -93,8 +93,7 @@ impl McpRuntimeCandidateAdmission {
                 bootstrap,
                 Arc::clone(&self.schemas),
             )
-            .map(|factory| Arc::new(factory) as Arc<dyn McpOperationFactory>)
-            .map_err(|error| invalid_candidate(error.to_string())),
+            .map(|factory| Arc::new(factory) as Arc<dyn McpOperationFactory>),
             McpServerConfig::Acp { .. } => Err(invalid_candidate(
                 "ACP factory needs its retained connection",
             )),
@@ -106,7 +105,7 @@ impl McpCandidateAdmission for McpRuntimeCandidateAdmission {
     fn admit(
         &self,
         request: McpCandidateRequest,
-    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let http_management = Arc::clone(&self.http_management);
         let stdio_management = Arc::clone(&self.stdio_management);
         let acp_management = self.acp_management.clone();
@@ -131,14 +130,12 @@ impl McpCandidateAdmission for McpRuntimeCandidateAdmission {
             if let McpServerConfig::Stdio(config) = request.config()
                 && let Some(session) = runtime.stdio_management.session_stdio()
             {
-                let spec = stdio_spawn_spec(request.admission().as_ref(), config, runtime.timeout)
-                    .map_err(|error| invalid_candidate(error.to_string()))?;
+                let spec = stdio_spawn_spec(request.admission().as_ref(), config, runtime.timeout)?;
                 let (child, inventory) = session
                     .admit(request.name().clone(), spec, options)
                     .await
                     .map_err(|error| candidate_error(error, options.deadline()))?;
-                let bootstrap = McpCollapsedBootstrap::detect(&inventory.tools)
-                    .map_err(|error| invalid_candidate(error.to_string()))?;
+                let bootstrap = McpCollapsedBootstrap::detect(&inventory.tools)?;
                 let factory = McpStdioOperationFactory::runtime_session(
                     Arc::clone(&runtime.continuations),
                     runtime.max_sse_event_size,
@@ -147,8 +144,7 @@ impl McpCandidateAdmission for McpRuntimeCandidateAdmission {
                     Arc::clone(&runtime.schemas),
                     session,
                     child,
-                )
-                .map_err(|error| invalid_candidate(error.to_string()))?;
+                )?;
                 let capabilities = McpCapabilities::new(
                     inventory.capabilities.tools.is_some(),
                     inventory.capabilities.resources.is_some(),
@@ -180,190 +176,163 @@ impl McpCandidateAdmission for McpRuntimeCandidateAdmission {
                 .map_err(|error| invalid_candidate(error.to_string()));
             }
             let server_admission = request.admission();
-            if server_admission.oauth_session().is_some() {
+            if let Some(session) = server_admission.oauth_session() {
                 server_admission
                     .authorization_headers(
                         Some(Arc::clone(&runtime.http_management)),
                         options.deadline(),
                     )
                     .await
-                    .map_err(|_| McpCandidateError::CredentialRequired)?;
+                    .map_err(|error| {
+                        if error.failure() != McpFailure::Cancelled && session.credential_required()
+                        {
+                            McpError::without_detail(McpFailure::Credential)
+                        } else {
+                            candidate_error(error, options.deadline())
+                        }
+                    })?;
             }
             let retained_acp = matches!(request.config(), McpServerConfig::Acp { .. });
             let mut acp_session = None;
-            let result = async {
-                let mut client = match request.config() {
-                    McpServerConfig::Http(config) => McpClient::connect_http(
-                        request.name().clone(),
-                        config.clone(),
-                        options,
-                        Arc::new(crate::oauth::AuthorizedMcpHttpEffects {
-                            admission: Arc::clone(&server_admission),
-                            inner: Arc::clone(&runtime.http_management),
-                        }),
-                    ),
-                    McpServerConfig::Stdio(config) => {
-                        stdio_spawn_spec(server_admission.as_ref(), config, runtime.timeout)
-                            .and_then(|spec| {
-                                runtime
-                                    .stdio_management
-                                    .create(request.name().clone(), spec)
-                            })
-                            .and_then(|effects| {
-                                McpClient::connect_stdio(request.name().clone(), options, effects)
-                            })
-                    }
-                    McpServerConfig::Acp { server_id } => {
-                        let effects = runtime
-                            .acp_management
-                            .clone()
-                            .ok_or_else(|| invalid_candidate("ACP MCP channel is unavailable"))?;
-                        let connection_id = effects
-                            .connect(server_id.clone())
-                            .await
-                            .map_err(|error| invalid_candidate(error.to_string()))?;
-                        acp_session = Some((connection_id.clone(), Arc::clone(&effects)));
-                        McpClient::connect_acp(
-                            request.name().clone(),
-                            options,
-                            connection_id,
-                            effects,
-                        )
-                    }
+            let mut client = match request.config() {
+                McpServerConfig::Http(config) => McpClient::connect_http(
+                    request.name().clone(),
+                    config.clone(),
+                    options,
+                    Arc::new(crate::oauth::AuthorizedMcpHttpEffects {
+                        admission: Arc::clone(&server_admission),
+                        inner: Arc::clone(&runtime.http_management),
+                    }),
+                ),
+                McpServerConfig::Stdio(config) => {
+                    stdio_spawn_spec(server_admission.as_ref(), config, runtime.timeout)
+                        .and_then(|spec| {
+                            runtime
+                                .stdio_management
+                                .create(request.name().clone(), spec)
+                        })
+                        .and_then(|effects| {
+                            McpClient::connect_stdio(request.name().clone(), options, effects)
+                        })
                 }
-                .map_err(|error| candidate_error(error, options.deadline()))?;
-                let inventory = async {
-                    client.discover().await?;
-                    client.inventory().await
+                McpServerConfig::Acp { server_id } => {
+                    let effects = runtime.acp_management.clone().ok_or_else(|| {
+                        McpError::new(McpFailure::Absent, "ACP MCP channel is unavailable")
+                    })?;
+                    let connection_id = effects.connect(server_id.clone()).await?;
+                    acp_session = Some((connection_id.clone(), Arc::clone(&effects)));
+                    McpClient::connect_acp(request.name().clone(), options, connection_id, effects)
                 }
-                .await;
-                let inventory = inventory.map_err(|error| {
-                    if server_admission
-                        .oauth_session()
-                        .is_some_and(|session| session.credential_required())
-                        || (server_admission.oauth_session().is_some()
-                            && matches!(
-                                error.failure(),
-                                crate::McpFailure::Credential | crate::McpFailure::Authorization
-                            ))
-                    {
-                        McpCandidateError::CredentialRequired
-                    } else {
-                        candidate_error(error, options.deadline())
-                    }
-                })?;
-                if let Some((connection_id, effects)) = &acp_session {
-                    for uri in ["tuic://workspace", "tuic://inbox"] {
-                        if !inventory
-                            .resources
-                            .iter()
-                            .any(|resource| resource.uri == uri)
-                        {
-                            continue;
-                        }
-                        let params = serde_json::json!({"uri":uri}).as_object().cloned();
-                        effects
-                            .request(
-                                connection_id.clone(),
-                                "resources/subscribe".to_owned(),
-                                params.clone(),
-                                None,
-                            )
-                            .await
-                            .map_err(|error| invalid_candidate(error.to_string()))?;
-                        let read = effects
-                            .request(
-                                connection_id.clone(),
-                                "resources/read".to_owned(),
-                                params,
-                                None,
-                            )
-                            .await
-                            .map_err(|error| invalid_candidate(error.to_string()))?;
-                        let text = read["contents"]
-                            .as_array()
-                            .and_then(|contents| {
-                                contents.iter().find(|content| content["uri"] == uri)
-                            })
-                            .and_then(|content| content["text"].as_str())
-                            .ok_or_else(|| {
-                                invalid_candidate(format!(
-                                    "ACP MCP resource {uri} has no text content"
-                                ))
-                            })?;
-                        effects.publish_resource(uri, text.to_owned());
-                    }
-                }
-                let acp_client = if retained_acp {
-                    Some(Arc::new(tokio::sync::Mutex::new(client)))
-                } else {
-                    client
-                        .settle()
-                        .await
-                        .map_err(|error| invalid_candidate(error.to_string()))?;
-                    None
-                };
-                let bootstrap = McpCollapsedBootstrap::detect(&inventory.tools)
-                    .map_err(|error| invalid_candidate(error.to_string()))?;
-                let factory = if let Some(client) = acp_client {
-                    Arc::new(
-                        McpAcpOperationFactory::runtime(
-                            Arc::clone(&runtime.continuations),
-                            runtime.max_sse_event_size,
-                            runtime.timeout,
-                            bootstrap,
-                            Arc::clone(&runtime.schemas),
-                            client,
-                        )
-                        .map_err(|error| invalid_candidate(error.to_string()))?,
-                    ) as Arc<dyn McpOperationFactory>
-                } else {
-                    runtime.operation_factory(request.config(), bootstrap)?
-                };
-                let capabilities = McpCapabilities::new(
-                    inventory.capabilities.tools.is_some(),
-                    inventory.capabilities.resources.is_some(),
-                    inventory.capabilities.prompts.is_some(),
-                );
-                let cache = cache_metadata(
-                    &inventory.tools,
-                    &inventory.resources,
-                    &inventory.prompts,
-                    inventory.skills.as_deref(),
-                    inventory.expires_at,
-                )?;
-                McpAdmittedCandidate::new(
-                    server_admission,
-                    McpCandidateIdentity::validated(request.name().as_str()),
-                    McpCandidateInventory::new(
-                        capabilities,
-                        inventory.instructions,
-                        inventory.tools,
-                        inventory.resources,
-                        inventory.prompts,
-                        cache,
-                        None,
-                    )
-                    .with_annotations(inventory.annotations)
-                    .with_skills(inventory.skills, inventory.skill_diagnostics),
-                    factory,
-                )
-                .map_err(|error| invalid_candidate(error.to_string()))
+            }
+            .map_err(|error| candidate_error(error, options.deadline()))?;
+            let inventory = async {
+                client.discover().await?;
+                client.inventory().await
             }
             .await;
-            match result {
-                Err(error) => {
-                    if let Some((connection_id, effects)) = acp_session
-                        && effects.disconnect(connection_id).await.is_err()
-                    {
-                        return Err(invalid_candidate(
-                            "ACP MCP candidate failed and its host connection could not be closed",
-                        ));
-                    }
-                    Err(error)
+            let inventory = inventory.map_err(|error| {
+                if error.failure() != McpFailure::Cancelled
+                    && server_admission
+                        .oauth_session()
+                        .is_some_and(|session| session.credential_required())
+                {
+                    McpError::without_detail(McpFailure::Credential)
+                } else {
+                    candidate_error(error, options.deadline())
                 }
-                admitted => admitted,
+            })?;
+            let mut resources = Vec::new();
+            if let Some((connection_id, effects)) = &acp_session {
+                for uri in ["tuic://workspace", "tuic://inbox"] {
+                    if !inventory
+                        .resources
+                        .iter()
+                        .any(|resource| resource.uri == uri)
+                    {
+                        continue;
+                    }
+                    let params = serde_json::json!({"uri":uri}).as_object().cloned();
+                    effects
+                        .request(
+                            connection_id.clone(),
+                            "resources/subscribe".to_owned(),
+                            params.clone(),
+                            None,
+                        )
+                        .await?;
+                    let read = effects
+                        .request(
+                            connection_id.clone(),
+                            "resources/read".to_owned(),
+                            params,
+                            None,
+                        )
+                        .await?;
+                    let text = read["contents"]
+                        .as_array()
+                        .and_then(|contents| contents.iter().find(|content| content["uri"] == uri))
+                        .and_then(|content| content["text"].as_str())
+                        .ok_or_else(|| {
+                            McpError::new(
+                                McpFailure::InvalidResponse,
+                                format!("ACP MCP resource {uri} has no text content"),
+                            )
+                        })?;
+                    resources.push((uri, text.to_owned()));
+                }
             }
+            let acp_client = if retained_acp {
+                Some(Arc::new(tokio::sync::Mutex::new(client)))
+            } else {
+                client.settle().await?;
+                None
+            };
+            let bootstrap = McpCollapsedBootstrap::detect(&inventory.tools)?;
+            let factory = if let Some(client) = acp_client {
+                Arc::new(McpAcpOperationFactory::runtime(
+                    Arc::clone(&runtime.continuations),
+                    runtime.max_sse_event_size,
+                    runtime.timeout,
+                    bootstrap,
+                    Arc::clone(&runtime.schemas),
+                    client,
+                )?) as Arc<dyn McpOperationFactory>
+            } else {
+                runtime.operation_factory(request.config(), bootstrap)?
+            };
+            let capabilities = McpCapabilities::new(
+                inventory.capabilities.tools.is_some(),
+                inventory.capabilities.resources.is_some(),
+                inventory.capabilities.prompts.is_some(),
+            );
+            let cache = cache_metadata(
+                &inventory.tools,
+                &inventory.resources,
+                &inventory.prompts,
+                inventory.skills.as_deref(),
+                inventory.expires_at,
+            )?;
+            McpAdmittedCandidate::new(
+                server_admission,
+                McpCandidateIdentity::validated(request.name().as_str()),
+                McpCandidateInventory::new(
+                    capabilities,
+                    inventory.instructions,
+                    inventory.tools,
+                    inventory.resources,
+                    inventory.prompts,
+                    cache,
+                    None,
+                )
+                .with_annotations(inventory.annotations)
+                .with_skills(inventory.skills, inventory.skill_diagnostics),
+                factory,
+            )
+            .map(|candidate| match acp_session {
+                Some((id, effects)) => candidate.with_acp_context(id, effects, resources),
+                None => candidate,
+            })
+            .map_err(|error| invalid_candidate(error.to_string()))
         })
     }
 }
@@ -374,7 +343,7 @@ fn cache_metadata(
     prompts: &[rmcp::model::Prompt],
     skills: Option<&[rmcp::model::Skill]>,
     expires_at: Option<Instant>,
-) -> Result<McpCacheMetadata, McpCandidateError> {
+) -> Result<McpCacheMetadata, McpError> {
     if tools.is_empty()
         && resources.is_empty()
         && prompts.is_empty()
@@ -393,31 +362,18 @@ fn cache_metadata(
     Ok(McpCacheMetadata::new(Some(source_revision), expires_at))
 }
 
-fn invalid_candidate(cause: impl Into<String>) -> McpCandidateError {
-    McpCandidateError::Invalid {
-        cause: cause.into(),
-    }
+fn invalid_candidate(cause: impl Into<String>) -> McpError {
+    McpError::new(McpFailure::InvalidValue, cause)
 }
 
-/// Map a failed admission exchange to its registry class. A failure that the server
-/// or its connection reported keeps its class; the remaining failures stay a
-/// configuration error.
-fn candidate_error(error: crate::McpError, deadline: Instant) -> McpCandidateError {
-    use crate::McpFailure;
-    if let Some(denial) = error.denied_executable() {
-        return McpCandidateError::ExecutableDenied {
-            denial: denial.clone(),
-        };
+/// Some protocol adapters report a closed exchange when the admission budget runs out.
+fn candidate_error(error: McpError, deadline: Instant) -> McpError {
+    if matches!(
+        error.failure(),
+        McpFailure::Transport | McpFailure::Protocol | McpFailure::InvalidResponse
+    ) && Instant::now() >= deadline
+    {
+        return error.with_failure(McpFailure::Timeout);
     }
-    let cause = error.to_string();
-    match error.failure() {
-        McpFailure::ProtocolVersion => McpCandidateError::ProtocolVersion { cause },
-        failure if failure != McpFailure::Cancelled && Instant::now() >= deadline => {
-            McpCandidateError::TimedOut
-        }
-        McpFailure::Protocol => McpCandidateError::Protocol { cause },
-        McpFailure::InvalidResponse => McpCandidateError::InvalidResponse { cause },
-        McpFailure::Transport => McpCandidateError::Transport { cause },
-        _ => invalid_candidate(cause),
-    }
+    error
 }

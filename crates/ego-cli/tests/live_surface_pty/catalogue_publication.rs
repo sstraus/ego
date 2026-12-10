@@ -1,9 +1,10 @@
 //! The real interactive picker and setup project the same configured instance.
 
 use super::{
-    Ego, PtySession, catalogue_instance_fixture::save_instance, drain_until_quiet,
-    until_normalized, until_post_trust_prompt, until_prompt_from,
+    Ego, PtySession, until_normalized, until_notice_prose, until_post_trust_prompt,
+    until_prompt_after, until_prompt_from,
 };
+use ego_test_support::catalogue_instance::save_instance;
 use std::io::Write;
 
 // Catches: the live picker omits a configured alias or setup ignores the
@@ -44,7 +45,7 @@ fn picker_and_setup_show_the_azure_instance() {
     let start = output.len();
     input.write_all(b"\x1b").unwrap();
     input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, start);
+    until_prompt_after(&reader, &mut output, start, (45, 100));
 
     let start = output.len();
     input.write_all(b"/setup\r").unwrap();
@@ -79,8 +80,7 @@ fn picker_and_setup_show_the_azure_instance() {
     let start = output.len();
     input.write_all(b"\x1b").unwrap();
     input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    until_prompt_after(&reader, &mut output, start, (45, 100));
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
@@ -112,7 +112,13 @@ fn picker_shows_gpt_6_2_sol_speed_variants() {
     input.write_all(b"openai-codex").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "filter: openai-codex");
-    until_normalized(&reader, &mut output, start, "GPT-6.2-Sol · Ultrafast");
+    // A native read can end between the variant name and its provider suffix.
+    until_notice_prose(
+        &reader,
+        &mut output,
+        start,
+        "GPT-6.2-Sol · Ultrafast (openai-codex)",
+    );
     let shown = super::normalized(&output[start..]);
     let rows = shown.lines().filter_map(|line| {
         let (_, label) = line.split_once(". ")?;

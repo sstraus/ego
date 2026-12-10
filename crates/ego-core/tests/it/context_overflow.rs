@@ -8,25 +8,16 @@ use ego_core::run::{RunSettlement, RunStatus, RunTermination};
 use ego_core::state::{SessionState, Usage};
 
 fn checkpoint() -> String {
-    [
-        "# Objective",
+    crate::common::valid_checkpoint([
         "Ship the release.",
-        "# Binding constraints and preferences",
         "Preserve all operator decisions.",
-        "# Completed work and evidence",
         "The verification command passed.",
-        "# Work in progress",
         "The provider response remains pending.",
-        "# Decisions and rationale",
         "Use the existing idle compaction operation.",
-        "# Blockers and uncertainty",
         "Context capacity is uncertain.",
-        "# Ordered next steps",
         "Continue the main generation.",
-        "# Critical references",
-        "docs/internals/decisions/2026-08-24-compaction-seeds-a-clean-session.md",
-    ]
-    .join("\n")
+        "docs/guides/sessions.md",
+    ])
 }
 
 #[test]

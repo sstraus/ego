@@ -31,6 +31,13 @@ pub trait RootGrantPort: Send + Sync {
         false
     }
 
+    /// The canonical home directory, when the host knows it. A skill
+    /// maintenance write below its `.codex/skills` or `.claude/skills` then
+    /// offers that whole directory as the root.
+    fn home(&self) -> Option<crate::permit::CanonPath> {
+        None
+    }
+
     fn ask<'a>(
         &'a self,
         session: SessionId,

@@ -1061,13 +1061,12 @@ impl ego_mcp::McpAcpEffects for AcpCancellationEffects {
         Ok(())
     }
 
-    fn disconnect(&self, connection: String) -> McpFuture<'static, Result<(), McpError>> {
+    fn disconnect(&self, connection: &str) {
         assert_eq!(connection, "acp-connection");
         self.disconnected.store(true, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
     }
 
-    fn publish_resource(&self, _: &str, _: String) {
+    fn commit(&self, _: &str, _: Vec<(&'static str, String)>) {
         unreachable!("listing tools does not publish resources")
     }
 }
@@ -1187,10 +1186,8 @@ impl ego_mcp::McpAcpEffects for IdentityAcpEffects {
     ) -> Result<(), McpError> {
         Ok(())
     }
-    fn disconnect(&self, _: String) -> McpFuture<'static, Result<(), McpError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn publish_resource(&self, _: &str, _: String) {
+    fn disconnect(&self, _: &str) {}
+    fn commit(&self, _: &str, _: Vec<(&'static str, String)>) {
         unreachable!("no resources")
     }
 }

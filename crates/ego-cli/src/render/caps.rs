@@ -1,6 +1,6 @@
 //! What this terminal can be told, decided once.
 //!
-//! `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §1: no
+//! `CLI.md`: no
 //! call site reads an environment variable and no call site formats an escape
 //! by hand. Everything a renderer is allowed to do is a field on
 //! [`Capabilities`], and [`Capabilities::of`] is the only function that decides
@@ -69,7 +69,7 @@ pub struct Terminal<'a> {
     /// Explicit append-only, unstyled output.
     pub flag_plain: bool,
     /// Whether stdout — not stderr, not stdin — is a terminal. Stdout is what
-    /// carries the answer, and `CLI.md` §4.5 makes it the channel that has to
+    /// carries the answer, and `CLI.md`  makes it the channel that has to
     /// stay clean when it is not one.
     pub stdout_is_terminal: bool,
     /// Columns, when anything could report them.
@@ -412,7 +412,7 @@ mod tests {
     }
 
     /// The defect this whole module exists to fix: `--no-color` was parsed and
-    /// never read (`cli.rs:382` → `cli.rs:951` → nothing), so `CLI.md` §3.1
+    /// never read (`cli.rs:382` → `cli.rs:951` → nothing), so `CLI.md`
     /// marked **yes** a flag that changed no byte.
     #[test]
     fn the_flag_that_did_nothing_now_decides() {

@@ -3,9 +3,7 @@ use super::*;
 // Catches: whole toolchain homes admit host-executed controls as ordinary caches.
 #[test]
 fn adaptive_toolchain_controls_are_read_only_while_caches_remain_writable() {
-    let Some(root) = isolated(
-        "toolchains::adaptive_toolchain_controls_are_read_only_while_caches_remain_writable",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     for broad in [false, true] {

@@ -61,14 +61,19 @@ class LinkCheckTests(unittest.TestCase):
                 self.assertIn(f"{name}: missing.md (missing path)", result.stderr)
                 path.write_text("# Start\n")
 
-    # Catches: ignored target counted as a broken link.
-    def test_link_to_missing_gitignored_target_is_skipped(self):
-        (self.root / "docs/guide.md").write_text("[Recording](metrics/run.json)\n")
-        self.git("add", "docs/guide.md")
+    # Catches: links that work only in a private checkout or are hidden by ignore rules.
+    def test_public_links_reject_private_and_missing_ignored_targets(self):
+        (self.root / "internals").mkdir()
+        (self.root / "internals/report.md").write_text("# Report\n")
+        (self.root / "docs/guide.md").write_text(
+            "[Recording](metrics/run.json)\n[Private report](../internals/report.md)\n"
+        )
+        self.git("add", "docs/guide.md", "internals/report.md")
         self.git("check-ignore", "docs/metrics/run.json")
         result = self.check()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("metrics/run.json (missing path)", result.stderr)
+        self.assertIn("../internals/report.md (private path)", result.stderr)
 
     # Catches: untracked drafts leaking into a tracked-only publication check.
     def test_untracked_markdown_with_broken_link_is_skipped(self):

@@ -25,6 +25,7 @@ fn request(messages: Vec<Message>) -> GenRequest {
     GenRequest {
         web_search: Some(HostedSearch {
             max_requests: NonZeroU32::new(5).unwrap(),
+            used_in_turn: 0,
             allow_live_access: true,
         }),
         cache: None,
@@ -414,4 +415,17 @@ fn incomplete_reasons_map_to_length_or_refusal() {
     )));
     assert_eq!(failed.last(), Some(&AiEvent::Stop(StopReason::Error)));
     assert_eq!(DIALECT, "kimi-responses");
+}
+
+#[test]
+fn cancelled_terminal_status_is_not_a_successful_stop() {
+    // Inject cancellation in the decoder's existing terminal envelope. This
+    // does not assert that a particular backend emits the event in production.
+    let events = decode(&[json!({"type":"response.completed", "response":{"status":"cancelled"}})]);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AiEvent::Error { .. }))
+    );
+    assert_eq!(events.last(), Some(&AiEvent::Stop(StopReason::Error)));
 }

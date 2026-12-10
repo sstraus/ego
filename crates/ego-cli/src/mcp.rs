@@ -1,7 +1,7 @@
 //! Process-wide MCP management through one live registry authority.
 //!
 //! Configuration mutation remains core's atomic transaction. Admission,
-//! health, authorization, and captured inventory are projected directly from
+//! health and captured inventory are projected directly from
 //! the controller supplied by process composition; this module owns no second
 //! reducer or cached protocol state.
 
@@ -710,7 +710,6 @@ pub(crate) fn server_state_text(state: McpServerState) -> &'static str {
     match state {
         McpServerState::Admitted => "admitted",
         McpServerState::Degraded => "degraded",
-        McpServerState::AuthorizationRequired => "authorization_required",
         McpServerState::Absent => "absent",
     }
 }
@@ -818,8 +817,6 @@ struct ServerReport {
     capabilities: Option<CapabilitiesReport>,
     cache: CacheReport,
     #[serde(skip_serializing_if = "Option::is_none")]
-    authorization: Option<AuthorizationReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic: Option<DiagnosticReport>,
     provenance: ProvenanceReport,
     configuration: Option<ConfigurationReport>,
@@ -849,7 +846,6 @@ impl ServerReport {
                 generation: projection.generation,
                 capabilities: projection.capabilities,
                 cache: projection.cache,
-                authorization: projection.authorization,
                 diagnostic: projection.diagnostic,
                 provenance: ProvenanceReport::new(provenance),
                 configuration: Some(ConfigurationReport::new(server)),
@@ -863,7 +859,6 @@ impl ServerReport {
                 generation: projection.generation,
                 capabilities: projection.capabilities,
                 cache: projection.cache,
-                authorization: projection.authorization,
                 diagnostic: projection.diagnostic,
                 provenance: ProvenanceReport::new(provenance),
                 configuration: None,
@@ -876,7 +871,6 @@ struct RegistryStatusReport {
     generation: Option<String>,
     capabilities: Option<CapabilitiesReport>,
     cache: CacheReport,
-    authorization: Option<AuthorizationReport>,
     diagnostic: Option<DiagnosticReport>,
 }
 
@@ -897,14 +891,6 @@ impl RegistryStatusReport {
                     .and_then(McpServerStatus::cache_source_revision)
                     .map(str::to_owned),
             },
-            authorization: status
-                .and_then(McpServerStatus::authorization)
-                .map(|authorization| AuthorizationReport {
-                    issuer: authorization.issuer().to_owned(),
-                    protected_resource: authorization.protected_resource().to_owned(),
-                    scopes: authorization.scopes().to_vec(),
-                    request_correlation: authorization.request_correlation().to_owned(),
-                }),
             diagnostic: status
                 .and_then(McpServerStatus::diagnostic)
                 .map(|diagnostic| DiagnosticReport {
@@ -937,14 +923,6 @@ struct CacheReport {
     freshness: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_revision: Option<String>,
-}
-
-#[derive(Serialize)]
-struct AuthorizationReport {
-    issuer: String,
-    protected_resource: String,
-    scopes: Vec<String>,
-    request_correlation: String,
 }
 
 #[derive(Serialize)]

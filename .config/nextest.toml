@@ -5,20 +5,10 @@
 filter = 'binary(protocol_filter)'
 threads-required = 'num-test-threads'
 
-# These PTY tests measure a 500 ms wall-clock contract. Reserve the whole
-# nextest budget so unrelated test processes cannot consume that budget.
-# Keep the assertions unchanged: the pre-batching implementation must fail.
+# The silent terminal must reach the composer within 1 s of the query.
+# Reserve the budget because scheduling can delay either peer after detection.
 [[profile.default.overrides]]
-filter = 'binary(live_surface_pty) & test(help_latency::)'
-threads-required = 'num-test-threads'
-
-# These startup PTY tests enforce a 1 s end-to-end wall-clock contract.
-# Their fixture must answer keyboard queries and the child must start its
-# composer within that same budget. Concurrent process-heavy tests can starve
-# either peer after detection has already returned.
-# Reserve the budget, as for help latency above; keep both deadlines unchanged.
-[[profile.default.overrides]]
-filter = 'binary(live_surface_pty) & (test(=kitty_keyboard::kitty_keyboard_silent_terminal_reaches_composer_within_one_second) | test(=kitty_keyboard::kitty_keyboard_flags_only_reply_does_not_hang_startup))'
+filter = 'binary(live_surface_pty) & test(=kitty_keyboard::kitty_keyboard_silent_terminal_releases_startup_within_one_second)'
 threads-required = 'num-test-threads'
 
 # This cancellation test waits at most 10 s for a real probe to start. Its
@@ -27,6 +17,12 @@ threads-required = 'num-test-threads'
 # Reserve the budget, not a longer timeout: cancellation assertions stay intact.
 [[profile.default.overrides]]
 filter = 'test(=run::executor::defaults_107_tests::cancelled_readmission_does_not_complete_measurement)'
+threads-required = 'num-test-threads'
+
+# This ACP test holds a live provider response while waiting for stdio frames.
+# Give the agent and test its scheduler slot without changing the protocol assertions or deadlines.
+[[profile.default.overrides]]
+filter = 'binary(it) & package(ego-cli) & test(=acp_compaction::host_rejects_steering_while_compaction_summary_is_held)'
 threads-required = 'num-test-threads'
 
 [test-groups]

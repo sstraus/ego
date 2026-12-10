@@ -1,0 +1,163 @@
+# Verified model facts for Fast, Ultrafast, and display-only Standard estimates.
+# This is part of the builtin catalogue. OpenRouter and operator-supplied slugs
+# may have verified tier facts without a builtin capability row.
+# Provider and service-tier overview: docs/guides/providers.md.
+
+[ultrafast_promotion]
+# Before 2027-03-01 08:00 UTC (midnight Pacific).
+ends_at_unix_seconds = 1803888000
+token_price_multiplier = 3
+
+[[fast]]
+models = [
+  "openai/gpt-6-astra", "openai/gpt-6-luna", "openai/gpt-6-sol",
+  "openai/gpt-6.1-sol", "openai/gpt-6.1-terra", "openai/gpt-6.2-astra",
+  "openai/gpt-6.2-sol",
+]
+token_price_multiplier = 2
+source = "https://developers.openai.com/api/docs/guides/fast-mode"
+account_requirement = "subject to account, model and regional availability"
+wire_field = "service_tier"
+wire_value = "fast"
+
+# The subscription setting is Fast. Its Responses wire spelling is priority.
+[[fast]]
+models = ["openai-codex/gpt-6.2-astra", "openai-codex/gpt-6.2-sol"]
+token_price_multiplier = 2
+included_usage_multiplier = "2"
+source = "https://learn.chatgpt.com/docs/agent-configuration/speed"
+account_requirement = "subject to account, model and regional availability"
+wire_field = "service_tier"
+wire_value = "priority"
+
+[[fast]]
+models = [
+  "openai-codex/gpt-6-astra", "openai-codex/gpt-6-luna", "openai-codex/gpt-6-sol",
+  "openai-codex/gpt-6.1-sol", "openai-codex/gpt-6.1-terra",
+]
+token_price_multiplier = 2
+included_usage_multiplier = "2.5"
+source = "https://learn.chatgpt.com/docs/agent-configuration/speed"
+account_requirement = "subject to account, model and regional availability"
+wire_field = "service_tier"
+wire_value = "priority"
+
+[[fast]]
+models = ["anthropic/claude-opus-5-5"]
+token_price_multiplier = 2
+source = "https://platform.claude.com/docs/en/build-with-claude/fast-mode"
+account_requirement = "Start, Build or Scale usage tier"
+wire_field = "speed"
+wire_value = "fast"
+
+[[fast]]
+models = ["anthropic/claude-opus-5"]
+token_price_multiplier = 2
+source = "https://platform.claude.com/docs/en/build-with-claude/fast-mode"
+account_requirement = "research preview access required"
+wire_field = "speed"
+wire_value = "fast"
+beta_header = "fast-mode-2026-02-01"
+
+[[fast]]
+models = [
+  "openrouter/anthropic/claude-opus-5", "openrouter/anthropic/claude-opus-5.5",
+  "openrouter/openai/gpt-6-astra", "openrouter/openai/gpt-6-luna",
+  "openrouter/openai/gpt-6-sol", "openrouter/openai/gpt-6.1-sol",
+]
+token_price_multiplier = 2
+source = "https://openrouter.ai/docs/guides/features/service-tiers"
+account_requirement = "verified upstream fast endpoint; provider-reported settlement, routing may fall back to standard"
+wire_field = "service_tier"
+wire_value = "priority"
+
+[[ultrafast]]
+models = ["openai/gpt-6.2-astra", "openai/gpt-6.2-sol"]
+token_price_multiplier = 6
+promotion = true
+source = "https://developers.openai.com/api/docs/guides/ultrafast-mode"
+account_requirement = "subject to API organization rate limits and regional availability"
+wire_field = "service_tier"
+wire_value = "ultrafast"
+
+[[ultrafast]]
+models = ["openai/gpt-6-astra", "openai/gpt-6.1-sol"]
+token_price_multiplier = 6
+source = "https://developers.openai.com/api/docs/guides/ultrafast-mode"
+account_requirement = "subject to API organization rate limits and regional availability"
+wire_field = "service_tier"
+wire_value = "ultrafast"
+
+[[ultrafast]]
+models = ["openai-codex/gpt-6.2-astra"]
+token_price_multiplier = 6
+included_usage_multiplier = "6"
+promotion = true
+source = "https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=ultrafast"
+account_requirement = "ChatGPT Pro 500 or eligible Enterprise/Edu workspace"
+wire_field = "service_tier"
+wire_value = "ultrafast"
+
+[[ultrafast]]
+models = ["openai-codex/gpt-6.2-sol"]
+token_price_multiplier = 6
+included_usage_multiplier = "6"
+promotion = true
+source = "https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=ultrafast"
+account_requirement = "ChatGPT Pro 200 in Codex, Pro 500, or eligible Enterprise/Edu workspace"
+wire_field = "service_tier"
+wire_value = "ultrafast"
+
+[[ultrafast]]
+models = ["openai-codex/gpt-6-astra", "openai-codex/gpt-6.1-sol"]
+token_price_multiplier = 6
+included_usage_multiplier = "8"
+source = "https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=ultrafast"
+account_requirement = "ChatGPT Pro 500 or eligible Enterprise/Edu workspace"
+wire_field = "service_tier"
+wire_value = "ultrafast"
+
+[[withdrawn_fast]]
+model_id_fragments = ["claude-opus-4-8", "claude-opus-4.8"]
+reason = "Anthropic removes it on 2026-11-30; use Opus 5.5 for fast, or standard"
+
+[display_name]
+"openai/gpt-6.2-sol" = "GPT-6.2-Sol"
+"openai-codex/gpt-6.2-sol" = "GPT-6.2-Sol"
+
+# Standard API prices in USD per token for subscription usage estimates.
+[standard_equivalent."openai-codex/gpt-6-astra"]
+revision_date = "2026-10-16"
+input = "0.00001"
+cache_read = "0.000001"
+cache_write = "0.0000125"
+output = "0.00005"
+
+[standard_equivalent."openai-codex/gpt-6-luna"]
+revision_date = "2026-10-16"
+input = "0.0000001"
+cache_read = "0.00000001"
+cache_write = "0.000000125"
+output = "0.0000005"
+
+[standard_equivalent."openai-codex/gpt-6-sol"]
+revision_date = "2026-10-16"
+input = "0.000002"
+cache_read = "0.0000002"
+cache_write = "0.0000025"
+output = "0.00001"
+
+[standard_equivalent."openai-codex/gpt-6.1-sol"]
+revision_date = "2026-10-16"
+input = "0.000002"
+cache_read = "0.0000001"
+cache_write = "0.0000025"
+output = "0.00001"
+
+[standard_equivalent."openai-codex/gpt-6.2-sol"]
+revision_date = "2026-11-20"
+input = "0.000002"
+cache_read = "0.0000001"
+cache_write = "0.0000025"
+cache_write_extended = "0.000005"
+output = "0.00001"

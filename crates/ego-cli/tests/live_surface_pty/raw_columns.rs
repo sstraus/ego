@@ -111,38 +111,16 @@ fn raw_terminal_fresh_launch_keeps_column_zero() {
 /// Answer trust, wait for the idle composer, end with Ctrl+D and return the
 /// whole emulated history as logical lines.
 fn drive(ego: Ego) -> Vec<String> {
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: ROWS,
-            cols: COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(ego.pty_command()).expect("spawn");
-    drop(pair.slave);
-    let (mut input, dsr, writer_join) = writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream_with_screen(
-        pair.master.try_clone_reader().expect("reader"),
-        dsr,
-        Some((ROWS, COLS)),
-    );
+    let (session, mut input, reader) = PtySession::start(&ego, ROWS, COLS, Some((ROWS, COLS)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     let start = output.len();
     input.write_all(b"yes\r").expect("trust answer");
     input.flush().expect("trust answer flush");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
     input.write_all(b"\x04").expect("interactive EOF");
     input.flush().expect("interactive EOF flush");
-    let status = support::wait_pty_child(child, PROGRESS_DEADLINE, &output)
-        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
-    drain_until_quiet(&reader, &mut output);
-    drop(input);
-    drop(pair.master);
-    reader_join.join().expect("PTY reader");
-    writer_join.join().expect("PTY writer");
+    let status = session.finish(input, PROGRESS_DEADLINE, &output);
     while let Ok(chunk) = reader.try_recv() {
         output.extend(chunk);
     }

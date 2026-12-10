@@ -1,7 +1,7 @@
 use super::*;
 
-// Catches: Ctrl+Enter parses in tests but cannot be produced by a compliant host
-// because the REPL never queries or enables keyboard disambiguation.
+// Catches: Ctrl+Enter cannot steer through the host's supported input path,
+// or the REPL leaks keyboard modes instead of balancing them on exit.
 #[test]
 fn kitty_keyboard_negotiation_preserves_busy_steer_and_balances_modes() {
     let steer = "steer now with ctrl enter";
@@ -30,9 +30,9 @@ fn kitty_keyboard_negotiation_preserves_busy_steer_and_balances_modes() {
 
     let steer_start = output.len();
     input.write_all(steer.as_bytes()).expect("steer text");
-    input.write_all(b"\x1b[13;5u").expect("Ctrl+Enter");
+    input.write_all(CTRL_ENTER).expect("Ctrl+Enter");
     input.flush().expect("Ctrl+Enter flush");
-    until_normalized(&reader, &mut output, steer_start, "interrupt pending");
+    until_steer_stop(&reader, &mut output, steer_start);
     initial_gate.release();
     until(&reader, &mut output, b"STEER-RECEIVED");
     until_prompt_from(&reader, &mut output, steer_start);
@@ -170,40 +170,15 @@ fn start_command_with_replies(
     supported: bool,
     replies_attributes: bool,
 ) -> (PtySession, PtyWriter, mpsc::Receiver<Vec<u8>>) {
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(command).expect("spawn");
-    let (input, responder, writer_join) = writer_owner(pair.master.take_writer().expect("writer"));
-    let reader = terminal_with_replies(
-        pair.master.try_clone_reader().expect("reader"),
-        responder.clone(),
-        supported,
-        replies_attributes,
-    );
-    let (reader, reader_join) = stream(reader, responder);
-    (
-        PtySession {
-            child,
-            pair,
-            reader_join,
-            writer_join,
-        },
-        input,
-        reader,
-    )
+    PtySession::spawn(command, (24, 80), None, None, |reader, responder| {
+        terminal_with_replies(reader, responder, supported, replies_attributes)
+    })
 }
 
 fn assert_balanced(output: &[u8]) {
-    assert!(
-        output.windows(4).any(|bytes| bytes == b"\x1b[?u"),
-        "REPL did not query Kitty support"
-    );
+    let queried = output.windows(4).any(|bytes| bytes == b"\x1b[?u");
+    #[cfg(not(windows))]
+    assert!(queried, "REPL did not query Kitty support");
     let pushes = output
         .windows(5)
         .filter(|bytes| *bytes == b"\x1b[>1u")
@@ -212,8 +187,15 @@ fn assert_balanced(output: &[u8]) {
         .windows(5)
         .filter(|bytes| *bytes == b"\x1b[<1u")
         .count();
-    assert!(pushes > 0, "REPL did not enable keyboard disambiguation");
-    assert_eq!(pushes, pops, "keyboard stack leaked on exit");
+    // The Windows backend consumes native console records and reports this
+    // protocol unsupported; pushing a VT keyboard mode there would be a bug.
+    #[cfg(windows)]
+    assert_eq!((queried, pushes, pops), (false, 0, 0));
+    #[cfg(not(windows))]
+    {
+        assert!(pushes > 0, "REPL did not enable keyboard disambiguation");
+        assert_eq!(pushes, pops, "keyboard stack leaked on exit");
+    }
 }
 
 // Catches: a job stops with its Kitty mode still pushed, or a modal consumes
@@ -245,19 +227,24 @@ fn kitty_keyboard_suspend_balances_modes_for_composer_busy_and_modal() {
             job.send(b"KITTY-760-DRAFT");
             "KITTY-760-DRAFT"
         };
-        until_normalized(&job.reader, &mut job.output, 0, expected);
+        until_screen_has(&job.reader, &mut job.output, (24, 80), expected);
         job.suspend();
         let stopped_cooked = job.cooked();
         let stopped = job.output.clone();
         let resume = job.output.len();
         job.resume();
-        until_normalized(&job.reader, &mut job.output, resume, expected);
         until_from(&job.reader, &mut job.output, resume, b"\x1b[>1u");
+        let push_end = resume + find(&job.output[resume..], b"\x1b[>1u") + b"\x1b[>1u".len();
+        until_from(&job.reader, &mut job.output, push_end, expected.as_bytes());
+        until_screen_has(&job.reader, &mut job.output, (24, 80), expected);
         let resumed_raw = !job.cooked();
         if phase == "modal" {
             let mark = job.output.len();
             job.send(b"\x1b");
             until_prompt_from(&job.reader, &mut job.output, mark);
+            until_screen(&job.reader, &mut job.output, (24, 80), |screen| {
+                !screen.contains("Enter answers; Esc cancels.")
+            });
         }
         if phase == "busy" {
             job.send(b"\x15");
@@ -316,6 +303,7 @@ fn kitty_keyboard_unwind_child() {
     let result = std::panic::catch_unwind(|| {
         let mut editor = reedline::Reedline::create()
             .with_edit_mode(Box::new(PanicMode))
+            .use_bracketed_paste(true)
             .use_kitty_keyboard_enhancement(true);
         editor.read_line(&reedline::DefaultPrompt::default()).ok();
     });
@@ -336,13 +324,32 @@ fn kitty_keyboard_unwind_pops_active_mode() {
     ]);
     let (session, mut input, reader) = start_command(command, true);
     let mut output = Vec::new();
+    #[cfg(not(windows))]
     until(&reader, &mut output, b"\x1b[>1u");
+    #[cfg(windows)]
+    until(&reader, &mut output, b"\x1b[?2004h");
     input.write_all(b"x").unwrap();
     input.flush().unwrap();
     until(&reader, &mut output, b"KITTY-760-UNWOUND");
     assert!(session.quit(input).success());
     drain(&reader, &mut output);
     assert_balanced(&output);
+    #[cfg(windows)]
+    {
+        let count = |mode: &[u8]| {
+            output
+                .windows(mode.len())
+                .filter(|bytes| *bytes == mode)
+                .count()
+        };
+        let enabled = count(b"\x1b[?2004h");
+        assert!(enabled > 0, "editor never entered its active input mode");
+        assert_eq!(
+            enabled,
+            count(b"\x1b[?2004l"),
+            "input mode leaked on unwind"
+        );
+    }
 }
 
 // Catches: startup refusal leaves enhancement pushed after dropping the seat,
@@ -362,10 +369,20 @@ fn kitty_keyboard_startup_refusal_leaves_no_mode_pushed() {
     let mut output = Vec::new();
     drain(&reader, &mut output);
     assert!(!status.success(), "unknown model must refuse startup");
+    #[cfg(not(windows))]
     assert!(
         output.windows(4).any(|bytes| bytes == b"\x1b[?u"),
         "fixture did not reach terminal seat creation"
     );
+    #[cfg(windows)]
+    {
+        assert_balanced(&output);
+        assert!(
+            normalized(&output).contains("not-installed"),
+            "wrong startup refusal: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
     assert_eq!(
         output
             .windows(5)
@@ -380,9 +397,9 @@ fn kitty_keyboard_startup_refusal_leaves_no_mode_pushed() {
     assert!(stub.generations().is_empty());
 }
 
-// Catches: a silent keyboard query delays the composer by more than one second.
+// Catches: a silent keyboard probe blocks startup for more than one second.
 #[test]
-fn kitty_keyboard_silent_terminal_reaches_composer_within_one_second() {
+fn kitty_keyboard_silent_terminal_releases_startup_within_one_second() {
     bounded_keyboard_query(false);
 }
 
@@ -405,29 +422,32 @@ fn bounded_keyboard_query(supported: bool) {
     let spawned = started.elapsed();
     let mut first_output = None;
     let mut query_seen = None;
-    // Keep the silent peer's latency check. For a flags-only peer, the
-    // protocol assertion is progress without ever supplying device attributes.
-    let query_budget = if supported {
-        PROGRESS_DEADLINE
-    } else {
-        Duration::from_secs(1)
-    };
-    let mut deadline = started + PROGRESS_DEADLINE;
-    while rendered_prompt_count(&output) == 0 {
+    let mut startup_after_query = None;
+    // The model banner is written after Reedline's synchronous capability probe
+    // returns. The next PTY chunk alone proves nothing: it may be the tail of
+    // the same flags/device-attributes write. The composer has a separate wait.
+    const QUERY: &[u8] = b"\x1b[?u";
+    const MODEL_BANNER: &[u8] = b"  model    ollama/qwen3";
+    let query_budget = Duration::from_secs(1);
+    let deadline = started + PROGRESS_DEADLINE;
+    while composer_prompt_count_at(&output, (24, 80)) == 0 {
         if Instant::now() >= deadline {
             break;
         }
         match reader.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(bytes) => {
-                first_output.get_or_insert(started.elapsed());
+                let elapsed = started.elapsed();
+                first_output.get_or_insert(elapsed);
                 output.extend(bytes);
-                if query_seen.is_none() && output.windows(4).any(|bytes| bytes == b"\x1b[?u") {
-                    let now = Instant::now();
-                    query_seen = Some(now.duration_since(started));
-                    deadline = now + query_budget;
-                    if supported {
-                        // Delay the observer after the terminal peer has sent the flags.
-                        std::thread::sleep(Duration::from_millis(1100));
+                if startup_after_query.is_none()
+                    && let Some(query) = output.windows(QUERY.len()).position(|w| w == QUERY)
+                {
+                    query_seen.get_or_insert(elapsed);
+                    if output[query + QUERY.len()..]
+                        .windows(MODEL_BANNER.len())
+                        .any(|w| w == MODEL_BANNER)
+                    {
+                        startup_after_query = Some(elapsed);
                     }
                 }
             }
@@ -435,7 +455,7 @@ fn bounded_keyboard_query(supported: bool) {
         }
     }
     let composer_at = started.elapsed();
-    let ready = rendered_prompt_count(&output) > 0;
+    let ready = composer_prompt_count_at(&output, (24, 80)) > 0;
     if ready {
         input.write_all(b"keyboard fallback prompt\r").unwrap();
         input.flush().unwrap();
@@ -448,17 +468,28 @@ fn bounded_keyboard_query(supported: bool) {
     }
     let status = session.quit(input);
     drain(&reader, &mut output);
+    #[cfg(windows)]
+    let query_finished = query_seen.is_none();
+    #[cfg(not(windows))]
+    let query_finished = query_seen.is_some_and(|query| {
+        supported || startup_after_query.is_some_and(|startup| startup - query < query_budget)
+    });
     assert!(
-        ready && query_seen.is_some_and(|query| supported || composer_at - query < query_budget),
-        "keyboard query did not reach the composer within {query_budget:?}: spawn={spawned:?} first_output={first_output:?} query={query_seen:?} composer={composer_at:?}; {:?}",
+        ready && query_finished,
+        "keyboard query stalled startup (budget {query_budget:?}): spawn={spawned:?} first_output={first_output:?} query={query_seen:?} post-query banner={startup_after_query:?} composer={composer_at:?}; {:?}",
         String::from_utf8_lossy(&output)
     );
     assert!(status.success(), "REPL exit: {status:?}");
-    assert!(output.windows(4).any(|bytes| bytes == b"\x1b[?u"));
-    if supported {
-        assert_balanced(&output);
-    } else {
-        assert!(!output.windows(5).any(|bytes| bytes == b"\x1b[>1u"));
+    #[cfg(windows)]
+    assert_balanced(&output);
+    #[cfg(not(windows))]
+    {
+        assert!(output.windows(4).any(|bytes| bytes == b"\x1b[?u"));
+        if supported {
+            assert_balanced(&output);
+        } else {
+            assert!(!output.windows(5).any(|bytes| bytes == b"\x1b[>1u"));
+        }
     }
     assert_eq!(stub.generations().len(), 1);
 }

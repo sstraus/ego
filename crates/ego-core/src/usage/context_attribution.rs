@@ -82,7 +82,8 @@ pub(super) struct AttributionBuilder {
 impl AttributionBuilder {
     pub fn observe(&mut self, event: &DomainEvent, included: bool) {
         match &event.kind {
-            EventKind::ToolCallStarted { name, args, .. } => {
+            EventKind::ToolCallStarted { name, args, .. }
+            | EventKind::CommandCaptureStarted { name, args } => {
                 let Some(item) = event.env.item else { return };
                 let bytes = args.len() as u64;
                 let canonical =
@@ -189,8 +190,5 @@ fn estimate(bytes: u64) -> u64 {
 }
 
 fn is_read(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "glob" | "grep" | "read_tool_result" | "web_fetch"
-    )
+    crate::tool_catalogue::by_name(name).is_some_and(|tool| tool.duplicate_read_attribution)
 }

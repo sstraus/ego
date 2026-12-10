@@ -1,6 +1,6 @@
 //! Rebuilding a sendable [`Conversation`] from a reduced session log.
 //!
-//! See `docs/internals/decisions/2026-08-21-tool-use-history.md` §4. This lives beside
+//! See `docs/guides/sessions.md`. This lives beside
 //! [`Conversation`] rather than inside the turn loop because it is defined
 //! entirely in terms of the invariants that type owns; the loop is one caller
 //! of it, and putting it here means it is testable before the loop exists and
@@ -27,10 +27,6 @@ pub enum Repair {
     /// recording what came back — so one was synthesized. The call and the
     /// turn that made it both survive.
     AnsweredTornCall { call_id: String },
-    /// A call carried no provider id, so it could not be sent at all and
-    /// everything from it onwards was dropped. Only a record written before
-    /// `ToolCallStarted` kept `call_id` can produce this.
-    TruncatedUnidentifiedCall,
 }
 
 /// What was repaired, as a clause that reads inside a list.
@@ -44,12 +40,12 @@ impl std::fmt::Display for Repair {
             Repair::AnsweredTornCall { call_id } => {
                 write!(f, "tool call {call_id} was answered by the harness")
             }
-            Repair::TruncatedUnidentifiedCall => {
-                f.write_str("an unidentified tool call truncated the conversation")
-            }
         }
     }
 }
+
+/// Stands in for a tool image whose stored bytes cannot be read or verified.
+const TOOL_IMAGE_LOST: &str = "[Tool image unavailable: its stored bytes could not be read.]";
 
 /// What a synthesized answer says. Deliberately not a tool's own vocabulary:
 /// the tool did not say this, the harness did.
@@ -87,10 +83,7 @@ pub(crate) fn bounded_replay_args(args: &str) -> std::borrow::Cow<'_, str> {
     if args.len() <= MAX_REPLAY_ARGS_BYTES {
         return std::borrow::Cow::Borrowed(args);
     }
-    let mut end = REPLAY_ARGS_PREFIX_BYTES;
-    while !args.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(args, REPLAY_ARGS_PREFIX_BYTES);
     std::borrow::Cow::Owned(
         serde_json::json!({
             "ego_truncated_arguments": {
@@ -169,13 +162,26 @@ fn conversation_from_inner(
         let read_blob = read_blob.ok_or_else(|| HistoryError::ImageBlobStoreRequired {
             reference: durable.reference().to_string(),
         })?;
-        let image = read_blob(durable.reference())
+        let image = match read_blob(durable.reference())
             .map_err(|error| error.to_string())
             .and_then(|bytes| durable.hydrate(bytes).map_err(|error| error.to_string()))
-            .map_err(|cause| HistoryError::ImageUnavailable {
-                reference: durable.reference().to_string(),
-                cause,
-            })?;
+        {
+            Ok(image) => image,
+            // External tool evidence may be gone from the blob store. The
+            // history keeps its place with a receipt; a missing native
+            // attachment still refuses, because the operator sent it.
+            Err(reason) if tool_result => {
+                tracing::warn!(reference = %durable.reference(), %reason, "stored tool image unavailable");
+                push(messages, Role::User, text_block(TOOL_IMAGE_LOST));
+                return Ok(());
+            }
+            Err(cause) => {
+                return Err(HistoryError::ImageUnavailable {
+                    reference: durable.reference().to_string(),
+                    cause,
+                });
+            }
+        };
         let image = if tool_result {
             image.with_tool_result_origin()
         } else {
@@ -419,6 +425,8 @@ fn conversation_from_inner(
             // A batch member is an effect of its own that no provider issued;
             // the outer call's single result is what the wire carries.
             ItemKind::ToolCall if item.batch_member.is_some() => {}
+            // The expanded prompt already carries the captured stdout.
+            ItemKind::ToolCall if item.command_capture => {}
             ItemKind::ToolCall if item.context_command => {
                 if let Some(result) = &item.tool_result {
                     let source = format!(
@@ -439,19 +447,16 @@ fn conversation_from_inner(
             ItemKind::ToolCall => {
                 let run = generation_run(&items[next - 1..]);
                 next += run.len() - 1;
-                // The prefix that can actually be sent. A call carrying no
-                // provider id is unsendable, and so is everything after it: a
-                // result may only answer a call that appears earlier, so the
-                // calls that follow cannot be re-parented onto anything.
-                // Calls torn *before* it are still answered — by their own
-                // result below when they completed, and by `finish` when they
-                // did not, because their turn is part of the surviving prefix.
-                let sendable: Vec<(&ItemState, String)> = run
+                let sendable: Vec<_> = run
                     .iter()
-                    .map_while(|call| call.call_id.clone().map(|call_id| (*call, call_id)))
-                    .collect();
-                let truncated = sendable.len() < run.len();
-                for (call, call_id) in &sendable {
+                    .map(|&call| {
+                        call.call_id
+                            .as_ref()
+                            .map(|call_id| (call, call_id))
+                            .ok_or(HistoryError::MissingCallId)
+                    })
+                    .collect::<Result<_, _>>()?;
+                for &(call, call_id) in &sendable {
                     push(
                         &mut messages,
                         Role::Assistant,
@@ -462,7 +467,7 @@ fn conversation_from_inner(
                         },
                     );
                 }
-                for (call, call_id) in &sendable {
+                for &(call, call_id) in &sendable {
                     if call.completed
                         && let Some(result) = &call.tool_result
                     {
@@ -484,18 +489,13 @@ fn conversation_from_inner(
                         answer_torn(&mut messages, call_id.clone(), &mut repairs);
                     }
                 }
-                for (call, call_id) in &sendable {
+                for &(call, call_id) in &sendable {
                     if call.completed
                         && let Some(result) = &call.tool_result
                     {
                         let source = format!("tool call {call_id:?}");
                         place_result_images(&mut messages, result, &source, &mut place_image)?;
                     }
-                }
-                if truncated {
-                    repairs.push(Repair::TruncatedUnidentifiedCall);
-                    let conversation = finish(messages, unanswered, &mut repairs)?;
-                    return Ok((conversation, repairs));
                 }
             }
         }
@@ -598,6 +598,7 @@ fn generation_run<'a, 'b>(items: &'b [&'a ItemState]) -> &'b [&'a ItemState] {
         .take_while(|item| {
             item.kind == ItemKind::ToolCall
                 && !item.context_command
+                && !item.command_capture
                 && item.generation == Some(generation)
         })
         .count();

@@ -4,6 +4,12 @@ use super::*;
 // queued draft and applied to the active or a later prompt instead.
 #[test]
 fn busy_image_paste_keeps_attachments_with_the_submitted_draft() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (reply, gate) = gated_paced_line("BUSY-IMAGE-ACTIVE\n");
     let stub = Stub::start_concurrent(Plan {
         completions: vec![reply, Reply::Sse(text("QUEUED-IMAGE-ANSWER"))],
@@ -41,8 +47,11 @@ fn busy_image_paste_keeps_attachments_with_the_submitted_draft() {
     until_normalized(&reader, &mut output, 0, "BUSY-IMAGE-ACTIVE");
     input.write_all(b"describe queued image").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (32, 160), "describe queued image");
     let paste_start = output.len();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();
@@ -72,7 +81,9 @@ fn busy_image_paste_keeps_attachments_with_the_submitted_draft() {
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, refusal_start, "could not open");
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (32, 160), |screen| {
+        screen.contains("describe queued image") && screen.contains("[image: queued-image.png]")
+    });
     let mut refused_screen = vt100::Parser::new(32, 160, 0);
     refused_screen.process(&output);
     let retained = refused_screen.screen().contents();
@@ -103,8 +114,11 @@ fn busy_image_paste_keeps_attachments_with_the_submitted_draft() {
     until_normalized(&reader, &mut output, refusal_start, "steer 1 · next 0");
     gate.release();
     until_normalized(&reader, &mut output, paste_start, "QUEUED-IMAGE-ANSWER");
-    let quit_start = output.len();
-    until_prompt_from(&reader, &mut output, quit_start);
+    until_screen(&reader, &mut output, (32, 160), |screen| {
+        screen.contains("QUEUED-IMAGE-ANSWER")
+            && !screen.contains("Working")
+            && screen.lines().any(|row| row.trim_end() == ">")
+    });
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     let status = session.quit(input);
@@ -164,6 +178,12 @@ fn busy_image_paste_keeps_attachments_with_the_submitted_draft() {
 // composer, or leaves cooked-mode literal-next/CR echo in the draft.
 #[test]
 fn busy_image_capability_refusal_is_one_transcript_line_and_enter_stays_a_key() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_lock = paste_lock.write().expect("own native text pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (reply, gate) = gated_paced_line("PASTE-REFUSAL-WORKING\n");
     let stub = Stub::start_concurrent(Plan {
         completions: vec![reply, Reply::Sse(text("AFTER-PASTE-ANSWER"))],
@@ -189,6 +209,9 @@ fn busy_image_capability_refusal_is_one_transcript_line_and_enter_stays_a_key() 
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "PASTE-REFUSAL-WORKING");
     let start = output.len();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();
@@ -205,7 +228,7 @@ fn busy_image_capability_refusal_is_one_transcript_line_and_enter_stays_a_key() 
     let refused = normalized(&output[start..]);
     input.write_all(b"draft-after-paste").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (32, 160), "draft-after-paste");
     gate.release();
     let resumed = output.len();
     until_prompt_from(&reader, &mut output, resumed);
@@ -244,6 +267,12 @@ fn busy_image_capability_refusal_is_one_transcript_line_and_enter_stays_a_key() 
 // Catches: a capability refusal is stored in the prompt and repeated on redraw.
 #[test]
 fn image_paste_unknown_capability_refusal_is_not_composer_state() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let stub = Stub::start(Plan::default());
     let ego = Ego::against(&stub)
         .conversing()
@@ -267,6 +296,9 @@ fn image_paste_unknown_capability_refusal_is_not_composer_state() {
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
     let start = output.len();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();
@@ -275,7 +307,7 @@ fn image_paste_unknown_capability_refusal_is_not_composer_state() {
     until_normalized(&reader, &mut output, start, refusal);
     input.write_all(b"\x1b[D\x1b[C").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let refused = normalized(&output[start..]);
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
@@ -289,6 +321,12 @@ fn image_paste_unknown_capability_refusal_is_not_composer_state() {
 // with an older draft, or restoring text attaches the newer draft's image.
 #[test]
 fn saved_image_draft_survives_clearing_a_different_draft() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (reply, gate) = gated_paced_line("SAVED-IMAGE-ACTIVE\n");
     let stub = Stub::start_concurrent(Plan {
         completions: vec![reply, Reply::Sse(text("SAVED-IMAGE-ANSWER"))],
@@ -319,6 +357,12 @@ fn saved_image_draft_survives_clearing_a_different_draft() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "SAVED-IMAGE-ACTIVE");
     input.write_all(b"saved image text").unwrap();
+    #[cfg(windows)]
+    paste.paste(
+        &mut input,
+        saved.to_str().expect("UTF-8 image fixture path"),
+    );
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", saved.display()).as_bytes())
         .unwrap();
@@ -328,8 +372,13 @@ fn saved_image_draft_survives_clearing_a_different_draft() {
     input.write_all(b"\x13").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "prompt parked");
-    drain_until_quiet(&reader, &mut output);
     let start = output.len();
+    #[cfg(windows)]
+    paste.paste(
+        &mut input,
+        scratch.to_str().expect("UTF-8 image fixture path"),
+    );
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", scratch.display()).as_bytes())
         .unwrap();
@@ -409,6 +458,12 @@ fn saved_image_draft_survives_clearing_a_different_draft() {
 // and drops the admitted images, emits only text, or delivers the draft twice.
 #[test]
 fn finishing_turn_during_image_admission_preserves_the_complete_draft() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (reply, turn_gate) = gated_paced_line("RACING-IMAGE-ACTIVE\n");
     let resolution_gate = ReleaseGate::new();
     resolution_gate.release();
@@ -440,12 +495,16 @@ fn finishing_turn_during_image_admission_preserves_the_complete_draft() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "RACING-IMAGE-ACTIVE");
     input.write_all(b"complete racing draft").unwrap();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, 0, "[image: race.png]");
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (32, 160), |screen| {
+        screen.contains("complete racing draft") && screen.contains("[image: race.png]")
+    });
     resolution_gate.hold();
     let resolutions = stub
         .requests()
@@ -496,10 +555,16 @@ fn finishing_turn_during_image_admission_preserves_the_complete_draft() {
         1,
         "held admission must not submit"
     );
-    resolution_gate.release();
-    until_normalized(&reader, &mut output, 0, "RACING-IMAGE-ANSWER");
     let start = output.len();
-    until_prompt_from(&reader, &mut output, start);
+    resolution_gate.release();
+    until_normalized(&reader, &mut output, start, "RACING-IMAGE-ANSWER");
+    // The answer read may already include the final prompt; inspect that frame
+    // instead of requiring a new prompt event after consuming it.
+    until_screen(&reader, &mut output, (32, 160), |screen| {
+        screen.contains("RACING-IMAGE-ANSWER")
+            && !screen.contains("Working")
+            && screen.lines().any(|row| row.trim_end() == ">")
+    });
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());

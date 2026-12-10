@@ -89,7 +89,7 @@ use ego_core::subagent::{
 };
 use ego_core::turn::{
     AdmittedToolSource, AgentIdentity, CancelToken, GenerationPolicySource, GenerationRuntime,
-    InteractiveControl, Journal, JudgeContext, PauseToken, RegisteredTool, Session, SharedJournal,
+    InteractiveControl, Journal, JudgeContext, PauseToken, RegisteredTool, SharedJournal,
     ToolEffectPorts, ToollessGenerationOwner, Tools, TurnAbandoned, TurnConfig, TurnLoop,
     TurnOutcome, interactive_control,
 };
@@ -105,12 +105,6 @@ use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// TUICommander manages this session: it sets `TUIC_SESSION` for its children
-/// and sends its own reprompt when a turn ends without the report (story 939-8c87).
-pub(crate) fn managed_by_tuic() -> bool {
-    std::env::var_os("TUIC_SESSION").is_some_and(|session| !session.is_empty())
-}
-
 mod background_indicator;
 mod executor;
 mod mcp_task_wake;
@@ -125,8 +119,8 @@ mod windows_unconfined;
 
 pub(crate) use composition::captured_session_policy;
 use executor::{
-    ChildAuthorityCeiling, DeferredCompactionPreparation, compaction_termination,
-    complete_run_context, public_result_artifact, run_executor_error, settlement,
+    ChildAuthorityCeiling, compaction_termination, complete_run_context, public_result_artifact,
+    run_executor_error, settlement,
 };
 pub use executor::{CliCompactionCommand, CliRunExecutor};
 pub(crate) use executor::{protocol_args, protocol_effective};
@@ -134,10 +128,10 @@ pub use rewind_command::rewind;
 pub use session_commands::{compact, export, fork, ls, publish_resume_fork, rm};
 use session_commands::{exported, finalize_ci_bundle, finalize_ci_error};
 use turns::{
-    Driver, InteractiveStatus, RootTransitionContext, RootTransitionSlot, RunHost, SeatRootGrants,
-    SeatSandboxGrants, Turns, last_assistant_message, run_trust, seat_human, take_root_transition,
+    Driver, InteractiveDriver, InteractiveStatus, RootTransitionContext, RootTransitionSlot,
+    RunHost, SeatRootGrants, SeatSandboxGrants, Turns, run_trust, seat_human, take_root_transition,
 };
-pub use turns::{InteractiveSeat, PasteboardKind, Reads, stop_signal};
+pub use turns::{InteractiveSeat, PasteboardKind, stop_signal};
 
 use crate::budget;
 use crate::cli::{Args, Output, ResumeAnswer, SessionChoice, SessionShape, UsageError};
@@ -172,6 +166,8 @@ pub(crate) use composition::{FrozenRuleResolver, rooted_path, workspace};
 mod port_adapters;
 pub use port_adapters::cancelled_termination;
 use port_adapters::*;
+mod compaction_hooks;
+use compaction_hooks::*;
 mod headless_driver;
 mod headless_jsonl;
 use headless_driver::*;
@@ -185,6 +181,8 @@ pub(crate) mod startup_layout;
 use execution::{ActivatedRun, MaterializedRun, ScopedInvocation, execute};
 mod driver_runtime;
 use driver_runtime::{DriverExecution, drive_execution};
+mod turn_loop_builder;
+use turn_loop_builder::*;
 
 /// The result of a run, rendered for `--output json` (`CLI.md` §4.1).
 pub fn report(ended: &Ended) -> Report {
@@ -267,22 +265,15 @@ pub fn diagnose(termination: &RunTermination, out: &Stdout) {
 }
 
 #[cfg(test)]
-#[path = "run/tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "run/phase_boundary_tests.rs"]
 mod phase_boundary_tests;
 
 // The stdio fixture is a POSIX Python server; Windows spawn semantics are not
 // yet reproduced by it, so the end-to-end arms run on Unix hosts only.
 #[cfg(all(test, unix))]
-#[path = "run/mcp_batch_e2e_tests.rs"]
 mod mcp_batch_e2e_tests;
-
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-pub(crate) mod test_support;
 
 /// Inspect only IDs admitted in the current session's durable journal.
 fn background_tasks(
@@ -464,4 +455,11 @@ async fn task_listing(
         Some(agents) => agents,
         None => execs,
     }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use ego_cli_test_support::cli::*;
+
+    pub(crate) type Ego = ego_cli_test_support::cli::Ego<ego_cli_test_support::cli::NoCli>;
 }

@@ -1,15 +1,13 @@
 //! contract for Story 068's rooted JSONL compaction target port.
 
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use ego_core::compact::{CompactionTargetFacts, CompactionTargetInspection, CompactionTargetPort};
 use ego_core::event::id::{Seq, SessionId};
 use ego_core::session::{TargetPublication, TargetSeed};
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, OsIo};
 use tempfile::{TempDir, tempdir};
 
 fn fixture() -> (TempDir, JsonlStore) {
@@ -51,53 +49,6 @@ fn compaction_seed(source: SessionId, source_seq: u64) -> TargetSeed {
         checkpoint(),
         ego_core::event::time::Timestamp::from_millis(68_000),
     )
-}
-
-struct BarrierCountingIo {
-    barriers: Arc<AtomicUsize>,
-}
-
-impl StoreIo for BarrierCountingIo {
-    fn append_line(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, bytes)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.barriers.fetch_add(1, Ordering::SeqCst);
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        OsIo.replace_atomic_publication(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
 }
 
 #[test]
@@ -199,14 +150,8 @@ fn wrong_source_or_revision_is_an_identity_collision_with_no_effect() {
 #[test]
 fn confirmation_uses_the_injected_store_barrier_and_rebuilds_manifest() {
     let root = tempdir().expect("target root");
-    let barriers = Arc::new(AtomicUsize::new(0));
-    let store = JsonlStore::new(
-        root.path(),
-        Path::new("/workspace"),
-        Box::new(BarrierCountingIo {
-            barriers: Arc::clone(&barriers),
-        }),
-    );
+    let io = FaultIo::new(|_, _| Fault::Pass);
+    let store = JsonlStore::new(root.path(), Path::new("/workspace"), Box::new(io.clone()));
     let target = SessionId::new();
     let source = SessionId::new();
     let seed = compaction_seed(source, 9);
@@ -217,7 +162,7 @@ fn confirmation_uses_the_injected_store_barrier_and_rebuilds_manifest() {
         publication,
         TargetPublication::PublishedDurably { .. }
     ));
-    assert!(barriers.load(Ordering::SeqCst) > 0);
+    assert!(io.calls(Operation::Fsync) > 0);
     assert!(
         !root
             .path()

@@ -8,6 +8,16 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use super::io::PrivateLogWriter;
+use crate::privacy::{PrivatePathKind, harden_private_handle, validate_private_handle};
+
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+    },
+};
 
 const RETAINED_FILES: usize = 16;
 
@@ -36,8 +46,8 @@ impl PrivateLogWriter for OwnerLog {
         {
             return Ok(());
         }
-        validate(&self.directory, true)?;
-        validate(&self.file, false)?;
+        validate_private_handle(&self.directory, PrivatePathKind::Directory)?;
+        validate_private_handle(&self.file, PrivatePathKind::File)?;
         // Charge the entire attempted write, including any partial write, and
         // never retry into a damaged tail. No reopen, recovery or crash barrier.
         self.written += added;
@@ -144,7 +154,7 @@ fn retained_files(_directory: &File, root: &Path) -> io::Result<Vec<RetainedFile
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if metadata.is_file() && metadata.file_attributes() & 0x400 == 0 {
+        if metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
             files.push(RetainedFile {
                 name: entry.file_name(),
                 modified: metadata.modified()?,
@@ -164,16 +174,12 @@ fn remove_retained(_directory: &File, root: &Path, name: &std::ffi::OsStr) -> io
 
 #[cfg(unix)]
 fn create_owner(directory: &File, _root: &Path, name: &str) -> io::Result<File> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::Mode;
-    use std::os::unix::fs::PermissionsExt;
-    let flags =
-        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let file = File::from(
-        openat(directory, name, flags, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)?,
-    );
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    validate(&file, false)?;
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::from_raw_mode(PrivatePathKind::File.unix_mode() as _);
+    let file = File::from(openat(directory, name, flags, mode)?);
+    harden_private_handle(&file, PrivatePathKind::File)?;
+    validate_private_handle(&file, PrivatePathKind::File)?;
     Ok(file)
 }
 
@@ -184,12 +190,12 @@ fn create_owner(_directory: &File, root: &Path, name: &str) -> io::Result<File> 
         .read(true)
         .write(true)
         .create_new(true)
-        .access_mode(0x80000000 | 0x40000000 | 0x00020000 | 0x00040000)
-        .custom_flags(0x00200000)
-        .share_mode(0x1 | 0x2)
+        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .open(root.join(name))?;
-    harden_handle(&mut file, false)?;
-    validate(&file, false)?;
+    harden_private_handle(&mut file, PrivatePathKind::File)?;
+    validate_private_handle(&file, PrivatePathKind::File)?;
     Ok(file)
 }
 
@@ -287,7 +293,7 @@ fn create_directory(root: &Path) -> io::Result<File> {
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
         let mut builder = builder;
-        builder.mode(0o700);
+        builder.mode(PrivatePathKind::Directory.unix_mode());
         builder
     };
     let created = match builder.create(root) {
@@ -298,32 +304,6 @@ fn create_directory(root: &Path) -> io::Result<File> {
     open_directory(root, created)
 }
 
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "private log handle is not owner-only",
-    )
-}
-
-#[cfg(unix)]
-fn validate(file: &File, directory: bool) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = file.metadata()?;
-    let expected = if directory { 0o700 } else { 0o600 };
-    let kind = if directory {
-        metadata.is_dir()
-    } else {
-        metadata.is_file() && metadata.nlink() <= 1
-    };
-    if !kind
-        || metadata.permissions().mode() & 0o777 != expected
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 fn open_directory(path: &Path, created: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -332,11 +312,10 @@ fn open_directory(path: &Path, created: bool) -> io::Result<File> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
         .open(path)?;
     if created {
-        use std::os::unix::fs::PermissionsExt;
         // DirBuilder's initial permissions are masked by the process umask.
-        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        harden_private_handle(&file, PrivatePathKind::Directory)?;
     }
-    validate(&file, true)?;
+    validate_private_handle(&file, PrivatePathKind::Directory)?;
     Ok(file)
 }
 
@@ -347,77 +326,15 @@ fn open_directory(path: &Path, created: bool) -> io::Result<File> {
         .read(true)
         .write(true)
         // BACKUP_SEMANTICS | OPEN_REPARSE_POINT; omit DELETE sharing to pin the path.
-        .access_mode(0x80000000 | 0x40000000 | 0x00020000 | 0x00040000)
-        .custom_flags(0x02000000 | 0x00200000)
-        .share_mode(0x1 | 0x2)
+        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .open(path)?;
     if created {
-        harden_handle(&mut file, true)?;
+        harden_private_handle(&mut file, PrivatePathKind::Directory)?;
     }
-    validate(&file, true)?;
+    validate_private_handle(&file, PrivatePathKind::Directory)?;
     Ok(file)
-}
-
-#[cfg(windows)]
-fn harden_handle(file: &mut File, directory: bool) -> io::Result<()> {
-    use windows_permissions::Sid;
-    use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::utilities::current_process_sid;
-    use windows_permissions::wrappers::SetSecurityInfo;
-    let sid = current_process_sid()?;
-    let kind = if directory {
-        crate::privacy::PrivatePathKind::Directory
-    } else {
-        crate::privacy::PrivatePathKind::File
-    };
-    let descriptor = crate::privacy::owner_only_descriptor(&sid, kind).map_err(|_| invalid())?;
-    SetSecurityInfo(
-        file,
-        SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
-        None::<&Sid>,
-        None::<&Sid>,
-        Some(descriptor.dacl().ok_or_else(invalid)?),
-        None,
-    )
-}
-
-#[cfg(windows)]
-fn validate(file: &File, directory: bool) -> io::Result<()> {
-    use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::utilities::current_process_sid;
-    use windows_permissions::wrappers::GetSecurityInfo;
-    let info = winapi_util::file::information(file)?;
-    let metadata = file.metadata()?;
-    let kind = if directory {
-        metadata.is_dir()
-    } else {
-        metadata.is_file() && info.number_of_links() == 1
-    };
-    if !kind || info.file_attributes() & 0x400 != 0 {
-        return Err(invalid());
-    }
-    let descriptor = GetSecurityInfo(
-        file,
-        SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl,
-    )?;
-    let sid = current_process_sid()?;
-    let entry = crate::privacy::owner_only_entry(
-        &sid,
-        if directory {
-            crate::privacy::PrivatePathKind::Directory
-        } else {
-            crate::privacy::PrivatePathKind::File
-        },
-    )
-    .map_err(|_| invalid())?;
-    let dacl = descriptor.dacl().ok_or_else(invalid)?;
-    let sddl = descriptor.as_sddl()?.to_string_lossy().into_owned();
-    if !sddl.starts_with("D:P") || dacl.len() != 1 || !sddl.ends_with(&entry) {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 /// Open the published private directory.

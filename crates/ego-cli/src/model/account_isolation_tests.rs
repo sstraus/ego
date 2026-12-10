@@ -133,7 +133,11 @@ async fn instances_refuse_foreign_or_unbound_private_history_before_dispatch() {
             Ceilings::default(),
             Default::default(),
         )
-        .with_connections(None, connections.clone())
+        .with_connections(
+            None,
+            connections.clone(),
+            ego_core::config::AccountNumbers::new(),
+        )
         .with_provider_instances(providers.clone()),
     );
     let bound = source.clone().bind(http.clone(), CancelToken::new(), None);
@@ -163,7 +167,7 @@ async fn instances_refuse_foreign_or_unbound_private_history_before_dispatch() {
             Ceilings::default(),
             Default::default(),
         )
-        .with_connections(None, connections)
+        .with_connections(None, connections, ego_core::config::AccountNumbers::new())
         .with_provider_instances(providers),
     )
     .bind(http.clone(), CancelToken::new(), None)

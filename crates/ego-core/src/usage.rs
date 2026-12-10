@@ -12,7 +12,6 @@ pub use context_attribution::{
 pub use estimate::{CostEstimator, Estimate, EstimateBasis, EstimatedCost};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::num::NonZeroU64;
 
 use futures::StreamExt;
@@ -262,46 +261,6 @@ pub struct CostBreakdown {
     pub estimate_unavailable: Vec<PricingUnavailable>,
 }
 
-/// A report cannot truthfully place legacy spend on a generation-role line.
-#[derive(Debug)]
-pub enum UsageReportError {
-    Store(StoreError),
-    UnattributedCharge {
-        session: SessionId,
-        charge_index: usize,
-    },
-}
-
-impl fmt::Display for UsageReportError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Store(source) => write!(formatter, "{source}"),
-            Self::UnattributedCharge {
-                session,
-                charge_index,
-            } => write!(
-                formatter,
-                "session {session} has unattributed legacy spend at charge {charge_index}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for UsageReportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Store(source) => Some(source),
-            Self::UnattributedCharge { .. } => None,
-        }
-    }
-}
-
-impl From<StoreError> for UsageReportError {
-    fn from(source: StoreError) -> Self {
-        Self::Store(source)
-    }
-}
-
 /// Builds reports from the existing durable-session and clock ports.
 pub struct UsageReportService<'a> {
     store: &'a dyn SessionStore,
@@ -329,7 +288,7 @@ impl<'a> UsageReportService<'a> {
         &self,
         metadata: &[SessionMeta],
         period: UsagePeriod,
-    ) -> Result<UsageReport, UsageReportError> {
+    ) -> Result<UsageReport, StoreError> {
         let as_of = self.clock.now();
         let mut metadata = metadata.to_vec();
         metadata.sort_by_key(|meta| meta.id);
@@ -411,25 +370,13 @@ impl<'a> UsageReportService<'a> {
                 }
             }
 
-            if let Some(charge_index) = state.charges.iter().position(|charge| {
-                matches!(charge.attribution, ChargeAttribution::LegacyUnattributed)
-            }) {
-                return Err(UsageReportError::UnattributedCharge {
-                    session: meta.id,
-                    charge_index,
-                });
-            }
-
             let mut lines = LinesAccumulator::new();
             for charge in &state.charges {
                 let ChargeAttribution::Generation {
                     attempt,
                     role,
                     started_at,
-                } = charge.attribution
-                else {
-                    continue;
-                };
+                } = charge.attribution;
                 if period.includes(started_at, as_of) {
                     let estimate = self.estimate(
                         charge,

@@ -51,7 +51,7 @@ fn credentials_path() -> Option<PathBuf> {
     let config = if cfg!(windows) {
         PathBuf::from(std::env::var_os("APPDATA")?).join("gcloud")
     } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".config/gcloud")
+        ego_tools::paths::user_home().ok()?.join(".config/gcloud")
     };
     Some(config.join("application_default_credentials.json"))
 }

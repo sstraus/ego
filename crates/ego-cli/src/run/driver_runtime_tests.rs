@@ -1,14 +1,7 @@
 //! Observable publication contracts for the live skill-rescan command.
 use super::*;
 
-#[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
-
-impl Diagnostics for Notes {
-    fn note(&self, message: &str) {
-        self.0.lock().unwrap().push(message.to_owned());
-    }
-}
+use crate::diagnostics::RecordedNotes as Notes;
 
 struct RescanFixture {
     _directory: tempfile::TempDir,

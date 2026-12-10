@@ -46,39 +46,24 @@ fn check_answer_wrap(initial: u16, width: u16) -> Vec<String> {
                 "yolo",
             ]);
         ego.file("AGENTS.md", "# answer wrap fixture\n");
-        let pair = NativePtySystem::default()
-            .openpty(PtySize {
-                rows: 40,
-                cols: initial,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let child = pair.slave.spawn_command(ego.pty_command()).unwrap();
-        let (mut input, responder, writer_join) = writer_owner(pair.master.take_writer().unwrap());
         let size = Arc::new(Mutex::new((40, initial)));
-        let (reader, reader_join) = stream_with_resizable_screen(
-            pair.master.try_clone_reader().unwrap(),
-            responder,
+        let (session, mut input, reader) = PtySession::spawn(
+            ego.pty_command(),
+            (40, initial),
             Some(Arc::clone(&size)),
+            None,
+            |reader, _| reader,
         );
-        let session = PtySession {
-            child,
-            pair,
-            reader_join,
-            writer_join,
-        };
         let mut output = Vec::new();
         until(&reader, &mut output, b"Trust project files");
         let start = output.len();
         input.write_all(b"yes\r").unwrap();
         input.flush().unwrap();
         until_prompt_from(&reader, &mut output, start);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let resize_at = output.len();
         *size.lock().unwrap() = (40, width);
         session
-            .pair
             .master
             .resize(PtySize {
                 rows: 40,
@@ -92,7 +77,7 @@ fn check_answer_wrap(initial: u16, width: u16) -> Vec<String> {
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, "WRAP-531-END");
         until_prompt_from(&reader, &mut output, start);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let mut terminal = vt100::Parser::new(40, initial, 0);
         terminal.process(&output[..resize_at]);
         terminal.screen_mut().set_size(40, width);
@@ -103,21 +88,6 @@ fn check_answer_wrap(initial: u16, width: u16) -> Vec<String> {
 
         // Optional raw recordings let the real TUIC canvas replay the same PTY
         // bytes; the automated oracle below remains the physical screen.
-        if let Some(directory) = std::env::var_os("EGO_531_CAPTURE_DIR") {
-            let directory = std::path::PathBuf::from(directory);
-            std::fs::create_dir_all(&directory).unwrap();
-            let stem = format!("{language}-{initial}-to-{width}");
-            std::fs::write(directory.join(format!("{stem}.ansi")), &output).unwrap();
-            std::fs::write(
-                directory.join(format!("{stem}.json")),
-                serde_json::to_vec_pretty(&serde_json::json!({
-                    "rows": 40, "initial_cols": initial, "cols": width,
-                    "resize_at_byte": resize_at, "source": source,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
         let grid = terminal.screen();
         let rows: Vec<String> = (0..40)
             .map(|row| {

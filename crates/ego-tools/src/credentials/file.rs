@@ -89,7 +89,7 @@ impl FileCredentialBackend {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
-                parent_builder.mode(0o700);
+                parent_builder.mode(PrivatePathKind::Directory.unix_mode());
             }
             match parent_builder.create(parent) {
                 Ok(()) => privacy::harden_private_path(parent, PrivatePathKind::Directory)
@@ -115,7 +115,7 @@ impl FileCredentialBackend {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
+                builder.mode(PrivatePathKind::Directory.unix_mode());
             }
             match builder.create(&self.root) {
                 Ok(()) => privacy::harden_private_path(&self.root, PrivatePathKind::Directory)
@@ -215,14 +215,7 @@ fn open_private(path: &Path) -> Result<File, CredentialBackendError> {
             .open(path)
             .map_err(|_| CredentialBackendError::NoStorageAccess);
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = match options.open(path) {
+    let file = match privacy::create_private_file(path, true) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return if exists_private(path)? {
@@ -237,8 +230,6 @@ fn open_private(path: &Path) -> Result<File, CredentialBackendError> {
         }
         Err(_) => return Err(CredentialBackendError::NoStorageAccess),
     };
-    privacy::harden_private_path(path, PrivatePathKind::File)
-        .map_err(|_| CredentialBackendError::NoStorageAccess)?;
     Ok(file)
 }
 
@@ -301,18 +292,9 @@ fn load_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, CredentialBackendEr
 fn create_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, CredentialBackendError> {
     let mut key = Zeroizing::new([0_u8; KEY_LEN]);
     getrandom::fill(&mut *key).map_err(|_| CredentialBackendError::Unavailable)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
+    let mut file = privacy::create_private_file(path, false)
         .map_err(|_| CredentialBackendError::NoStorageAccess)?;
-    privacy::harden_private_path(path, PrivatePathKind::File)
-        .and_then(|()| file.write_all(key.as_slice()))
+    file.write_all(key.as_slice())
         .and_then(|()| file.sync_all())
         .map_err(|_| CredentialBackendError::Unavailable)?;
     Ok(key)

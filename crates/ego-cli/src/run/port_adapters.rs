@@ -2,11 +2,12 @@
 
 use super::*;
 use ego_core::event::time::Clock;
+use ego_core::turn::RetryPause;
 
 /// The wall-clock wait between two attempts of one generation plan.
 pub(super) struct TokioRetryPause;
 
-impl ego_core::turn::RetryPause for TokioRetryPause {
+impl RetryPause for TokioRetryPause {
     fn deadline(&self, deadline: std::time::Instant) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
             deadline,
@@ -338,6 +339,7 @@ impl<'a> SessionHookComposition<'a> {
 
 pub(super) struct SessionHookInput<'a> {
     pub(super) session: SessionId,
+    pub(super) cwd: &'a Path,
     pub(super) journal: SharedJournal<'a>,
     pub(super) run_evidence: &'a dyn ego_core::evidence::EvidenceStore,
     pub(super) response_evidence: &'a dyn ego_core::store::evidence::EvidenceStore,
@@ -361,8 +363,43 @@ pub(super) struct SessionHookInput<'a> {
 pub(super) async fn compose_session_hooks<'a>(
     input: SessionHookInput<'a>,
 ) -> Result<SessionHookComposition<'a>, RunTermination> {
+    let session = input.session;
+    let instructions_loaded = input.instructions_loaded;
+    let hooks = bind_session_hooks(input)?;
+    dispatch_session_hook(
+        &hooks.runtime,
+        session,
+        hooks.turn,
+        HookLifecycle::SessionStart,
+    )
+    .await?;
+    let cancel = hooks.state.cancel_token();
+    if cancel.is_cancelled() {
+        return Err(cancelled_termination(&cancel));
+    }
+    if instructions_loaded {
+        dispatch_session_hook(
+            &hooks.runtime,
+            session,
+            hooks.turn,
+            HookLifecycle::InstructionsLoaded,
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(cancelled_termination(&cancel));
+        }
+    }
+    Ok(hooks)
+}
+
+/// Cold compaction borrows the source journal for a request lifecycle without
+/// starting a new session lifecycle on it.
+pub(super) fn bind_session_hooks<'a>(
+    input: SessionHookInput<'a>,
+) -> Result<SessionHookComposition<'a>, RunTermination> {
     let SessionHookInput {
         session,
+        cwd,
         journal,
         run_evidence,
         response_evidence,
@@ -379,7 +416,7 @@ pub(super) async fn compose_session_hooks<'a>(
         mcp_runtime,
         cancel,
         deadline,
-        instructions_loaded,
+        instructions_loaded: _,
     } = input;
     let catalogue = if hooks_off {
         HookCatalogue::off()
@@ -475,36 +512,21 @@ pub(super) async fn compose_session_hooks<'a>(
         Arc::new(CliHookInvocationBinding::new(effects, prompt, egress));
     let state = SessionHookState::new(
         HookLifecycleDispatcher::new(
-            HookRunner::new_with_durable_started(durable_started),
+            HookRunner::new_with_durable_started(
+                |deadline| TokioRetryPause.deadline(deadline),
+                durable_started,
+            ),
             catalogue,
         ),
         journal,
         cancel.clone(),
         deadline.unwrap_or_else(unbounded_hook_deadline),
     )
-    .with_cwd(
-        std::env::current_dir()
-            .map_err(|error| RunTermination::Failed {
-                message: error.to_string(),
-            })?
-            .to_string_lossy()
-            .into_owned(),
-    );
+    .with_cwd(cwd.to_string_lossy().into_owned());
     let invoker = binding
         .bind(policy, mcp_runtime.as_deref())
         .map_err(|message| RunTermination::Failed { message })?;
     let runtime = state.bind(invoker);
-    let _ = dispatch_session_hook(&runtime, session, turn, HookLifecycle::SessionStart).await?;
-    if cancel.is_cancelled() {
-        return Err(cancelled_termination(&cancel));
-    }
-    if instructions_loaded {
-        let _ = dispatch_session_hook(&runtime, session, turn, HookLifecycle::InstructionsLoaded)
-            .await?;
-        if cancel.is_cancelled() {
-            return Err(cancelled_termination(&cancel));
-        }
-    }
     Ok(SessionHookComposition {
         state,
         binding,
@@ -749,6 +771,15 @@ impl EventSink for repl::BackgroundActivity {
     }
 }
 
+/// ", ran Ns": from the first to the last event of the child journal.
+fn child_elapsed(meta: &ego_core::store::session_store::SessionMeta) -> String {
+    let millis = meta
+        .updated
+        .as_millis()
+        .saturating_sub(meta.created.as_millis());
+    format!(", ran {}s", millis / 1000)
+}
+
 pub(super) struct CliChildSinkFactory;
 
 impl ego_core::run::EventSinkFactory for CliChildSinkFactory {
@@ -948,7 +979,14 @@ impl<'a> CliSkillInvocationOwner<'a> {
         }) else {
             return Ok(None);
         };
-        let mut entries = SessionStore::read(store.as_ref(), &child)
+        Self::read_child_profile(store, child)
+    }
+
+    fn read_child_profile(
+        store: &JsonlStore,
+        child: SessionId,
+    ) -> Result<Option<ego_core::model_catalogue::ExecutionProfile>, String> {
+        let mut entries = SessionStore::read(store, &child)
             .map_err(|_| "child profile journal unavailable".to_owned())?;
         let mut profile = None;
         while let Some(entry) = entries
@@ -1239,7 +1277,7 @@ impl SkillInvocationPort for CliSkillInvocationOwner<'_> {
             let thinking = invocation
                 .effort()
                 .map(|effort| {
-                    ego_core::skill::parse_skill_effort(effort).ok_or_else(|| {
+                    ego_core::generator::types::ThinkingLevel::parse_name(effort).ok_or_else(|| {
                         SkillError::new(format!(
                             "admitted child reasoning effort `{effort}` is unsupported"
                         ))
@@ -1611,7 +1649,25 @@ impl ego_core::turn::BackgroundTaskPort for CliSkillInvocationOwner<'_> {
                             true,
                         )
                     }
-                    other => (format!("{other:?}"), false),
+                    other => {
+                        let session = self
+                            .hooks
+                            .hook_state()
+                            .inspect(|state| ego_core::history::child_session(state, id))
+                            .ok()
+                            .flatten()
+                            .map(|session| {
+                                let elapsed = self
+                                    .token_family
+                                    .as_ref()
+                                    .and_then(|(store, _)| store.readable_meta(&session).ok()?)
+                                    .map(|meta| child_elapsed(&meta))
+                                    .unwrap_or_default();
+                                format!(" (child session {session}{elapsed})")
+                            })
+                            .unwrap_or_default();
+                        (format!("{other:?}{session}"), false)
+                    }
                 };
                 let answer = ego_tools::secrets::from_env().mask(&answer);
                 let text = if returned && answer.len() > INLINE_CHILD_ANSWER_BYTES {
@@ -1776,7 +1832,23 @@ impl CliSkillInvocationOwner<'_> {
             } else {
                 "running"
             };
-            let profile = match self.child_profile(state, id) {
+            let child = state.subagents.iter().find_map(|event| match event {
+                SubagentEvent::Spawned {
+                    invocation, child, ..
+                } if *invocation == id => Some(child.session_id()),
+                _ => None,
+            });
+            let profile = match (&self.token_family, child) {
+                (Some((store, _)), Some(child)) => {
+                    let store = Arc::clone(store);
+                    tokio::task::spawn_blocking(move || Self::read_child_profile(&store, child))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|profile| profile)
+                }
+                _ => Ok(None),
+            };
+            let profile = match profile {
                 Ok(Some(profile)) => format!(
                     "{} · {}",
                     ego_core::permit::terminal_safe(&profile.model.0),
@@ -2178,5 +2250,32 @@ access = "key"
                 assert_eq!(admitted.unwrap().0.connection(), Some("B"), "{kind}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod child_elapsed_tests {
+    use super::child_elapsed;
+    use ego_core::event::id::SessionId;
+    use ego_core::event::time::Timestamp;
+    use ego_core::store::session_store::SessionMeta;
+
+    // Catches: a failed background child's notice reporting milliseconds as seconds,
+    // or a zero duration, instead of the span of the child journal (1261-f404).
+    #[test]
+    fn a_failed_child_notice_reports_the_span_of_its_journal_in_seconds() {
+        let meta = SessionMeta {
+            profiles: Default::default(),
+            id: SessionId::new(),
+            workspace_root: "/work".into(),
+            model: None,
+            created: Timestamp::from_millis(1_000),
+            updated: Timestamp::from_millis(2_281_000),
+            title: None,
+            summary: None,
+            summary_failures: 0,
+            lineage: None,
+        };
+        assert_eq!(child_elapsed(&meta), ", ran 2280s");
     }
 }

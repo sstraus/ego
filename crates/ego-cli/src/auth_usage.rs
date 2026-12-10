@@ -93,38 +93,32 @@ pub(crate) async fn execute(
     };
     let fetcher = NetworkFetcher(cancel.clone());
     let mut found = false;
-    for (key, entry) in &entries {
-        if provider.is_some_and(|selected| selected != key) {
-            continue;
-        }
-        let Some(id) = crate::auth::connection_id_from_storage_key(key) else {
-            continue;
-        };
-        let Some(connection) = connections.get(id) else {
-            continue;
-        };
-        let vendor = connection.vendor.as_str();
-        if connection.access != ego_core::config::ConnectionAccess::Oauth
-            || vendor_filter.is_some_and(|filter| filter != vendor)
+    for account in crate::auth::saved_oauth_accounts(&entries, connections) {
+        if provider.is_some_and(|selected| selected != account.key)
+            || vendor_filter.is_some_and(|filter| filter != account.vendor)
         {
             continue;
         }
-        let route = crate::auth::connection_route(connection);
         found = true;
-        let (mut quota, mut error) =
-            read_one(&store, &route, entry, &SystemClock, &fetcher).await?;
+        let (mut quota, mut error) = read_one(
+            &store,
+            &account.route,
+            account.entry,
+            &SystemClock,
+            &fetcher,
+        )
+        .await?;
         if let Some(quota) = quota.as_mut() {
-            quota.provider = vendor.to_owned();
-            quota.connection = Some(id.to_owned());
+            account.attribute_rate_limit(quota);
         }
         if let Some(error) = error.as_mut() {
-            error.provider = Some(vendor.to_owned());
-            error.connection = Some(id.to_owned());
+            error.provider = Some(account.vendor.to_owned());
+            error.connection = Some(account.id.to_owned());
             if error.state == "auth_invalid" {
                 error.message = format!(
                     "{}; {}",
                     error.message,
-                    crate::auth::renewal_hint(route.as_str())
+                    crate::auth::renewal_hint(&account.route)
                 );
             }
         }

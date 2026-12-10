@@ -6,6 +6,8 @@ use ego_core::turn::ControlError;
 use futures::task::{ArcWake, waker};
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 struct Wake(Sender<()>);
@@ -29,6 +31,12 @@ pub(super) fn wait<T>(
     let Some(output) = output else {
         return futures::executor::block_on(future);
     };
+    #[cfg(test)]
+    let io = status
+        .lock()
+        .expect("surface status lock")
+        .printer_io
+        .clone();
     let mut wrote = false;
     let result = with_output(future, &output, |row| {
         if !wrote {
@@ -37,23 +45,8 @@ pub(super) fn wait<T>(
             wrote = true;
         }
         #[cfg(test)]
-        if let Some(output) = &status
-            .lock()
-            .expect("surface status lock")
-            .printer_test_output
-        {
-            let mut output = output.lock().expect("test printer lock");
-            if output.fail_writes {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "injected writer failure",
-                ));
-            }
-            write_printer_message(&mut output.bytes, row)?;
-            if let Some(delivered) = &output.delivered {
-                let _ = delivered.send(());
-            }
-            return Ok(());
+        if let Some(io) = &io {
+            return (io.write)(row);
         }
         write_printer_message(&mut std::io::stdout().lock(), row)
     });
@@ -65,21 +58,13 @@ pub(super) fn wait<T>(
         Err(error) => {
             let current = status.lock().expect("surface status lock");
             #[cfg(test)]
-            let captured = if let Some(output) = &current.printer_test_output {
-                output
-                    .lock()
-                    .expect("test printer lock")
-                    .errors
-                    .push(error.to_string());
-                true
+            if let Some(io) = &io {
+                (io.error)(&error);
             } else {
-                false
-            };
-            #[cfg(not(test))]
-            let captured = false;
-            if !captured {
                 report_terminal_failure("output", error);
             }
+            #[cfg(not(test))]
+            report_terminal_failure("output", error);
             if let Some(cancel) = &current.printer_cancel {
                 cancel.cancel(ego_core::event::domain::CancelCause::Host);
             }
@@ -94,12 +79,53 @@ pub(super) fn wait<T>(
 }
 
 #[cfg(test)]
+type FixtureWrite = dyn Fn(&str) -> std::io::Result<()> + Send + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct FixturePrinter {
+    write: Arc<FixtureWrite>,
+    error: Arc<dyn Fn(&std::io::Error) + Send + Sync>,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestOutput {
     pub(super) bytes: Vec<u8>,
     pub(super) fail_writes: bool,
     pub(super) errors: Vec<String>,
     pub(super) delivered: Option<Sender<()>>,
+}
+
+#[cfg(test)]
+impl TestOutput {
+    pub(super) fn printer(output: &Arc<Mutex<Self>>) -> FixturePrinter {
+        let writer = Arc::clone(output);
+        let errors = Arc::clone(output);
+        FixturePrinter {
+            write: Arc::new(move |row| {
+                let mut output = writer.lock().expect("test printer lock");
+                if output.fail_writes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected writer failure",
+                    ));
+                }
+                write_printer_message(&mut output.bytes, row)?;
+                if let Some(delivered) = &output.delivered {
+                    let _ = delivered.send(());
+                }
+                Ok(())
+            }),
+            error: Arc::new(move |error| {
+                errors
+                    .lock()
+                    .expect("test printer lock")
+                    .errors
+                    .push(error.to_string());
+            }),
+        }
+    }
 }
 
 fn with_output<F: Future>(
@@ -156,7 +182,7 @@ mod tests {
         let status = Arc::new(Mutex::new(SurfaceStatus {
             printer_output: Some(rows.clone()),
             printer_cancel: Some(cancel),
-            printer_test_output: Some(Arc::clone(&written)),
+            printer_io: Some(TestOutput::printer(&written)),
             ..SurfaceStatus::default()
         }));
         let (done, completed) = bounded(2);
@@ -218,7 +244,7 @@ mod tests {
         let status = Arc::new(Mutex::new(SurfaceStatus {
             printer_output: Some(rows),
             printer_cancel: Some(cancel.clone()),
-            printer_test_output: Some(Arc::clone(&written)),
+            printer_io: Some(TestOutput::printer(&written)),
             ..SurfaceStatus::default()
         }));
         let (ingress, control) = interactive_control();

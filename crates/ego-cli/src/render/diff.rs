@@ -1,6 +1,6 @@
 //! Two files, on two axes.
 //!
-//! `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §2 is
+//! `CLI.md` is
 //! the whole of this module's shape, and it was read off a capture rather than
 //! invented: the diff writes **background** and only background; a foreground
 //! pass writes foreground. In the captured renderer that is what lets
@@ -9,37 +9,10 @@
 //! diff sets the text colour has to choose, every line, between saying *this
 //! changed* and saying *this is a comment*.
 //!
-//! There is no syntax pass in this build — [`Highlighter`] has one
-//! implementation and it returns the base colour. That is deliberate and it is
-//! the reason the seam exists now: adding one later must not touch a line of
-//! this file, and the only way to be sure of that is to write this file
-//! against the seam.
-
 use similar::{ChangeTag, InlineChange, TextDiff};
 
 use super::line::{Line, Span, cells};
 use super::style::{Palette, Rgb, Style};
-
-/// Foreground for a line of source, as a sequence of runs.
-///
-/// The unit is a run and not a token because a run is what a renderer can use
-/// without knowing what a token is, and because the null implementation is
-/// then one run rather than a lexer that returns everything as `Other`.
-pub trait Highlighter {
-    /// Runs covering `text` exactly, in order. The concatenation of the run
-    /// texts must equal `text`; a highlighter that drops a byte drops it from
-    /// the screen.
-    fn runs(&self, text: &str) -> Vec<(String, Rgb)>;
-}
-
-/// Every line in one colour. What ships today.
-pub struct Unhighlighted;
-
-impl Highlighter for Unhighlighted {
-    fn runs(&self, text: &str) -> Vec<(String, Rgb)> {
-        vec![(text.to_string(), Palette::CODE_FG)]
-    }
-}
 
 /// How much unchanged text to show around a change.
 pub const CONTEXT: usize = 3;
@@ -49,7 +22,7 @@ pub const CONTEXT: usize = 3;
 /// `width` is the column the background should reach; on a pipe
 /// [`super::block`] trims the padding back off, which is why the padding can
 /// be unconditional here.
-pub fn render(old: &str, new: &str, width: usize, highlighter: &dyn Highlighter) -> Vec<Line> {
+pub fn render(old: &str, new: &str, width: usize) -> Vec<Line> {
     let diff = TextDiff::from_lines(old, new);
     // The gutter is as wide as the largest number either side will show, so a
     // 4-digit file does not shift the whole body two columns in at the hunk
@@ -68,19 +41,14 @@ pub fn render(old: &str, new: &str, width: usize, highlighter: &dyn Highlighter)
         }
         for op in group {
             for change in diff.iter_inline_changes(op) {
-                out.push(row(&change, digits, content_width, highlighter));
+                out.push(row(&change, digits, content_width));
             }
         }
     }
     out
 }
 
-fn row(
-    change: &InlineChange<'_, str>,
-    digits: usize,
-    content_width: usize,
-    highlighter: &dyn Highlighter,
-) -> Line {
+fn row(change: &InlineChange<'_, str>, digits: usize, content_width: usize) -> Line {
     let (sign, number, gutter_fg, background, span_background) = match change.tag() {
         ChangeTag::Delete => (
             '-',
@@ -130,16 +98,11 @@ fn row(
 
     for (emphasised, value) in change.iter_strings_lossy() {
         let text = value.trim_end_matches(['\n', '\r']);
-        // The foreground comes from the highlighter and the background from
-        // the diff. Neither knows about the other; this loop is the only place
-        // they meet, and it is three lines long by design.
-        for (run, colour) in highlighter.runs(text) {
-            let mut style = Style::fg(colour);
-            if let Some(colour) = base(emphasised) {
-                style = style.with_bg(colour);
-            }
-            line.push(Span::new(run, style));
+        let mut style = Style::fg(Palette::CODE_FG);
+        if let Some(colour) = base(emphasised) {
+            style = style.with_bg(colour);
         }
+        line.push(Span::new(text, style));
     }
 
     // Reach the right edge, so the background is a band rather than a ragged
@@ -150,35 +113,54 @@ fn row(
     line
 }
 
+pub(super) fn render_unified(
+    old: &str,
+    new: &str,
+    before: &str,
+    after: &str,
+    note: &str,
+    capabilities: super::Capabilities,
+    max_lines: usize,
+) -> String {
+    let unified = TextDiff::from_lines(old, new)
+        .unified_diff()
+        .header(before, after)
+        .to_string();
+    let total = unified.lines().count();
+    let mut out = format!("{note}\n");
+    for row in unified.lines().take(max_lines) {
+        let style = match row.as_bytes().first() {
+            Some(b'+') => Style::fg(Palette::ADDED_FG),
+            Some(b'-') => Style::fg(Palette::REMOVED_FG),
+            _ => Style::PLAIN,
+        };
+        let safe: String = row
+            .chars()
+            .map(|c| {
+                if c.is_control() {
+                    char::REPLACEMENT_CHARACTER
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let line = Line::styled(safe, style).truncate_to(capabilities.width);
+        out.push_str(&line.render(capabilities.depth));
+        out.push('\n');
+    }
+    if total > max_lines {
+        out.push_str(&format!("[{} diff lines omitted]\n", total - max_lines));
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::caps::Depth;
 
-    /// A highlighter that colours one word, so a test can prove the two axes
-    /// stay independent without a real lexer.
-    struct OneWord;
-
-    const MARKED: Rgb = Rgb(166, 226, 46);
-
-    impl Highlighter for OneWord {
-        fn runs(&self, text: &str) -> Vec<(String, Rgb)> {
-            match text.split_once("fn") {
-                Some((before, after)) => vec![
-                    (before.to_string(), Palette::CODE_FG),
-                    ("fn".to_string(), MARKED),
-                    (after.to_string(), Palette::CODE_FG),
-                ],
-                None => vec![(text.to_string(), Palette::CODE_FG)],
-            }
-        }
-    }
-
     fn rendered(old: &str, new: &str) -> Vec<String> {
-        render(old, new, 40, &Unhighlighted)
-            .iter()
-            .map(Line::text)
-            .collect()
+        render(old, new, 40).iter().map(Line::text).collect()
     }
 
     #[test]
@@ -192,23 +174,21 @@ mod tests {
         );
     }
 
-    /// The claim §2 is built on. The changed span gets a *lighter background*
-    /// and keeps whatever foreground the highlighter chose — here, a colour
-    /// for `fn` that no diff code knows about.
+    // Catches: whole-row or inline emphasis overrides the code foreground.
     #[test]
-    fn a_changed_span_keeps_its_syntax_colour() {
-        let lines = render("fn old() {}\n", "fn new() {}\n", 40, &OneWord);
+    fn a_changed_span_keeps_the_code_foreground() {
+        let lines = render("fn old() {}\n", "fn new() {}\n", 40);
         let inserted = lines
             .iter()
             .find(|line| line.text().contains('+'))
             .expect("there is an inserted line");
         let bytes = inserted.render(Depth::TrueColor);
 
-        // Foreground: the highlighter's, untouched by the diff.
-        assert!(
-            bytes.contains("38;2;166;226;46"),
-            "syntax foreground survived: {bytes:?}"
-        );
+        assert!(inserted.spans.iter().any(|span| {
+            span.text.contains("new")
+                && span.style.fg == Some(Palette::CODE_FG)
+                && span.style.bg == Some(Palette::ADDED_SPAN_BG)
+        }));
         // Background: the diff's, in both shades — the line and the span.
         assert!(bytes.contains("48;2;2;40;0"), "line background: {bytes:?}");
         assert!(
@@ -222,12 +202,7 @@ mod tests {
     /// same.
     #[test]
     fn a_word_level_change_is_narrower_than_the_line_it_is_in() {
-        let lines = render(
-            "the quick brown fox\n",
-            "the quick red fox\n",
-            60,
-            &Unhighlighted,
-        );
+        let lines = render("the quick brown fox\n", "the quick red fox\n", 60);
         let inserted = lines
             .iter()
             .find(|line| line.text().contains('+'))
@@ -248,7 +223,7 @@ mod tests {
     /// block of colour in which the two rows that mean something disappear.
     #[test]
     fn context_is_left_alone() {
-        let lines = render("a\nb\nc\n", "a\nB\nc\n", 40, &Unhighlighted);
+        let lines = render("a\nb\nc\n", "a\nB\nc\n", 40);
         let context = lines
             .iter()
             .find(|line| line.text().trim_end().ends_with(" a"))
@@ -260,7 +235,7 @@ mod tests {
     /// fill a redirected file with blanks, which is why `block` takes it off.
     #[test]
     fn changed_rows_reach_the_edge_on_a_screen_and_not_in_a_file() {
-        let lines = render("a\n", "b\n", 40, &Unhighlighted);
+        let lines = render("a\n", "b\n", 40);
         let changed = &lines[0];
         assert_eq!(changed.width(), 40);
         assert_eq!(
@@ -297,7 +272,7 @@ mod tests {
         let new = old
             .replace("line 5\n", "LINE 5\n")
             .replace("line 1100\n", "LINE 1100\n");
-        let out = render(&old, &new, 60, &Unhighlighted);
+        let out = render(&old, &new, 60);
         let gutters: Vec<usize> = out
             .iter()
             .filter(|line| !line.text().contains('⋯'))

@@ -1,5 +1,4 @@
 use super::*;
-use std::path::PathBuf;
 
 // Catches: logo bytes/colours drift, duplicate, wrap on narrow screens, or precede identity incorrectly.
 #[test]
@@ -56,28 +55,13 @@ fn startup_name_precedes_notices() {
                 input.flush().expect("trust flush");
             }
             until_prompt_from(&reader, &mut output, 0);
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
             let shown = normalized(&output);
             let mut terminal = vt100::Parser::new(rows, cols, 100);
             terminal.process(&output);
-            let capture = terminal.screen().contents();
             input.write_all(b"\x04").expect("EOF");
             input.flush().expect("EOF flush");
             assert!(session.quit(input).success());
-            if let Some(directory) = std::env::var_os("EGO_STARTUP_CAPTURES") {
-                let directory = PathBuf::from(directory);
-                std::fs::create_dir_all(&directory).expect("capture directory");
-                std::fs::write(
-                    directory.join(format!("{name}-{cols}x{rows}-{colour}.ansi")),
-                    &output,
-                )
-                .expect("raw capture");
-                std::fs::write(
-                    directory.join(format!("{name}-{cols}x{rows}-{colour}.txt")),
-                    capture,
-                )
-                .expect("emulated capture");
-            }
             let logo = [
                 "⠠⠀⠠⠀⠤⠀⠤⠄⠤⢤⡴⠋⠉⠉⠀⣴⠋⠉⣷⠀⢠⡞⠉⢳⡄",
                 "⠂⠀⠂⠐⠂⠐⠒⠐⠒⢶⡋⠉⠁⠀⠀⠻⣄⣀⣿⠀⠸⣇⠀⣸⠇",
@@ -85,6 +69,12 @@ fn startup_name_precedes_notices() {
             ];
             let identity = concat!("ego ", env!("CARGO_PKG_VERSION"));
             let raw = String::from_utf8_lossy(&output);
+            let raw = startup_payload(&raw);
+            // Native capture has one leading cursor-hide control even with
+            // NO_COLOR. Cursor visibility is not logo styling; retain every
+            // rendition control in the payload checked below.
+            #[cfg(windows)]
+            let raw = raw.strip_prefix("\x1b[?25l").unwrap_or(raw);
             let identity_at = raw.find(identity).expect("identity line");
             let prefix = &raw[..identity_at];
             let mut header = vt100::Parser::new(rows, cols, 0);
@@ -116,9 +106,17 @@ fn startup_name_precedes_notices() {
                 }
                 let prefix = String::from_utf8_lossy(&strip_csi(prefix.as_bytes())).into_owned();
                 if colour != "colour" {
+                    let unstyled_prefix = &raw[..identity_at];
+                    // ConPTY can hide the cursor between the logo and identity.
+                    // Exclude only visibility controls, never rendition bytes.
+                    #[cfg(windows)]
+                    let unstyled_prefix = unstyled_prefix
+                        .replace("\x1b[?25l", "")
+                        .replace("\x1b[?25h", "");
                     assert!(
-                        !raw[..identity_at].contains("\x1b["),
-                        "{name} {colour}: SGR leaked"
+                        !unstyled_prefix.contains("\x1b["),
+                        "{name} {colour}: SGR leaked in startup prefix: {:?}",
+                        &raw[..identity_at]
                     );
                 }
                 if prefix != expected {
@@ -233,8 +231,8 @@ fn startup_logo_skips_piped_stdout_with_tty_stdin() {
 fn startup_identity_names_the_build_commit_and_profile() {
     let result = startup_gate_refusal().arg("--plain").run_pty_to_exit();
     assert_eq!(result.code, Some(2), "{}", result.stdout);
-    let line = result
-        .stdout
+    let visible = normalized(result.stdout.as_bytes());
+    let line = visible
         .lines()
         .find(|line| line.contains(concat!("ego ", env!("CARGO_PKG_VERSION"))))
         .unwrap_or_else(|| panic!("no identity line: {}", result.stdout));
@@ -303,11 +301,51 @@ fn plain_flag_start_has_no_sgr() {
         .stdout
         .split_once(concat!("ego ", env!("CARGO_PKG_VERSION")))
         .expect("startup identity proves the interactive driver ran");
+    let startup = startup_payload(startup);
     assert!(
         !startup.contains("\x1b["),
         "plain startup contains terminal styling: {startup:?}"
     );
     assert!(startup.contains("⠠⠀⠠⠀⠤⠀⠤⠄⠤⢤⡴⠋⠉⠉⠀⣴⠋⠉⣷⠀⢠⡞⠉⢳⡄"), "{startup:?}");
+}
+
+// Only the exact initial host envelope observed in the native gate is removed.
+// Styling anywhere in the application payload remains subject to the assertions.
+fn startup_payload(raw: &str) -> &str {
+    #[cfg(windows)]
+    if let Some(title) = raw.strip_prefix("\x1b[6n\x1b[?9001h\x1b[?1004h\x1b[m\x1b]0;")
+        && let Some((_, rest)) = title.split_once('\x07')
+        && let Some(payload) = rest.strip_prefix("\x1b[?25h")
+    {
+        return payload;
+    }
+    raw
+}
+
+// Catches: attributing the console host's initial controls to a plain producer.
+#[cfg(windows)]
+#[test]
+fn plain_producer_records_the_conpty_startup_envelope() {
+    let mut command = portable_pty::CommandBuilder::new(mcp_python());
+    command.args([
+        "-u",
+        "-c",
+        "import sys; sys.stdout.write('CONPTY-PLAIN-PRODUCER\\n'); sys.stdout.flush()",
+    ]);
+    // A native host handshake must still finish when application cursor
+    // reports are disabled. The plain process emits no terminal queries.
+    let replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (session, input, reader) =
+        PtySession::spawn(command, (24, 80), None, Some(replies), |reader, _| reader);
+    let mut output = Vec::new();
+    until(&reader, &mut output, b"CONPTY-PLAIN-PRODUCER");
+    assert!(session.finish(input, PROGRESS_DEADLINE, &output).success());
+    drain(&reader, &mut output);
+    let raw = String::from_utf8_lossy(&output);
+    println!("plain producer raw: {raw:?}");
+    let payload = startup_payload(&raw);
+    assert_ne!(payload, raw, "native host envelope was not observed");
+    assert!(payload.starts_with("CONPTY-PLAIN-PRODUCER"), "{raw:?}");
 }
 
 // Refuse immediately after the real startup block, before terminal-editor or

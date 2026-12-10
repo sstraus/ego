@@ -1,8 +1,8 @@
 //! Fetching the litellm table: once, conditionally, and never storing
 //! something that is not a table.
 //!
-//! `docs/internals/decisions/2026-08-21-a-run-with-no-ceiling.md` §6 puts the fetch in
-//! this crate, because it owns `Http`, and §7 settles what the run does when it
+//! `ARCHITECTURE.md` puts the fetch in
+//! this crate, because it owns `Http`, settles what the run does when it
 //! fails. What is tested here is only the exchange — whether the cache is
 //! *consulted* is `Metering::ceiling_needs_rates`, one layer up, and whether
 //! the network is reachable at all is the transport policy, one layer down.

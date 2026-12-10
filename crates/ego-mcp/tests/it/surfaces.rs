@@ -10,11 +10,11 @@ use ego_core::mcp::ToolExecution;
 use ego_core::permit::{CanonPath, GuardedIo, Op, PreparedCall, ToolError};
 use ego_core::turn::{McpRegistryEvent, McpRegistryJournal, McpRegistryJournalError};
 use ego_mcp::{
-    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateError,
-    McpCandidateIdentity, McpCandidateInventory, McpCapabilities, McpCollapsedBootstrap,
-    McpCollapsedCatalogue, McpEnvironmentBinding, McpHeaderBinding, McpOperation,
-    McpOperationFactory, McpRegistryCandidate, McpRegistryController, McpRegistryRefresh,
-    McpServerAdmission, McpTransportMaterial, RegistryScope, RegistryTrigger,
+    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateIdentity,
+    McpCandidateInventory, McpCapabilities, McpCollapsedBootstrap, McpCollapsedCatalogue,
+    McpEnvironmentBinding, McpError, McpHeaderBinding, McpOperation, McpOperationFactory,
+    McpRegistryCandidate, McpRegistryController, McpRegistryRefresh, McpServerAdmission,
+    McpTransportMaterial, RegistryScope, RegistryTrigger,
 };
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -289,7 +289,7 @@ impl McpCandidateAdmission for DynamicAdmission {
     fn admit(
         &self,
         _request: ego_mcp::McpCandidateRequest,
-    ) -> ego_mcp::McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> ego_mcp::McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let outcome = self.outcomes.lock().expect("outcomes").pop_front();
         Box::pin(async move {
             match outcome.expect("admission outcome") {

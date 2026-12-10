@@ -4,9 +4,7 @@ use super::*;
 // real separate-git-dir, submodule, and bare-backed worktree checkouts.
 #[test]
 fn adaptive_git_accepts_real_metadata_layouts_and_protects_their_controls() {
-    let Some(root) = isolated(
-        "git_layouts::adaptive_git_accepts_real_metadata_layouts_and_protects_their_controls",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     git_at(
@@ -69,7 +67,7 @@ fn adaptive_git_accepts_real_metadata_layouts_and_protects_their_controls() {
         execute(
             policy.clone(),
             &root,
-            vec!["git".into(), "add".into(), "tracked".into()],
+            vec![git_binary(), "add".into(), "tracked".into()],
         )
         .unwrap();
         let config = root.join(metadata).join("config");
@@ -93,9 +91,7 @@ fn adaptive_git_accepts_real_metadata_layouts_and_protects_their_controls() {
 // Catches: relative worktree back pointers are resolved against the process cwd.
 #[test]
 fn adaptive_git_accepts_real_relative_worktree_back_pointers() {
-    let Some(root) =
-        isolated("git_layouts::adaptive_git_accepts_real_relative_worktree_back_pointers")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     git_at(&root, &["init".as_ref(), "main".as_ref()]);
@@ -117,7 +113,7 @@ fn adaptive_git_accepts_real_relative_worktree_back_pointers() {
     execute(
         policy.clone(),
         &root,
-        vec!["git".into(), "add".into(), "tracked".into()],
+        vec![git_binary(), "add".into(), "tracked".into()],
     )
     .unwrap();
 }

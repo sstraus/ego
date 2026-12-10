@@ -61,7 +61,7 @@ impl TypedTool for NotebookEditTool {
     type Params = NotebookEditParams;
 
     fn name(&self) -> &str {
-        "notebook_edit"
+        ego_core::tool_catalogue::NOTEBOOK_EDIT.name
     }
 
     fn description(&self) -> &str {

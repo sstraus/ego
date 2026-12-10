@@ -22,9 +22,7 @@ fn command_line_prompt_is_the_first_conversation_row() {
     ]);
     let (session, mut input, reader) = PtySession::start(&ego, 40, 120, Some((40, 120)));
     let mut output = Vec::new();
-    until_normalized(&reader, &mut output, 0, "SEEDED-1223-ANSWER");
-    until_prompt_from(&reader, &mut output, 0);
-    drain_until_quiet(&reader, &mut output);
+    until_prompt_after_reply(&reader, &mut output, b"SEEDED-1223-ANSWER");
     let mut screen = vt100::Parser::new(40, 120, 1_000);
     screen.process(&output);
     let rows = screen.screen().contents();

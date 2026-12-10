@@ -445,6 +445,12 @@ selection; Enter confirms it. Invalid digits do not answer. `Keep blocked`
 remembers the refusal for this root. Escape cancels without saving a choice.
 Ordinary external writes in `yolo` with sandbox `off` do not need this question;
 explicit restrictions still apply.
+A write to a skill file below the canonical `.codex/skills` or `.claude/skills`
+directory of the home directory asks for that skills directory instead of the
+exact file, so one approval covers every skill file below it. A skills directory
+reached through a symlink, `AGENTS.md`, `CLAUDE.md` and Git controls below it, and
+other Markdown files under `.codex` or `.claude` keep the exact-file question;
+no mode, rule or judge answers it.
 An approval adds a data root, not a native exec permission. Native executable
 admission stays separate (`exec_paths` or an owner sandbox grant). Child-process
 OS reach is backend-specific: on Linux a read-write data root is also executable

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise scanner I/O under the Windows legacy text encoding."""
+"""Run portable-path regression cases and the real source scan in one invocation."""
 import contextlib
 import importlib.util
 import io
@@ -12,6 +12,44 @@ from unittest.mock import patch
 
 
 class ScannerEncodingTests(unittest.TestCase):
+    # Catches owner-defaults #714-cad3: a re-exec guard must not hide a shipped private path.
+    def test_reexec_guard_does_not_hide_hardcoded_private_path(self):
+        checker = Path(__file__).with_name('check-portable-paths.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'scripts').mkdir()
+            (root / 'scripts' / checker.name).write_bytes(checker.read_bytes())
+            source = root / 'crates/example/src/lib.rs'
+            source.parent.mkdir(parents=True)
+            source.write_text('fn reexec() { if std::env::var_os("CHILD").is_none() { '
+                              'let path = "/Users/private-owner/workspace"; } }\n')
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            subprocess.run(['git', 'add', 'crates'], cwd=root, check=True)
+            result = subprocess.run([sys.executable, root / 'scripts' / checker.name],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('crates/example/src/lib.rs:1:', result.stdout)
+            self.assertIn('/Users/private-owner/workspace', result.stdout)
+
+    def test_tracked_fixture_rejects_personal_home_but_accepts_neutral_home(self):
+        checker = Path(__file__).with_name('check-portable-paths.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            (scripts / checker.name).write_bytes(checker.read_bytes())
+            fixtures = root / 'crates/example/tests/fixtures'
+            fixtures.mkdir(parents=True)
+            (fixtures / 'neutral.txt').write_text('/Users/fixture/workspace\n')
+            (fixtures / 'capture.txt').write_text('/Users/actual-person/workspace\n')
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            subprocess.run(['git', 'add', 'crates'], cwd=root, check=True)
+            result = subprocess.run([sys.executable, scripts / checker.name], cwd=root,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('crates/example/tests/fixtures/capture.txt:1:', result.stdout)
+            self.assertNotIn('neutral.txt', result.stdout)
+
     # Catches: locale decoding crashes on UTF-8 source before paths are checked.
     def test_utf8_source_is_scanned_in_worktree_and_git_ref_under_cp1252(self):
         scanner_path = Path(__file__).with_name('check-portable-paths.py')
@@ -63,4 +101,14 @@ class ScannerEncodingTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    program = unittest.main(exit=False)
+    if not program.result.wasSuccessful():
+        sys.exit(1)
+    scanner_path = Path(__file__).with_name('check-portable-paths.py')
+    spec = importlib.util.spec_from_file_location('portable_paths_gate', scanner_path)
+    scanner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scanner)
+    with patch.object(sys, 'argv', [str(scanner_path), '--self-test']):
+        scanner.main()
+    with patch.object(sys, 'argv', [str(scanner_path)]):
+        scanner.main()

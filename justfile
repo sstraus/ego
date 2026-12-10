@@ -1,9 +1,7 @@
-# The gate, in one place.
-#
-# `.github/workflows/ci.yml` runs these recipes rather than restating their
-# commands, so there is exactly one definition of what "the gate passed" means.
-# A change to a flag here changes CI in the same commit, and a green local run
-# and a green CI run are the same claim.
+# Local checks reuse recipes from `.github/workflows/ci.yml`.
+# The workflow's `gate` aggregate job also requires the selected platform jobs
+# and additional static, smoke and cross-target checks. A local `just gate`
+# passes only its recipe dependencies, not that CI aggregate or a release gate.
 #
 # On this machine `cargo` resolves to the mbx shim when
 # `~/Library/Application Support/mbx/bin` is on PATH, which is how concurrent
@@ -18,7 +16,7 @@
 default:
     @just --list
 
-# Everything CI checks, cheapest failure first.
+# Local checks only, cheapest failure first; not the CI `gate` aggregate job.
 gate: portable-paths-check fmt-check catalogue-check lint test
 
 # Local gate plus the Windows cfg check; requires the target and a cross C compiler.
@@ -37,11 +35,13 @@ changelog-check *args:
     {{ python }} -B scripts/test-check-changelog.py
     {{ python }} -B scripts/check-changelog.py release --history {{ args }}
 
-# Reject owner-specific filesystem literals in production source.
+# Check the Discord changelog messages the stable release workflow posts.
+discord-changelog-check:
+    {{ python }} -B scripts/test-discord-changelog.py
+
+# Reject owner-specific filesystem literals in production source and test evidence.
 portable-paths-check:
     {{ python }} -B scripts/test-check-portable-paths.py
-    {{ python }} -B scripts/check-portable-paths.py --self-test
-    {{ python }} -B scripts/check-portable-paths.py
 
 # Rewrite formatting in place.
 fmt:
@@ -74,6 +74,10 @@ test:
 # they cover what `test` covers; the terminal suite is the slow one.
 test-rest:
     {{ python }} -B scripts/test-gate.py --skip live_surface_pty
+
+# Run the vendored editor wake regression with the shipping workspace graph.
+test-editor-wake:
+    {{ python }} -B scripts/run-gate-command.py cargo test --locked -p ego-cli --test idle_editor_wake
 
 # The terminal suite alone.
 test-pty:

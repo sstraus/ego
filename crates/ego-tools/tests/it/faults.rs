@@ -138,7 +138,7 @@ mod faults {
                 1_000,
             ),
             (
-                EventKind::AssistantDelta {
+                EventKind::AssistantMessage {
                     text: "Sure".to_string(),
                 },
                 1_100,

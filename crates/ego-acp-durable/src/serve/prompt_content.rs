@@ -1,6 +1,7 @@
 //! Prompt content blocks to run prompts.
 
 use super::*;
+use ego_core::generator::types::ImageBase64Error;
 
 /// Read one client's blocks into the prompt this build can run.
 ///
@@ -166,42 +167,31 @@ pub(crate) fn append_prompt_text(text: &mut String, part: &str) -> Result<(), St
 ///
 /// Two claims are checked and neither is taken on the client's word. The media
 /// type has to name an encoding this build admits at all, and then
-/// [`Image::new`] decodes the payload *as* that encoding — so a PNG announced
+/// [`Image::from_base64`] validates the payload *as* that encoding — so a PNG announced
 /// as a JPEG fails here rather than reaching a provider that would reject the
 /// whole turn, and the declared width and height a client might have sent are
 /// never the ones ego records.
 ///
-/// The count and the byte ceilings are deliberately not enforced here. They
-/// belong to the selected model as well as the product, and no model is
-/// resolved yet at this point in the request; the executor applies both before
-/// anything is published. What this does is refuse content that could never be
-/// admitted by any model, as early as it can be recognised.
+/// The prompt applies the aggregate product budget and the executor applies
+/// the selected model's limits.
 pub(crate) fn admit_image(image: &v1::ImageContent, index: usize) -> Result<Image, String> {
     let refuse = |reason: String| format!("image {index} in the prompt {reason}");
-    let media_type = match image.mime_type.as_str() {
-        "image/jpeg" => ImageMediaType::Jpeg,
-        "image/png" => ImageMediaType::Png,
-        "image/gif" => ImageMediaType::Gif,
-        "image/webp" => ImageMediaType::Webp,
-        other => {
-            return Err(refuse(format!(
-                "declares `{other}`, and this build admits only image/jpeg, \
-                 image/png, image/gif and image/webp"
-            )));
-        }
-    };
-    let max_bytes = ego_core::generator::types::MAX_IMAGE_BYTES as usize;
-    if image.data.len() > max_bytes.div_ceil(3) * 4 {
-        return Err(refuse("exceeds the product image byte limit".into()));
-    }
-    let bytes = BASE64
-        .decode(image.data.as_bytes())
-        .map_err(|error| refuse(format!("is not valid base64: {error}")))?;
-    Image::new(bytes, media_type).map_err(|error| {
+    let media_type = ImageMediaType::from_mime(&image.mime_type).ok_or_else(|| {
         refuse(format!(
-            "does not decode as the `{}` it declares: {error}",
+            "declares `{}`, and this build admits only image/jpeg, \
+             image/png, image/gif and image/webp",
             image.mime_type
         ))
+    })?;
+    Image::from_base64(&image.data, media_type, |_| true).map_err(|error| match error {
+        ImageBase64Error::EncodedTooLarge | ImageBase64Error::DecodedBudgetExceeded => {
+            refuse("exceeds the product image byte limit".into())
+        }
+        ImageBase64Error::InvalidBase64(error) => refuse(format!("is not valid base64: {error}")),
+        ImageBase64Error::InvalidImage(error) => refuse(format!(
+            "does not decode as the `{}` it declares: {error}",
+            image.mime_type
+        )),
     })
 }
 

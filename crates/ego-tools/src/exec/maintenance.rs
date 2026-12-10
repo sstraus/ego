@@ -2,6 +2,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use ego_core::instruction_files::{self, AGENT_HOMES};
 use ego_core::permit::{AdaptivePerimeter, RunConfinement, SandboxAccess, SandboxGrant};
 
 use super::adaptive::floor;
@@ -57,16 +58,14 @@ pub(super) fn target(path: &Path, workspace: &Path, perimeter: &AdaptivePerimete
                 .components()
                 .next()
                 .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase());
-            matches!(
-                directory.as_deref(),
-                Some(".codex" | ".claude" | ".claude-private")
-            ) && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            directory
+                .as_deref()
+                .is_some_and(|name| AGENT_HOMES.contains(&name))
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
         });
-    git || operator
-        || name.eq_ignore_ascii_case("AGENTS.md")
-        || name.eq_ignore_ascii_case("CLAUDE.md")
+    git || operator || instruction_files::is_name(name)
 }
 
 pub(super) fn request(grant: &SandboxGrant, policy: &RunConfinement) -> bool {

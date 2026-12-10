@@ -27,8 +27,15 @@ impl fmt::Debug for FilterVariables {
 }
 
 impl FilterVariables {
-    /// Validate a complete proposal without changing the accepted state.
-    pub fn proposed(&self, writes: &BTreeMap<String, String>) -> Result<Self, &'static str> {
+    /// Validate a compare-and-set proposal without changing the accepted state.
+    pub fn apply(
+        &self,
+        expected_revision: u64,
+        writes: &BTreeMap<String, String>,
+    ) -> Result<Self, &'static str> {
+        if self.revision != expected_revision {
+            return Err("protocol_filter state revision conflict");
+        }
         let mut next = self.clone();
         for (key, value) in writes {
             if key.is_empty()

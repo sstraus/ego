@@ -1,4 +1,4 @@
-//! Catches: installing the seat's asynchronous producers turns an idle editor into a timer loop.
+//! Catches: attaching asynchronous producers turns an idle editor into a timer loop.
 #![cfg(unix)]
 
 use std::io::{Read, Write};

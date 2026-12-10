@@ -120,10 +120,9 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                             turn,
                             Some(item),
                             None,
-                            EventKind::ToolCallStarted {
+                            EventKind::CommandCaptureStarted {
                                 name: "exec".into(),
                                 args: args.clone(),
-                                call_id: None,
                             },
                         )
                         .map_err(|e| e.to_string())?;

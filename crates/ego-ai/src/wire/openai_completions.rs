@@ -3,7 +3,7 @@
 //! The shape behind OpenAI, OpenRouter, Groq, Together, Fireworks, DeepSeek,
 //! and local daemons that advertise an
 //! "OpenAI-compatible" endpoint
-//! (`ARCHITECTURE.md` §3.1). Every field name, enum spelling and nullability
+//! (`ARCHITECTURE.md` ). Every field name, enum spelling and nullability
 //! below was read from `openai/openai-openapi` rather than recalled — the
 //! constraint `plans/m0b-vertical-slice.md` Step 9 puts on this step, because
 //! a golden pinned from memory pins the memory, not the contract.
@@ -28,7 +28,7 @@
 //!   But this format serves a family, and other members of it do stream the
 //!   text — as `reasoning` or as `reasoning_content`, in the same `delta`
 //!   object. Those are not a different row's problem: `ARCHITECTURE.md`'s
-//!   wire decision §4 rules that an extension field is decoded
+//!   wire decision  rules that an extension field is decoded
 //!   **opportunistically and uniformly for every member**, because the field
 //!   *name* is the contract and the vendor is not. A member that never sends
 //!   it simply leaves the field absent, so there is nothing to branch on and
@@ -176,7 +176,7 @@ pub const PATH: &str = "chat/completions";
 /// A `GenRequest` this format cannot express without lying about it.
 ///
 /// Every variant is a case where the alternative would be to drop something
-/// the caller asked for and send the request anyway. `docs/internals/08-codex-critique.md`
+/// the caller asked for and send the request anyway. `internals/08-codex-critique.md`
 /// I5 is about exactly that: a shared HTTP shape is not equivalent semantics,
 /// and a silent mistranslation is worse than a refusal because nothing
 /// downstream can tell it happened.
@@ -226,8 +226,8 @@ impl From<Inexpressible> for RequestRefused {
 ///
 /// Split out because exactly one member's body differs, in exactly one field:
 /// Ollama reads `max_tokens` and discards `max_completion_tokens`
-/// (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §8).
-/// §4 place 3 makes that an adapter difference and offers no third option, so
+/// (`ARCHITECTURE.md`).
+///  place 3 makes that an adapter difference and offers no third option, so
 /// the difference is carried by *which mapping serialises this*, and never by
 /// a flag one shared mapping reads. `pub(crate)` for that reason and no other:
 /// [`super::ollama`] is the second serialiser, not a second copy.
@@ -313,7 +313,7 @@ struct StreamOptions {
     /// OpenRouter retired a **precondition, not a spelling** — nothing
     /// succeeded it — so there is no second spelling to be carrying, which is
     /// the shape `AGENTS.md` forbids. Audited in
-    /// `docs/internals/15-provider-contract-audit.md` §3 and guarded by
+    /// `docs/guides/providers.md` and guarded by
     /// `tests/deprecated_spellings.rs`.
     include_usage: bool,
 }
@@ -796,7 +796,7 @@ fn common_projection<'a>(req: &'a GenRequest, messages: Vec<WireMessage<'a>>) ->
 ///
 /// The target's headers come from the provider row — the auth header above all
 /// — because credentials are not this module's to know
-/// (`ARCHITECTURE.md` §3.1), and its base is joined with [`PATH`] here rather
+/// (`ARCHITECTURE.md` ), and its base is joined with [`PATH`] here rather
 /// than carried whole by the row, because a path is a fact about the API shape
 /// and the row is not allowed to know one.
 pub fn build_request(

@@ -1,6 +1,6 @@
 //! Generation attempts: what a retry keeps, and whether it may retry at all.
 //!
-//! See `docs/internals/decisions/2026-08-20-generation-attempt-contract.md`.
+//! See `ARCHITECTURE.md`.
 //!
 //! A *generation* is one logical request plan. An *attempt* is one journey to
 //! the wire, with its own admission and settlement.
@@ -9,7 +9,7 @@
 //! remain attributable to each distinct wire journey.
 //!
 //! `DeliveryCertainty` lives here rather than in `ego-ai`, even though
-//! `ego-ai` is what observes it (`ARCHITECTURE.md` §3.1). It has to: it is
+//! `ego-ai` is what observes it (`ARCHITECTURE.md` ). It has to: it is
 //! carried by a `DomainEvent`, and `ego-core` cannot depend on `ego-ai`
 //! without inverting the crate DAG. The same split already applies to
 //! `Usage` — core owns the type, the provider layer produces the values.
@@ -104,8 +104,8 @@ impl AttemptRef {
     }
 }
 
-/// Whether a request may have reached the provider (`docs/internals/01-fx.md` §2.4,
-/// `ARCHITECTURE.md` §3.1).
+/// Whether a request may have reached the provider (`internals/01-fx.md` ,
+/// `ARCHITECTURE.md` ).
 ///
 /// Ordered deliberately: `DefinitelyUnsent` is the *more* certain state, and
 /// certainty is only ever lost. The derived `Ord` puts `DefinitelyUnsent`
@@ -177,7 +177,7 @@ pub enum UsageReport {
 ///
 /// Durable, and safe to decode without a guard: every [`StopReason`] is
 /// terminal since `Pending` was removed
-/// (`docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`), so there is no
+/// (`ARCHITECTURE.md`), so there is no
 /// non-terminal value for a decoded outcome to hold. This type used to reject
 /// one in its constructor and refuse to derive `Deserialize` because of it;
 /// deleting the variant deleted both guards rather than adding a third.
@@ -202,6 +202,7 @@ impl Outcome {
     }
 
     /// Attach adapter-observed dispatch evidence; absence never implies HTTP.
+    #[cfg(feature = "test-support")]
     pub fn with_cache_transport(mut self, transport: crate::usage::CacheTransport) -> Self {
         self.cache_transport = Some(transport);
         self
@@ -347,7 +348,7 @@ impl Drop for GenerationAttempt {
 /// disagree.
 ///
 /// The three cases, and why each is not the other
-/// (`docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §5):
+/// (`docs/guides/providers.md`):
 ///
 /// - **Quote settlement** prices the observed usage. No usage frame means no
 ///   quantity to price, so the cost is unknown and the gate charges its

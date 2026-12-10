@@ -69,6 +69,7 @@ ego continue [ID] [PROMPT]    alias of resume; same session selection and option
 ego resume [ID] [PROMPT]      continue a session; no ID = interactive picker or headless latest;
                               --answer QUESTION_ID=JSON answers pending input;
                               --title TITLE selects the session by its exact title;
+                              --rank N selects the Nth session in this workspace's ego ls order;
                               --name and --goal-operation are metadata-only operations
 ego ls                        list sessions (this workspace; --all for every one)
 ego rm <ID> [--yes] [--force]  tombstone one session; confirm unless --yes;
@@ -262,12 +263,7 @@ prompt from stdin. An argv prompt cannot be combined with an agent file.
 
 ### 2.1 Availability — what ships today
 
-The current command inventory comes from `BUILT` and `UNBUILT` in
-`crates/ego-cli/src/cli.rs`. All commands in the current `BUILT` table are
-implemented; `UNBUILT` is empty. Tests bind the command set below to those
-tables. If an unavailable command is added, its refusal must name the command
-and the subsystem it waits on. Availability does not remove a required
-capability from the final product.
+Tests bind the documented commands to the implemented inventory.
 
 A word that is **not** on this list stays a prompt: §2's first line is
 `ego [PROMPT]`, so `ego "explain this failing test"` is the interactive form
@@ -308,7 +304,7 @@ omitted when empty: two states, identical bytes.
 | `ego config` | **yes** | `get`, `set`, `unset`, `ls`, and whole-document `edit` use one strict atomic user-config transaction; stored profiles are explicit targets and management ignores ambient `EGO_PROFILE` |
 | `ego rules` | **yes** | `ls`, `allow`, `deny`, `revoke`, `remember`, and `explain` share the canonical rule grammar, atomic user store, and effective policy service; management ignores ambient `EGO_PROFILE` and never executes the explained call |
 | `ego usage` | **yes** | reports the versioned main/judge/compaction/total accounting DTO for this workspace; `--session ID` reads only that session's metadata and reports its current main model without enumerating the workspace; `--period` accepts `all` or a positive `s`/`m`/`h` duration and `--json` emits the same DTO. The text view is a compact `session model role in out cached cache_hit cost` table that hides role rows with no activity unless `--all-roles` is given; the flag is presentation only and never reaches the JSON report. A generation whose price was unknown when it ran keeps its recorded `unknown` cost; the report adds a separate read-time estimate from its recorded token usage (`estimated` in JSON, `~X estimated` in text), never persisted and never counted toward a budget. The estimate uses the newest cached price table that arrived before the request (`request-time table`); with none it uses the current table and says `current-table estimate`; when neither prices the model, `estimate_unavailable` names the reason. A request above a model's long-context threshold is priced at that tier's rate |
-| `ego acp` | **yes** | the Agent Client Protocol on stdio (or a local socket or `--listen`), versions 1 and 2, negotiated per connection: a client asking for 1 gets 1, a client asking for 2 or newer gets 2. A host's `session/new` mints an ordinary ego session and its `session/prompt` runs an ordinary turn, so what it opens is listed by `ego ls` and continued by `ego resume`. v2 is canonical; v1 is frozen and gets no new features: see `docs/internals/decisions/2026-11-28-acp-v2-canonical-v1-frozen.md` |
+| `ego acp` | **yes** | the Agent Client Protocol on stdio (or a local socket or `--listen`), versions 1 and 2, negotiated per connection: a client asking for 1 gets 1, a client asking for 2 or newer gets 2. A host's `session/new` mints an ordinary ego session and its `session/prompt` runs an ordinary turn, so what it opens is listed by `ego ls` and continued by `ego resume`. v2 is canonical; v1 is frozen and gets no new features: see `docs/decisions/acp-version-policy.md` |
 | `ego doctor` | **yes** | one ordered, versioned, redacted `HealthSnapshot` over nine sections, rendered as text or `--json`. It reads existing facts and makes no network call by default. With `--probe-network`, or `doctor_network = true` in the user configuration (a row in `ego setup`; a project or local file that sets it is ignored), it makes for each configured provider (a stored credential, or the key variable its row reads) one unauthenticated reachability probe of the provider endpoint: DNS, TCP, TLS, then a bare `GET` with no credential, proxy or redirect, each layer bounded at 2 seconds and the whole probe at 5. A failure names its layer. `--offline`, or `network="off"`, skips every probe and wins over the opt-in. `/doctor` probes only when `doctor_network` is true. It never logs in, refreshes a credential or a catalogue, reloads an extension, edits config, or makes an authenticated or paid provider call. `/doctor` renders the same snapshot, and a fact ego cannot observe without mutating something is reported `not_checked` with its reason rather than omitted |
 
 All four M0b demonstrations now have an entry point (`ARCHITECTURE.md` §8): an
@@ -405,6 +401,11 @@ keys. `config capabilities` reports transaction support; `snapshot` reads a
 managed document revision and `batch` applies its bounded edits atomically,
 optionally conditional on `--if-revision`. These commands do not change which
 authority owns a key.
+
+Ego resolves `HOME` to an existing absolute directory before using it. On
+Windows, an unset or empty `HOME` falls back to `USERPROFILE`; an invalid
+explicit `HOME` does not. This does not change the precedence of `EGO_HOME`,
+which still overrides the default state directory independently.
 
 The standalone runner also accepts `exec_paths = ["/absolute/tools/root"]`
 in `~/.ego/config.toml` (or `$EGO_HOME/config.toml`), selected user/system
@@ -544,7 +545,7 @@ the final grammar.
                         mode is configured; deterministic low/bounded calls
                         need no judge, while unknown calls may use the
                         configured judge and otherwise escalate
-    --sandbox S         ro|workspace|off             (off = classifier only)
+    --sandbox S         ro|workspace|adaptive|off    (off = classifier only)
     --allow RULE        repeatable   e.g. --allow 'exec(git *)' --allow 'net(api.github.com)'
     --deny RULE         repeatable; deny beats allow
 ```
@@ -577,7 +578,7 @@ ever written, and the hole is invisible because the rule still reads
 correctly. `bash(...)` is a parse error whose message names `exec` rather than
 an alias for it. The heads are `read`, `write`, `list`, `search`, `exec`,
 `net` and `tool` — grammar in
-`docs/internals/decisions/2026-08-21-a-rule-that-means-exactly-one-thing.md`, which
+the engineering decision “a rule that means exactly one thing”, which
 corrects the example this line used to carry.
 
 `tool(server/name)` is the one user-facing authority for an opaque foreign
@@ -726,9 +727,16 @@ native selection without `EXA_API_KEY`; an unsupported endpoint can reject it.
 Each generation reevaluates native capability without changing the selected recipient. Hosted search uses the model
 provider's credential and shares the authority to use that provider. No separate
 search-consent prompt is required. Pricing depends on the route; do not infer
-that every API route is free. Bounds depend on the provider route; subscription
-routes do not establish an
-individual-search bound. A saved connection does not prove model support or
+that every API route is free. Ego limits hosted search to 5 searches per turn,
+counted from the searches each response reports; a child agent's run has its
+own count. Anthropic receives the whole turn limit as `max_uses`, which it
+counts across the turn; OpenAI `max_tool_calls` and xAI `max_turns` (agentic
+rounds, not individual searches) receive the searches the turn has left. The
+subscription route's client cutoff bounds one response at 5, so a response
+can finish past the turn limit instead of ending the turn. After a turn reaches the limit, ego offers no
+hosted search for the rest of the turn and a `web_search` call returns a STOP
+message without reaching the provider. Routes without a count field rely on
+that turn limit alone. A saved connection does not prove model support or
 entitlement, and wire support does not prove custom-endpoint conformance.
 Provider rejection is reported without changing account or search backend.
 
@@ -935,6 +943,7 @@ and line that said it.
 | `--queue` | **yes** | `ego resume` only. Waits until no other process owns the session, then runs the prompt headless; see §2 |
 | `--accept-authority-delta` | **yes** | `ego resume`/`ego continue` only. Allows the execution-authority change measured and shown for this resume without a question, also headless; the decision is journaled as a party decision and the measurement becomes the saved authority. Covers that one resume: a later, different change asks again. It cannot widen past administrator ceilings, which are applied while the configuration loads, before the measurement. Without it a headless resume of widened authority exits 3 and starts no provider call. Recovery: rerun with the option, or restore the previous configuration |
 | `--title` | **yes** | `ego resume`/`ego continue` only. Selects the session of this workspace whose title (set with `--name set=TEXT` or `/name`) is exactly TITLE, case-sensitive; every positional is then the prompt. No match, or a title combined with an id, is a usage error (exit 2). When several sessions have the title, the error lists them, most recent first, and no session is resumed |
+| `--rank` | **yes** | `ego resume`/`ego continue` only. Selects row N of `ego ls` for this workspace (1 = first). An invalid or unavailable rank, or combining it with a session ID or `--title`, is a usage error (exit 2) |
 | `--name`, `--goal-operation` | **yes** | metadata-only `ego resume ID` / `ego continue ID` operations from §2; they cannot be combined with a prompt, answer, or run-only override |
 | `--output` | **yes** | `text\|json\|jsonl`. On `ego ls` the two machine forms are §4.6's, not §4.1/§4.2's — a listing is not a run |
 | `--all` | **yes** | `ego ls` only, and documented in §2 rather than here: §3 is the argument grammar of a *run*, and this widens a catalogue query |
@@ -944,14 +953,14 @@ and line that said it.
 | `--tools`, `--no-tools` | **yes** | part of §3's general session shape, so `ego acp` takes them too. `--no-tools` removes builtins; ACP host-admitted MCP tools remain available |
 | `--no-hooks` | **yes** | part of §3's general session shape, so `ego acp` takes it too. No configured or skill hook is admitted or run, in the session and in its task children; `session.started` lists `hooks_off` in `capabilities`, and the configuration is not read differently or written. `ego hooks ls` is unaffected: it reads the configuration, not a session |
 | `-C`, `-c/--set`, `--profile` | **yes** | `--profile` is part of §3's general session shape, so `ego acp` takes it too. `-C` it already shared; `-c/--set` it does not take |
-| `-q`, `--no-color` | **yes** | `--no-color` was marked **yes** here on 2026-08-21 while being parsed and read by nothing — the same silently vacuous flag §4.4 refuses elsewhere. It decides for real from 2026-08-22: it is the highest-precedence input to the one capability gate (`crates/ego-cli/src/render/caps.rs`), above `NO_COLOR`, above `TERM`/`COLORTERM`, above `isatty`. See `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §1 |
+| `-q`, `--no-color` | **yes** | `--no-color` was marked **yes** here on 2026-08-21 while being parsed and read by nothing — the same silently vacuous flag §4.4 refuses elsewhere. It decides for real from 2026-08-22: it is the highest-precedence input to the one capability gate (`crates/ego-cli/src/render/caps.rs`), above `NO_COLOR`, above `TERM`/`COLORTERM`, above `isatty`. See the engineering decision “two axes and a terminal that answers” §1 |
 | `--mode`, `--plan`, `--yolo`, `--allow`, `--deny` | **yes** | `--allow`/`--deny` are part of §3's general session shape, so `ego acp` takes them too; `--mode` and its two spellings are not part of it. `--plan`/`--yolo` are spellings of `--mode`; two at once is a usage error. All five modes enforce. `auto` resolves a separate configured judge and routes its closed verdict before any human escalation. All seven rule heads enforce: `read`, `write`, `list`, `search`, `exec`, `net`, and `tool` — `net` matches `Op::Connect`/`Op::ProtocolConnect` and `tool` matches `Op::Opaque`, both of which this build now produces. This sentence is derived from `parse.rs`'s `OPERATIONS` table by `the_documents_name_the_rule_heads_the_parser_actually_enforces`, not maintained beside it. The seven builtins are read, glob, grep, write, edit, exec, and read_tool_result. `edit` prepares both `Read` and `Write`; a matching `write(pattern)` allow covers its same-file replacement read without a separate `read(pattern)` allow. The glob still limits the target; explicit read/write denies, workspace boundaries, and plan mode still apply. A standalone read still needs read authorization; `read_tool_result` uses its session-evidence capability rather than a user-authored rule head. |
 | `--sandbox` | **yes** | `ro\|workspace\|adaptive\|off`; fresh-config default `adaptive` on macOS and `workspace` elsewhere, independent of permission mode; effective configuration can override it. The measured platform backend enforces the selected level before a prepared process can launch; an unavailable required capability fails closed |
 | `-f`, `--file`, `--var` | **yes** | strict version-1 agent files load through the existing bounded YAML implementation, apply their configuration layer below flags, and substitute declared body variables. M4 extracts the shared envelope for skills and still owns the direct executable shebang end-to-end proof, not these flags' availability |
 | `--attach` | **yes** | repeatable local-path or HTTPS image input; bytes enter the durable session-blob/content path before model-specific projection and unsupported model/profile combinations refuse before acquisition |
 | `--mcp` | **yes** | repeatable ordered selection of effective `NAME` entries and strict invocation-scoped `@FILE` entries; the selected live admission is shared by dispatch, `/tools`, `/doctor`, and deterministic `mcp_errors`. `--mcp-only` attaches only these selections and keeps every enabled configured server detached |
 | `--retry`, `--fallback` | **yes** | The shared turn coordinator owns delivery-safe retries and ordered, capability-checked fallback attempts; explicit retry limits and default interactive/ACP recovery follow §3 above |
-| `-v`, `--verbose` | excluded | the binary refuses this legacy placeholder by name, and the exclusion Story 082 recorded stands. What it once waited on now exists and is not a flag: `EGO_LOG` (an `EnvFilter` string) installs a subscriber for the `tracing` events this build emits and `EGO_LOG_FILE` collects them to a file, because a diagnostic level is not an argument of a run — see §4.8. Story 093 was expected to retire the spelling and did not; it stays in the unavailable table rather than the retired one, because retiring a flag requires naming its replacement and there is deliberately no replacement flag to name |
+| `-v`, `--verbose` | excluded | the binary refuses this flag by name. `EGO_LOG` selects diagnostics and `EGO_LOG_FILE` directs them to a file (see §4.8) |
 
 The model can also call `task` with a printable `name` and a `prompt` to run a depth-one, in-process child. The child inherits the parent mode, sandbox, offline posture and workspace ceilings, shares its budget and cancellation scope, and has no `task` tool. Task-only provider batches run concurrently. A batch that mixes `task` with other tool calls is refused with failed tool feedback for every call; no child or sibling tool runs. Child tool rows are nested under their names; permission prompts identify the child through the existing human seat. Only the final answer, bounded to the existing 64 KiB tool-result limit, enters the parent context. Child usage is booked once to the parent; child conversation state is held in memory and is not resumable.
 
@@ -1023,7 +1032,10 @@ the failure is reported. Failure outcomes stay inline. There is no search over
 a receipt yet; page through it. In the interactive REPL, settlement wakes an
 idle parent through the same coalesced seat notification as background exec. The
 parent starts a checkpoint turn only if an undelivered task or process outcome is
-ready. Duplicate or stale notifications do not start another generation. Headless
+ready. If owned evidence is first collected as the foreground turn completes, the
+native parent instead starts an ordinary successor turn through the same admission
+path, subject to input priority, stop/pause state and goal/turn allowances. Duplicate
+or stale notifications do not start another generation. Headless
 and ACP hosts do not attach this interactive wake callback: they retain their
 existing generation-boundary collection and session-end waiting behavior.
 Recovery uses the durable task ID, original
@@ -1201,7 +1213,7 @@ whether free text is accepted. A script answers it with
 not an answer guessed against a different question.
 
 `paused` is the one reason that carries **no** payload and asks nothing. The
-session stopped because a host called `_it.straus.ego/pause` (§ `docs/internals/06-acp.md`), and
+session stopped because a host called `_it.straus.ego/pause`, and
 the only thing that moves it again is that host calling `_it.straus.ego/resume`. It is
 exit 6 and deliberately not exit 3 for exactly that reason: a script that reads
 3 goes looking for a `denied`/`denied_by` pair or a `question` object, and a
@@ -1216,9 +1228,7 @@ compatibility policy; internal events never leak into it by default. They are
 enveloped in a three-level shape — `session.started` /
 `turn.started|completed|failed` / `item.started|delta|completed` with a
 `status` lifecycle per item (item kinds: `user_message`, `agent_message`,
-`reasoning`, `tool`, `permission`, `question`, `subagent`) — the best-factored schema
-surveyed
-(`docs/internals/07-cli-prior-art.md` §4). Rules learned from the field's mistakes:
+`reasoning`, `tool`, `permission`, `question`, `subagent`). The following compatibility rules apply:
 
 - `session.started` carries a **`capabilities` string array** (feature
   detection by name, never version parsing) and error arrays
@@ -1262,8 +1272,7 @@ Other agent CLIs document a short exit-code table or collapse
 almost everything into 0/1. Scripting needs the distinctions (retry on 4,
 escalate on 3, alert on 5, resume on 6). The shutdown contract is explicit (and
 right): on SIGTERM abort the turn, kill the tool process tree, run
-session-end hooks, flush the session file, exit 143. Flags are never removed
-silently: a retired flag errors **by name** with its replacement.
+session-end hooks, flush the session file, exit 143.
 
 For `config` and `rules`, exit 0 includes an idempotent unchanged result; exit
 1 covers missing `config get`, opposite-effect or ID-collision conflicts,
@@ -1296,7 +1305,7 @@ decided**: every party in the evaluation order was consulted and the question
 is still open, which is the case `--allow` answers and the only one where the
 absence of an authority is itself the fact. Present-or-absent, per §4.2's rule
 for this format. See
-`docs/internals/decisions/2026-08-21-an-exit-code-that-names-who-refused.md`.
+the engineering decision “an exit code that names who refused”.
 
 The three remedies are alternatives because they act on different axes, and
 one of them is not a permission at all: **the workspace boundary belongs to
@@ -1397,8 +1406,9 @@ they grant no sandbox reach. `[instructions] max_files = N` (at least 1, default
 how many instruction files one run loads. A symlinked `AGENTS.md` is read from
 its canonical target; a target outside the discovery scope needs the workspace
 trust approval of that exact path and digest (see the configuration reference).
-`AGENTS.md` is canonical; a relative `CLAUDE.md`
-symlink to it adds no duplicate prompt text.
+`AGENTS.md` takes precedence in each directory; when absent, discovery tries
+`CLAUDE.md`. A relative symlink from the fallback to the primary adds no
+duplicate prompt text.
 
 For an explicitly authorized managed PTY, launch:
 
@@ -1446,7 +1456,7 @@ are relative to `FILE` and cannot leave that file's directory. `--bare` together
 `--instructions` is a conflict for the applicability matrix above, not for the
 loader — from a resolved posture alone, "the user demanded bare" and "the
 workspace is untrusted" are the same value and want opposite answers. See
-`docs/internals/decisions/2026-08-21-instructions-a-workspace-may-hand-a-model.md`.
+the engineering decision “instructions a workspace may hand a model”.
 
 ### 4.6 `ego ls --output json|jsonl` (the catalogue)
 
@@ -1481,9 +1491,9 @@ event.
 - **An object with a `sessions` key, not a bare array.** A top-level array has
   nowhere to put a version, and a consumer that cannot see the version is one
   that cannot be told the shape changed.
-- **`sessions` is ordered: most recently updated first**, and the id breaks a
-  tie. It is the order `ego resume` selects "latest" by, so the first row is
-  always the session `ego resume` with no ID would continue.
+- **`sessions` is ordered: most recently updated first**, with ascending IDs
+  breaking ties. `ego resume --rank N` uses this order for the active workspace,
+  starting at 1. Selector-free resume continues to use last use.
 - **`model` and `title` are `null` today** and are present anyway. An omitted
   key and a key nobody has set are two states with identical bytes. In M5,
   `title` projects the durable display name and remains `null` when unset.
@@ -1503,7 +1513,7 @@ every row would carry the same path.
 §4.1, §4.2 and §4.6 are contracts with a *program*. This one is a contract with
 a **screen or a file**, and they are not the same contract with escapes
 removed. Full argument in
-`docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md`.
+the engineering decision “two axes and a terminal that answers”.
 
 **Redirected — a pipe, a file, `TERM=dumb`, `--output json|jsonl`.** stdout
 carries the model's own markdown, byte for byte: nothing wrapped, nothing
@@ -1612,7 +1622,7 @@ level changes nothing a run does, is recorded in none of its evidence, and
 belongs in neither the generated reference nor the completions. It is also the
 shape a host can use: something spawning `ego acp` sets variables for its child
 and cannot inject arguments into a command line it did not compose. See
-`docs/internals/decisions/2026-09-07-diagnostics-get-a-destination-before-a-switch.md`.
+the engineering decision “diagnostics get a destination before a switch”.
 
 ## 5. Agent files — the scripting language
 
@@ -1647,7 +1657,7 @@ keys mirror their CLI flags one-to-one — the file *is* a saved command line
 plus a prompt, not an untyped map of every present or future flag. The one
 strict bounded YAML envelope is shared with skills; the complete format,
 limits, variable equality, relative-path, and failure contract is
-`docs/internals/decisions/2026-08-29-agent-files-share-one-strict-yaml-envelope.md`.
+the engineering decision “agent files share one strict yaml envelope”.
 No other agent CLI examined has this as a first-class, executable unit:
 their prompt commands are REPL-only or not executable.
 
@@ -2009,7 +2019,7 @@ reports a timeout. Time while ego is suspended does not count toward the limit.
 
 **Background output monitor.** `exec_monitor` takes the background exec `id`,
 an optional `pattern` (a regular expression) and an optional `max_lines`
-(1 through 100; omitted or null means 20). It needs the same authority as
+(1 through 100; omitted or null means 20). Optional `until_ms` emits one notice after that many milliseconds without a match, without stopping the process. A match or settlement cancels the deadline; a new monitor call sets a new one. Check `exec_status` before re-arming. Match failure lines as well as success lines. It needs the same authority as
 `exec_status`. From the call on, every new complete stdout or stderr line that
 the pattern matches (every new line when `pattern` is omitted) is queued. A
 line that was in progress at the call is not new output. The masked bytes are
@@ -2104,7 +2114,7 @@ sequence.
 `wl-paste`/`xclip`, Windows `CF_DIB`. A pasteboard image, or an entire
 bracketed paste that names an existing supported image file, stages a
 removable chip and submits with the next turn through the same durable
-`--attach` path (`docs/internals/decisions/2026-09-29-interactive-image-paste.md`).
+`--attach` path (the engineering decision “interactive image paste”).
 Idle Escape removes the newest staged chip; busy Escape still interrupts
 active work. Image paste is available while a turn is running. Text and
 images remain one draft through stash, restore, clear, and queue recall.
@@ -2254,7 +2264,13 @@ accepts a FIFO **PendingSteer**, opens a clean composer, and shows exactly:
 Messages to be submitted after next tool call (press esc to interrupt and send immediately)
 ```
 
-Every additional busy submission joins the same FIFO. Normal delivery waits
+Every additional busy submission joins the same FIFO. A user skill command
+(`/NAME arguments` or `/skills invoke NAME arguments`) joins it too, but it
+never steers the running turn: it is a FIFO barrier. Earlier entries are
+delivered first, the skill then runs as its own turn, resolved by name against
+the skill catalogue current at that moment, and later entries wait for it. A
+skill the catalogue no longer offers is consumed and refused, so it cannot
+block the queue. Normal delivery waits
 until the current provider sampling has settled and the complete sibling
 tool-call/result batch emitted by that assistant generation is durably closed,
 then appends each accepted prompt as a correlated user-prompt item before the
@@ -2428,7 +2444,7 @@ It does not change the final tool result.
 
 ### 6.6 Prompted compaction starts a clean session
 
-`/compact` is an idle-only session transition. The final M3 contract rejects
+`/compact` is a session transition that runs at a turn boundary: typed during a running turn, it is queued with a visible notice and runs when the turn settles; Up withdraws it. The final M3 contract rejects
 `--ephemeral` before every effect, so every admitted compaction source is
 durable and independently resumable. It sends the
 complete active provider context to one tool-less generation with a versioned
@@ -2463,13 +2479,24 @@ source request. No old user, assistant, reasoning, tool-call, tool-result, or
 retained-tail item is replayed. The checkpoint is context, not a new user request
 or higher-authority instruction.
 
+A background command that is still running does not hold compaction. In the
+interactive terminal, manual, pressure and idle compaction hand the live process
+to the successor session: its id stays valid for `exec_status`, `exec_monitor`
+and `exec_cancel`, and its completion is journaled in the successor and wakes it.
+A command the operator stopped is not carried. A full-output reference of a
+carried command points to the source session's evidence store. Headless and ACP
+compaction keep their existing refusal while a background command runs.
+
 The source session remains complete and resumable. The target records the
 source session and source sequence. Event parents stay within their session:
-`PreCompact` belongs to the source, while `PostCompact` starts a root occurrence
-in the clean target. Both hooks retain the compaction request identity; target
-lineage records the source boundary, not an event-parent edge into its log.
-This also applies after automatic goal continuations. Metadata operations and
-cold resume validate the target without replaying the source conversation.
+`PreCompact` belongs to the source and can veto preparation, including for
+explicit CLI, ACP and MCP requests. `PostCompact` runs once when a runtime first
+adopts the clean target for work. Live transitions use the compaction request
+identity. A later cold adoption uses the target identity and durably reuses the
+result on subsequent resumes. Returning or replaying a receipt does not adopt
+the target. This also applies after automatic goal continuations. Metadata
+operations and cold resume validate the target without replaying the source
+conversation.
 A tool-use or truncated response, empty or
 invalid checkpoint, provider/budget/cancellation failure, target-baseline
 capability or encoding failure, or pre-publication target-store failure creates
@@ -2481,7 +2508,7 @@ compaction attempt's usage and cost. The action is disabled while a generation,
 permission, tool batch, or accepted prompt is active; saved drafts require
 confirmation and remain with the source. The complete decision and prompt
 contract are in
-`docs/internals/decisions/2026-08-24-compaction-seeds-a-clean-session.md`.
+the engineering decision “compaction seeds a clean session”.
 
 #### Pinned standing user constraints
 
@@ -2633,21 +2660,23 @@ checkpoint in its ref, and the new session's lineage names the source and the
 turn. Exec commands and MCP effects are not captured, so they are not undone.
 Use `-C` for the repository the session wrote to. A failure while restoring
 leaves the earlier restores applied and creates no session; the same rewind can
-be run again, because a completed restore repeats safely.
+be run again, because a completed restore repeats safely. If a rewind recorded
+an erase before it stopped, a retry accepts an already absent file as the
+requested state. It does not report who removed the file.
 
 Standard ACP `session/fork` serves the tip when no selector is supplied.
 Negotiated `_meta["it.straus.ego/atMessageId"]` selects a completed-message boundary;
 lineage metadata and inherited-message replay are also implemented. See
 [ACP history metadata](docs/integrations/acp-extensions.md#session-and-history-metadata)
-and the source owners `crates/ego-acp/src/serve.rs` and
-`crates/ego-acp/src/project.rs`. The accepted cache design snapshots only the system prompt
+and the source owners `crates/ego-acp-durable/src/serve/` and
+`crates/ego-acp-durable/src/project/`. The accepted cache design snapshots only the system prompt
 per epoch; resume/fork inherit it, and compaction or explicit refresh replaces
 it. Tool admission remains current. The snapshot is captured on the first admitted generation. `/refresh` reloads
 instructions and opens a new epoch on the next admitted generation; it refuses
 while source work is pending. Live runtime and host facts are transient data
 before current user intent. Provider cache usage and subscription continuation are separate observations; see
 [subscription transport](docs/guides/providers.md#subscription-transport), with decisions in
-`docs/internals/decisions/2026-09-30-conversation-fork-cache-prefix.md`.
+the engineering decision “conversation fork cache prefix”.
 
 ## 7. Configuration
 
@@ -2678,8 +2707,11 @@ name, not a plaintext key. Without `key_env`, a key connection uses only its
 named credential in ego’s private auth store. Use a secret-marked variable such as `WORK_API_KEY`
 (a name segment must end in KEY, TOKEN, SECRET or PASSWORD); this keeps the value
 in the tool-output masking inventory. Values shorter than eight bytes in named
-`key_env` sources are refused. OAuth connections forbid `key_env`. Multiple
-matching accounts require a configured default or `--account N`; map order and
+`key_env` sources are refused. OAuth connections forbid `key_env`.
+When a fresh interactive session opens with `--account N`, ego remembers
+that account for later interactive launches for the same provider. A configured
+`connection` takes precedence over the remembered account. With several
+matching accounts and no applicable choice, pass `--account N`. Map order and
 the last login never select an account.
 
 `ego models --provider PROVIDER --account N` uses that account for discovery and its saved model
@@ -2693,6 +2725,21 @@ not the process default account's discovered models.
 In an account-bound terminal session, `/model` and `model_catalogue` can show supplied
 models from other providers as unavailable in that session. Start a new session
 with `ego -m PROVIDER/MODEL` to use another provider.
+
+For agent-side inspection, call the native `model_catalogue` tool first; shell
+execution is not needed. With `provider`, it lists redacted account numbers,
+access kind, credential observation and snapshot status. Add `account: N` with
+the canonical provider route to inspect that stable provider-local account's
+captured models. The same number under another provider is a different identity;
+OAuth routes such as `openai-codex` use the vendor's existing account numbers.
+No connection labels, storage keys, environment variable names or authentication
+diagnostics are returned. `present` means the declared credential was observed
+at capture, not that the provider is reachable; `not_observed` is not a diagnosis
+that login is required. An unreadable account catalogue has an unknown snapshot,
+not another account's models. Cached model freshness remains visible. Account
+inspection does not grant model-selection authority, refresh credentials, discover
+models, write configuration or change the current session binding. External
+account changes are not silently incorporated into this captured view.
 
 `ego auth login PROVIDER` creates a separate saved account. Use
 `ego auth login PROVIDER --renew` to renew the same upstream account; if the
@@ -3217,7 +3264,7 @@ subscription backend reads one. Most rows declare none: `anthropic`, `openai`,
 `ollama` send no `user-agent` at all, and nothing downstream fills one in.
 Sending no name is not the same as sending someone else's, which is the whole
 of what was removed. Boss ruled it on 2026-09-05
-(`docs/internals/decisions/2026-08-22-subscription-login-is-built-in-plus-two-overrides.md`
+(the engineering decision “subscription login is built in plus two overrides”
 §1 and §3, amended), and a test fails the build that reintroduces one.
 
 Some vendors gate a subscription flow on their own client's identity, so ego's
@@ -3241,10 +3288,7 @@ editor-plugin-version = "example-chat/1.0"
 x-client-id = "example-integration"
 ```
 
-`docs/internals/16-subscription-login.md` §7.8 carries the same values with their pinned
-client source, the vendor terms each one touches — Anthropic reserves OAuth to
-its own applications; GitHub's four are a VS Code extension version gate — and
-which requests it reaches. It reaches all of them: generation, `ego auth
+The configured identity reaches generation, `ego auth
 login`, and the refresh that follows, the subscription token exchange included.
 
 Overlaying `authorization`, `x-api-key`, `content-type`, `accept`,
@@ -3270,8 +3314,7 @@ the saved model. Use the Standard slug to continue a saved premium session
 while priority is off.
 The catalogue lists the token-price multiplier and any distinct included
 subscription usage multiplier. The default status row includes `fast` for a
-Fast selection. See `docs/internals/fast-service-tier.md` for provider evidence
-and account limits.
+Fast selection.
 
 Hosted providers do not tell ego what their models can do, so those facts are
 *supplied*: stated by an authority rather than guessed. There are three, and
@@ -3333,21 +3376,21 @@ Without that parameter, an unspecified effort defaults to off with a visible
 notice; an explicit non-off effort is refused. Off sends the unified `reasoning.enabled = false` switch, not an effort.
 Operator-supplied model facts still override discovery.
 Ollama and `kimi-coding` enumerate their own models; `nous` is operator-supplied.
-See `docs/internals/decisions/2026-10-11-current-generation-builtin-catalogue.md`.
+See the engineering decision “current generation builtin catalogue”.
 
 The `openai` rows are shipped and selectable. The row speaks the public
 Responses contract, and
-`docs/internals/decisions/2026-09-07-a-published-contract-is-enough-to-offer-a-row.md`
+the engineering decision “a published contract is enough to offer a row”
 admits a public row on a published contract with passing deterministic
 fixtures. It amends
-`docs/internals/decisions/2026-09-03-public-provider-wires-require-live-promotion.md`,
+the engineering decision “public provider wires require live promotion”,
 which required a sanitized recording of a live call first: no such recording
 exists, and withholding the row made every operator's key useless against a
 documented endpoint to avoid an error that announces itself — a wrong Responses
 body is a `400` from OpenAI on the first call. `ego models` lists the row as
 available once `OPENAI_API_KEY` resolves and as `missing_credential` when it
 does not.
-See `docs/internals/decisions/2026-09-07-a-builtin-catalogue-layer-below-system-and-user.md`.
+See the engineering decision “a builtin catalogue layer below system and user”.
 
 `openai-codex/gpt-5.6-sol` is the current built-in subscription
 default. It becomes available after `ego auth login openai-codex` stores its
@@ -3359,7 +3402,6 @@ actual subscription endpoint. The subscription has no built-in monetary rate;
 it uses subscription metering. Its currently expressible reasoning default is
 `low`; image input, opaque reasoning-state carryover, parallel tool calls, and
 hard tool limits are not claimed for the private subscription contract.
-See the subscription bootstrap ceiling decision in `docs/internals/decisions/`.
 
 A full entry, with every field the schema accepts:
 
@@ -3413,7 +3455,7 @@ listing snapshot, and the `FRESHNESS` column says `current` or `cached`
 precisely so a stale one is visible. Every generation boundary re-resolves the
 model against these files, the live provider row and the current credential —
 a cached row is never handed to a request
-(`docs/internals/decisions/2026-08-25-the-catalogue-is-a-snapshot-not-generation-authority.md`).
+(the engineering decision “the catalogue is a snapshot not generation authority”).
 Only supplied rows come from this file, and they are rebuilt on every
 invocation rather than cached at all; the cache holds only *discovered* rows,
 from providers that enumerate themselves.
@@ -3457,9 +3499,10 @@ and the 1-based `line` and `column` (in characters) of a symbol, or with
 lists at most 50 entries and 16 KiB: `path:line:column` and the source line (cut
 at 200 characters; source text only for files inside the workspace), or the
 line, column, severity, source, code and message of each diagnostic, then a
-count of the omitted entries. Diagnostics wait up to 20 seconds for the server to
-publish them; when it does not, the answer says so and does not claim the file
-is clean. A server that is still indexing can answer nothing.
+count of the omitted entries. Diagnostics wait up to 20 seconds for a publish
+that names the current document version. A server that is still indexing or
+omits the version may return no verifiable diagnostics; that does not mean the
+file is clean.
 
 ego chooses the server from the file extension and starts it at the first query
 for that language: `rust-analyzer` (`.rs`), `gopls` (`.go`), `clangd`
@@ -3554,7 +3597,7 @@ restart its use; `rm ID` deletes it.
 
 ## 8. Why this beats the field (claims to defend in review)
 
-Verified against the binaries, not marketing (`docs/internals/07-cli-prior-art.md`):
+Verified against the binaries:
 
 | Capability | ego | typical elsewhere |
 | --- | --- | --- |
@@ -3764,8 +3807,10 @@ and `--max-turns` cover both sessions; the checkpoint generation is charged to
 the source. The event stream carries
 `{"type":"session_compacted","source":"…","source_seq":N,"target":"…"}`,
 followed by the successor's `session_started`; the final summary names the
-successor in `session`. A failed compaction keeps the typed `context_overflow`
-settlement (exit 4) and names `ego compact SOURCE` as the retry. A successor
+successor in `session`. Before publication, Ctrl-C, SIGTERM and the run deadline
+can stop the compaction with exits 130, 143 and 124 respectively. Other failures
+keep the typed `context_overflow` settlement (exit 4) and name
+`ego compact SOURCE` as the retry. A successor
 that overflows again before it reports any usage is not compacted again.
 The `ci` profile keeps explicit recovery: its sanitized bundle covers one
 session. A session with session roots compacts like any other: the successor
@@ -3975,7 +4020,8 @@ confirmation; non-interactive use must pass `--yes`. `--force` acknowledges
 an uncertain prior run and does not replace confirmation. Running, leased,
 or held sessions are refused even with force. Release a hold first.
 
-Deletion uses the same durable tombstone as ACP `session/delete`. It hides
+Deletion uses the same durable tombstone as ACP `session/delete`. Unlike v2
+`session/delete`, which also deletes compaction successors, it hides
 only the target from `ego ls` and ACP session lists. It retains history for
 fork descendants and does not remove shared storage or resolve uncertain
 external effects. Repeated deletion succeeds.

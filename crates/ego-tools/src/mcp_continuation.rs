@@ -104,15 +104,6 @@ impl JsonlContinuationJournal {
         self.settle_claimed(claimed, state)
     }
 
-    /// Record that a claimed remote effect has an unknown settlement.
-    pub fn mark_crashed_after_claim(&self, id: &str) -> Result<(), ContinuationError> {
-        self.with_lock(|| {
-            let mut record = self.get_locked(id)?;
-            record.settle(ContinuationState::Uncertain)?;
-            self.append_locked(&record)
-        })
-    }
-
     /// Return only a safely replayable, accepted continuation.
     pub fn replay(&self, id: &str) -> Result<Option<ContinuationRecord>, ContinuationError> {
         self.with_lock(|| {
@@ -122,6 +113,7 @@ impl JsonlContinuationJournal {
     }
 
     /// Load an accepted continuation only when every authority fingerprint matches.
+    #[cfg(feature = "test-support")]
     pub fn resume_with_fingerprint(
         &self,
         id: &str,

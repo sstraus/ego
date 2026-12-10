@@ -3,6 +3,7 @@
 //!
 //! See `plans/m0a-contracts.md` Step 4 and `ARCHITECTURE.md` §3.3 / §5.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +21,7 @@ use ego_core::run::{RunAppend, RunId, RunRevision, RunTransaction};
 use ego_core::session_lifecycle::SessionLifecycleStore;
 use ego_core::store::codec::{CODEC_VERSION, CodecError, StoreLine, decode_line, encode_record};
 use ego_core::store::session_store::{SessionEntry, SessionStore, StoreError};
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, LeaseInputs, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, LeaseInputs, OsIo, StoreIo};
 use futures::StreamExt;
 use futures::executor::block_on;
 use tempfile::tempdir;
@@ -202,15 +203,8 @@ mod store {
     fn model_selection_survives_reopen_without_becoming_a_conversation_turn() {
         use ego_core::config::ModelRef;
         let dir = tempdir().unwrap();
-        let fsyncs = Arc::new(AtomicUsize::new(0));
-        let store = JsonlStore::new(
-            dir.path(),
-            "/workspace",
-            Box::new(CountingIo {
-                inner: OsIo,
-                fsyncs: Arc::clone(&fsyncs),
-            }),
-        );
+        let io = FaultIo::new(|_, _| Fault::Pass);
+        let store = JsonlStore::new(dir.path(), "/workspace", Box::new(io.clone()));
         let session = SessionId::new();
         assert!(matches!(
             store.record_model_selection(&session, ModelRef("ollama/first".into())),
@@ -229,14 +223,14 @@ mod store {
             )
             .unwrap();
         assert_eq!(store.selected_model(&session).unwrap(), None);
-        let before = fsyncs.load(Ordering::SeqCst);
+        let before = io.calls(Operation::Fsync);
         store
             .record_model_selection(&session, ModelRef("ollama/first".into()))
             .unwrap();
         store
             .record_model_selection(&session, ModelRef("ollama/second".into()))
             .unwrap();
-        assert_eq!(fsyncs.load(Ordering::SeqCst), before + 2);
+        assert_eq!(io.calls(Operation::Fsync), before + 2);
         drop(store);
         let reopened = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
         assert_eq!(
@@ -314,50 +308,6 @@ mod store {
         root.join(session_dir_name(id)).join("manifest.json")
     }
 
-    /// A [`StoreIo`] that counts `fsync` calls, wrapping the real
-    /// filesystem for everything else — the fsync-on-turn-boundary
-    /// criterion needs a way to observe when durability was actually
-    /// requested without faking the whole filesystem.
-    struct CountingIo {
-        inner: OsIo,
-        fsyncs: Arc<AtomicUsize>,
-    }
-
-    impl StoreIo for CountingIo {
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.fsyncs.fetch_add(1, Ordering::SeqCst);
-            self.inner.fsync(path)
-        }
-
-        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read(path)
-        }
-
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
-        }
-
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
-        }
-    }
-
     #[derive(Clone, Copy)]
     enum GateSide {
         A,
@@ -375,6 +325,7 @@ mod store {
     /// read. The pause is inside the StoreIo call, so a production store that
     /// short-locks the session log holds `<session>/events.lock` throughout
     /// the gate. B uses an independent store and adapter instance.
+    // Coordinates the exact completion of an authoritative read across two writer threads.
     struct GateIo {
         inner: OsIo,
         target: PathBuf,
@@ -401,14 +352,9 @@ mod store {
     }
 
     impl StoreIo for GateIo {
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.fsync(path)
-        }
-
+        crate::store_io::forward_store_io!(self => self.inner;
+            append_line, fsync, exists, replace_atomic, truncate, remove_file, list_dirs
+        );
         fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
             let bytes = self.inner.read(path)?;
             if path != self.target {
@@ -435,26 +381,6 @@ mod store {
                 }
             }
             Ok(bytes)
-        }
-
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
-        }
-
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
         }
     }
 
@@ -512,39 +438,67 @@ mod store {
         }
     }
 
-    /// A [`StoreIo`] that counts `read` calls per path, wrapping the real
-    /// filesystem for everything else — used to prove `JsonlStore::append`
-    /// does not re-read the whole log on every call.
+    /// Counts bytes returned by StoreIo reads and visitors, not OS-level I/O.
+    /// Individual call counters also distinguish whole-file and line reads.
     struct ReadCountingIo {
         inner: OsIo,
         reads: Arc<Mutex<HashMap<PathBuf, usize>>>,
     }
 
+    impl ReadCountingIo {
+        fn count_bytes(&self, path: &std::path::Path, len: usize) {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(path.with_extension("bytes"))
+                .or_insert(0) += len;
+        }
+
+        fn log_bytes(&self, path: &std::path::Path) -> usize {
+            self.reads
+                .lock()
+                .unwrap()
+                .get(&path.with_extension("bytes"))
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn assert_stream_read_is_counted(&self, path: &std::path::Path) {
+            let before = self.log_bytes(path);
+            let length = usize::try_from(std::fs::metadata(path).unwrap().len()).unwrap();
+            assert!(length > 0);
+            assert!(self.visit_file(path, &mut |_| Ok(())).unwrap());
+            assert_eq!(self.log_bytes(path) - before, length);
+        }
+    }
+
     impl StoreIo for ReadCountingIo {
+        crate::store_io::forward_store_io!(self => self.inner;
+            list_files, file_revision, append_line, fsync, exists, replace_atomic,
+            replace_atomic_private, replace_atomic_publication, truncate, remove_file,
+            list_dirs
+        );
+
         fn visit_file(
             &self,
             path: &std::path::Path,
             visitor: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
         ) -> std::io::Result<bool> {
-            self.inner.visit_file(path, visitor)
+            self.inner.visit_file(path, &mut |chunk| {
+                self.count_bytes(path, chunk.len());
+                visitor(chunk)
+            })
         }
 
-        fn list_files(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_files(path)
-        }
-
-        fn file_revision(
-            &self,
-            path: &std::path::Path,
-        ) -> std::io::Result<Option<ego_tools::store::FileRevision>> {
-            self.inner.file_revision(path)
-        }
         fn read_from(
             &self,
             path: &std::path::Path,
             offset: u64,
         ) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read_from(path, offset)
+            let bytes = self.inner.read_from(path, offset)?;
+            self.count_bytes(path, bytes.as_ref().map_or(0, Vec::len));
+            Ok(bytes)
         }
 
         fn open_session_log(
@@ -560,22 +514,13 @@ mod store {
             self.inner.open_session_log(path)
         }
 
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.fsync(path)
-        }
-
         fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-            *self
-                .reads
-                .lock()
-                .unwrap()
-                .entry(path.to_path_buf())
-                .or_insert(0) += 1;
-            self.inner.read(path)
+            let bytes = self.inner.read(path)?;
+            let mut reads = self.reads.lock().unwrap();
+            *reads.entry(path.to_path_buf()).or_insert(0) += 1;
+            *reads.entry(path.with_extension("bytes")).or_insert(0) +=
+                bytes.as_ref().map_or(0, Vec::len);
+            Ok(bytes)
         }
 
         fn read_first_line(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -585,7 +530,9 @@ mod store {
                 .unwrap()
                 .entry(path.with_extension("first"))
                 .or_insert(0) += 1;
-            self.inner.read_first_line(path)
+            let bytes = self.inner.read_first_line(path)?;
+            self.count_bytes(path, bytes.as_ref().map_or(0, Vec::len));
+            Ok(bytes)
         }
 
         fn read_last_line(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -595,36 +542,53 @@ mod store {
                 .unwrap()
                 .entry(path.with_extension("last"))
                 .or_insert(0) += 1;
-            self.inner.read_last_line(path)
+            let bytes = self.inner.read_last_line(path)?;
+            self.count_bytes(path, bytes.as_ref().map_or(0, Vec::len));
+            Ok(bytes)
         }
+    }
 
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
+    // Catches a cursor that repeats history or skips an appended record.
+    #[test]
+    fn entries_after_advances_over_only_the_appended_suffix() {
+        let home = tempdir().unwrap();
+        let store = JsonlStore::new(home.path(), "/workspace", Box::new(OsIo));
+        let id = SessionId::new();
+        let mut seq = Seq::ZERO;
+        let turn = TurnId::new();
+        let mut append = |text: &str| {
+            store
+                .append(
+                    &id,
+                    &ev(
+                        seq.next(),
+                        turn,
+                        EventKind::SessionTitleChanged {
+                            title: Some(text.to_owned()),
+                        },
+                    ),
+                )
+                .unwrap();
+        };
+        for text in ["one", "two", "three"] {
+            append(text);
         }
-
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn replace_atomic_publication(
-            &self,
-            path: &std::path::Path,
-            bytes: &[u8],
-        ) -> std::io::Result<AtomicReplacePublication> {
-            self.inner.replace_atomic_publication(path, bytes)
-        }
-
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
-        }
+        let (all, cursor) = store.entries_after(&id, None).unwrap().unwrap();
+        append("four");
+        let (suffix, next) = store.entries_after(&id, Some(cursor)).unwrap().unwrap();
+        assert_eq!((all.len(), suffix.len()), (3, 1));
+        let [SessionEntry::Event(event)] = suffix.as_slice() else {
+            panic!("expected one event")
+        };
+        assert!(
+            matches!(&event.kind, EventKind::SessionTitleChanged { title: Some(title) } if title == "four")
+        );
+        let (none, again) = store
+            .entries_after(&id, Some(next.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(again, next);
     }
 
     // Catches: run CAS rereads the complete log and discards the domain projection.
@@ -955,10 +919,26 @@ mod store {
         let snapshot_state = repaired.state.clone();
         drop(repaired);
 
-        // Catches: a cached open ignores a snapshot installed between leases.
-        store
-            .write_snapshot(&session, snapshot_state.last_seq, &snapshot_state)
-            .unwrap();
+        // Catches: a cached open ignores a checkpoint published between leases.
+        let external = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
+        let external_writer = external.open_writer(&session, evidence_lease()).unwrap();
+        let mut seq = snapshot_state.last_seq;
+        for _ in 0..500 {
+            external_writer
+                .writer
+                .append(
+                    &session,
+                    &ev(
+                        seq.next(),
+                        turn,
+                        EventKind::SessionTitleChanged {
+                            title: Some("Indexed session".to_owned()),
+                        },
+                    ),
+                )
+                .unwrap();
+        }
+        drop(external_writer);
         let snapshotted = store.open_writer(&session, evidence_lease()).unwrap();
         assert_eq!(snapshotted.snapshot, None);
         assert_eq!(snapshotted.state.title.as_deref(), Some("Indexed session"));
@@ -977,7 +957,7 @@ mod store {
         assert_eq!(recovered.state.title.as_deref(), Some("Indexed session"));
         assert_eq!(
             block_on(store.read(&session).unwrap().collect::<Vec<_>>()).len(),
-            7
+            507
         );
     }
 
@@ -1269,18 +1249,8 @@ mod store {
     #[test]
     fn leased_append_revalidates_after_failed_fsync() {
         let dir = tempdir().unwrap();
-        let fsyncs = Arc::new(AtomicUsize::new(0));
-        let store = JsonlStore::new(
-            dir.path(),
-            "/workspace",
-            Box::new(FailingFsyncIo {
-                inner: CountingIo {
-                    inner: OsIo,
-                    fsyncs,
-                },
-                fail_on: 1,
-            }),
-        );
+
+        let store = JsonlStore::new(dir.path(), "/workspace", Box::new(fail_first_fsync()));
         let session = SessionId::new();
         let opened = store.open_writer(&session, evidence_lease()).unwrap();
         let mut seq = Seq::ZERO;
@@ -1312,140 +1282,25 @@ mod store {
         assert_eq!(positions, [1, 2]);
     }
 
-    /// A [`StoreIo`] that fails `read` for one specific path (simulating,
-    /// e.g., a permissions error), wrapping the real filesystem for
-    /// everything else.
-    struct FailingReadIo {
-        inner: OsIo,
-        fail_path: PathBuf,
-    }
-
-    impl StoreIo for FailingReadIo {
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.fsync(path)
-        }
-
-        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-            if path == self.fail_path {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated permission error",
-                ))
+    fn fail_first_fsync() -> FaultIo {
+        let seen = AtomicUsize::new(0);
+        FaultIo::new(move |operation, _| {
+            if operation == Operation::Fsync && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                Fault::Fail("simulated durability failure")
             } else {
-                self.inner.read(path)
+                Fault::Pass
             }
-        }
-
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
-        }
-
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
-        }
+        })
     }
 
-    /// Inject one existence error; every other operation uses the real filesystem.
-    struct FailingExistsIo {
-        fail_path: PathBuf,
-    }
-
-    impl StoreIo for FailingExistsIo {
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            OsIo.append_line(path, line)
-        }
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            OsIo.fsync(path)
-        }
-        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-            OsIo.read(path)
-        }
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            if path == self.fail_path {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "session log existence probe denied",
-                ))
+    fn deny_path(expected: Operation, denied: PathBuf, message: &'static str) -> FaultIo {
+        FaultIo::new(move |operation, path| {
+            if operation == expected && path == denied {
+                Fault::FailKind(std::io::ErrorKind::PermissionDenied, message)
             } else {
-                OsIo.exists(path)
+                Fault::Pass
             }
-        }
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            OsIo.replace_atomic(path, bytes)
-        }
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            OsIo.truncate(path, len)
-        }
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            OsIo.remove_file(path)
-        }
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            OsIo.list_dirs(path)
-        }
-    }
-
-    /// A store I/O adapter that writes a record and then fails its requested
-    /// durability barrier.  The queue contract treats that as rejection: the
-    /// caller must not clear the composer, request interruption, or begin a
-    /// provider request after this error.
-    struct FailingFsyncIo {
-        inner: CountingIo,
-        fail_on: usize,
-    }
-
-    impl StoreIo for FailingFsyncIo {
-        fn append_line(&self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
-            let call = self.inner.fsyncs.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == self.fail_on {
-                Err(std::io::Error::other("simulated durability failure"))
-            } else {
-                self.inner.inner.fsync(path)
-            }
-        }
-
-        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read(path)
-        }
-
-        fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
-        }
-
-        fn replace_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn truncate(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
-        }
+        })
     }
 
     // -- StoreIo (OsIo) --------------------------------------------------
@@ -1941,12 +1796,8 @@ mod store {
     #[test]
     fn store_append_fsyncs_queue_acceptance_expedition_and_consumption_before_turn_end() {
         let dir = tempdir().unwrap();
-        let fsyncs = Arc::new(AtomicUsize::new(0));
-        let io = CountingIo {
-            inner: OsIo,
-            fsyncs: fsyncs.clone(),
-        };
-        let store = JsonlStore::new(dir.path(), "/ws", Box::new(io));
+        let io = FaultIo::new(|_, _| Fault::Pass);
+        let store = JsonlStore::new(dir.path(), "/ws", Box::new(io.clone()));
         let id = SessionId::new();
         let turn = TurnId::new();
         let mut seq = Seq::default();
@@ -1972,14 +1823,14 @@ mod store {
                 &ev(
                     seq.next(),
                     turn,
-                    EventKind::AssistantDelta {
+                    EventKind::AssistantMessage {
                         text: "partial".to_string(),
                     },
                 ),
             )
             .unwrap();
         assert_eq!(
-            fsyncs.load(Ordering::SeqCst),
+            io.calls(Operation::Fsync),
             0,
             "ordinary non-boundary events do not force a barrier"
         );
@@ -1996,12 +1847,13 @@ mod store {
                         id: queued,
                         text: "follow up".to_owned(),
                         images: Vec::new(),
+                        skill: None,
                     },
                 ),
             )
             .unwrap();
         assert_eq!(
-            fsyncs.load(Ordering::SeqCst),
+            io.calls(Operation::Fsync),
             1,
             "acceptance must be durable before the composer is cleared"
         );
@@ -2017,7 +1869,7 @@ mod store {
             )
             .unwrap();
         assert_eq!(
-            fsyncs.load(Ordering::SeqCst),
+            io.calls(Operation::Fsync),
             2,
             "expedited intent must be durable before interruption"
         );
@@ -2038,7 +1890,7 @@ mod store {
             )
             .unwrap();
         assert_eq!(
-            fsyncs.load(Ordering::SeqCst),
+            io.calls(Operation::Fsync),
             3,
             "correlated consumption must be durable before the next request"
         );
@@ -2057,7 +1909,7 @@ mod store {
             )
             .unwrap();
         assert_eq!(
-            fsyncs.load(Ordering::SeqCst),
+            io.calls(Operation::Fsync),
             4,
             "the turn boundary adds its own barrier after queue barriers"
         );
@@ -2071,6 +1923,7 @@ mod store {
                 id: QueuedPromptId::new(),
                 text: "accepted only after fsync".to_owned(),
                 images: Vec::new(),
+                skill: None,
             },
             EventKind::PromptDeliveryExpedited {
                 through: QueuedPromptId::new(),
@@ -2083,18 +1936,7 @@ mod store {
             },
         ] {
             let dir = tempdir().unwrap();
-            let fsyncs = Arc::new(AtomicUsize::new(0));
-            let store = JsonlStore::new(
-                dir.path(),
-                "/ws",
-                Box::new(FailingFsyncIo {
-                    inner: CountingIo {
-                        inner: OsIo,
-                        fsyncs,
-                    },
-                    fail_on: 1,
-                }),
-            );
+            let store = JsonlStore::new(dir.path(), "/ws", Box::new(fail_first_fsync()));
             let id = SessionId::new();
             let turn = TurnId::new();
             let mut seq = Seq::default();
@@ -2137,7 +1979,7 @@ mod store {
                     &ev(
                         seq.next(),
                         turn,
-                        EventKind::AssistantDelta {
+                        EventKind::AssistantMessage {
                             text: format!("chunk-{i}"),
                         },
                     ),
@@ -2155,6 +1997,110 @@ mod store {
              whole-log read per event this test exists to catch; saw {log_reads} reads \
              across {event_count} appends"
         );
+    }
+
+    #[test]
+    fn snapshot_checkpoints_do_not_read_historical_log_bytes() {
+        let dir = tempdir().unwrap();
+        let reads = Arc::new(Mutex::new(HashMap::new()));
+        let store = JsonlStore::new(
+            dir.path(),
+            "/ws",
+            Box::new(ReadCountingIo {
+                inner: OsIo,
+                reads: reads.clone(),
+            }),
+        );
+        let session = SessionId::new();
+        let opened = store.open_candidate(&session, evidence_lease()).unwrap();
+        let turn = TurnId::new();
+        let mut seq = Seq::ZERO;
+        let log = log_path(dir.path(), &session);
+        let counter = ReadCountingIo { inner: OsIo, reads };
+        let bytes_read = || counter.log_bytes(&log);
+        let checkpoint = log.with_file_name("snapshot.json");
+        let mut previous = Vec::new();
+        for n in 1..=1000 {
+            let before = bytes_read();
+            opened
+                .writer
+                .append(
+                    &session,
+                    &ev(
+                        seq.next(),
+                        turn,
+                        EventKind::SessionTitleChanged {
+                            title: Some(format!("title {n}")),
+                        },
+                    ),
+                )
+                .unwrap();
+            if n == 1 {
+                counter.assert_stream_read_is_counted(&log);
+            }
+            if n % 500 == 0 {
+                let current = std::fs::read(&checkpoint).unwrap();
+                assert_ne!(current, previous, "checkpoint did not advance");
+                assert_eq!(
+                    bytes_read() - before,
+                    0,
+                    "checkpoint at event {n} reread log bytes"
+                );
+                previous = current;
+            }
+        }
+        let (resumed, rejection) = store.resume(&session).unwrap();
+        assert_eq!(rejection, None);
+        assert_eq!(resumed.last_seq, seq);
+    }
+
+    #[test]
+    fn snapshot_warm_reopen_does_not_read_the_log() {
+        let dir = tempdir().unwrap();
+        let reads = Arc::new(Mutex::new(HashMap::new()));
+        let store = JsonlStore::new(
+            dir.path(),
+            "/ws",
+            Box::new(ReadCountingIo {
+                inner: OsIo,
+                reads: reads.clone(),
+            }),
+        );
+        let session = SessionId::new();
+        let log = log_path(dir.path(), &session);
+        let opened = store.open_candidate(&session, evidence_lease()).unwrap();
+        let turn = TurnId::new();
+        let mut seq = Seq::ZERO;
+        for n in 1..=500 {
+            opened
+                .writer
+                .append(
+                    &session,
+                    &ev(
+                        seq.next(),
+                        turn,
+                        EventKind::SessionTitleChanged {
+                            title: Some(format!("title {n}")),
+                        },
+                    ),
+                )
+                .unwrap();
+        }
+        assert!(log.with_file_name("snapshot.json").exists());
+        drop(opened);
+
+        let counter = ReadCountingIo { inner: OsIo, reads };
+        let read_count = || counter.log_bytes(&log);
+        counter.assert_stream_read_is_counted(&log);
+        let before = read_count();
+        let reopened = store.open_candidate(&session, evidence_lease()).unwrap();
+        assert_eq!(
+            read_count() - before,
+            0,
+            "warm reopen rebuilt the writer from disk"
+        );
+        assert_eq!(reopened.state.last_seq, seq);
+        assert_eq!(reopened.snapshot, None);
     }
 
     #[test]
@@ -2349,21 +2295,14 @@ mod store {
         store
             .append(
                 &id,
-                &ev_at(
-                    seq.next(),
-                    turn,
-                    EventKind::AssistantDelta {
-                        text: "partial".to_string(),
-                    },
-                    2_000,
-                ),
+                &ev_at(seq.next(), turn, EventKind::AssistantMessageStarted, 2_000),
             )
             .unwrap();
         let after_delta = store.list().unwrap();
         assert_eq!(
             after_delta[0].updated,
             Timestamp::from_millis(1_000),
-            "a mid-turn delta must not rewrite the manifest"
+            "a mid-turn item start must not rewrite the manifest"
         );
 
         store
@@ -2413,9 +2352,11 @@ mod store {
         let store = JsonlStore::new(
             dir.path(),
             "/ws",
-            Box::new(FailingExistsIo {
-                fail_path: log_path(dir.path(), &bad),
-            }),
+            Box::new(deny_path(
+                Operation::Exists,
+                log_path(dir.path(), &bad),
+                "session log existence probe denied",
+            )),
         );
         let metas = store
             .list()
@@ -2549,10 +2490,7 @@ mod store {
         std::fs::create_dir_all(bad_manifest.parent().unwrap()).unwrap();
         std::fs::write(&bad_manifest, b"{}").unwrap(); // content is irrelevant; read() itself fails
 
-        let io = FailingReadIo {
-            inner: OsIo,
-            fail_path: bad_manifest,
-        };
+        let io = deny_path(Operation::Read, bad_manifest, "simulated permission error");
         let store = JsonlStore::new(dir.path(), "/ws", Box::new(io));
 
         let metas = store.list().unwrap();

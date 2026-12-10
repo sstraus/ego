@@ -9,19 +9,11 @@
 // To run:
 // cargo run --example break_signal
 
-use reedline::{DefaultPrompt, Reedline, Signal};
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    thread,
-    time::Duration,
-};
+use reedline::{BreakSignal, DefaultPrompt, Reedline, Signal};
+use std::{io, thread, time::Duration};
 
 fn main() -> io::Result<()> {
-    let break_signal = Arc::new(AtomicBool::new(false));
+    let break_signal = BreakSignal::default();
 
     let mut line_editor = Reedline::create().with_break_signal(break_signal.clone());
     let prompt = DefaultPrompt::default();
@@ -30,7 +22,7 @@ fn main() -> io::Result<()> {
     let signal = break_signal.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(5));
-        signal.store(true, Ordering::Relaxed);
+        signal.request_break();
     });
 
     println!("Type something. The break signal fires every 5 seconds.");

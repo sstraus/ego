@@ -1,9 +1,10 @@
 //! The turn loop: what a turn writes down, and what it does when something
 //! goes wrong.
 //!
-//! See `docs/internals/decisions/2026-08-21-the-turn-loop.md` and
+//! See `ARCHITECTURE.md` and
 //! `plans/m0b-vertical-slice.md` Step 10.
 
+use crate::common::pending_hook_deadline;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
@@ -31,6 +32,8 @@ use ego_core::event::id::{
     EventId, ItemId, Producer, QueuedPromptId, Seq, SessionId, SubagentInvocationId, TurnId,
 };
 use ego_core::event::time::{Clock, Timestamp};
+
+use crate::support::fixed_clock::FixedClock;
 use ego_core::evidence::{
     EvidenceAdmissionService, EvidenceError as AdmissionError, EvidenceKey, EvidenceRecord,
     EvidenceStore as AdmissionStore, EvidenceWrite, RunInvocationId,
@@ -126,6 +129,12 @@ mod turn {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/common/remote_mcp_skills.rs"
+        ));
+    }
+    mod queued_skills {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/queued_skills.rs"
         ));
     }
     use super::*;
@@ -482,10 +491,152 @@ mod turn {
         }
     }
 
-    // Catches: a read-only root blocks the owner dialog, or the dialog leaves
-    // the completed provider connection open while the owner answers.
+    // Story 1365-30d1. Catches: the turn computes the skills directory offer
+    // but still asks for, or saves, only the exact skill file.
     #[test]
-    fn readonly_root_write_offers_owner_root_grant_after_releasing_connection() {
+    fn a_skill_write_offers_and_saves_the_canonical_skills_directory() {
+        struct Policy(CanonPath);
+        impl GenerationPolicySource for Policy {
+            fn current(&self) -> Result<Arc<PolicyEngine>, String> {
+                Ok(self.capture()?.policy())
+            }
+            fn capture(&self) -> Result<GenerationPolicyCapture, String> {
+                let confinement = RunConfinement::new(Confinement::Off, false, self.0.clone())
+                    .map_err(|error| error.to_string())?;
+                GenerationPolicyCapture::with_profile_roots(
+                    self.0.clone(),
+                    vec![],
+                    Mode::Yolo,
+                    Ruleset::default(),
+                    None,
+                )
+                .and_then(|capture| {
+                    capture.with_read_perimeter(ego_core::permit::ReadPerimeter::from_confinement(
+                        &confinement,
+                    ))
+                })
+                .map_err(|error| error.to_string())
+            }
+            fn restore(
+                &self,
+                snapshot: Arc<GenerationPolicySnapshot>,
+            ) -> Result<GenerationPolicyCapture, String> {
+                GenerationPolicyCapture::restore(snapshot, None).map_err(|error| error.to_string())
+            }
+        }
+        struct Owner(AtomicUsize, CanonPath, CanonPath);
+        impl ego_core::turn::RootGrantPort for Owner {
+            fn home(&self) -> Option<CanonPath> {
+                Some(self.1.clone())
+            }
+            fn ask<'a>(
+                &'a self,
+                _: SessionId,
+                _: ItemId,
+                request: ego_core::turn::RootGrantRequest,
+            ) -> BoxFuture<'a, Result<ego_core::turn::RootGrantChoice, String>> {
+                assert_eq!(
+                    request.path, self.2,
+                    "the offer must be the skills directory"
+                );
+                assert_eq!(request.access, ego_core::permit::RootAccess::ReadWrite);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(ego_core::turn::RootGrantChoice::Session) })
+            }
+            fn publish<'a>(
+                &'a self,
+                _: &'a ego_core::permit::PermanentRootConsent,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                panic!("a session choice must not publish a root")
+            }
+        }
+        struct TempTree(std::path::PathBuf);
+        impl Drop for TempTree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempTree(std::env::temp_dir().join(format!("ego-skills-{}", SessionId::new())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let root = std::fs::canonicalize(&dir.0).unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let skills = home.join(".codex/skills");
+        let path = skills.join("why/SKILL.md");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        let mut fx = Fixture::new(vec![
+            vec![
+                AiEvent::ToolCall {
+                    call_id: "write".into(),
+                    name: "write".into(),
+                    args: json!({"files":[{"path":path,"contents":"changed"}]}).to_string(),
+                },
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            vec![AiEvent::Stop(StopReason::Stop)],
+        ]);
+        fx.registry = ego_tools::tools::builtins();
+        let fs = ego_tools::fs::OsFs;
+        let tools = Tools::new(
+            &fx.registry,
+            ToolEffectPorts::new(
+                &fs,
+                fx.process.as_ref(),
+                &fx.evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new(&workspace),
+        );
+        let mut gate = fx.gate.borrow_mut();
+        let mut runtime = model_for(&fx, &fx.generator, &mut gate);
+        runtime.policy_source = Arc::new(Policy(CanonPath::new(&workspace)));
+        let owner = Arc::new(Owner(
+            AtomicUsize::new(0),
+            CanonPath::new(&home),
+            CanonPath::new(&skills),
+        ));
+        let mut turn = CoreTurnLoop::new(
+            session(
+                SessionState::default(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                CancelToken::new(),
+            ),
+            runtime,
+            tools,
+        )
+        .unwrap()
+        .with_root_grants(owner.clone());
+        block_on(turn.run("edit the skill")).unwrap();
+        assert_eq!(owner.0.load(Ordering::SeqCst), 1);
+        let saved: Vec<_> = fx
+            .store
+            .events()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::SessionRootGranted { root } => Some(root),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            saved,
+            vec![ego_core::permit::ProfileRoot::new(
+                CanonPath::new(&skills),
+                ego_core::permit::RootAccess::ReadWrite,
+            )]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+
+    // Catches: an effective exact owner grant is suppressed beneath a read-only
+    // ancestor, an immutable floor prompts, or the dialog retains the provider.
+    #[test]
+    fn readonly_root_prompts_only_when_owner_grants_can_take_effect() {
         struct RetainingGenerator {
             inner: Arc<FakeGenerator>,
             retained: Arc<std::sync::atomic::AtomicBool>,
@@ -506,7 +657,7 @@ mod turn {
                 self.retained.store(false, Ordering::SeqCst);
             }
         }
-        struct Policy(Mode);
+        struct Policy(Mode, Option<Source>);
         impl GenerationPolicySource for Policy {
             fn current(&self) -> Result<Arc<PolicyEngine>, String> {
                 Ok(self.capture()?.policy().clone())
@@ -514,10 +665,18 @@ mod turn {
             fn capture(&self) -> Result<GenerationPolicyCapture, String> {
                 GenerationPolicyCapture::with_profile_roots(
                     CanonPath::new("/ws"),
-                    vec![ego_core::permit::ProfileRoot::new(
-                        CanonPath::new("/ws/frozen"),
-                        ego_core::permit::RootAccess::Read,
-                    )],
+                    vec![
+                        ego_core::permit::ProfileRoot::new(
+                            CanonPath::new("/ws/frozen"),
+                            ego_core::permit::RootAccess::Read,
+                        )
+                        .with_provenance(self.1, None),
+                        ego_core::permit::ProfileRoot::new(
+                            CanonPath::new("/outside"),
+                            ego_core::permit::RootAccess::Read,
+                        )
+                        .with_provenance(self.1, None),
+                    ],
                     self.0,
                     Ruleset::default(),
                     None,
@@ -560,13 +719,57 @@ mod turn {
                 Box::pin(async { Ok(()) })
             }
         }
-        for (mode, path, expected, broken) in [
-            (Mode::Default, "/ws/frozen/note", 1, false),
-            (Mode::Plan, "/ws/frozen/note", 0, false),
-            (Mode::Default, "/ws/frozen/.env", 0, false),
-            (Mode::Default, "/ws/frozen/.git/config", 0, false),
+        // Exact terminal write receipts override configured ancestor restrictions;
+        // flags, host ceilings and other immutable floors must still refuse.
+        for (mode, path, expected, broken, source) in [
+            (Mode::Default, "/ws/frozen/note", 1, false, None),
+            (Mode::Default, "/ws/frozen", 1, false, None),
+            // A broad read root outside writable authority does not subtract
+            // its subtree: a writable descendant grant can take effect.
+            (Mode::Default, "/outside/note", 1, false, Some(Source::User)),
+            (
+                Mode::Default,
+                "/outside/note",
+                1,
+                false,
+                Some(Source::Project),
+            ),
+            (
+                Mode::Default,
+                "/ws/frozen/note",
+                1,
+                false,
+                Some(Source::User),
+            ),
+            (
+                Mode::Default,
+                "/ws/frozen/note",
+                1,
+                false,
+                Some(Source::Project),
+            ),
+            (Mode::Default, "/ws/frozen", 1, false, Some(Source::User)),
+            (Mode::Default, "/ws/frozen", 1, false, Some(Source::Project)),
+            (Mode::Default, "/ws/frozen", 0, false, Some(Source::Flags)),
+            (
+                Mode::Default,
+                "/ws/frozen/note",
+                0,
+                false,
+                Some(Source::Flags),
+            ),
+            (
+                Mode::Default,
+                "/outside/note",
+                0,
+                false,
+                Some(Source::Flags),
+            ),
+            (Mode::Plan, "/ws/frozen/note", 0, false, None),
+            (Mode::Default, "/ws/frozen/.env", 0, false, None),
+            (Mode::Default, "/ws/frozen/.git/config", 0, false, None),
             // The dialog itself fails: the model must be told no approval is possible.
-            (Mode::Default, "/ws/frozen/note", 1, true),
+            (Mode::Default, "/ws/frozen", 1, true, None),
         ] {
             let fx = Fixture::new(vec![
                 vec![
@@ -599,7 +802,7 @@ mod turn {
                 retained: retained.clone(),
             });
             let mut runtime = model_for(&fx, &generator, &mut fx.gate.borrow_mut());
-            runtime.policy_source = Arc::new(Policy(mode));
+            runtime.policy_source = Arc::new(Policy(mode, source));
             let owner = Arc::new(Owner(AtomicUsize::new(0), broken, retained));
             let mut turn = CoreTurnLoop::new(
                 session(
@@ -616,6 +819,45 @@ mod turn {
             .with_root_grants(owner.clone());
             block_on(turn.run("write")).unwrap();
             assert_eq!(owner.0.load(Ordering::SeqCst), expected, "{mode:?} {path}");
+            if expected == 1 && !broken {
+                assert!(
+                    fx.store.events().iter().any(|event| matches!(
+                        &event.kind,
+                        EventKind::SessionRootGranted { root } if root.path().as_path() == std::path::Path::new(path)
+                    )),
+                    "effective approval must journal the exact root: {source:?} {path}"
+                );
+            }
+            if let Some(source) = source.filter(|_| expected == 0) {
+                let text = fx
+                    .store
+                    .events()
+                    .iter()
+                    .find_map(|event| match &event.kind {
+                        EventKind::ToolCallCompleted { ok: false, result } => {
+                            Some(result.model_text())
+                        }
+                        _ => None,
+                    })
+                    .expect("configured read-only write is refused");
+                if source == Source::Flags {
+                    assert!(text.contains("root ceiling"), "{text}");
+                } else {
+                    assert!(text.contains("read-only root /ws/frozen"), "{text}");
+                    assert!(
+                        text.contains(&format!("declared in the {source} config")),
+                        "{text}"
+                    );
+                }
+                assert!(
+                    !fx.store.events().iter().any(|event| matches!(
+                        &event.kind,
+                        EventKind::SessionRootGranted { .. }
+                            | EventKind::PermanentRootGranted { .. }
+                    )),
+                    "refusal must not journal ineffective grants"
+                );
+            }
             if broken {
                 let text = fx
                     .store
@@ -861,6 +1103,277 @@ mod turn {
         }
     }
 
+    fn spent_searches(searches: u64) -> AiEvent {
+        AiEvent::Usage(Usage {
+            web_search_requests: searches,
+            ..Usage::IDENTITY
+        })
+    }
+
+    fn tool_results(request: &GenRequest) -> Vec<(String, String)> {
+        request
+            .messages
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    call_id, output, ..
+                } => Some((call_id.clone(), output.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Catches (1346-e43c): a web_search call after the turn's budget is spent
+    // reaching the provider (hosted search still offered), a missing STOP
+    // refusal from the local stub, the count not resetting on a new turn,
+    // and a runtime-facts line that lacks the budget number.
+    #[test]
+    fn recreated_loop_keeps_the_search_budget_when_answering_a_model_question() {
+        // Catches: rebuilding the driver after a question buys five more searches (1404-d971).
+        use ego_core::question::{
+            AskQuestionTool, QuestionAnswer, QuestionMode, QuestionOption, QuestionRequest,
+        };
+
+        for spent in [2, 5] {
+            let fx = Fixture::new(vec![]);
+            let question = QuestionRequest::new(
+                "Continue?",
+                QuestionMode::Single,
+                vec![QuestionOption::new("yes", "Yes")],
+                false,
+            );
+            let generator = Arc::new(NativeSearchGenerator(FakeGenerator::new([
+                vec![spent_searches(4), AiEvent::Stop(StopReason::Stop)],
+                vec![
+                    spent_searches(spent),
+                    AiEvent::ToolCall {
+                        call_id: "question".into(),
+                        name: "ask_question".into(),
+                        args: serde_json::to_string(&question).unwrap(),
+                    },
+                    AiEvent::Stop(StopReason::ToolUse),
+                ],
+                vec![AiEvent::Stop(StopReason::Stop)],
+                vec![AiEvent::Stop(StopReason::Stop)],
+            ])));
+            let registry = vec![
+                RegisteredTool::Effect(ego_tools::tools::selected_web_search()),
+                RegisteredTool::HumanInput(Arc::new(AskQuestionTool)),
+            ];
+            let tools = || {
+                Tools::from_registry(
+                    &registry,
+                    ToolEffectPorts::new(
+                        &fx.fs,
+                        fx.process.as_ref(),
+                        &fx.evidence,
+                        Arc::new(NoResolver),
+                        Arc::new(NoHop),
+                        Arc::new(NoDuplex),
+                    ),
+                    CanonPath::new("/ws"),
+                )
+            };
+            let session_id = SessionId::new();
+            let make_session = |state| {
+                let mut session =
+                    session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new());
+                session.id = session_id;
+                session
+            };
+            let mut original = CoreTurnLoop::new(
+                make_session(SessionState::default()),
+                model_for(&fx, &generator, &mut fx.gate.borrow_mut()),
+                tools(),
+            )
+            .unwrap();
+            block_on(original.run("an earlier turn")).unwrap();
+            let suspended = block_on(original.run("search, then ask")).unwrap();
+            assert_eq!(suspended.exit_reason, ExitReason::PermissionRequired);
+            let pending = original.state().pending_question().unwrap().clone();
+            drop(original);
+
+            // Rehydrate from durable events, not the old loop's in-memory tally.
+            let mut state = SessionState::default();
+            for event in fx.store.events() {
+                state.apply(&event);
+            }
+            // Mirror the suspended turn's child's accounting, as TaskStore does.
+            // Its search usage must not consume the parent's remaining allowance.
+            let events = fx.store.events();
+            let mut journal = Journal::new(
+                session_id,
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                Producer::Main,
+                state,
+            );
+            let child_attempt = ego_core::generator::attempt::AttemptRef::first(
+                ego_core::event::id::GenerationId::new(),
+            );
+            for event in events
+                .into_iter()
+                .filter(|event| event.env.turn == suspended.turn)
+            {
+                let mut kind = event.kind;
+                match &mut kind {
+                    EventKind::GenerationStarted { attempt, role, .. } => {
+                        *attempt = child_attempt;
+                        *role = GenerationRole::Subagent;
+                    }
+                    EventKind::UsageUpdated { attempt, .. }
+                    | EventKind::AttemptSettled { attempt, .. } => {
+                        *attempt = child_attempt;
+                    }
+                    _ => continue,
+                }
+                journal.append(suspended.turn, None, None, kind).unwrap();
+            }
+            let mut resumed = CoreTurnLoop::new(
+                make_session(journal.state().clone()),
+                model_for(&fx, &generator, &mut fx.gate.borrow_mut()),
+                tools(),
+            )
+            .unwrap();
+            let answer = QuestionAnswer::from_json(&question, r#""yes""#).unwrap();
+            let outcome = block_on(resumed.resume_question(pending.item_id(), answer)).unwrap();
+            assert_eq!(outcome.turn, suspended.turn);
+            assert!(outcome.ok);
+            block_on(resumed.run("a new turn")).unwrap();
+            let calls = generator.0.calls();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0].web_search.unwrap().used_in_turn, 0);
+            if spent == 5 {
+                assert!(
+                    calls[2].web_search.is_none(),
+                    "answering the question must not reset spent searches"
+                );
+            } else {
+                assert_eq!(
+                    u64::from(calls[2].web_search.unwrap().used_in_turn),
+                    spent,
+                    "neither an earlier turn nor mirrored child usage belongs to this turn's budget"
+                );
+            }
+            assert_eq!(
+                calls[3].web_search.unwrap().used_in_turn,
+                0,
+                "a new turn gets five searches"
+            );
+        }
+    }
+
+    #[test]
+    fn spent_web_search_budget_stops_hosted_search_until_the_next_turn() {
+        let mut fx = Fixture::new(vec![]);
+        fx.registry = vec![ego_tools::tools::selected_web_search()];
+        let generator = Arc::new(NativeSearchGenerator(FakeGenerator::new([
+            // Two requests of one turn spend 2 + 3 searches.
+            vec![
+                spent_searches(2),
+                AiEvent::ToolCall {
+                    call_id: "echo".into(),
+                    name: "web_search".into(),
+                    args: json!({"query":"first","allow_paid":false}).to_string(),
+                },
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            vec![
+                spent_searches(3),
+                AiEvent::ToolCall {
+                    call_id: "over".into(),
+                    name: "web_search".into(),
+                    args: json!({"query":"sixth","allow_paid":false}).to_string(),
+                },
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            vec![AiEvent::Stop(StopReason::Stop)],
+            // The next turn.
+            vec![AiEvent::Stop(StopReason::Stop)],
+        ])));
+        let tools = Tools::new(
+            &fx.registry,
+            ToolEffectPorts::new(
+                &fx.fs,
+                fx.process.as_ref(),
+                &fx.evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let mut runtime = model_for(&fx, &generator, &mut fx.gate.borrow_mut());
+        runtime.config.identity = Some(ego_core::turn::AgentIdentity {
+            version: "test".into(),
+            sandbox: Confinement::Workspace,
+            offline: false,
+            host: None,
+            background_completion_wakes: false,
+            config_notes: Vec::new(),
+        });
+        let mut turn = CoreTurnLoop::new(
+            session(
+                SessionState::default(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                CancelToken::new(),
+            ),
+            runtime,
+            tools,
+        )
+        .unwrap();
+        block_on(turn.run("search a lot")).unwrap();
+        block_on(turn.run("search again")).unwrap();
+
+        let calls = generator.0.calls();
+        assert_eq!(calls.len(), 4);
+        let used = |request: &GenRequest| request.web_search.map(|search| search.used_in_turn);
+        assert_eq!(used(&calls[0]), Some(0));
+        assert_eq!(used(&calls[1]), Some(2), "the turn's count carries over");
+        assert!(
+            calls[2].web_search.is_none(),
+            "a spent turn must not offer hosted search to the provider"
+        );
+        assert_eq!(
+            used(&calls[3]),
+            Some(0),
+            "a new turn starts a new web_search count"
+        );
+        let results = tool_results(&calls[2]);
+        let over = results
+            .iter()
+            .find(|(call_id, _)| call_id == "over")
+            .expect("the over-budget call is answered");
+        assert!(
+            over.1.contains(
+                "STOP: web_search is not available as a local function; no search was sent."
+            ),
+            "the stub must answer with the STOP refusal: {}",
+            over.1
+        );
+        let facts = calls[0]
+            .messages
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if text.contains("Current runtime facts") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("runtime facts");
+        assert!(
+            facts.contains("- web_search: at most 5 per turn (a child agent's whole run is one turn). The provider may execute multiple searches before reporting usage; use web_fetch for known URLs (no count limit); split large research across children; never more than 5 searches in parallel."),
+            "budget line with its number missing in:\n{facts}"
+        );
+    }
+
     // Catches: provider-controlled citations become executable links or escape Markdown labels.
     #[test]
     fn hosted_search_citations_reject_unsafe_urls_and_escape_link_delimiters() {
@@ -1045,7 +1558,7 @@ mod turn {
         booking.env.seq = state.last_seq.next();
         booking.env.id = EventId::new();
         booking.kind = EventKind::UsageUpdated {
-            attempt: Some(attempt),
+            attempt,
             usage: observed,
             cost_delta: CostDelta::Unknown(UnknownCost::ProviderReportedNoUsage),
         };
@@ -1069,7 +1582,7 @@ mod turn {
             ego_core::generator::attempt::UsageReport::Reported(observed)
         );
         assert_eq!(state.usage.uncached_input_tokens, 17);
-        assert!(!fx.store.events().iter().any(|event| matches!(event.kind, EventKind::UsageUpdated { attempt: Some(owner), .. } if owner == attempt)));
+        assert!(!fx.store.events().iter().any(|event| matches!(event.kind, EventKind::UsageUpdated { attempt: owner, .. } if owner == attempt)));
         let second = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]]);
         assert!(run(&second, state, "another explicit request").1);
         assert!(!second.sink.events().iter().any(|event| matches!(event, PublicEvent::Error { message, .. } if message.contains("interrupted"))));
@@ -1289,11 +1802,17 @@ mod turn {
                     stderr_omitted: 0,
                 })
             }
-            fn take_background_output(
+            fn deliver_background_output(
                 &self,
                 _id: DetachedExecId,
-            ) -> Result<Option<DetachedExecLines>, ProcessError> {
-                Ok(self.queued.lock().unwrap().take())
+                commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+            ) -> Result<bool, ProcessError> {
+                let mut queued = self.queued.lock().unwrap();
+                let delivered = queued.as_ref().is_some_and(commit);
+                if delivered {
+                    *queued = None;
+                }
+                Ok(delivered)
             }
         }
         let id = DetachedExecId::new();
@@ -1461,6 +1980,7 @@ mod turn {
         fail_at: AtomicUsize,
         fail_prompt_queued: AtomicBool,
         permission_requested: Arc<AtomicBool>,
+        turn_completed: Arc<AtomicBool>,
     }
 
     impl MemStore {
@@ -1496,6 +2016,9 @@ mod turn {
                 return Err(StoreError::Io(std::io::Error::other("the disk said no")));
             }
             self.events.lock().unwrap().push(ev.clone());
+            if matches!(ev.kind, EventKind::TurnCompleted { .. }) {
+                self.turn_completed.store(true, Ordering::SeqCst);
+            }
             if matches!(ev.kind, EventKind::PermissionRequested { .. }) {
                 self.permission_requested.store(true, Ordering::SeqCst);
             }
@@ -1508,32 +2031,22 @@ mod turn {
             _expected_revision: Option<RunRevision>,
             _transaction: RunTransaction,
         ) -> Result<RunAppend, StoreError> {
-            Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "this event-only fixture does not accept run transactions",
-            )))
+            Err(crate::support::event_only_store_error())
         }
 
         fn read(
             &self,
             _id: &SessionId,
         ) -> Result<BoxStream<'static, Result<SessionEntry, StoreError>>, StoreError> {
-            unimplemented!("the turn loop only appends")
+            Ok(Box::pin(futures::stream::iter(
+                self.events()
+                    .into_iter()
+                    .map(|event| Ok(SessionEntry::Event(event))),
+            )))
         }
 
         fn list(&self) -> Result<Vec<SessionMeta>, StoreError> {
             unimplemented!("the turn loop only appends")
-        }
-    }
-
-    /// A clock that does not move. Envelope timestamps are observation time,
-    /// not ordering (`event/time.rs`), so a turn that runs in an instant is a
-    /// perfectly valid thing to log.
-    struct FixedClock(u64);
-
-    impl Clock for FixedClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(self.0)
         }
     }
 
@@ -1691,34 +2204,35 @@ mod turn {
         }
     }
 
+    struct CancellingHook(CancelToken);
+    impl HookInvocationPort for CancellingHook {
+        fn invoke<'a>(&'a self, _: HookInvocationRequest) -> HookFuture<'a> {
+            self.0.cancel(CancelCause::User);
+            Box::pin(futures::future::ready(Err(
+                ego_core::event::hook::HookFailure::new(
+                    ego_core::event::hook::HookFailureKind::Cancelled,
+                    None,
+                ),
+            )))
+        }
+    }
+    struct CancellingBinding(CancelToken);
+    impl HookInvocationBinding for CancellingBinding {
+        fn bind<'a>(
+            &self,
+            _: Arc<PolicyEngine>,
+            _: Option<&dyn McpRuntimeBinding>,
+        ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
+        where
+            Self: 'a,
+        {
+            Ok(Arc::new(CancellingHook(self.0.clone())))
+        }
+    }
+
     // Catches cancellation in a skill hook starting the child or completing successfully.
     #[test]
     fn cancelling_skill_hook_prevents_fork_and_cancels_turn() {
-        struct CancellingHook(CancelToken);
-        impl HookInvocationPort for CancellingHook {
-            fn invoke<'a>(&'a self, _: HookInvocationRequest) -> HookFuture<'a> {
-                self.0.cancel(CancelCause::User);
-                Box::pin(futures::future::ready(Err(
-                    ego_core::event::hook::HookFailure::new(
-                        ego_core::event::hook::HookFailureKind::Cancelled,
-                        None,
-                    ),
-                )))
-            }
-        }
-        struct Binding(CancelToken);
-        impl HookInvocationBinding for Binding {
-            fn bind<'a>(
-                &self,
-                _: Arc<PolicyEngine>,
-                _: Option<&dyn McpRuntimeBinding>,
-            ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
-            where
-                Self: 'a,
-            {
-                Ok(Arc::new(CancellingHook(self.0.clone())))
-            }
-        }
         for lifecycle in ["InstructionsLoaded", "UserPromptExpansion"] {
             let descriptor = forked_descriptor(false);
             let catalogue = Arc::new(
@@ -1770,13 +2284,13 @@ mod turn {
             )
             .unwrap();
             let state = SessionHookState::new(
-                HookLifecycleDispatcher::new(HookRunner::new(), hooks),
+                HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hooks),
                 turn.journal(),
                 cancel.clone(),
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             );
             turn = turn
-                .with_hook_binding(state, Arc::new(Binding(cancel)), None)
+                .with_hook_binding(state, Arc::new(CancellingBinding(cancel)), None)
                 .unwrap()
                 .with_hook_policy(Arc::new(PolicyEngine::new(
                     CanonPath::new("/ws"),
@@ -3051,7 +3565,7 @@ mod turn {
             });
             Self {
                 store: MemStore::default(),
-                clock: FixedClock(1_787_000_000_000),
+                clock: FixedClock::at_millis(1_787_000_000_000),
                 generator: Arc::new(FakeGenerator::new(script)),
                 policy: PolicyEngine::new(CanonPath::new("/ws"), Mode::Default, Ruleset::default()),
                 policy_source,
@@ -3347,7 +3861,7 @@ mod turn {
             source: Arc::new(source),
             gate: gate.clone(),
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system,
                 identity: None,
                 token_ceiling,
@@ -3435,7 +3949,7 @@ mod turn {
 
     fn mcp_tasks_run(
         fx: &Fixture,
-        port: Arc<dyn ego_core::mcp::McpTaskPort>,
+        port: Arc<ego_core::mcp::McpTaskLedger>,
     ) -> Result<SessionState, String> {
         let mut gate = fx.gate.borrow_mut();
         let tools = Tools::new(
@@ -3461,32 +3975,10 @@ mod turn {
         runtime.policy_source = fx.policy_source.clone();
         let state = SessionState::default();
         let session = session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new());
-        let mut turn = TurnLoop::open(session, runtime, tools).with_mcp_task_port(port);
+        let mut turn = TurnLoop::open(session, runtime, tools).with_mcp_task_ledger(port);
         block_on(turn.run("go"))
             .map(|_| turn.into_state().expect("unique turn journal state"))
             .map_err(|error| error.cause.to_string())
-    }
-
-    struct SettledTasks(std::sync::Mutex<Vec<Result<Vec<String>, String>>>);
-
-    impl ego_core::mcp::McpTaskPort for SettledTasks {
-        fn started(&self, _: ego_core::mcp::McpTaskTicket, _: &ego_core::mcp::McpTaskStart) {}
-
-        fn cancel_all<'a>(&'a self, _: ToolEffectPorts<'a>) -> BoxFuture<'a, ()> {
-            Box::pin(futures::future::ready(()))
-        }
-
-        fn refresh<'a>(
-            &'a self,
-            _: ToolEffectPorts<'a>,
-        ) -> BoxFuture<'a, Result<Vec<ego_core::mcp::McpTaskSettlement>, String>> {
-            let mut script = self.0.lock().unwrap();
-            let next = (!script.is_empty()).then(|| script.remove(0));
-            Box::pin(futures::future::ready(
-                next.unwrap_or(Ok(Vec::new()))
-                    .map(|items| items.into_iter().map(Into::into).collect()),
-            ))
-        }
     }
 
     fn one_stop() -> Fixture {
@@ -3496,32 +3988,67 @@ mod turn {
     // Catches: a settled MCP task is lost, delivered twice, or delivered after the model stops.
     #[test]
     fn a_settled_mcp_task_reaches_the_model_once_before_the_next_generation() {
-        let notice = "MCP task t1 (server alpha, tool weather) completed: sunny";
+        let notice = "MCP task task-1 (server alpha, tool weather) completed";
         let fx = one_stop();
-        let script = vec![Ok(vec![notice.to_owned()])];
-        mcp_tasks_run(&fx, Arc::new(SettledTasks(script.into()))).expect("run");
+        let (ledger, _) = crate::mcp_task_ledger::ledger_with(
+            vec![Ok(ego_core::mcp::McpTaskPoll::Completed(
+                ToolResult::builtin("sunny"),
+            ))],
+            None,
+        );
+        mcp_tasks_run(&fx, Arc::new(ledger)).expect("run");
         let sent = format!("{:?}", fx.generator.calls()[0].messages);
         assert_eq!(sent.matches(notice).count(), 1, "{sent}");
-        let journaled = |event: &DomainEvent| matches!(&event.kind, EventKind::McpTaskResultDelivered { text, .. } if text == notice);
+        let journaled = |event: &DomainEvent| matches!(&event.kind, EventKind::McpTaskResultDelivered { text, .. } if text == &format!("{notice}:\nsunny"));
         assert_eq!(fx.store.events().iter().filter(|e| journaled(e)).count(), 1);
     }
 
-    // Catches: a port that returns nothing journals an empty context item.
+    // Catches: an empty ledger causes the turn to journal an empty context item.
     #[test]
-    fn a_quiet_mcp_task_port_adds_nothing_to_the_log() {
+    fn an_empty_mcp_task_ledger_adds_nothing_to_the_log() {
         let (fx, baseline) = (one_stop(), one_stop());
         let _ = run(&baseline, SessionState::default(), "go");
-        mcp_tasks_run(&fx, Arc::new(SettledTasks(Vec::new().into()))).expect("run");
+        mcp_tasks_run(&fx, Arc::new(ego_core::mcp::McpTaskLedger::new())).expect("run");
         assert_eq!(fx.store.events().len(), baseline.store.events().len());
     }
 
     // Catches: a failing task poll is swallowed and the model never learns the task is unknown.
     #[test]
-    fn a_failing_mcp_task_refresh_ends_the_turn_with_a_store_error() {
-        let script = vec![Err("poll failed".to_owned())];
-        let error = mcp_tasks_run(&one_stop(), Arc::new(SettledTasks(script.into())))
-            .expect_err("the refresh failure is a store error");
-        assert!(error.contains("poll failed"), "{error}");
+    fn a_failing_mcp_task_poll_reaches_the_model_as_an_unknown_outcome() {
+        use ego_core::generator::types::ContentBlock;
+        use ego_core::mcp::McpOperationKind;
+
+        let fx = one_stop();
+        let (ledger, poller) =
+            crate::mcp_task_ledger::ledger_with(vec![Err("poll failed".into())], None);
+        mcp_tasks_run(&fx, Arc::new(ledger)).expect("a remote poll failure settles the task");
+        let calls = fx.generator.calls();
+        let notices: Vec<_> = calls[0]
+            .messages
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if text.starts_with("MCP task task-1 ") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "MCP task task-1 (server alpha, tool weather) could not be polled, so ego asked the server to cancel it: poll failed"
+            ]
+        );
+        assert_eq!(
+            poller
+                .calls()
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            [McpOperationKind::GetTask, McpOperationKind::CancelTask]
+        );
     }
 
     // The same main executor gets an ordinary idle continuation. A declared wait
@@ -3668,6 +4195,35 @@ mod turn {
         assert_eq!(SessionState::replay(fx.store.events()).goal, state.goal);
     }
 
+    #[test]
+    fn interactive_interrupt_releases_pending_setup_before_generation() {
+        // Catches: Ctrl-C waits for non-completing setup before acknowledging.
+        let fx = Fixture::new(vec![]);
+        let journal = SharedJournal::new(Journal::new(
+            SessionId::new(),
+            &fx.store,
+            &fx.clock,
+            &fx.sink,
+            Producer::Main,
+            SessionState::default(),
+        ));
+        let (ingress, mut control) = ego_core::turn::interactive_control();
+        let cancel = CancelToken::new();
+        control.begin_turn();
+        let (interrupted, setup) = block_on(futures::future::join(
+            ingress.interrupt(),
+            control.during_setup(
+                &journal,
+                &cancel,
+                TurnId::new(),
+                std::future::pending::<()>(),
+            ),
+        ));
+        assert!(interrupted.is_ok());
+        assert!(setup.unwrap().is_none());
+        assert_eq!(cancel.cause(), Some(CancelCause::User));
+    }
+
     fn run_minimal_goal(
         fx: &Fixture,
         id: ego_core::event::id::GoalId,
@@ -3732,16 +4288,16 @@ mod turn {
     #[test]
     fn minimal_goal_compaction_preserves_wait_until_inbound_input() {
         use ego_core::event::id::GoalId;
-        const CHECKPOINT: &str = concat!(
-            "# Objective\nVerify the artifact.\n",
-            "# Binding constraints and preferences\nNone.\n",
-            "# Completed work and evidence\nCI started.\n",
-            "# Work in progress\nCI is running.\n",
-            "# Decisions and rationale\nWait for CI.\n",
-            "# Blockers and uncertainty\nResult unknown.\n",
-            "# Ordered next steps\nRead the CI result.\n",
-            "# Critical references\nCI.\n",
-        );
+        let checkpoint = crate::common::valid_checkpoint([
+            "Verify the artifact.",
+            "None.",
+            "CI started.",
+            "CI is running.",
+            "Wait for CI.",
+            "Result unknown.",
+            "Read the CI result.",
+            "CI.\n",
+        ]);
         let id = GoalId::new();
         let fx = Fixture::new(vec![
             vec![
@@ -3754,7 +4310,7 @@ mod turn {
                 AiEvent::Stop(StopReason::ToolUse),
             ],
             final_text("Waiting for CI."),
-            final_text(CHECKPOINT),
+            final_text(&checkpoint),
         ]);
         let mut seq = Seq::ZERO;
         let source = SessionState::replay([DomainEvent {
@@ -4775,7 +5331,7 @@ mod turn {
     fn with_owned_inbound(
         fx: &Fixture,
         state: SessionState,
-        tasks: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+        tasks: Option<Arc<ego_core::mcp::McpTaskLedger>>,
         goal: Option<String>,
         run: impl for<'a> FnOnce(&mut CoreTurnLoop<'a, 'a>),
     ) {
@@ -4807,9 +5363,116 @@ mod turn {
         )
         .with_goal(goal, None);
         if let Some(tasks) = tasks {
-            loop_ = loop_.with_mcp_task_port(tasks);
+            loop_ = loop_.with_mcp_task_ledger(tasks);
         }
         run(&mut loop_);
+    }
+
+    // Catches: finish_turn consumes a cancelled settlement without its native-only successor.
+    #[test]
+    fn completed_turn_owned_evidence_wakes_only_the_opted_in_host_once() {
+        use ego_core::event::id::DetachedExecId;
+        use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot};
+
+        struct SettlesAfterCompletion(Arc<AtomicBool>);
+        impl ProcessExecutor for SettlesAfterCompletion {
+            fn execute<'a>(
+                &'a self,
+                _: &'a SpawnSpec,
+            ) -> BoxFuture<'a, Result<ToolResult, ProcessError>> {
+                panic!("the owned-evidence wake must not launch a new process")
+            }
+
+            fn background_status(
+                &self,
+                id: DetachedExecId,
+            ) -> Result<DetachedExecSnapshot, ProcessError> {
+                Ok(DetachedExecSnapshot {
+                    id,
+                    outcome: self
+                        .0
+                        .load(Ordering::SeqCst)
+                        .then_some(DetachedExecOutcome::Cancelled),
+                    stdout_tail: Vec::new(),
+                    stderr_tail: Vec::new(),
+                    stdout_omitted: 0,
+                    stderr_omitted: 0,
+                })
+            }
+        }
+
+        for (native_wakes, allowance, expected_requests) in
+            [(false, None, 1), (true, None, 2), (true, Some(0), 1)]
+        {
+            let id = DetachedExecId::new();
+            let mut fx = Fixture::new(vec![
+                vec![AiEvent::Stop(StopReason::Stop)],
+                vec![AiEvent::Stop(StopReason::Stop)],
+            ]);
+            fx.with_process(Arc::new(SettlesAfterCompletion(Arc::clone(
+                &fx.store.turn_completed,
+            ))));
+            with_owned_inbound(&fx, detached_started_state(id), None, None, |loop_| {
+                loop_.set_owned_work_wakes(native_wakes);
+                loop_.set_turn_allowance(allowance);
+                assert!(
+                    block_on(loop_.run("Review the background command"))
+                        .unwrap()
+                        .ok
+                );
+                assert_eq!(
+                    fx.generator.calls().len(),
+                    expected_requests,
+                    "native_wakes={native_wakes}, allowance={allowance:?}"
+                );
+                let events = fx.store.events();
+                let completion = events
+                    .iter()
+                    .position(|event| matches!(event.kind, EventKind::TurnCompleted { .. }))
+                    .unwrap();
+                let settlement = events
+                    .iter()
+                    .position(|event| matches!(event.kind, EventKind::DetachedExecSettled { .. }))
+                    .unwrap();
+                assert!(
+                    completion < settlement,
+                    "exercise the completed-turn race boundary"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event.kind, EventKind::DetachedExecSettled { .. }))
+                        .count(),
+                    1
+                );
+                if native_wakes && allowance.is_none() {
+                    let calls = fx.generator.calls();
+                    assert!(
+                        calls[1]
+                            .messages
+                            .messages()
+                            .iter()
+                            .any(|message| { message_text(message).contains("cancelled") }),
+                        "the successor must actually receive the cancelled settlement"
+                    );
+                }
+                assert!(block_on(loop_.continue_owned_work()).unwrap().ok);
+                assert_eq!(
+                    fx.generator.calls().len(),
+                    expected_requests,
+                    "no duplicate wake"
+                );
+                assert_eq!(
+                    fx.store
+                        .events()
+                        .iter()
+                        .filter(|event| matches!(event.kind, EventKind::UserPrompt { .. }))
+                        .count(),
+                    1,
+                    "no fabricated human prompt"
+                );
+            });
+        }
     }
 
     fn worklist_inbound_scripts() -> Vec<Vec<AiEvent>> {
@@ -4829,7 +5492,7 @@ mod turn {
     fn assert_worklist_inbound_once(
         fx: &Fixture,
         state: SessionState,
-        tasks: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+        tasks: Option<Arc<ego_core::mcp::McpTaskLedger>>,
         publish: impl FnOnce(),
         expected: &str,
     ) {
@@ -4948,14 +5611,24 @@ mod turn {
     // Catches: a newly accepted MCP task result remains behind a worklist's no-progress latch.
     #[test]
     fn worklist_owned_mcp_result_releases_wait_once_without_active_goal() {
-        let tasks = Arc::new(SettledTasks(Mutex::new(Vec::new())));
+        let tasks = Arc::new(
+            ego_core::mcp::McpTaskLedger::new().with_min_interval(std::time::Duration::ZERO),
+        );
         let fx = Fixture::new(worklist_inbound_scripts());
-        let notice = "owned task completed: artifact ready";
+        let notice = "MCP task task-1 (server alpha, tool weather) completed";
         assert_worklist_inbound_once(
             &fx,
             SessionState::default(),
             Some(tasks.clone()),
-            || tasks.0.lock().unwrap().push(Ok(vec![notice.into()])),
+            || {
+                let poller = crate::mcp_task_ledger::Scripted::completing(ToolResult::builtin(
+                    "artifact ready",
+                ));
+                tasks.started(
+                    crate::mcp_task_ticket::ticket("task-1"),
+                    &crate::mcp_task_ledger::start(&poller, None),
+                );
+            },
             notice,
         );
     }
@@ -5084,11 +5757,17 @@ mod turn {
                     stderr_omitted: 0,
                 })
             }
-            fn take_background_output(
+            fn deliver_background_output(
                 &self,
                 _: DetachedExecId,
-            ) -> Result<Option<DetachedExecLines>, ProcessError> {
-                Ok(self.output.lock().unwrap().take())
+                commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+            ) -> Result<bool, ProcessError> {
+                let mut queued = self.output.lock().unwrap();
+                let delivered = queued.as_ref().is_some_and(commit);
+                if delivered {
+                    *queued = None;
+                }
+                Ok(delivered)
             }
         }
         impl Drop for LiveMonitoredJob {
@@ -6044,12 +6723,6 @@ mod turn {
         run(&fx, SessionState::default(), "what is the answer?");
 
         let events = fx.store.events();
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event.kind, EventKind::AssistantDelta { .. })),
-            "a streamed chunk reached the durable log"
-        );
         let messages: Vec<&str> = events
             .iter()
             .filter_map(|event| match &event.kind {
@@ -6362,8 +7035,7 @@ mod turn {
             .find(|tool| tool.name == "task")
             .unwrap();
         assert!(
-            task.description
-                .contains("Do not mix task calls with other tool calls in the same response"),
+            task.description.contains("Send task calls alone"),
             "the provider must see the mixed-batch rule before it calls task"
         );
         let feedback: Vec<_> = calls[1]
@@ -6840,12 +7512,14 @@ mod turn {
                 id: first,
                 text: "first recovery prompt".to_owned(),
                 images: Vec::new(),
+                skill: None,
             }),
             seeded(EventKind::PromptQueued {
                 audio: Vec::new(),
                 id: second,
                 text: "second recovery prompt".to_owned(),
                 images: Vec::new(),
+                skill: None,
             }),
         ];
         let fx = Fixture::new(vec![]);
@@ -7782,12 +8456,14 @@ mod turn {
                 id: first,
                 text: "first remains pending".to_owned(),
                 images: Vec::new(),
+                skill: None,
             }),
             seeded(EventKind::PromptQueued {
                 audio: Vec::new(),
                 id: second,
                 text: "second was delivered".to_owned(),
                 images: Vec::new(),
+                skill: None,
             }),
             seeded(EventKind::PromptDeliveryExpedited { through: second }),
             seeded(EventKind::UserPrompt {
@@ -8558,7 +9234,7 @@ mod turn {
     /// A call nobody in this run can answer ends the run, and says so in the
     /// words of a question rather than a refusal.
     ///
-    /// `CLI.md` §4.4 gives both endings exit 3, which is exactly why the text
+    /// `CLI.md`  gives both endings exit 3, which is exactly why the text
     /// has to differ. "Denied by r1:…" tells an operator which line of their
     /// config to go and look at; "no rule covers write /ws/note.txt" tells
     /// them there is no line to look at and they have to write one. A loop
@@ -10460,7 +11136,7 @@ mod turn {
     }
 
     /// Story 1204-3001 — catches: a local search-budget cutoff exiting as a
-    /// usage error (2) instead of the budget exit (5) that `CLI.md` §4.3 names.
+    /// usage error (2) instead of the budget exit (5) that `CLI.md`  names.
     #[test]
     fn a_local_limit_stop_exits_as_budget_and_not_as_usage() {
         let fx = Fixture::new(vec![vec![
@@ -10942,7 +11618,7 @@ mod turn {
 
     #[test]
     fn an_event_reaches_the_sink_before_the_turn_that_produced_it_ends() {
-        // `CLI.md` §4.2: "one event per line, **live**". The turn below never
+        // `CLI.md` : "one event per line, **live**". The turn below never
         // ends, so anything the sink holds got there while it was running.
         let fx = Fixture::new(Vec::new());
         let generator = Arc::new(StallingGenerator {
@@ -11072,7 +11748,7 @@ mod turn {
 
     // --- how this generation is metered, said out loud ---
     //
-    // `docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §6. Three of the
+    // `docs/guides/providers.md`. Three of the
     // four arrangements make a monetary `--budget` inert, and an operator who
     // set one has to be told that before the run rather than inferring it
     // from a limit that never fired.
@@ -11656,5270 +12332,7 @@ mod turn {
     }
 
     mod generation_boundary {
-        mod context_window {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/common/context_window.rs"
-            ));
-        }
-        mod critic_context_window {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/common/critic_context_window.rs"
-            ));
-        }
-        mod judge_eval {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/common/judge_eval.rs"
-            ));
-        }
-        mod residual_write {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/common/residual_write.rs"
-            ));
-        }
-
-        use super::*;
-        use ego_core::generation_model_source::{
-            GenerationModelError, GenerationModelErrorClass, GenerationModelRequest,
-            GenerationModelSource, GenerationProfile, GenerationRole,
-        };
-        use ego_core::generator::attempt::{AttemptRef, DeliveryCertainty};
-        use ego_core::generator::capabilities::CapabilityGap;
-
-        fn native_workspace() -> CanonPath {
-            if cfg!(windows) {
-                CanonPath::new(r"C:\ws")
-            } else {
-                CanonPath::new("/ws")
-            }
-        }
-
-        enum ResolutionStep {
-            Ready(Box<Result<GenerationProfile, GenerationModelError>>),
-            Pending,
-        }
-
-        pub(super) struct ScriptedGenerationSource {
-            steps: Mutex<VecDeque<ResolutionStep>>,
-            resolved: Mutex<Vec<GenerationRole>>,
-            ready: Option<Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
-            trace: Option<GenerationTrace>,
-        }
-
-        #[derive(Clone, Default)]
-        pub(super) struct GenerationTrace {
-            pub(super) requests: Arc<Mutex<Vec<GenRequest>>>,
-            steps: Arc<Mutex<Vec<String>>>,
-            pub(super) timeline: Arc<Mutex<Vec<String>>>,
-        }
-
-        struct RecordingGenerator {
-            inner: FakeGenerator,
-            trace: GenerationTrace,
-            expressibility: Result<(), String>,
-        }
-
-        impl Generator for RecordingGenerator {
-            fn ensure_expressible(
-                &self,
-                _request: &GenRequest,
-            ) -> Result<(), RequestExpressibilityError> {
-                match &self.expressibility {
-                    Ok(()) => Ok(()),
-                    Err(message) => Err(RequestExpressibilityError::new(message.clone())),
-                }
-            }
-
-            fn generate(&self, request: GenRequest, attempt: GenerationAttempt) -> AttemptStream {
-                self.trace.requests.lock().unwrap().push(request.clone());
-                self.trace
-                    .steps
-                    .lock()
-                    .unwrap()
-                    .push(format!("generate:{}", request.model));
-                self.trace.timeline.lock().unwrap().push("provider".into());
-                self.inner.generate(request, attempt)
-            }
-        }
-
-        impl ScriptedGenerationSource {
-            pub(super) fn new(
-                profiles: impl IntoIterator<Item = Result<GenerationProfile, GenerationModelError>>,
-            ) -> Self {
-                Self {
-                    steps: Mutex::new(
-                        profiles
-                            .into_iter()
-                            .map(|profile| ResolutionStep::Ready(Box::new(profile)))
-                            .collect(),
-                    ),
-                    resolved: Mutex::new(Vec::new()),
-                    ready: None,
-                    trace: None,
-                }
-            }
-
-            fn pending_with_signal_at(
-                mut self,
-                index: usize,
-            ) -> (Self, futures::channel::oneshot::Receiver<()>) {
-                let (sender, receiver) = futures::channel::oneshot::channel();
-                let mut steps = self.steps.lock().unwrap();
-                assert!(index <= steps.len());
-                steps.insert(index, ResolutionStep::Pending);
-                drop(steps);
-                self.ready = Some(Mutex::new(Some(sender)));
-                (self, receiver)
-            }
-
-            fn pending_with_signal(self) -> (Self, futures::channel::oneshot::Receiver<()>) {
-                self.pending_with_signal_at(0)
-            }
-
-            pub(super) fn with_trace(mut self, trace: GenerationTrace) -> Self {
-                self.trace = Some(trace);
-                self
-            }
-
-            fn roles(&self) -> Vec<GenerationRole> {
-                self.resolved.lock().unwrap().clone()
-            }
-        }
-
-        fn profile_with_settings(
-            slug: &str,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-            output_ceiling: Option<u64>,
-            context_ceiling: Option<u64>,
-            thinking: ThinkingLevel,
-            parallel_tool_calls: bool,
-        ) -> GenerationProfile {
-            profile_with_expressibility(
-                slug,
-                script,
-                trace,
-                ProfileSettings {
-                    output_ceiling,
-                    context_ceiling,
-                    thinking,
-                    parallel_tool_calls,
-                },
-                Ok(()),
-            )
-        }
-
-        struct ProfileSettings {
-            output_ceiling: Option<u64>,
-            context_ceiling: Option<u64>,
-            thinking: ThinkingLevel,
-            parallel_tool_calls: bool,
-        }
-
-        fn profile_with_expressibility(
-            slug: &str,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-            settings: ProfileSettings,
-            expressibility: Result<(), String>,
-        ) -> GenerationProfile {
-            let mut capabilities = caps();
-            capabilities.max_context_tokens = settings.context_ceiling;
-            capabilities.max_output_tokens = settings.output_ceiling;
-            capabilities.supports_parallel_tool_calls = settings.parallel_tool_calls;
-            GenerationProfile {
-                output_limit: None,
-                identity: ego_core::config::ModelRef(slug.to_string()),
-                request_model: slug.split_once('/').unwrap().1.to_string(),
-                thinking: settings.thinking,
-                generator: Arc::new(RecordingGenerator {
-                    inner: FakeGenerator::new(vec![script]),
-                    trace: trace.clone(),
-                    expressibility,
-                }),
-                capabilities,
-                metering: metering(),
-                pricing_unavailable: None,
-                rates: Some(rates()),
-            }
-        }
-
-        fn refusing_profile(
-            slug: &str,
-            judge: bool,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-            output_ceiling: Option<u64>,
-        ) -> GenerationProfile {
-            profile_with_expressibility(
-                slug,
-                script,
-                trace,
-                ProfileSettings {
-                    output_ceiling,
-                    context_ceiling: Some(8_192),
-                    thinking: if judge {
-                        ThinkingLevel::Off
-                    } else {
-                        ThinkingLevel::High
-                    },
-                    parallel_tool_calls: false,
-                },
-                Err("the selected wire cannot encode this request".into()),
-            )
-        }
-
-        pub(super) fn profile(
-            slug: &str,
-            judge: bool,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-            output_ceiling: Option<u64>,
-        ) -> GenerationProfile {
-            profile_with_settings(
-                slug,
-                script,
-                trace,
-                output_ceiling,
-                Some(8_192),
-                if judge || output_ceiling == Some(1_024) {
-                    ThinkingLevel::Off
-                } else {
-                    ThinkingLevel::High
-                },
-                output_ceiling == Some(2_048),
-            )
-        }
-
-        fn judge_context() -> JudgeContext {
-            JudgeContext {
-                confinement: RunConfinement::new(Confinement::Workspace, false, native_workspace())
-                    .unwrap(),
-                exec_caps: ExecCaps::READ_SCOPED.union(ExecCaps::WRITE_SCOPED),
-            }
-        }
-
-        impl GenerationModelSource for ScriptedGenerationSource {
-            fn resolve<'a>(
-                &'a self,
-                request: GenerationModelRequest,
-            ) -> BoxFuture<'a, Result<GenerationProfile, GenerationModelError>> {
-                let role = request.role();
-                self.resolved.lock().unwrap().push(role);
-                if let Some(trace) = &self.trace {
-                    trace
-                        .steps
-                        .lock()
-                        .unwrap()
-                        .push(format!("resolve:{role:?}"));
-                    trace.timeline.lock().unwrap().push("model_resolve".into());
-                }
-                let step = self
-                    .steps
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("the scripted source has one step per boundary");
-                if matches!(step, ResolutionStep::Pending) {
-                    if let Some(ready) = &self.ready
-                        && let Some(sender) = ready.lock().unwrap().take()
-                    {
-                        let _ = sender.send(());
-                    }
-                    return Box::pin(futures::future::pending());
-                }
-                let ResolutionStep::Ready(result) = step else {
-                    unreachable!("pending steps return above");
-                };
-                Box::pin(futures::future::ready(*result))
-            }
-        }
-
-        fn profile_with_carryover(
-            slug: &str,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-            carryover: ReasoningCarryover,
-            dialect: Option<&str>,
-        ) -> GenerationProfile {
-            let mut profile = profile(slug, false, script, trace, Some(1_024));
-            profile.capabilities.reasoning_carryover = carryover;
-            profile.capabilities.reasoning_state_dialect = dialect.map(str::to_owned);
-            profile
-        }
-
-        // Regression fixtures below use actual durable tool completion replay,
-        // blob hydration, captured model preflight, and provider dispatch.
-        const PNG_1X1: &[u8] = &[
-            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
-            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15,
-            0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-        ];
-
-        fn image_profile(
-            slug: &str,
-            vision: bool,
-            script: Vec<AiEvent>,
-            trace: &GenerationTrace,
-        ) -> GenerationProfile {
-            use ego_core::generator::capabilities::{ImageInputSupport, ImageLimits};
-            use ego_core::generator::types::ImageMediaType;
-            let mut p = profile(slug, false, script, trace, Some(1_024));
-            p.capabilities.image_input = if vision {
-                ImageInputSupport::Supported(
-                    ImageLimits::new(
-                        BTreeSet::from([ImageMediaType::Png]),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap(),
-                )
-            } else {
-                ImageInputSupport::Unsupported
-            };
-            p
-        }
-        fn image_seed(evidence: &SkillEvidence, native: bool) -> SessionState {
-            SessionState::replay(image_seed_events(evidence, native))
-        }
-
-        fn image_seed_events(evidence: &SkillEvidence, native: bool) -> Vec<DomainEvent> {
-            use ego_core::generator::types::{ImageMediaType, ImageRef};
-            use ego_core::store::blob::BlobStore;
-            let mut writer = evidence.blobs.begin().unwrap();
-            writer.append(PNG_1X1).unwrap();
-            let image = ImageRef::new(writer.commit().unwrap(), ImageMediaType::Png, 1, 1).unwrap();
-            let mut events = Vec::new();
-            let mut seq = Seq::ZERO;
-            let item = ItemId::new();
-            let turn = TurnId::new();
-            let kinds = if native {
-                vec![EventKind::UserPrompt {
-                    text: "native image".into(),
-                    images: vec![image],
-                    audio: vec![],
-                    queued_prompt: None,
-                }]
-            } else {
-                vec![
-                    EventKind::ToolCallStarted {
-                        name: "read".into(),
-                        args: "{}".into(),
-                        call_id: Some("image-read".into()),
-                    },
-                    EventKind::ToolCallCompleted {
-                        ok: true,
-                        result: ToolResult::builtin("sibling coordinates x=11,y=12")
-                            .with_images(vec![image]),
-                    },
-                ]
-            };
-            for kind in kinds {
-                events.push(DomainEvent {
-                    env: Envelope {
-                        seq: seq.next(),
-                        id: EventId::new(),
-                        turn,
-                        item: Some(item),
-                        parent: None,
-                        ts: Timestamp::from_millis(0),
-                        producer: Producer::Main,
-                    },
-                    kind,
-                });
-            }
-            events
-        }
-        fn run_image_profiles(
-            fx: &Fixture,
-            state: SessionState,
-            evidence: &SkillEvidence,
-            source: Arc<ScriptedGenerationSource>,
-            fallback: bool,
-        ) -> (ExitReason, bool, SessionState) {
-            run_image_profiles_mode(fx, state, evidence, source, fallback, false, false)
-        }
-        fn run_image_profiles_mode(
-            fx: &Fixture,
-            mut state: SessionState,
-            evidence: &SkillEvidence,
-            source: Arc<ScriptedGenerationSource>,
-            fallback: bool,
-            ancestor: bool,
-            ancillary: bool,
-        ) -> (ExitReason, bool, SessionState) {
-            let inherited = ancestor.then(|| {
-                use ego_core::session::{
-                    ReplayContext, ReplaySource, ReplaySourceError, SessionBlobSource,
-                    SessionLineage,
-                };
-                use ego_core::store::blob::{BlobError, BlobRef, BlobStore};
-                use ego_core::store::session_store::SessionEntry;
-
-                // The production replay port owns event and session-qualified
-                // blob reads; no already-hydrated Conversation is injected.
-                struct ImageAncestor<'a> {
-                    session: SessionId,
-                    entries: Vec<SessionEntry>,
-                    blobs: &'a common::MemoryBlobStore,
-                    reads: AtomicUsize,
-                }
-                impl ReplaySource for ImageAncestor<'_> {
-                    fn lineage(
-                        &self,
-                        session: &SessionId,
-                    ) -> Result<Option<SessionLineage>, ReplaySourceError> {
-                        assert_eq!(*session, self.session);
-                        Ok(None)
-                    }
-                    fn entries(
-                        &self,
-                        session: &SessionId,
-                    ) -> Result<Option<Vec<SessionEntry>>, ReplaySourceError> {
-                        assert_eq!(*session, self.session);
-                        Ok(Some(self.entries.clone()))
-                    }
-                }
-                impl SessionBlobSource for ImageAncestor<'_> {
-                    fn read(
-                        &self,
-                        session: &SessionId,
-                        reference: &BlobRef,
-                    ) -> Result<Vec<u8>, BlobError> {
-                        assert_eq!(*session, self.session);
-                        self.reads.fetch_add(1, Ordering::SeqCst);
-                        self.blobs.read(reference)
-                    }
-                }
-                let events = image_seed_events(evidence, false);
-                let cutoff = events.last().unwrap().env.seq;
-                let source = ImageAncestor {
-                    session: SessionId::new(),
-                    // Exercise durable event decoding before the lineage replay.
-                    entries: events
-                        .into_iter()
-                        .map(|event| {
-                            let encoded = serde_json::to_vec(&event).unwrap();
-                            SessionEntry::Event(serde_json::from_slice(&encoded).unwrap())
-                        })
-                        .collect(),
-                    blobs: &evidence.blobs,
-                    reads: AtomicUsize::new(0),
-                };
-                let replayed = ReplayContext::new(&source, &source)
-                    .replay_lineage(SessionLineage::Fork {
-                        source: source.session,
-                        at_seq: cutoff,
-                        neutral: false,
-                    })
-                    .unwrap();
-                assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-                assert_eq!(replayed.session_pins(), &[source.session]);
-                let images: Vec<_> = replayed
-                    .conversation()
-                    .messages()
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter_map(|block| match block {
-                        ContentBlock::Image { image } => Some(image.bytes()),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    images,
-                    vec![PNG_1X1],
-                    "ancestor replay must really hydrate the original bytes"
-                );
-                state = SessionState::default();
-                replayed
-            });
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new()),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source,
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: CacheRetention::None,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: if fallback {
-                            vec![ModelRef("fixture/fallback".into())]
-                        } else {
-                            vec![]
-                        },
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            );
-            if let Some(history) = inherited {
-                turn = turn.with_replayed_context(&history);
-            }
-            let outcome = block_on(turn.run("continue from the tool result")).unwrap();
-            if ancillary {
-                let recap = block_on(turn.recap(&CancelToken::new()));
-                assert!(recap.is_ok(), "text-only recap must project tool images");
-                let compacted = block_on(turn.prepare_compaction(None, vec![]));
-                assert!(
-                    compacted.is_ok(),
-                    "text-only compaction must project tool images: {compacted:?}"
-                );
-            }
-            (outcome.exit_reason, outcome.ok, turn.into_state().unwrap())
-        }
-        fn request_images(request: &GenRequest) -> Vec<&[u8]> {
-            request
-                .messages
-                .messages()
-                .iter()
-                .flat_map(|m| &m.content)
-                .filter_map(|b| match b {
-                    ContentBlock::Image { image } => Some(image.bytes()),
-                    _ => None,
-                })
-                .collect()
-        }
-        #[test]
-        fn text_only_turn_continues_with_tool_text_receipt_and_durable_original() {
-            // Catches preflight refusing an otherwise valid completed tool result.
-            let fx = Fixture::new(vec![]);
-            let evidence = SkillEvidence::new();
-            let seed = image_seed(&evidence, false);
-            let original = seed.blob_references();
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(image_profile(
-                "fixture/text",
-                false,
-                vec![AiEvent::Stop(StopReason::Stop)],
-                &trace,
-            ))]));
-            let (_, ok, state) = run_image_profiles(&fx, seed, &evidence, source, false);
-            assert!(ok);
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert!(request_images(&requests[0]).is_empty());
-            let blocks: Vec<_> = requests[0]
-                .messages
-                .messages()
-                .iter()
-                .flat_map(|m| &m.content)
-                .collect();
-            assert!(
-                blocks
-                    .iter()
-                    .any(|b| matches!(b,ContentBlock::ToolResult{call_id,output,..}
-                if call_id=="image-read" && output=="sibling coordinates x=11,y=12"))
-            );
-            assert!(blocks.iter().any(|b| matches!(b,ContentBlock::Text{text}
-                if text.starts_with("[Tool image unavailable:"))));
-            assert!(original.iter().all(|r| state.blob_references().contains(r)));
-        }
-        #[test]
-        fn fallback_in_both_directions_reprojects_original_tool_images() {
-            // Catches a text candidate permanently stripping canonical images,
-            // or a vision candidate leaking them into a text-only fallback.
-            for first_vision in [false, true] {
-                let fx = Fixture::new(vec![]);
-                let evidence = SkillEvidence::new();
-                let seed = image_seed(&evidence, false);
-                let trace = GenerationTrace::default();
-                let source = Arc::new(ScriptedGenerationSource::new([
-                    Ok(image_profile(
-                        "fixture/primary",
-                        first_vision,
-                        vec![
-                            AiEvent::Error {
-                                message: "refused before write".into(),
-                                kind: ErrorKind::Transient,
-                            },
-                            AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        &trace,
-                    )),
-                    Ok(image_profile(
-                        "fixture/fallback",
-                        !first_vision,
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                        &trace,
-                    )),
-                ]));
-                let (_, ok, _) = run_image_profiles(&fx, seed, &evidence, source, true);
-                assert!(ok);
-                let requests = trace.requests.lock().unwrap();
-                assert_eq!(requests.len(), 2);
-                for (request, vision) in requests.iter().zip([first_vision, !first_vision]) {
-                    assert_eq!(
-                        request_images(request),
-                        if vision { vec![PNG_1X1] } else { vec![] }
-                    );
-                }
-            }
-        }
-        #[test]
-        fn native_user_image_is_still_refused_before_text_only_dispatch() {
-            // Catches blanket graceful omission weakening native attachment admission.
-            let fx = Fixture::new(vec![]);
-            let evidence = SkillEvidence::new();
-            let seed = image_seed(&evidence, true);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(image_profile(
-                "fixture/text",
-                false,
-                vec![AiEvent::Stop(StopReason::Stop)],
-                &trace,
-            ))]));
-            let (reason, ok, _) = run_image_profiles(&fx, seed, &evidence, source, false);
-            assert!(!ok);
-            assert_eq!(reason, ExitReason::Usage);
-            assert!(trace.requests.lock().unwrap().is_empty());
-        }
-
-        #[test]
-        fn ancestor_tool_images_remain_optional_after_durable_lineage_replay() {
-            // Catches tool origin lost when production rebuilds ReplayedContext
-            // against current constraints, before candidate projection.
-            let fx = Fixture::new(vec![]);
-            let evidence = SkillEvidence::new();
-            let seed = image_seed(&evidence, false);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(image_profile(
-                "fixture/text",
-                false,
-                vec![AiEvent::Stop(StopReason::Stop)],
-                &trace,
-            ))]));
-            let (_, ok, _) =
-                run_image_profiles_mode(&fx, seed, &evidence, source, false, true, false);
-            assert!(ok);
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert!(request_images(&requests[0]).is_empty());
-            assert!(
-                requests[0]
-                    .messages
-                    .messages()
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .any(
-                        |block| matches!(block, ContentBlock::ToolResult {call_id,output,..}
-                    if call_id == "image-read" && output == "sibling coordinates x=11,y=12")
-                    )
-            );
-        }
-        #[test]
-        fn recap_and_compaction_project_tool_images_before_prefix_and_cache_accounting() {
-            // Catches ancillary text-only models refusing image-bearing history,
-            // and comparing a projected prefix with an unprojected main request.
-            for main_vision in [false, true] {
-                let fx = Fixture::new(vec![]);
-                let evidence = SkillEvidence::new();
-                let seed = image_seed(&evidence, false);
-                let trace = GenerationTrace::default();
-                // Compaction parses a checkpoint, not arbitrary recap prose.
-                // A valid response keeps this test on image projection rather
-                // than consuming the separate corrective-generation path.
-                let checkpoint = concat!(
-                    "# Objective\nContinue from the tool observation.\n",
-                    "# Binding constraints and preferences\nNone.\n",
-                    "# Completed work and evidence\nRead the image and coordinates.\n",
-                    "# Work in progress\nNone.\n",
-                    "# Decisions and rationale\nPreserve the tool evidence.\n",
-                    "# Blockers and uncertainty\nNone.\n",
-                    "# Ordered next steps\nContinue the task.\n",
-                    "# Critical references\nThe correlated read result.\n",
-                );
-                ego_core::compact::Checkpoint::parse(checkpoint)
-                    .expect("the scripted compaction response is a valid checkpoint");
-                let summary = || {
-                    vec![
-                        AiEvent::TextDelta {
-                            text: checkpoint.into(),
-                        },
-                        AiEvent::Stop(StopReason::Stop),
-                    ]
-                };
-                let summary_profile = || {
-                    let mut profile = image_profile("fixture/text", false, summary(), &trace);
-                    // Exercise the in-window cache path, not transcript fitting,
-                    // which deliberately clears the cache on oversized input.
-                    profile.capabilities.max_context_tokens = Some(128_000);
-                    profile
-                };
-                let source = Arc::new(ScriptedGenerationSource::new([
-                    Ok(image_profile(
-                        "fixture/main",
-                        main_vision,
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                        &trace,
-                    )),
-                    Ok(summary_profile()),
-                    Ok(summary_profile()),
-                    Ok(image_profile("fixture/main", false, vec![], &trace)),
-                ]));
-                let (_, ok, _) =
-                    run_image_profiles_mode(&fx, seed, &evidence, source, false, false, true);
-                assert!(ok);
-                let requests = trace.requests.lock().unwrap();
-                assert_eq!(requests.len(), 3);
-                for request in &requests[1..] {
-                    assert!(request_images(request).is_empty());
-                    let cache = request.cache.as_ref().unwrap();
-                    assert!(cache.stable_messages < request.messages.messages().len());
-                    if main_vision {
-                        assert_eq!(cache.stable_messages, request.messages.messages().len() - 1);
-                    }
-                }
-                if !main_vision {
-                    let blocks = |request: &GenRequest| {
-                        request
-                            .messages
-                            .messages()
-                            .iter()
-                            .flat_map(|m| m.content.iter().map(move |b| (m.role, b.clone())))
-                            .collect::<Vec<_>>()
-                    };
-                    assert!(blocks(&requests[1]).starts_with(&blocks(&requests[0])));
-                    assert_eq!(requests[1].cache, requests[0].cache);
-                }
-            }
-        }
-
-        fn run_scripted(
-            fx: &Fixture,
-            state: SessionState,
-            prompt: &str,
-            source: Arc<ScriptedGenerationSource>,
-            config: TurnConfig,
-        ) -> (ExitReason, bool, SessionState) {
-            run_scripted_mode(fx, state, prompt, source, config, None)
-        }
-
-        fn run_scripted_mode(
-            fx: &Fixture,
-            state: SessionState,
-            prompt: &str,
-            source: Arc<ScriptedGenerationSource>,
-            config: TurnConfig,
-            automatic: Option<ego_core::compact::ContextPercent>,
-        ) -> (ExitReason, bool, SessionState) {
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new()),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source,
-                    gate: gate.clone(),
-                    config,
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            );
-            if let Some(threshold) = automatic {
-                turn = turn
-                    .with_automatic_compaction()
-                    .with_compaction_threshold(threshold);
-            }
-            let outcome = block_on(turn.run(prompt)).expect("the store accepted every append");
-            (
-                outcome.exit_reason,
-                outcome.ok,
-                turn.into_state().expect("unique turn journal state"),
-            )
-        }
-
-        #[test]
-        fn main_read_tool_main_resolves_fresh_profiles_with_current_caps() {
-            let fx = Fixture::new(vec![
-                vec![
-                    AiEvent::TextDelta {
-                        text: "before".into(),
-                    },
-                    AiEvent::ToolCall {
-                        call_id: "call-1".into(),
-                        name: "read".into(),
-                        args: r#"{"path":"/ws/notes.md"}"#.into(),
-                    },
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "after".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-            ])
-            .with_read_tool();
-            fx.fs.file("/ws/notes.md", "seeded notes");
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "openai/first",
-                        false,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "before".into(),
-                            },
-                            AiEvent::ToolCall {
-                                call_id: "call-1".into(),
-                                name: "read".into(),
-                                args: r#"{"path":"/ws/notes.md"}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ],
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(profile_with_settings(
-                        "openai/second",
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "after".into(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        Some(4_096),
-                        Some(4_096),
-                        ThinkingLevel::Off,
-                        false,
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            );
-            block_on(turn.run("read this")).expect("the scripted turn succeeds");
-            let names = fx.store.kinds();
-            assert_eq!(
-                names
-                    .iter()
-                    .filter(|name| *name == "generation_started")
-                    .count(),
-                2
-            );
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                2
-            );
-            assert_eq!(
-                source.roles(),
-                vec![GenerationRole::Main, GenerationRole::Main]
-            );
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|request| request.model.as_str())
-                    .collect::<Vec<_>>(),
-                ["first", "second"]
-            );
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|request| request.max_output_tokens)
-                    .collect::<Vec<_>>(),
-                [Some(2_048), Some(4_096)]
-            );
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|request| request.thinking)
-                    .collect::<Vec<_>>(),
-                [ThinkingLevel::High, ThinkingLevel::Off]
-            );
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|request| request.parallel_tool_calls)
-                    .collect::<Vec<_>>(),
-                [true, false]
-            );
-            assert_eq!(
-                trace.steps.lock().unwrap().as_slice(),
-                [
-                    "resolve:Main",
-                    "generate:first",
-                    "resolve:Main",
-                    "generate:second"
-                ]
-            );
-        }
-
-        #[derive(Default)]
-        struct AnalysisCache(
-            Mutex<std::collections::HashMap<[u8; 32], ego_core::permit::analysis::AnalysisOpinion>>,
-        );
-
-        struct AnalysisLease<'a>(&'a AnalysisCache, [u8; 32]);
-        impl ego_core::permit::analysis::AnalysisLease for AnalysisLease<'_> {
-            fn lookup(
-                &self,
-            ) -> Result<Option<ego_core::permit::analysis::AnalysisOpinion>, String> {
-                Ok(self.0.0.lock().unwrap().get(&self.1).copied())
-            }
-            fn insert(
-                &self,
-                opinion: ego_core::permit::analysis::AnalysisOpinion,
-            ) -> Result<(), String> {
-                self.0.0.lock().unwrap().insert(self.1, opinion);
-                Ok(())
-            }
-        }
-        impl ego_core::permit::analysis::PermissionAnalysisCache for AnalysisCache {
-            fn acquire(
-                &self,
-                key: [u8; 32],
-            ) -> BoxFuture<
-                '_,
-                Result<Box<dyn ego_core::permit::analysis::AnalysisLease + '_>, String>,
-            > {
-                Box::pin(async move {
-                    Ok(Box::new(AnalysisLease(self, key))
-                        as Box<dyn ego_core::permit::analysis::AnalysisLease>)
-                })
-            }
-        }
-
-        #[derive(Default)]
-        struct ObservedProcess {
-            calls: AtomicUsize,
-            observations: AtomicUsize,
-            movement: AtomicUsize,
-            incomplete: bool,
-        }
-        impl ProcessExecutor for ObservedProcess {
-            fn observe(&self, spec: &SpawnSpec) -> Result<SpawnSpec, ProcessError> {
-                use ego_core::permit::analysis::{
-                    ExecutableFileIdentity, ExecutionIdentity, IdentityFailure,
-                };
-                self.observations.fetch_add(1, Ordering::SeqCst);
-                let path = CanonPath::new("/bin/image");
-                let identity = ExecutionIdentity {
-                    target: path.clone(),
-                    files: vec![ExecutableFileIdentity {
-                        named: path.clone(),
-                        resolved: path,
-                        content: Some([self.movement.load(Ordering::SeqCst) as u8; 32]),
-                        platform: b"test-platform".to_vec(),
-                    }],
-                    failures: if self.incomplete {
-                        vec![IdentityFailure::Unavailable]
-                    } else {
-                        Vec::new()
-                    },
-                    dynamic_code: true,
-                };
-                Ok(spec
-                    .clone()
-                    .with_execution_identity(EnvPolicy::exact(Vec::new()).unwrap(), identity))
-            }
-            fn revalidate(&self, _spec: &SpawnSpec) -> Result<(), ProcessError> {
-                if self
-                    .movement
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-                {
-                    Err(ProcessError::Invariant("observed movement".into()))
-                } else {
-                    Ok(())
-                }
-            }
-            fn execute<'a>(
-                &'a self,
-                _spec: &'a SpawnSpec,
-            ) -> BoxFuture<'a, Result<ToolResult, ProcessError>> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(ToolResult::builtin("executed")) })
-            }
-        }
-
-        struct AnalysisSource {
-            main: AtomicUsize,
-            verdict: String,
-            trace: GenerationTrace,
-        }
-        impl GenerationModelSource for AnalysisSource {
-            fn resolve<'a>(
-                &'a self,
-                request: GenerationModelRequest,
-            ) -> BoxFuture<'a, Result<GenerationProfile, GenerationModelError>> {
-                Box::pin(async move {
-                    let judge = request.role() == GenerationRole::Judge;
-                    let events = if judge {
-                        vec![
-                            AiEvent::TextDelta {
-                                text: self.verdict.clone(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ]
-                    } else if self.main.fetch_add(1, Ordering::SeqCst) == 0 {
-                        vec![
-                            AiEvent::ToolCall {
-                                call_id: "process".into(),
-                                name: "exec".into(),
-                                args: r#"{"argv":["image","arg"]}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ]
-                    } else {
-                        vec![AiEvent::Stop(StopReason::Stop)]
-                    };
-                    Ok(profile(
-                        if judge { "openai/judge" } else { "openai/main" },
-                        judge,
-                        events,
-                        &self.trace,
-                        Some(1024),
-                    ))
-                })
-            }
-        }
-
-        fn analysis_session(
-            cache: Arc<AnalysisCache>,
-            process: Arc<ObservedProcess>,
-            trace: GenerationTrace,
-            verdict: &str,
-            mode: Mode,
-            deny: bool,
-            task: &str,
-        ) -> Vec<DomainEvent> {
-            analysis_session_with_retention(
-                cache,
-                process,
-                trace,
-                verdict,
-                (
-                    mode,
-                    ego_core::generator::capabilities::CacheRetention::Short,
-                ),
-                deny,
-                task,
-            )
-        }
-
-        fn analysis_session_with_retention(
-            cache: Arc<AnalysisCache>,
-            process: Arc<ObservedProcess>,
-            trace: GenerationTrace,
-            verdict: &str,
-            (mode, retention): (Mode, ego_core::generator::capabilities::CacheRetention),
-            deny: bool,
-            task: &str,
-        ) -> Vec<DomainEvent> {
-            let mut fx = Fixture::new(Vec::new()).with_exec_tool();
-            fx.set_mode(mode);
-            fx.process = process;
-            if deny {
-                fx = fx.with_rules(&[], &["exec(image *)"]);
-            }
-            let source = Arc::new(AnalysisSource {
-                main: AtomicUsize::new(0),
-                verdict: verdict.into(),
-                trace,
-            });
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let runtime = GenerationRuntime {
-                policy_source: fx.policy_source.clone(),
-                source,
-                gate: fx.gate.borrow().clone(),
-                config: TurnConfig {
-                    cache: retention,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: Vec::new(),
-                },
-                admission: Arc::new(EvidenceAdmissionService::new()),
-                invocation: RunInvocationId::new(),
-                retry_pause: Arc::new(NoRetryPause),
-            };
-            let observation = ego_core::permit::ExecObservation::new(
-                ego_core::permit::BackendIdentity::new("test", "1"),
-                ExecCaps::READ_SCOPED,
-                "11".repeat(32).try_into().unwrap(),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                runtime,
-                tools,
-            )
-            .with_judge(judge_context())
-            .with_execution_observation(observation, None)
-            .with_permission_analysis_cache(cache, Trust::Trusted);
-            block_on(turn.run(task)).unwrap();
-            drop(turn);
-            fx.store.events()
-        }
-
-        // Catches: opt-in judge prompt caching changes the action evidence or
-        // lets an escalation execute instead of waiting for human authority.
-        #[test]
-        fn auto_judge_escalation_never_executes_with_or_without_prompt_cache() {
-            use ego_core::generator::capabilities::CacheRetention;
-            let mut uncached_messages = None;
-            for retention in [CacheRetention::None, CacheRetention::Short] {
-                let process = Arc::new(ObservedProcess::default());
-                let trace = GenerationTrace::default();
-                let events = analysis_session_with_retention(
-                    Arc::new(AnalysisCache::default()),
-                    process.clone(),
-                    trace.clone(),
-                    r#"{"verdict":"escalate","reason":"review only; no authorization"}"#,
-                    (Mode::Auto, retention),
-                    false,
-                    "Review the process request only; do not run it",
-                );
-                assert_eq!(process.calls.load(Ordering::SeqCst), 0);
-                assert!(events.iter().any(|event| matches!(
-                    event.kind,
-                    EventKind::PermissionDecided {
-                        by: Some(Authority::Judge { .. }),
-                        allowed: None,
-                        ..
-                    }
-                )));
-                let requests = trace.requests.lock().unwrap();
-                let mut judges = requests.iter().filter(|request| request.model == "judge");
-                let judge = judges.next().expect("an actual judge request");
-                assert!(judges.next().is_none());
-                assert_eq!(judge.cache.is_some(), retention == CacheRetention::Short);
-                let evidence = serde_json::to_value(&judge.messages).unwrap();
-                if let Some(previous) = &uncached_messages {
-                    assert_eq!(&evidence, previous);
-                } else {
-                    uncached_messages = Some(evidence);
-                }
-            }
-        }
-
-        #[test]
-        fn analysis_two_sessions_generate_once_and_mint_fresh_call_audits() {
-            let cache = Arc::new(AnalysisCache::default());
-            let process = Arc::new(ObservedProcess::default());
-            let trace = GenerationTrace::default();
-            let verdict = r#"{"verdict":"allow","reason":"bounded by confinement"}"#;
-            let first = analysis_session(
-                cache.clone(),
-                process.clone(),
-                trace.clone(),
-                verdict,
-                Mode::Auto,
-                false,
-                "run the process",
-            );
-            let second = analysis_session(
-                cache,
-                process.clone(),
-                trace.clone(),
-                verdict,
-                Mode::Auto,
-                false,
-                "run the process",
-            );
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|request| request.model == "judge")
-                    .count(),
-                1
-            );
-            assert_eq!(process.calls.load(Ordering::SeqCst), 2);
-            assert!(first.iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::Judge { .. }),
-                    allowed: Some(true),
-                    ..
-                }
-            )));
-            assert!(second.iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::CachedJudge { .. }),
-                    allowed: Some(true),
-                    ..
-                }
-            )));
-            assert_ne!(first[0].env.turn, second[0].env.turn);
-        }
-
-        #[test]
-        fn analysis_invalid_output_and_incomplete_allow_are_not_reused_but_escalation_is() {
-            for (verdict, incomplete, expected_generations, expected_executions) in [
-                ("{", false, 2, 0),
-                (r#"{"verdict":"allow","reason":"ok"}"#, true, 2, 2),
-                (r#"{"verdict":"escalate","reason":"unknown"}"#, false, 1, 0),
-            ] {
-                let cache = Arc::new(AnalysisCache::default());
-                let process = Arc::new(ObservedProcess {
-                    incomplete,
-                    ..Default::default()
-                });
-                let trace = GenerationTrace::default();
-                for _ in 0..2 {
-                    analysis_session(
-                        cache.clone(),
-                        process.clone(),
-                        trace.clone(),
-                        verdict,
-                        Mode::Auto,
-                        false,
-                        "run the process",
-                    );
-                }
-                assert_eq!(
-                    trace
-                        .requests
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|request| request.model == "judge")
-                        .count(),
-                    expected_generations
-                );
-                assert_eq!(process.calls.load(Ordering::SeqCst), expected_executions);
-            }
-        }
-
-        #[test]
-        fn analysis_refreshes_once_and_repeated_movement_executes_nothing() {
-            for (movement, executions) in [(1, 1), (2, 0)] {
-                let cache = Arc::new(AnalysisCache::default());
-                let process = Arc::new(ObservedProcess {
-                    movement: AtomicUsize::new(movement),
-                    ..Default::default()
-                });
-                let trace = GenerationTrace::default();
-                analysis_session(
-                    cache,
-                    process.clone(),
-                    trace,
-                    r#"{"verdict":"allow","reason":"ok"}"#,
-                    Mode::Auto,
-                    false,
-                    "run the process",
-                );
-                assert_eq!(process.calls.load(Ordering::SeqCst), executions);
-                assert_eq!(process.observations.load(Ordering::SeqCst), 2);
-            }
-        }
-
-        #[test]
-        fn analysis_plan_and_yolo_skip_optional_generation() {
-            for (mode, executions) in [(Mode::Plan, 0), (Mode::Yolo, 1)] {
-                let process = Arc::new(ObservedProcess::default());
-                let trace = GenerationTrace::default();
-                analysis_session(
-                    Arc::new(AnalysisCache::default()),
-                    process.clone(),
-                    trace.clone(),
-                    r#"{"verdict":"allow","reason":"ok"}"#,
-                    mode,
-                    false,
-                    "run the process",
-                );
-                assert_eq!(process.calls.load(Ordering::SeqCst), executions);
-                assert_eq!(
-                    trace
-                        .requests
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|request| request.model == "judge")
-                        .count(),
-                    0
-                );
-            }
-        }
-
-        #[test]
-        fn analysis_cached_allow_cannot_pass_a_new_deny_or_plan_mode() {
-            let cache = Arc::new(AnalysisCache::default());
-            let process = Arc::new(ObservedProcess::default());
-            let trace = GenerationTrace::default();
-            let verdict = r#"{"verdict":"allow","reason":"ok"}"#;
-            analysis_session(
-                cache.clone(),
-                process.clone(),
-                trace.clone(),
-                verdict,
-                Mode::Auto,
-                false,
-                "run the process",
-            );
-            analysis_session(
-                cache.clone(),
-                process.clone(),
-                trace.clone(),
-                verdict,
-                Mode::Auto,
-                true,
-                "run the process",
-            );
-            analysis_session(
-                cache,
-                process.clone(),
-                trace.clone(),
-                verdict,
-                Mode::Plan,
-                false,
-                "run the process",
-            );
-            assert_eq!(process.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|request| request.model == "judge")
-                    .count(),
-                1
-            );
-        }
-
-        // Catches: prompt cache policy changes local opinion reuse, or a
-        // review-only task inherits a prior task's cached authorization.
-        #[test]
-        fn judge_cache_binds_task_authority_not_only_action_identity() {
-            let mut uncached_messages = None;
-            for retention in [CacheRetention::None, CacheRetention::Short] {
-                let cache = Arc::new(AnalysisCache::default());
-                let process = Arc::new(ObservedProcess::default());
-                let trace = GenerationTrace::default();
-                let allow = r#"{"verdict":"allow","reason":"task authorizes execution"}"#;
-                let deny = r#"{"verdict":"deny","reason":"new task forbids execution"}"#;
-                let mut judge_calls = 0;
-                let mut local_hits = 0;
-                let mut effects = 0;
-                // A judge denial asks the user; it does not record a refusal.
-                for (verdict, task, expect_hit, allowed) in [
-                    (allow, "Run the process", false, Some(true)),
-                    (allow, "Run the process", true, Some(true)),
-                    (deny, "Inspect only; do not run the process", false, None),
-                ] {
-                    let events = analysis_session_with_retention(
-                        cache.clone(),
-                        process.clone(),
-                        trace.clone(),
-                        verdict,
-                        (Mode::Auto, retention),
-                        false,
-                        task,
-                    );
-                    let decisions: Vec<_> = events
-                        .iter()
-                        .filter_map(|event| match &event.kind {
-                            EventKind::PermissionDecided {
-                                by: Some(Authority::Judge { .. }),
-                                allowed,
-                                ..
-                            } => Some((false, *allowed)),
-                            EventKind::PermissionDecided {
-                                by: Some(Authority::CachedJudge { .. }),
-                                allowed,
-                                ..
-                            } => Some((true, *allowed)),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(decisions, [(expect_hit, allowed)], "{retention:?}: {task}");
-                    local_hits += decisions.iter().filter(|(hit, _)| *hit).count();
-                    judge_calls += usize::from(!expect_hit);
-                    effects += usize::from(allowed == Some(true));
-                    assert_eq!(process.calls.load(Ordering::SeqCst), effects);
-                    assert_eq!(
-                        trace
-                            .requests
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .filter(|r| r.model == "judge")
-                            .count(),
-                        judge_calls
-                    );
-                }
-                assert_eq!((judge_calls, local_hits, effects), (2, 1, 2));
-                let requests = trace.requests.lock().unwrap();
-                let messages: Vec<_> = requests
-                    .iter()
-                    .filter(|r| r.model == "judge")
-                    .map(|r| {
-                        assert_eq!(r.cache.is_some(), retention == CacheRetention::Short);
-                        serde_json::to_value(&r.messages).unwrap()
-                    })
-                    .collect();
-                assert_ne!(messages[0], messages[1], "review changes judge evidence");
-                if let Some(expected) = &uncached_messages {
-                    assert_eq!(&messages, expected);
-                } else {
-                    uncached_messages = Some(messages);
-                }
-            }
-        }
-
-        #[test]
-        fn auto_process_judge_allow_resolves_fresh_judge_and_executes_the_prepared_process() {
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Auto);
-            let process = Arc::new(ObservedProcess::default());
-            fx.process = process.clone();
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![
-                            AiEvent::ToolCall {
-                                call_id: "call-write".into(),
-                                name: "exec".into(),
-                                args: r#"{"argv":["image","arg"]}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ],
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(profile(
-                        "openai/judge",
-                        true,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: r#"{"verdict":"allow","reason":"bounded"}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        Some(8_192),
-                    )),
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                        &trace,
-                        Some(1_024),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let confinement =
-                RunConfinement::new(Confinement::Workspace, false, native_workspace()).unwrap();
-            let context = JudgeContext {
-                confinement,
-                exec_caps: ExecCaps::READ_SCOPED.union(ExecCaps::WRITE_SCOPED),
-            };
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(context);
-            block_on(turn.run("write this")).expect("auto judge allow completes the call");
-            assert_eq!(
-                source.roles(),
-                vec![
-                    GenerationRole::Main,
-                    GenerationRole::Judge,
-                    GenerationRole::Main
-                ]
-            );
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                3
-            );
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                3
-            );
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(requests[1].model, "judge");
-            let cache = requests[1].cache.as_ref().expect("judge cache policy");
-            assert_eq!(
-                cache.verifier,
-                Some(ego_core::generator::types::VerifierCache::PermissionJudge)
-            );
-            assert_eq!(cache.stable_messages, 1);
-            assert_eq!(requests[1].thinking, ThinkingLevel::Off);
-            assert!(requests[1].tools.is_empty());
-            assert!(!requests[1].parallel_tool_calls);
-            assert_eq!(requests[1].max_output_tokens, Some(8_192));
-            assert_eq!(
-                trace.steps.lock().unwrap().as_slice(),
-                [
-                    "resolve:Main",
-                    "generate:main",
-                    "resolve:Judge",
-                    "generate:judge",
-                    "resolve:Main",
-                    "generate:main",
-                ]
-            );
-            assert_eq!(process.calls.load(Ordering::SeqCst), 1);
-            let events = fx.store.events();
-            let judge_attempt = events
-                .iter()
-                .find_map(|event| match &event.kind {
-                    EventKind::GenerationStarted {
-                        attempt,
-                        role: GenerationRole::Judge,
-                        snapshot: None,
-                        ..
-                    } => Some(*attempt),
-                    _ => None,
-                })
-                .expect("Judge generation is durable");
-            assert!(events.iter().any(|event| matches!(
-                &event.kind,
-                EventKind::PermissionDecided {
-                    allowed: Some(true),
-                    by: Some(Authority::Judge { model, attempt }),
-                    ..
-                } if model == &ego_core::config::ModelRef("openai/judge".into()) && attempt == &judge_attempt
-            )));
-            assert!(fx.store.kinds().iter().any(|kind| kind.contains("tool")));
-            // Story 963-824e. Catches: a judge decision that cannot be replayed because the
-            // recorded input differs from what the judge read, or is missing.
-            let record = events
-                .iter()
-                .find_map(|event| match &event.kind {
-                    EventKind::JudgeResponse { input, .. } => input.clone(),
-                    _ => None,
-                })
-                .expect("the judge response records its input");
-            assert_eq!(record.model, "openai/judge");
-            assert_eq!(record.instructions_sha256.len(), 64);
-            let sent = format!("{:?}", requests[1].messages);
-            let instructions = record.instructions.as_ref().expect("replay instructions");
-            let escaped_instructions = format!("{instructions:?}");
-            assert!(sent.contains(&escaped_instructions[1..escaped_instructions.len() - 1]));
-            let escaped = format!("{:?}", record.facts);
-            assert!(
-                sent.contains(&escaped[1..escaped.len() - 1]),
-                "recorded facts are not the facts sent: {}",
-                record.facts
-            );
-            assert!(record.facts.contains("task_context"));
-        }
-
-        #[test]
-        fn judge_context_without_unresolved_call_does_not_resolve_or_reserve() {
-            let fx = Fixture::new(vec![vec![
-                AiEvent::TextDelta {
-                    text: "done".into(),
-                },
-                AiEvent::Stop(StopReason::Stop),
-            ]]);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile(
-                    "openai/main",
-                    false,
-                    vec![
-                        AiEvent::TextDelta {
-                            text: "done".into(),
-                        },
-                        AiEvent::Stop(StopReason::Stop),
-                    ],
-                    &trace,
-                    Some(2_048),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let gate = fx.gate.borrow_mut();
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(judge_context());
-            block_on(turn.run("hello")).expect("the scripted turn succeeds");
-            drop(turn);
-            assert_eq!(source.roles(), vec![GenerationRole::Main]);
-            assert!(!fx.store.kinds().iter().any(|kind| kind == "judge_resolved"));
-            assert!(!fx.store.events().iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::Judge { .. }),
-                    ..
-                }
-            )));
-        }
-
-        #[test]
-        fn main_resolution_classes_refuse_without_start_or_reservation() {
-            for (class, expected) in [
-                (GenerationModelErrorClass::Usage, ExitReason::Usage),
-                (GenerationModelErrorClass::Provider, ExitReason::Provider),
-                (GenerationModelErrorClass::Internal, ExitReason::Internal),
-            ] {
-                let fx = Fixture::new(vec![]);
-                let source = Arc::new(ScriptedGenerationSource::new([Err(
-                    GenerationModelError::new(class, "resolution failed"),
-                )]));
-                let tools = Tools::new(
-                    &fx.registry,
-                    ToolEffectPorts::new(
-                        &fx.fs,
-                        fx.process.as_ref(),
-                        &fx.evidence,
-                        Arc::new(NoResolver),
-                        Arc::new(NoHop),
-                        Arc::new(NoDuplex),
-                    ),
-                    CanonPath::new("/ws"),
-                );
-                let gate = fx.gate.borrow_mut();
-                let mut turn = TurnLoop::open(
-                    session(
-                        SessionState::default(),
-                        &fx.store,
-                        &fx.clock,
-                        &fx.sink,
-                        CancelToken::new(),
-                    ),
-                    GenerationRuntime {
-                        policy_source: fx.policy_source.clone(),
-                        source: source.clone(),
-                        gate: gate.clone(),
-                        config: TurnConfig {
-                            cache: ego_core::generator::capabilities::CacheRetention::Short,
-                            system: None,
-                            identity: None,
-                            token_ceiling: None,
-                            retry: 0,
-                            fallbacks: Vec::new(),
-                        },
-                        admission: Arc::new(EvidenceAdmissionService::new()),
-                        invocation: RunInvocationId::new(),
-                        retry_pause: Arc::new(NoRetryPause),
-                    },
-                    tools,
-                );
-                let outcome = block_on(turn.run("hello")).expect("refusal is durable");
-                drop(turn);
-                assert_eq!(outcome.exit_reason, expected);
-                if expected == ExitReason::Usage {
-                    // Catches: profile resolution failures are described as capability gaps.
-                    assert_eq!(
-                        RunTermination::after_outcome(&outcome),
-                        Some(RunTermination::UsageError {
-                            message: "resolution failed".to_owned(),
-                        })
-                    );
-                }
-                assert!(
-                    !fx.store
-                        .kinds()
-                        .iter()
-                        .any(|kind| kind == "generation_started")
-                );
-                assert!(fx.store.kinds().iter().any(|kind| kind == "error"));
-                assert_eq!(committed(&gate), Some(usd("0")));
-            }
-        }
-
-        #[test]
-        fn main_expressibility_refusal_is_durable_before_metering_or_attempt() {
-            let fx = Fixture::new(vec![]);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(refusing_profile(
-                        "openai/main",
-                        false,
-                        Vec::new(),
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![
-                            AiEvent::Error {
-                                message: "earlier provider debug body".to_owned(),
-                                kind: ErrorKind::Invalid,
-                            },
-                            AiEvent::ProviderFailure {
-                                cause: "earlier provider failure".to_owned(),
-                                retry_after: None,
-                                capacity: false,
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(refusing_profile(
-                        "openai/main",
-                        false,
-                        Vec::new(),
-                        &trace,
-                        Some(2_048),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let gate = fx.gate.borrow_mut();
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            );
-            let outcome = block_on(turn.run("hello")).expect("refusal is durable");
-            assert_eq!(outcome.exit_reason, ExitReason::Usage);
-            // Catches: an encoding refusal loses its actionable wire-specific cause.
-            assert_eq!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::UsageError {
-                    message: "the selected wire cannot encode this request".to_owned(),
-                })
-            );
-            assert_eq!(source.roles(), vec![GenerationRole::Main]);
-            assert!(trace.requests.lock().unwrap().is_empty());
-            assert!(
-                !fx.store
-                    .kinds()
-                    .iter()
-                    .any(|kind| kind == "generation_started")
-            );
-            assert!(
-                !fx.sink
-                    .events()
-                    .iter()
-                    .any(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-            );
-            assert!(fx.store.kinds().iter().any(|kind| kind == "error"));
-            assert_eq!(committed(&gate), Some(usd("0")));
-            let recovered =
-                block_on(turn.run("recover first")).expect("recovered stream is durable");
-            assert_eq!(recovered.exit_reason, ExitReason::Completed);
-            assert!(recovered.usage_error.is_none());
-            let local = block_on(turn.run("refuse locally")).expect("local refusal is durable");
-            // Catches: a recovered provider failure displaces a later local refusal.
-            assert_eq!(
-                RunTermination::after_outcome(&local),
-                Some(RunTermination::UsageError {
-                    message: "the selected wire cannot encode this request".to_owned(),
-                })
-            );
-            drop(turn);
-        }
-
-        #[test]
-        fn judge_expressibility_refusal_escalates_after_only_main_attempt() {
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Auto);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![
-                            AiEvent::ToolCall {
-                                call_id: "write".into(),
-                                name: "exec".into(),
-                                args: r#"{"argv":["image","arg"]}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ],
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(refusing_profile(
-                        "openai/judge",
-                        true,
-                        Vec::new(),
-                        &trace,
-                        None,
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(judge_context());
-            let outcome = block_on(turn.run("write")).expect("judge refusal is durable");
-            assert_eq!(outcome.exit_reason, ExitReason::PermissionRequired);
-            drop(turn);
-            assert_eq!(
-                source.roles(),
-                vec![GenerationRole::Main, GenerationRole::Judge]
-            );
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|request| request.model.as_str())
-                    .collect::<Vec<_>>(),
-                ["main"]
-            );
-            assert!(fx.store.kinds().iter().any(|kind| kind == "error"));
-            assert!(!fx.store.events().iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::Judge { .. }),
-                    ..
-                }
-            )));
-            assert_eq!(committed(&gate), Some(usd("0")));
-        }
-
-        #[test]
-        fn controlled_cancellation_before_resolution_creates_no_attempt() {
-            let fx = Fixture::new(vec![]);
-            let trace = GenerationTrace::default();
-            let (source, ready) = ScriptedGenerationSource::new([Ok(profile(
-                "openai/main",
-                false,
-                Vec::new(),
-                &trace,
-                Some(2_048),
-            ))])
-            .pending_with_signal();
-            let source = Arc::new(source);
-            let (ingress, mut control) = ego_core::turn::interactive_control();
-            let cancel = CancelToken::new();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let gate = fx.gate.borrow_mut();
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    cancel,
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_interactive_control(&mut control);
-            let active = turn.run("hello");
-            let drive = async move {
-                ready.await.expect("resolution reached the controlled wait");
-                ingress.interrupt().await.expect("interrupt is accepted");
-            };
-            let _ = block_on(async { futures::join!(active, drive) });
-            drop(turn);
-            assert!(
-                !fx.store
-                    .kinds()
-                    .iter()
-                    .any(|kind| kind == "generation_started")
-            );
-            assert_eq!(committed(&gate), Some(usd("0")));
-        }
-
-        #[test]
-        fn unresolved_process_without_judge_context_is_headless_and_does_not_resolve_judge() {
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Auto);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile(
-                    "openai/main",
-                    false,
-                    vec![
-                        AiEvent::ToolCall {
-                            call_id: "write".into(),
-                            name: "exec".into(),
-                            args: r#"{"argv":["image","arg"]}"#.into(),
-                        },
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    &trace,
-                    Some(2_048),
-                ))])
-                .with_trace(trace),
-            );
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            );
-            let outcome = block_on(turn.run("write")).expect("headless denial is durable");
-            assert_eq!(outcome.exit_reason, ExitReason::PermissionRequired);
-            assert_eq!(source.roles(), vec![GenerationRole::Main]);
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                1
-            );
-        }
-
-        #[test]
-        fn explicitly_denied_write_skips_judge_even_with_context() {
-            let fx = Fixture::new(vec![])
-                .with_write_tool()
-                .with_rules(&[], &["write(**)"]);
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(profile(
-                "openai/main",
-                false,
-                vec![
-                    AiEvent::ToolCall {
-                        call_id: "write".into(),
-                        name: "fake_write".into(),
-                        args: r#"{"path":"/ws/out","contents":"ok"}"#.into(),
-                    },
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                &trace,
-                Some(2_048),
-            ))]));
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(judge_context());
-            let outcome = block_on(turn.run("write")).expect("denial is durable");
-            assert_eq!(outcome.exit_reason, ExitReason::PermissionRequired);
-            assert_eq!(source.roles(), vec![GenerationRole::Main]);
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                1
-            );
-        }
-
-        #[test]
-        fn judge_resolution_errors_are_headless_without_judge_attempt() {
-            for class in [
-                GenerationModelErrorClass::Usage,
-                GenerationModelErrorClass::Provider,
-                GenerationModelErrorClass::Internal,
-            ] {
-                let mut fx = Fixture::new(vec![]).with_exec_tool();
-                fx.set_mode(Mode::Auto);
-                let trace = GenerationTrace::default();
-                let source = Arc::new(
-                    ScriptedGenerationSource::new([
-                        Ok(profile(
-                            "openai/main",
-                            false,
-                            vec![
-                                AiEvent::ToolCall {
-                                    call_id: "write".into(),
-                                    name: "exec".into(),
-                                    args: r#"{"argv":["image","arg"]}"#.into(),
-                                },
-                                AiEvent::Stop(StopReason::ToolUse),
-                            ],
-                            &trace,
-                            Some(2_048),
-                        )),
-                        Err(GenerationModelError::new(class, "judge unavailable")),
-                    ])
-                    .with_trace(trace.clone()),
-                );
-                let gate = fx.gate.borrow_mut();
-                let tools = Tools::new(
-                    &fx.registry,
-                    ToolEffectPorts::new(
-                        &fx.fs,
-                        fx.process.as_ref(),
-                        &fx.evidence,
-                        Arc::new(NoResolver),
-                        Arc::new(NoHop),
-                        Arc::new(NoDuplex),
-                    ),
-                    CanonPath::new("/ws"),
-                );
-                let mut turn = TurnLoop::open(
-                    session(
-                        SessionState::default(),
-                        &fx.store,
-                        &fx.clock,
-                        &fx.sink,
-                        CancelToken::new(),
-                    ),
-                    GenerationRuntime {
-                        policy_source: fx.policy_source.clone(),
-                        source: source.clone(),
-                        gate: gate.clone(),
-                        config: TurnConfig {
-                            cache: ego_core::generator::capabilities::CacheRetention::Short,
-                            system: None,
-                            identity: None,
-                            token_ceiling: None,
-                            retry: 0,
-                            fallbacks: Vec::new(),
-                        },
-                        admission: Arc::new(EvidenceAdmissionService::new()),
-                        invocation: RunInvocationId::new(),
-                        retry_pause: Arc::new(NoRetryPause),
-                    },
-                    tools,
-                )
-                .with_judge(judge_context());
-                let outcome = block_on(turn.run("write")).expect("judge error is durable");
-                assert_eq!(outcome.exit_reason, ExitReason::PermissionRequired);
-                assert_eq!(
-                    source.roles(),
-                    vec![GenerationRole::Main, GenerationRole::Judge]
-                );
-                assert_eq!(
-                    fx.store
-                        .kinds()
-                        .iter()
-                        .filter(|kind| *kind == "generation_started")
-                        .count(),
-                    1
-                );
-                assert_eq!(
-                    fx.sink
-                        .events()
-                        .iter()
-                        .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                        .count(),
-                    1
-                );
-                assert!(fx.store.kinds().iter().any(|kind| kind == "error"));
-                assert_eq!(
-                    trace.steps.lock().unwrap().as_slice(),
-                    ["resolve:Main", "generate:main", "resolve:Judge",]
-                );
-                assert!(!fx.store.events().iter().any(|event| matches!(
-                    event.kind,
-                    EventKind::PermissionDecided {
-                        by: Some(Authority::Judge { .. }),
-                        ..
-                    }
-                )));
-                drop(turn);
-                assert_eq!(committed(&gate), Some(usd("0")));
-            }
-        }
-
-        #[test]
-        fn judge_pending_cancellation_has_no_judge_attempt_or_reservation() {
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Auto);
-            let cache = Arc::new(AnalysisCache::default());
-            let trace = GenerationTrace::default();
-            let (source, ready) = ScriptedGenerationSource::new([
-                Ok(profile(
-                    "openai/main",
-                    false,
-                    vec![
-                        AiEvent::ToolCall {
-                            call_id: "write".into(),
-                            name: "exec".into(),
-                            args: r#"{"argv":["image","arg"]}"#.into(),
-                        },
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    &trace,
-                    Some(2_048),
-                )),
-                Ok(profile("openai/judge", true, vec![], &trace, None)),
-            ])
-            .pending_with_signal_at(1);
-            let source = Arc::new(source);
-            let (ingress, mut control) = ego_core::turn::interactive_control();
-            let cancel = CancelToken::new();
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    cancel,
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(judge_context())
-            .with_interactive_control(&mut control)
-            .with_permission_analysis_cache(cache.clone(), Trust::Trusted);
-            let active = turn.run("write");
-            let drive = async move {
-                ready.await.expect("Judge resolution reached pending");
-                ingress.interrupt().await.expect("interrupt accepted");
-            };
-            let (outcome, ()) = block_on(async { futures::join!(active, drive) });
-            assert_eq!(
-                outcome.expect("cancellation is durable").exit_reason,
-                ExitReason::Cancelled(CancelCause::User)
-            );
-            drop(turn);
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                1
-            );
-            assert!(!fx.store.kinds().iter().any(|kind| kind == "error"));
-            assert!(!fx.store.events().iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::Judge { .. }),
-                    ..
-                }
-            )));
-            assert_eq!(committed(&gate), Some(usd("0")));
-            assert!(cache.0.lock().unwrap().is_empty());
-        }
-
-        #[test]
-        fn judge_capability_gap_is_headless_without_judge_attempt() {
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Auto);
-            let trace = GenerationTrace::default();
-            let mut judge = profile_with_settings(
-                "openai/judge",
-                vec![],
-                &trace,
-                Some(8_192),
-                Some(8_192),
-                ThinkingLevel::Off,
-                false,
-            );
-            judge.capabilities.reasoning_efforts =
-                ReasoningEffortSupport::Only(BTreeSet::from([ThinkingLevel::High]));
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![
-                            AiEvent::ToolCall {
-                                call_id: "write".into(),
-                                name: "exec".into(),
-                                args: r#"{"argv":["image","arg"]}"#.into(),
-                            },
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ],
-                        &trace,
-                        Some(2_048),
-                    )),
-                    Ok(judge),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source: source.clone(),
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: Arc::new(NoRetryPause),
-                },
-                tools,
-            )
-            .with_judge(judge_context());
-            let outcome = block_on(turn.run("write")).expect("capability gap is durable");
-            assert_eq!(outcome.exit_reason, ExitReason::PermissionRequired);
-            assert_eq!(
-                source.roles(),
-                vec![GenerationRole::Main, GenerationRole::Judge]
-            );
-            assert_eq!(
-                fx.store
-                    .kinds()
-                    .iter()
-                    .filter(|kind| *kind == "generation_started")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                1
-            );
-            assert!(fx.store.kinds().iter().any(|kind| kind == "error"));
-            assert_eq!(
-                trace.steps.lock().unwrap().as_slice(),
-                ["resolve:Main", "generate:main", "resolve:Judge",]
-            );
-            assert!(!fx.store.events().iter().any(|event| matches!(
-                event.kind,
-                EventKind::PermissionDecided {
-                    by: Some(Authority::Judge { .. }),
-                    ..
-                }
-            )));
-            drop(turn);
-            assert_eq!(committed(&gate), Some(usd("0")));
-        }
-
-        /// The occupancy report names the window of the model that produced
-        /// it, not the one the turn started out intending to use.
-        ///
-        /// A caller resolves a profile once before the loop — `ego-cli`'s
-        /// `generation_preflight` does, and hands its `ModelCapabilities` to
-        /// the sink for the lifetime of the turn. The loop then walks its
-        /// fallback candidates and resolves a fresh profile per candidate, so
-        /// the model that answers can have a different ceiling. A consumer
-        /// dividing this occupancy by the caller's window would render a
-        /// session as comfortably inside a limit it is over, which is worse
-        /// than showing nothing.
-        #[test]
-        fn the_occupancy_report_carries_the_window_of_the_model_that_produced_it() {
-            const PRIMARY_WINDOW: u64 = 200_000;
-            const FALLBACK_WINDOW: u64 = 32_768;
-            let primary = "ollama/primary-model";
-            let fallback_slug = "openai/fallback-model";
-            let trace = GenerationTrace::default();
-            let windowed = |slug: &str, script: Vec<AiEvent>, window: u64| {
-                profile_with_settings(
-                    slug,
-                    script,
-                    &trace,
-                    Some(1_024),
-                    Some(window),
-                    ThinkingLevel::Off,
-                    false,
-                )
-            };
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(windowed(
-                        primary,
-                        vec![
-                            AiEvent::Error {
-                                message: "temporary refusal before write".to_owned(),
-                                kind: ErrorKind::Transient,
-                            },
-                            AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        PRIMARY_WINDOW,
-                    )),
-                    Ok(windowed(
-                        fallback_slug,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "fallback answer".to_owned(),
-                            },
-                            AiEvent::Usage(tokens(2, 0, 0, 3)),
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        FALLBACK_WINDOW,
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_, ok, state) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "which model answered",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: vec![ModelRef(fallback_slug.to_owned())],
-                },
-            );
-            assert!(ok, "the fallback attempt completed");
-
-            let windows: Vec<_> = fx
-                .store
-                .events()
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::ContextWindowUpdated { window, .. } => Some(window),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                windows,
-                vec![Some(FALLBACK_WINDOW)],
-                "the occupancy was recorded against the wrong model's ceiling"
-            );
-            assert_eq!(state.context.window, Some(FALLBACK_WINDOW));
-        }
-
-        /// Story 086: one logical generation owns an ordered, delivery-safe
-        /// retry/fallback plan. Every wire journey is fresh, but all four
-        /// attempts remain attributable to the same generation.
-        /// Attack on the runtime identity: rendered once from the primary, a
-        /// fallback's request would tell the model it is a model it is not.
-        #[test]
-        fn a_fallback_generation_names_the_fallback_model_in_its_identity() {
-            let unsent = vec![
-                AiEvent::Error {
-                    message: "refused before write".to_owned(),
-                    kind: ErrorKind::Transient,
-                },
-                AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                AiEvent::Stop(StopReason::Error),
-            ];
-            let answered = vec![
-                AiEvent::TextDelta {
-                    text: "fallback answer".to_owned(),
-                },
-                AiEvent::Stop(StopReason::Stop),
-            ];
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile_with_carryover(
-                        "ollama/primary-model",
-                        unsent,
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                    Ok(profile_with_carryover(
-                        "openai/fallback-model",
-                        answered,
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_, ok, _) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "which model?",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: Some(ego_core::turn::AgentIdentity {
-                        version: "0.0.0".to_owned(),
-                        sandbox: Confinement::Workspace,
-                        offline: false,
-                        host: None,
-                        config_notes: Vec::new(),
-                    }),
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: vec![ModelRef("openai/fallback-model".to_owned())],
-                },
-            );
-            assert!(ok, "the fallback answered");
-
-            let identities: Vec<String> = trace
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|request| {
-                    request
-                        .messages
-                        .messages()
-                        .iter()
-                        .rev()
-                        .filter(|message| message.role == Role::User)
-                        .flat_map(|message| &message.content)
-                        .find_map(|block| match block {
-                            ContentBlock::Text { text }
-                                if text.starts_with("Current context data.") =>
-                            {
-                                Some(text.clone())
-                            }
-                            _ => None,
-                        })
-                        .expect("live identity data")
-                })
-                .collect();
-            assert_eq!(identities.len(), 2);
-            assert!(
-                identities[0].contains("- Model: ollama/primary-model ("),
-                "{}",
-                identities[0]
-            );
-            assert!(
-                identities[1].contains("- Model: openai/fallback-model ("),
-                "{}",
-                identities[1]
-            );
-        }
-
-        #[test]
-        fn retry_and_fallback_are_ordered_per_candidate_and_delivery_safe() {
-            let primary = "ollama/primary-model";
-            let fallback_slug = "openai/fallback-model";
-            let transient_unsent = || {
-                vec![
-                    AiEvent::Error {
-                        message: "temporary refusal before write".to_owned(),
-                        kind: ErrorKind::Transient,
-                    },
-                    AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                    AiEvent::Stop(StopReason::Error),
-                ]
-            };
-            let success = || {
-                vec![
-                    AiEvent::TextDelta {
-                        text: "fallback answer".to_owned(),
-                    },
-                    AiEvent::Usage(tokens(2, 0, 0, 3)),
-                    AiEvent::Stop(StopReason::Stop),
-                ]
-            };
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile_with_carryover(
-                        primary,
-                        transient_unsent(),
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                    Ok(profile_with_carryover(
-                        primary,
-                        transient_unsent(),
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                    Ok(profile_with_carryover(
-                        fallback_slug,
-                        transient_unsent(),
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                    Ok(profile_with_carryover(
-                        fallback_slug,
-                        success(),
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let fallback = ModelRef(fallback_slug.to_owned());
-            let (_, ok, state) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "retry safely",
-                source.clone(),
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: Some(ego_core::turn::AgentIdentity {
-                        version: "test".into(),
-                        sandbox: Confinement::Off,
-                        offline: false,
-                        host: None,
-                        config_notes: Vec::new(),
-                    }),
-                    token_ceiling: None,
-                    retry: 1,
-                    fallbacks: vec![fallback.clone()],
-                },
-            );
-            assert!(ok, "the final fallback attempt completed");
-            // Catches: rebuilding a retry drops a just-admitted host observation
-            // or appends another copy, changing the already-sent cache prefix.
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(requests[0].messages, requests[1].messages);
-            assert_eq!(requests[0].cache, requests[1].cache);
-            assert_eq!(requests[2].messages, requests[3].messages);
-            assert_eq!(requests[2].cache, requests[3].cache);
-            assert!(
-                requests[2]
-                    .messages
-                    .messages()
-                    .starts_with(requests[0].messages.messages())
-            );
-            drop(requests);
-
-            let events = fx.store.events();
-            let started: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::GenerationStarted { attempt, .. } => Some(attempt),
-                    _ => None,
-                })
-                .collect();
-            let settled: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::AttemptSettled { attempt, .. } => Some(attempt),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(started.len(), 4);
-            assert_eq!(settled.len(), 4);
-            assert_eq!(
-                started
-                    .iter()
-                    .map(|attempt| attempt.generation())
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-                1,
-                "retries and fallback share one logical GenerationId"
-            );
-            assert_eq!(
-                started
-                    .iter()
-                    .map(|attempt| attempt.attempt())
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-                4,
-                "every wire journey has a fresh AttemptId"
-            );
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|request| request.model.as_str())
-                    .collect::<Vec<_>>(),
-                [
-                    "primary-model",
-                    "primary-model",
-                    "fallback-model",
-                    "fallback-model"
-                ]
-            );
-            assert_eq!(
-                trace.steps.lock().unwrap().as_slice(),
-                [
-                    "resolve:Main",
-                    "generate:primary-model",
-                    "resolve:Main",
-                    "generate:primary-model",
-                    "resolve:Main",
-                    "generate:fallback-model",
-                    "resolve:Main",
-                    "generate:fallback-model",
-                ]
-            );
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::UsageUpdated { .. }))
-                    .count(),
-                4,
-                "missing usage still contributes one accounting line per attempt"
-            );
-            assert!(state.live_attempts.is_empty());
-
-            // A safely unsent permanent failure advances to the next
-            // candidate without spending this candidate's retry allowance.
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        primary,
-                        false,
-                        vec![
-                            AiEvent::Error {
-                                message: "permanent refusal".to_owned(),
-                                kind: ErrorKind::Refused,
-                            },
-                            AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        &trace,
-                        Some(1_024),
-                    )),
-                    Ok(profile(
-                        fallback_slug,
-                        false,
-                        success(),
-                        &trace,
-                        Some(1_024),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_, ok, _) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "permanent then fallback",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 1,
-                    fallbacks: vec![fallback.clone()],
-                },
-            );
-            assert!(ok);
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|request| request.model.as_str())
-                    .collect::<Vec<_>>(),
-                ["primary-model", "fallback-model"]
-            );
-
-            // A possibly-sent transient failure that already showed output
-            // is terminal for automatic delivery, even though its error class
-            // would otherwise retry (Boss decision 2026-10-05 retries only
-            // the possibly-sent attempts that showed nothing).
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile(
-                    primary,
-                    false,
-                    vec![
-                        AiEvent::TextDelta {
-                            text: "partial".to_owned(),
-                        },
-                        AiEvent::Error {
-                            message: "connection lost after write".to_owned(),
-                            kind: ErrorKind::Transient,
-                        },
-                        AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
-                        AiEvent::Stop(StopReason::Error),
-                    ],
-                    &trace,
-                    Some(1_024),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_, ok, _) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "possibly sent",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 1,
-                    fallbacks: vec![fallback.clone()],
-                },
-            );
-            assert!(!ok);
-            assert_eq!(trace.requests.lock().unwrap().len(), 1);
-            assert_eq!(
-                trace.steps.lock().unwrap().as_slice(),
-                ["resolve:Main", "generate:primary-model"]
-            );
-        }
-
-        /// The wait a retried attempt asked for, and optionally a host that
-        /// cancels the turn while it waits.
-        #[derive(Default)]
-        struct RecordedPause {
-            delays: Mutex<Vec<std::time::Duration>>,
-            cancel_on_wait: Option<CancelToken>,
-            force_on_wait: Option<ego_core::turn::InteractiveIngress>,
-            virtual_now: Mutex<Option<std::time::Instant>>,
-        }
-
-        impl ego_core::turn::RetryPause for RecordedPause {
-            fn now(&self) -> std::time::Instant {
-                *self
-                    .virtual_now
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(std::time::Instant::now)
-            }
-
-            fn pause(&self, delay: std::time::Duration) -> BoxFuture<'static, ()> {
-                let now = self.now();
-                *self.virtual_now.lock().unwrap() = Some(now + delay);
-                self.delays.lock().unwrap().push(delay);
-                if let Some(ingress) = &self.force_on_wait {
-                    let ingress = ingress.clone();
-                    return Box::pin(async move {
-                        ingress
-                            .retry_now()
-                            .await
-                            .expect("retry-now must release backoff, not cancel the turn");
-                        futures::future::pending().await
-                    });
-                }
-                match &self.cancel_on_wait {
-                    Some(cancel) => {
-                        cancel.cancel(ego_core::event::domain::CancelCause::Host);
-                        Box::pin(futures::future::pending())
-                    }
-                    None => Box::pin(futures::future::ready(())),
-                }
-            }
-        }
-
-        fn run_retrying(
-            fx: &Fixture,
-            source: Arc<ScriptedGenerationSource>,
-            retry: u32,
-            pause: Arc<RecordedPause>,
-            cancel: CancelToken,
-        ) -> ego_core::turn::TurnOutcome {
-            run_retrying_controlled(fx, source, retry, pause, cancel, None, None)
-        }
-
-        fn run_retrying_controlled(
-            fx: &Fixture,
-            source: Arc<ScriptedGenerationSource>,
-            retry: u32,
-            pause: Arc<RecordedPause>,
-            cancel: CancelToken,
-            control: Option<&mut ego_core::turn::InteractiveControl>,
-            recovery: Option<std::time::Duration>,
-        ) -> ego_core::turn::TurnOutcome {
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    cancel,
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source,
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry,
-                        fallbacks: Vec::new(),
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: pause,
-                },
-                tools,
-            );
-            turn = turn.with_provider_recovery(recovery);
-            if let Some(control) = control {
-                turn = turn.with_interactive_control(control);
-            }
-            block_on(turn.run("are you there?")).expect("the store accepted every append")
-        }
-
-        fn recorded_710_narration() -> Vec<AiEvent> {
-            include_str!("../../../ego-cli/tests/fixtures/710-narration-body-failure.jsonl")
-                .lines()
-                .filter_map(|line| {
-                    let record: serde_json::Value = serde_json::from_str(line).unwrap();
-                    let kind: EventKind =
-                        serde_json::from_value(record["payload"]["event"]["kind"].clone()).ok()?;
-                    match kind {
-                        EventKind::AssistantDelta { text } => Some(AiEvent::TextDelta { text }),
-                        EventKind::ReasoningState { state } => Some(AiEvent::ReasoningState(state)),
-                        EventKind::Error { message, kind } => {
-                            Some(AiEvent::Error { message, kind })
-                        }
-                        EventKind::AttemptSettled { outcome, .. } => {
-                            Some(AiEvent::Stop(outcome.stop()))
-                        }
-                        _ => None,
-                    }
-                })
-                .collect()
-        }
-
-        // Catches: visible narration stalls the seat, or failed text leaks into the retry request.
-        #[test]
-        fn recorded_710_narration_failure_retries_without_resending_partial_text() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        recorded_710_narration(),
-                        &trace,
-                        Some(1_024),
-                    )),
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "Recovered.".into(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        Some(1_024),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let (_ingress, mut control) = ego_core::turn::interactive_control();
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                6,
-                pause.clone(),
-                CancelToken::new(),
-                Some(&mut control),
-                None,
-            );
-            assert!(
-                outcome.ok,
-                "narration-only body failure must recover, not stop: {:?}",
-                outcome.exit_reason
-            );
-            let requests = trace.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(
-                requests[0].messages, requests[1].messages,
-                "partial narration and opaque state must not be resent"
-            );
-            assert_eq!(requests[0].cache, requests[1].cache);
-            assert_eq!(pause.delays.lock().unwrap().len(), 1);
-            let events = fx.store.events();
-            assert!(events.iter().any(|event| matches!(&event.kind,
-                EventKind::AssistantMessage { text } if text.starts_with("All four pages") && text.ends_with("[interrupted]"))));
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::AttemptSettled { .. }))
-                    .count(),
-                2
-            );
-        }
-
-        // Catches: an idle failure before output bypasses the existing retry path.
-        #[test]
-        fn idle_before_visible_output_uses_transient_retry() {
-            let trace = GenerationTrace::default();
-            let mut script = recorded_710_narration();
-            script.retain(|event| {
-                !matches!(
-                    event,
-                    AiEvent::TextDelta { .. } | AiEvent::ReasoningState(_)
-                )
-            });
-            for event in &mut script {
-                if let AiEvent::Error { kind, .. } = event {
-                    *kind = ErrorKind::IdleTimeout;
-                }
-            }
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..2).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        script.clone(),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_ingress, mut control) = ego_core::turn::interactive_control();
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                1,
-                Arc::new(RecordedPause::default()),
-                CancelToken::new(),
-                Some(&mut control),
-                None,
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Provider);
-            assert_eq!(trace.requests.lock().unwrap().len(), 2);
-        }
-
-        // Catches: idle failure replays already visible narration on an interactive seat.
-        #[test]
-        fn idle_after_visible_narration_is_reported_without_replay() {
-            let trace = GenerationTrace::default();
-            let mut script = recorded_710_narration();
-            for event in &mut script {
-                if let AiEvent::Error { message, kind } = event {
-                    *message = "response stream idle".into();
-                    *kind = ErrorKind::IdleTimeout;
-                }
-            }
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..2).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        script.clone(),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_ingress, mut control) = ego_core::turn::interactive_control();
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                6,
-                Arc::new(RecordedPause::default()),
-                CancelToken::new(),
-                Some(&mut control),
-                None,
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Provider);
-            assert_eq!(trace.requests.lock().unwrap().len(), 1);
-            assert!(fx.sink.events().iter().any(|event| matches!(event, PublicEvent::Error { message, .. } if message.contains("response stream idle"))));
-        }
-
-        // Catches: narration recovery escapes its seat, cap, cancellation or unsafe-content boundaries.
-        #[test]
-        fn narration_retry_preserves_seat_allowance_and_output_safety() {
-            let horizon = Some(ego_core::turn::PROVIDER_RECOVERY_HORIZON);
-            for (name, interactive, retry, recovery, cancel_wait, opaque, extra, expected) in [
-                ("finite cap", true, 6, None, false, true, None, 2),
-                ("text only", true, 6, None, false, false, None, 2),
-                ("horizon cap", true, 6, horizon, false, true, None, 2),
-                ("zero", true, 0, None, false, true, None, 1),
-                ("headless", false, 6, None, false, true, None, 1),
-                ("cancel wait", true, 6, None, true, true, None, 1),
-                (
-                    "visible reasoning",
-                    true,
-                    6,
-                    None,
-                    false,
-                    true,
-                    Some(AiEvent::ReasoningDelta {
-                        text: "thinking".into(),
-                    }),
-                    1,
-                ),
-                (
-                    "unrun tool mixed with text",
-                    true,
-                    6,
-                    None,
-                    false,
-                    true,
-                    Some(AiEvent::ToolCall {
-                        call_id: "not-run".into(),
-                        name: "write".into(),
-                        args: "{}".into(),
-                    }),
-                    2,
-                ),
-                (
-                    "hidden provider effects",
-                    true,
-                    6,
-                    None,
-                    false,
-                    true,
-                    Some(AiEvent::ProviderContent {
-                        state: ReasoningState {
-                            connection: None,
-                            blob: "unknown effect".into(),
-                            dialect: "fixture".into(),
-                        },
-                        visible: false,
-                    }),
-                    1,
-                ),
-                (
-                    "visible provider effects",
-                    true,
-                    6,
-                    None,
-                    false,
-                    true,
-                    Some(AiEvent::ProviderContent {
-                        state: ReasoningState {
-                            connection: None,
-                            blob: "unknown effect".into(),
-                            dialect: "fixture".into(),
-                        },
-                        visible: true,
-                    }),
-                    1,
-                ),
-            ] {
-                let trace = GenerationTrace::default();
-                let mut script = recorded_710_narration();
-                if !opaque {
-                    script.retain(|event| !matches!(event, AiEvent::ReasoningState(_)));
-                }
-                let mixed = matches!(extra, Some(AiEvent::ToolCall { .. }));
-                if let Some(extra) = extra {
-                    let failure = script
-                        .iter()
-                        .position(|event| matches!(event, AiEvent::Error { .. }))
-                        .expect("recorded stream failure");
-                    script.insert(failure, extra);
-                }
-                let source = Arc::new(
-                    ScriptedGenerationSource::new((0..3).map(|_| {
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            script.clone(),
-                            &trace,
-                            Some(1_024),
-                        ))
-                    }))
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let cancel = CancelToken::new();
-                let pause = Arc::new(RecordedPause {
-                    cancel_on_wait: cancel_wait.then(|| cancel.clone()),
-                    ..Default::default()
-                });
-                let (_ingress, mut control) = ego_core::turn::interactive_control();
-                let outcome = run_retrying_controlled(
-                    &fx,
-                    source,
-                    retry,
-                    pause.clone(),
-                    cancel,
-                    interactive.then_some(&mut control),
-                    recovery,
-                );
-                let requests = trace.requests.lock().unwrap();
-                assert_eq!(requests.len(), expected, "{name}");
-                if mixed {
-                    assert_eq!(requests[0].messages, requests[1].messages);
-                    assert_eq!(requests[0].cache, requests[1].cache);
-                }
-                assert_eq!(
-                    pause.delays.lock().unwrap().len(),
-                    usize::from(expected == 2 || cancel_wait),
-                    "{name}"
-                );
-                assert_eq!(
-                    outcome.exit_reason,
-                    if cancel_wait {
-                        ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
-                    } else {
-                        ExitReason::Provider
-                    },
-                    "{name}"
-                );
-                let events = fx.store.events();
-                if mixed {
-                    let closed = events
-                        .iter()
-                        .find(|event| {
-                            matches!(&event.kind,
-                                EventKind::ToolCallCompleted { ok: false, result }
-                                if result.model_text() == "interrupted: not run"
-                            )
-                        })
-                        .expect("abandoned tool must be closed");
-                    let retry = events
-                        .iter()
-                        .filter(|event| matches!(event.kind, EventKind::GenerationStarted { .. }))
-                        .nth(1)
-                        .expect("second generation attempt");
-                    assert!(closed.env.seq < retry.env.seq);
-                }
-                let markers = events
-                    .iter()
-                    .filter(|event| {
-                        // Story 842: the marker chunk is live only; the
-                        // assembled replacement carries it durably.
-                        matches!(&event.kind,
-                    EventKind::AssistantMessage { text } if text.ends_with("\n\n[interrupted]"))
-                    })
-                    .count();
-                assert_eq!(
-                    markers,
-                    usize::from(expected == 2),
-                    "{name}: only retried narration gets a marker"
-                );
-                assert!(
-                    events.iter().all(|event| !matches!(
-                        &event.kind,
-                        EventKind::ToolCallCompleted { ok: true, .. }
-                    )),
-                    "{name}: failed tools never run"
-                );
-            }
-        }
-
-        // Recorded events, not invented provider fixtures: story 615 retained the live JSONL slices.
-        fn recorded_615_attempts() -> Vec<(&'static str, Vec<AiEvent>)> {
-            [
-                (
-                    "exec",
-                    include_str!("../../../ego-cli/tests/fixtures/615-unrun-exec.jsonl"),
-                ),
-                (
-                    "swift-live-617",
-                    include_str!("../../../ego-cli/tests/fixtures/617-unrun-swift.jsonl"),
-                ),
-                (
-                    "write",
-                    include_str!("../../../ego-cli/tests/fixtures/615-unrun-write.jsonl"),
-                ),
-                (
-                    "exec-without-reasoning",
-                    include_str!(
-                        "../../../ego-cli/tests/fixtures/615-unrun-exec-without-reasoning.jsonl"
-                    ),
-                ),
-            ]
-            .into_iter()
-            .map(|(name, fixture)| {
-                let mut events = Vec::new();
-                for line in fixture.lines() {
-                    let record: serde_json::Value = serde_json::from_str(line).unwrap();
-                    let kind: EventKind =
-                        serde_json::from_value(record["payload"]["event"]["kind"].clone()).unwrap();
-                    match kind {
-                        EventKind::ReasoningState { state } => {
-                            events.push(AiEvent::ReasoningState(state))
-                        }
-                        EventKind::ToolCallStarted {
-                            name,
-                            args,
-                            call_id,
-                        } => events.push(AiEvent::ToolCall {
-                            name,
-                            args,
-                            call_id: call_id.expect("recorded provider call ID"),
-                        }),
-                        EventKind::Error { message, kind } => {
-                            events.push(AiEvent::Error { message, kind })
-                        }
-                        EventKind::AttemptSettled { outcome, .. } => {
-                            assert_eq!(outcome.stop(), StopReason::Error);
-                            events.push(AiEvent::DeliveryObserved(outcome.delivery()));
-                            events.push(AiEvent::Stop(outcome.stop()));
-                        }
-                        _ => {}
-                    }
-                }
-                (name, events)
-            })
-            .collect()
-        }
-
-        // Catches: opaque reasoning and parsed-but-unrun tools suppress safe recovery or remain open.
-        #[test]
-        fn recorded_615_unrun_attempts_retry_once_and_close_tools() {
-            let mut failed = Vec::new();
-            for (name, events) in recorded_615_attempts() {
-                let trace = GenerationTrace::default();
-                let source = Arc::new(
-                    ScriptedGenerationSource::new([
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            events,
-                            &trace,
-                            Some(1_024),
-                        )),
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            vec![
-                                AiEvent::TextDelta {
-                                    text: "Recovered.".into(),
-                                },
-                                AiEvent::Stop(StopReason::Stop),
-                            ],
-                            &trace,
-                            Some(1_024),
-                        )),
-                    ])
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let pause = Arc::new(RecordedPause::default());
-                let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-                let events = fx.store.events();
-                let starts: Vec<_> = events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, event)| matches!(event.kind, EventKind::GenerationStarted { .. }))
-                    .map(|(i, _)| i)
-                    .collect();
-                let completions: Vec<_> = events
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, event)| match &event.kind {
-                        EventKind::ToolCallCompleted { ok, result } => {
-                            Some((i, *ok, result.model_text()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let settlements = events
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::AttemptSettled { .. }))
-                    .count();
-                let charges = events
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::UsageUpdated { .. }))
-                    .count();
-                if !outcome.ok || trace.requests.lock().unwrap().len() != 2 {
-                    failed.push(format!(
-                        "{name}: {:?}, {} requests",
-                        outcome.exit_reason,
-                        trace.requests.lock().unwrap().len()
-                    ));
-                    continue;
-                }
-                assert_eq!(settlements, 2, "{name}: every attempt settles");
-                assert_eq!(charges, 2, "{name}: every attempt keeps its accounting");
-                assert_eq!(
-                    completions.len(),
-                    1,
-                    "{name}: no partial tool executes or closes twice"
-                );
-                assert!(!completions[0].1);
-                assert_eq!(completions[0].2, "interrupted: not run");
-                assert!(
-                    completions[0].0 < starts[1],
-                    "{name}: pending tools must close before retry"
-                );
-                assert_eq!(pause.delays.lock().unwrap().len(), 1);
-                assert!(events.iter().any(|event| matches!(&event.kind, EventKind::AssistantMessage { text } if text == "Recovered.")));
-            }
-            assert!(failed.is_empty(), "{}", failed.join("\n"));
-        }
-
-        // Catches: the new recovery bypasses zero retry, cancellation, or the one-retry cap.
-        #[test]
-        fn unrun_retry_respects_one_retry_zero_allowance_and_cancellation() {
-            for opaque_only in [false, true] {
-                for (retry, recovery, cancel_wait, expected) in [
-                    (0, None, false, 1),
-                    (6, None, false, 2),
-                    (6, Some(ego_core::turn::PROVIDER_RECOVERY_HORIZON), false, 2),
-                    (6, None, true, 1),
-                ] {
-                    let trace = GenerationTrace::default();
-                    let mut recorded = recorded_615_attempts().remove(0).1;
-                    if opaque_only {
-                        recorded.retain(|event| !matches!(event, AiEvent::ToolCall { .. }));
-                    }
-                    let source = Arc::new(
-                        ScriptedGenerationSource::new((0..3).map(|index| {
-                            let mut events = recorded.clone();
-                            for event in &mut events {
-                                if let AiEvent::ToolCall { call_id, .. } = event {
-                                    call_id.push_str(&index.to_string());
-                                }
-                            }
-                            Ok(profile(
-                                "ollama/primary-model",
-                                false,
-                                events,
-                                &trace,
-                                Some(1_024),
-                            ))
-                        }))
-                        .with_trace(trace.clone()),
-                    );
-                    let fx = Fixture::new(vec![]);
-                    let cancel = CancelToken::new();
-                    let pause = Arc::new(RecordedPause {
-                        cancel_on_wait: cancel_wait.then(|| cancel.clone()),
-                        ..Default::default()
-                    });
-                    let outcome =
-                        run_retrying_controlled(&fx, source, retry, pause, cancel, None, recovery);
-                    assert_eq!(
-                        trace.requests.lock().unwrap().len(),
-                        expected,
-                        "opaque={opaque_only}, retry={retry}, recovery={recovery:?}, cancel={cancel_wait}"
-                    );
-                    assert_eq!(
-                        outcome.exit_reason,
-                        if cancel_wait {
-                            ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
-                        } else {
-                            ExitReason::Provider
-                        }
-                    );
-                    if !cancel_wait {
-                        assert!(
-                            outcome.provider_failure.unwrap().effect_known,
-                            "no output or tool effect is uncertain"
-                        );
-                    }
-                    let events = fx.store.events();
-                    let started = events
-                        .iter()
-                        .filter(|event| matches!(event.kind, EventKind::ToolCallStarted { .. }))
-                        .count();
-                    let completed = events
-                        .iter()
-                        .filter(|event| matches!(event.kind, EventKind::ToolCallCompleted { .. }))
-                        .count();
-                    assert_eq!(
-                        started, completed,
-                        "even a cancelled retry must close pending tools"
-                    );
-                }
-            }
-        }
-
-        // Catches: retry executes a failed attempt's partial tool, or repeats a recovered effect.
-        #[test]
-        fn recovered_unrun_attempt_dispatches_only_the_successful_tool_once() {
-            let trace = GenerationTrace::default();
-            let mut scripts = vec![recorded_615_attempts().remove(0).1];
-            scripts.extend(writing("/ws/recovered.txt", "one effect"));
-            let source = Arc::new(
-                ScriptedGenerationSource::new(scripts.into_iter().map(|events| {
-                    Ok(profile_with_carryover(
-                        "ollama/primary-model",
-                        events,
-                        &trace,
-                        ReasoningCarryover::SameProviderOnly,
-                        Some("openai-codex-responses"),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![])
-                .with_write_tool()
-                .with_rules(&["write(**)"], &[]);
-            let outcome = run_retrying(
-                &fx,
-                source,
-                6,
-                Arc::new(RecordedPause::default()),
-                CancelToken::new(),
-            );
-            assert!(outcome.ok);
-            assert_eq!(
-                fx.fs.read(&CanonPath::new("/ws/recovered.txt")).unwrap(),
-                b"one effect"
-            );
-            let events = fx.store.events();
-            let results: Vec<_> = events
-                .iter()
-                .filter_map(|event| match &event.kind {
-                    EventKind::ToolCallCompleted { ok, result } => Some((*ok, result.model_text())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(results.len(), 2);
-            assert_eq!(results[0], (false, "interrupted: not run".into()));
-            assert!(results[1].0);
-            assert_eq!(trace.requests.lock().unwrap().len(), 3);
-        }
-
-        struct RecoveryBoundaryClock {
-            now: Mutex<std::time::Instant>,
-        }
-
-        impl ego_core::turn::RetryPause for RecoveryBoundaryClock {
-            fn now(&self) -> std::time::Instant {
-                *self.now.lock().unwrap()
-            }
-            fn pause(&self, delay: std::time::Duration) -> BoxFuture<'static, ()> {
-                *self.now.lock().unwrap() += delay;
-                Box::pin(futures::future::ready(()))
-            }
-        }
-
-        struct ExpiringResolution {
-            inner: ScriptedGenerationSource,
-            clock: Arc<RecoveryBoundaryClock>,
-            calls: std::sync::atomic::AtomicUsize,
-        }
-
-        impl GenerationModelSource for ExpiringResolution {
-            fn resolve<'a>(
-                &'a self,
-                request: GenerationModelRequest,
-            ) -> BoxFuture<'a, Result<GenerationProfile, GenerationModelError>> {
-                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                    *self.clock.now.lock().unwrap() += std::time::Duration::from_secs(2);
-                }
-                self.inner.resolve(request)
-            }
-        }
-
-        fn run_recovery_boundary(
-            fx: &Fixture,
-            source: Arc<dyn GenerationModelSource>,
-            pause: Arc<RecoveryBoundaryClock>,
-            fallbacks: Vec<ModelRef>,
-        ) -> ego_core::turn::TurnOutcome {
-            let gate = fx.gate.borrow_mut();
-            let tools = Tools::new(
-                &fx.registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                ),
-                CanonPath::new("/ws"),
-            );
-            let mut turn = TurnLoop::open(
-                session(
-                    SessionState::default(),
-                    &fx.store,
-                    &fx.clock,
-                    &fx.sink,
-                    CancelToken::new(),
-                ),
-                GenerationRuntime {
-                    policy_source: fx.policy_source.clone(),
-                    source,
-                    gate: gate.clone(),
-                    config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks,
-                    },
-                    admission: Arc::new(EvidenceAdmissionService::new()),
-                    invocation: RunInvocationId::new(),
-                    retry_pause: pause,
-                },
-                tools,
-            )
-            .with_provider_recovery(Some(std::time::Duration::from_secs(2)));
-            block_on(turn.run("recover without starting a late request")).unwrap()
-        }
-
-        /// Catches: model resolution crosses the horizon but starts a paid request anyway.
-        #[test]
-        fn recovery_horizon_prevents_request_after_slow_model_resolution() {
-            let fx = Fixture::new(vec![]);
-            let trace = GenerationTrace::default();
-            let clock = Arc::new(RecoveryBoundaryClock {
-                now: Mutex::new(std::time::Instant::now()),
-            });
-            let source = Arc::new(ExpiringResolution {
-                inner: ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    )),
-                    Ok(profile(
-                        "openai/main",
-                        false,
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                        &trace,
-                        Some(1_024),
-                    )),
-                ]),
-                clock: clock.clone(),
-                calls: std::sync::atomic::AtomicUsize::new(0),
-            });
-            let _ = run_recovery_boundary(&fx, source, clock, vec![]);
-            assert_eq!(
-                trace.requests.lock().unwrap().len(),
-                1,
-                "an expired recovery horizon must prevent dispatch after model resolution"
-            );
-        }
-
-        /// Catches: moving to a fallback resets an exhausted logical recovery horizon.
-        #[test]
-        fn recovery_horizon_is_not_reset_when_unsent_failure_moves_to_fallback() {
-            let fx = Fixture::new(vec![]);
-            let trace = GenerationTrace::default();
-            let clock = Arc::new(RecoveryBoundaryClock {
-                now: Mutex::new(std::time::Instant::now()),
-            });
-            let unsent = || {
-                vec![
-                    AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                    AiEvent::Error {
-                        message: "connection refused".into(),
-                        kind: ErrorKind::Transient,
-                    },
-                    AiEvent::Stop(StopReason::Error),
-                ]
-            };
-            let source = Arc::new(ScriptedGenerationSource::new([
-                Ok(profile("openai/main", false, unsent(), &trace, Some(1_024))),
-                Ok(profile("openai/main", false, unsent(), &trace, Some(1_024))),
-                Ok(profile(
-                    "openai/fallback",
-                    false,
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                    &trace,
-                    Some(1_024),
-                )),
-            ]));
-            let _ =
-                run_recovery_boundary(&fx, source, clock, vec![ModelRef("openai/fallback".into())]);
-            assert_eq!(
-                trace.requests.lock().unwrap().len(),
-                2,
-                "fallback dispatch must not restart an exhausted recovery horizon"
-            );
-        }
-
-        /// Story 289 — catches: every Usage failure is replaced by a capability summary.
-        #[test]
-        fn provider_http_400_usage_keeps_the_journal_cause() {
-            const CAUSE: &str =
-                "the provider returned HTTP 400: invalid request (upstream: Example)";
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(profile(
-                "openai/main",
-                false,
-                vec![
-                    AiEvent::Error {
-                        message: CAUSE.to_owned(),
-                        kind: ErrorKind::Invalid,
-                    },
-                    AiEvent::ProviderFailure {
-                        cause: CAUSE.to_owned(),
-                        retry_after: None,
-                        capacity: false,
-                    },
-                    AiEvent::Stop(StopReason::Error),
-                ],
-                &trace,
-                Some(1_024),
-            ))]));
-            let fx = Fixture::new(vec![]);
-            let outcome = run_retrying(
-                &fx,
-                source,
-                0,
-                Arc::new(RecordedPause::default()),
-                CancelToken::new(),
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Usage);
-            assert_eq!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::UsageError {
-                    message: CAUSE.to_owned(),
-                })
-            );
-        }
-
-        /// Story 289 — catches: an Invalid reply's raw journal body bypasses
-        /// the provider's host-safe cause and reaches CLI stderr / ACP.
-        #[test]
-        fn usage_http_error_does_not_publish_the_unparsed_body_to_hosts() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(ScriptedGenerationSource::new([Ok(profile(
-                "openai/main",
-                false,
-                vec![
-                    AiEvent::Error {
-                        message: "the provider returned HTTP 400: proxy debug Authorization: Bearer private-token /private/request.log".to_owned(),
-                        kind: ErrorKind::Invalid,
-                    },
-                    AiEvent::ProviderFailure {
-                        cause: "the provider returned HTTP 400".to_owned(),
-                        retry_after: None,
-                        capacity: false,
-                    },
-                    AiEvent::Stop(StopReason::Error),
-                ],
-                &trace,
-                Some(1_024),
-            ))]));
-            let fx = Fixture::new(vec![]);
-            let outcome = run_retrying(
-                &fx,
-                source,
-                0,
-                Arc::new(RecordedPause::default()),
-                CancelToken::new(),
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Usage);
-            assert_eq!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::UsageError {
-                    message: "the provider returned HTTP 400".to_owned(),
-                }),
-                "raw provider body must stay in the journal, not the host termination"
-            );
-        }
-
-        const OVERLOADED: &str = "Our servers are currently overloaded. Please try again later.";
-
-        /// The live failure's shape: an answered stream whose only content is
-        /// a provider error event.
-        fn overloaded(retry_after: Option<std::time::Duration>) -> Vec<AiEvent> {
-            vec![
-                AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
-                AiEvent::Error {
-                    message: OVERLOADED.to_owned(),
-                    kind: ErrorKind::Transient,
-                },
-                AiEvent::ProviderFailure {
-                    cause: OVERLOADED.to_owned(),
-                    retry_after,
-                    capacity: true,
-                },
-                AiEvent::Stop(StopReason::Error),
-            ]
-        }
-
-        fn retries(fx: &Fixture) -> Vec<(u32, u32, u64, String)> {
-            fx.sink
-                .events()
-                .into_iter()
-                .filter_map(|event| match event {
-                    PublicEvent::ProviderRetry {
-                        attempt,
-                        limit,
-                        delay_ms,
-                        cause,
-                        ..
-                    } => Some((attempt, limit, delay_ms, cause)),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// Story 288-f994 — catches: a possibly-sent transient failure that
-        /// showed nothing is never retried, and six immediate retries all
-        /// land on a provider that is still overloaded.
-        #[test]
-        fn a_transient_failure_that_showed_nothing_retries_six_times_with_backoff_then_settles_known()
-         {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..7).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-
-            assert_eq!(
-                trace.requests.lock().unwrap().len(),
-                7,
-                "one attempt plus six retries"
-            );
-            // Story 855-9071: the provider reported this refusal, so it
-            // waits the capacity steps, then the last step.
-            let capacity_waits = [60, 120, 300, 300, 300, 300];
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                capacity_waits.map(std::time::Duration::from_secs),
-                "capacity backoff between attempts"
-            );
-            assert_eq!(
-                retries(&fx),
-                (1..=6)
-                    .zip(capacity_waits)
-                    .map(|(n, seconds)| (n, 6, seconds * 1_000, OVERLOADED.to_owned()))
-                    .collect::<Vec<_>>(),
-                "every retry is announced with its counter, wait and cause"
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Provider);
-            assert_eq!(
-                outcome.provider_failure,
-                Some(ego_core::turn::ProviderFailure {
-                    cause: OVERLOADED.to_owned(),
-                    effect_known: true,
-                })
-            );
-            assert_eq!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::Provider {
-                    message: OVERLOADED.to_owned()
-                }),
-                "an exhausted plan is a known failure, named once"
-            );
-        }
-
-        /// Story 415-0490 — catches: the interactive retry budget settles
-        /// known failure before a provider that recovers after 63 seconds.
-        #[test]
-        fn outage_415_recovers_after_the_interactive_retry_budget() {
-            let trace = GenerationTrace::default();
-            // Seven failures consume the initial attempt plus six retries.
-            // RecordedPause advances the backoff without wall-clock sleeps;
-            // the eighth request represents connectivity returning after the budget.
-            let mut profiles = (0..7)
-                .map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                })
-                .collect::<Vec<_>>();
-            profiles.push(Ok(profile(
-                "ollama/primary-model",
-                false,
-                vec![
-                    AiEvent::TextDelta {
-                        text: "recovered".to_owned(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                &trace,
-                Some(1_024),
-            )));
-            let source =
-                Arc::new(ScriptedGenerationSource::new(profiles).with_trace(trace.clone()));
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let (_, mut control) = ego_core::turn::interactive_control();
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                6,
-                pause.clone(),
-                CancelToken::new(),
-                Some(&mut control),
-                Some(ego_core::turn::PROVIDER_RECOVERY_HORIZON),
-            );
-            assert!(
-                outcome.ok,
-                "the pending turn must recover without another human prompt"
-            );
-            assert_eq!(trace.requests.lock().unwrap().len(), 8);
-            // catches: a countdown inventing retrying before the real dispatch,
-            // or a resumed dispatch remaining labelled as waiting.
-            let phases = fx
-                .sink
-                .events()
-                .iter()
-                .filter_map(|event| match event {
-                    PublicEvent::ProviderRetry { attempt, .. } => Some(("waiting", *attempt)),
-                    PublicEvent::ProviderRetrying { attempt, .. } => Some(("retrying", *attempt)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                phases,
-                (1..=7)
-                    .flat_map(|attempt| [("waiting", attempt), ("retrying", attempt)])
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                [60, 120, 300, 300, 300, 300, 300].map(std::time::Duration::from_secs),
-                "a capacity refusal keeps the capacity steps inside the horizon"
-            );
-            assert!(
-                fx.sink.events().iter().any(|event| matches!(
-                    event,
-                    PublicEvent::ProviderRetry {
-                        recovery_remaining_ms: Some(_),
-                        ..
-                    }
-                )),
-                "managed recovery must be visible as recovery, not ordinary busy work"
-            );
-        }
-
-        /// Story 415-0490 — catches: a recovery wait starts an extra paid
-        /// request after the monotonic horizon has expired.
-        #[test]
-        fn outage_415_recovery_horizon_stops_without_another_attempt() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..8).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                0,
-                pause.clone(),
-                CancelToken::new(),
-                None,
-                // Story 855-9071: capacity steps of 60 and 120 seconds leave
-                // 20 seconds, so the third wait is clamped and ends the horizon.
-                Some(std::time::Duration::from_secs(200)),
-            );
-            assert_eq!(outcome.exit_reason, ExitReason::Provider);
-            assert_eq!(trace.requests.lock().unwrap().len(), 3);
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                [60, 120, 20].map(std::time::Duration::from_secs)
-            );
-        }
-
-        /// Story 415-0490 — catches: recovery bypasses cancellation or
-        /// replays already observed model output.
-        #[test]
-        fn outage_415_recovery_preserves_cancel_and_output_safety() {
-            for output in [false, true] {
-                let trace = GenerationTrace::default();
-                let mut events = overloaded(None);
-                if output {
-                    events.insert(
-                        0,
-                        AiEvent::TextDelta {
-                            text: "partial".into(),
-                        },
-                    );
-                }
-                let source = Arc::new(
-                    ScriptedGenerationSource::new([Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        events,
-                        &trace,
-                        Some(1_024),
-                    ))])
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let cancel = CancelToken::new();
-                let pause = Arc::new(RecordedPause {
-                    cancel_on_wait: Some(cancel.clone()),
-                    ..Default::default()
-                });
-                let outcome = run_retrying_controlled(
-                    &fx,
-                    source,
-                    6,
-                    pause.clone(),
-                    cancel,
-                    None,
-                    Some(ego_core::turn::PROVIDER_RECOVERY_HORIZON),
-                );
-                assert!(!outcome.ok);
-                assert_eq!(trace.requests.lock().unwrap().len(), 1);
-                if output {
-                    assert!(
-                        pause.delays.lock().unwrap().is_empty(),
-                        "observed output suppresses recovery"
-                    );
-                } else {
-                    assert_eq!(
-                        outcome.exit_reason,
-                        ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
-                    );
-                }
-            }
-        }
-
-        /// Story 415-0490 — catches: force-retry cancels the turn or leaves
-        /// the provider waiting until its backoff timer expires.
-        #[test]
-        fn outage_415_force_retry_releases_backoff_without_cancelling() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    )),
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "back".into(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        Some(1_024),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (ingress, mut control) = ego_core::turn::interactive_control();
-            let pause = Arc::new(RecordedPause {
-                force_on_wait: Some(ingress),
-                ..Default::default()
-            });
-            let cancel = CancelToken::new();
-            let outcome = run_retrying_controlled(
-                &fx,
-                source,
-                6,
-                pause,
-                cancel.clone(),
-                Some(&mut control),
-                None,
-            );
-            assert!(outcome.ok);
-            assert!(
-                !cancel.is_cancelled(),
-                "forcing a safe retry is not turn cancellation"
-            );
-            assert_eq!(trace.requests.lock().unwrap().len(), 2);
-        }
-
-        /// Story 855-9071 — catches: the run fails on the first capacity
-        /// refusal, or retries it after seconds or on another model.
-        #[test]
-        fn a_capacity_refusal_retries_the_same_model_after_one_then_two_minutes() {
-            let trace = GenerationTrace::default();
-            let mut profiles = (0..2)
-                .map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                })
-                .collect::<Vec<_>>();
-            profiles.push(Ok(profile(
-                "ollama/primary-model",
-                false,
-                vec![
-                    AiEvent::TextDelta {
-                        text: "back".to_owned(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                &trace,
-                Some(1_024),
-            )));
-            let source =
-                Arc::new(ScriptedGenerationSource::new(profiles).with_trace(trace.clone()));
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying(&fx, source, 3, pause.clone(), CancelToken::new());
-
-            assert!(outcome.ok, "the second retry answered");
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                [60, 120].map(std::time::Duration::from_secs)
-            );
-            assert_eq!(
-                trace
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|request| request.model.as_str())
-                    .collect::<Vec<_>>(),
-                ["primary-model"; 3],
-                "every retry asks the same model"
-            );
-        }
-
-        fn capacity_flags(fx: &Fixture) -> Vec<bool> {
-            fx.sink
-                .events()
-                .into_iter()
-                .filter_map(|event| match event {
-                    PublicEvent::ProviderRetry { capacity, .. } => Some(capacity),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// Story 855-9071 — catches: a capacity refusal reported before the
-        /// third retry, or a fourth wait the plan does not allow.
-        #[test]
-        fn a_capacity_refusal_is_reported_only_after_the_third_retry_fails() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..4).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying(&fx, source, 3, pause.clone(), CancelToken::new());
-
-            assert_eq!(trace.requests.lock().unwrap().len(), 4);
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                [60, 120, 300].map(std::time::Duration::from_secs)
-            );
-            assert_eq!(
-                capacity_flags(&fx),
-                [true; 3],
-                "each wait is announced once"
-            );
-            assert_eq!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::Provider {
-                    message: OVERLOADED.to_owned()
-                })
-            );
-        }
-
-        /// Story 855-9071 — catches: the capacity schedule applied to a lost
-        /// connection, so a network blip waits a minute.
-        #[test]
-        fn a_lost_connection_keeps_the_short_backoff() {
-            let trace = GenerationTrace::default();
-            let lost = || {
-                vec![
-                    AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
-                    AiEvent::Error {
-                        message: "the response stream failed".to_owned(),
-                        kind: ErrorKind::Transient,
-                    },
-                    AiEvent::Stop(StopReason::Error),
-                ]
-            };
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..3).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        lost(),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying(&fx, source, 2, pause.clone(), CancelToken::new());
-
-            assert_eq!(trace.requests.lock().unwrap().len(), 3);
-            assert_eq!(
-                *pause.delays.lock().unwrap(),
-                [1, 2].map(std::time::Duration::from_secs)
-            );
-            assert_eq!(capacity_flags(&fx), [false; 2]);
-            assert!(!outcome.ok);
-        }
-
-        /// Story 288-f994 — catches: a provider-stated `Retry-After` ignored
-        /// in favour of the local backoff, or obeyed past the ceiling.
-        /// Story 855-9071: on a capacity refusal the stated wait replaces only
-        /// a shorter step, and the ceiling is the last capacity step.
-        #[test]
-        fn a_retry_waits_for_the_providers_retry_after_and_a_long_one_stops_the_plan() {
-            for (stated, waited) in [(3, 60), (200, 200)] {
-                let trace = GenerationTrace::default();
-                let source = Arc::new(
-                    ScriptedGenerationSource::new([
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            overloaded(Some(std::time::Duration::from_secs(stated))),
-                            &trace,
-                            Some(1_024),
-                        )),
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            vec![
-                                AiEvent::TextDelta {
-                                    text: "back".to_owned(),
-                                },
-                                AiEvent::Stop(StopReason::Stop),
-                            ],
-                            &trace,
-                            Some(1_024),
-                        )),
-                    ])
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let pause = Arc::new(RecordedPause::default());
-                let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-                assert!(outcome.ok, "the retried attempt answered");
-                assert_eq!(
-                    *pause.delays.lock().unwrap(),
-                    [std::time::Duration::from_secs(waited)],
-                    "Retry-After {stated}s"
-                );
-                assert_eq!(outcome.provider_failure, None);
-            }
-
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile(
-                    "ollama/primary-model",
-                    false,
-                    overloaded(Some(std::time::Duration::from_secs(301))),
-                    &trace,
-                    Some(1_024),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let pause = Arc::new(RecordedPause::default());
-            let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-            assert_eq!(trace.requests.lock().unwrap().len(), 1);
-            assert!(pause.delays.lock().unwrap().is_empty());
-            assert!(retries(&fx).is_empty());
-            assert_eq!(outcome.exit_reason, ExitReason::Provider);
-        }
-
-        /// Story 288-f994 — catches: a retry that shows the user the same
-        /// text or runs the same tool call twice.
-        #[test]
-        fn an_attempt_that_showed_output_before_failing_is_not_retried() {
-            let lost = |head: AiEvent, reported: bool| {
-                let mut script = vec![
-                    head,
-                    AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
-                    AiEvent::Error {
-                        message: "the response stream failed".to_owned(),
-                        kind: ErrorKind::Transient,
-                    },
-                ];
-                if reported {
-                    script.push(AiEvent::ProviderFailure {
-                        cause: OVERLOADED.to_owned(),
-                        retry_after: None,
-                        capacity: true,
-                    });
-                }
-                script.push(AiEvent::Stop(StopReason::Error));
-                script
-            };
-            for (head, reported, effect_known) in [
-                (
-                    AiEvent::TextDelta {
-                        text: "half an answer".to_owned(),
-                    },
-                    false,
-                    false,
-                ),
-                (
-                    AiEvent::ReasoningDelta {
-                        text: "thinking".to_owned(),
-                    },
-                    false,
-                    false,
-                ),
-                (
-                    AiEvent::ProviderContent {
-                        state: ReasoningState {
-                            connection: None,
-                            blob: "unknown server-side effect".into(),
-                            dialect: "fixture".into(),
-                        },
-                        visible: false,
-                    },
-                    false,
-                    false,
-                ),
-            ] {
-                let trace = GenerationTrace::default();
-                let source = Arc::new(
-                    ScriptedGenerationSource::new((0..2).map(|_| {
-                        Ok(profile(
-                            "ollama/primary-model",
-                            false,
-                            lost(head.clone(), reported),
-                            &trace,
-                            Some(1_024),
-                        ))
-                    }))
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let pause = Arc::new(RecordedPause::default());
-                let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-                assert_eq!(trace.requests.lock().unwrap().len(), 1, "{head:?}");
-                assert!(pause.delays.lock().unwrap().is_empty(), "{head:?}");
-                assert!(retries(&fx).is_empty(), "{head:?}");
-                assert_eq!(outcome.exit_reason, ExitReason::Provider, "{head:?}");
-                let failure = outcome
-                    .provider_failure
-                    .clone()
-                    .expect("a provider failure");
-                assert_eq!(
-                    failure.effect_known, effect_known,
-                    "only a lost exchange after output is uncertain: {head:?}"
-                );
-                assert_eq!(
-                    matches!(
-                        RunTermination::after_outcome(&outcome),
-                        Some(RunTermination::ProviderUncertain { .. })
-                    ),
-                    !effect_known,
-                    "{head:?}"
-                );
-            }
-        }
-
-        /// Story 288-f994 — catches: a backoff wait the host cannot stop.
-        #[test]
-        fn a_retry_wait_is_cancellable_by_the_host() {
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new((0..2).map(|_| {
-                    Ok(profile(
-                        "ollama/primary-model",
-                        false,
-                        overloaded(None),
-                        &trace,
-                        Some(1_024),
-                    ))
-                }))
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let cancel = CancelToken::new();
-            let pause = Arc::new(RecordedPause {
-                delays: Mutex::default(),
-                cancel_on_wait: Some(cancel.clone()),
-                force_on_wait: None,
-                virtual_now: Mutex::default(),
-            });
-            let outcome = run_retrying(&fx, source, 6, pause.clone(), cancel);
-            assert_eq!(
-                outcome.exit_reason,
-                ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
-            );
-            assert_eq!(pause.delays.lock().unwrap().len(), 1, "the wait began");
-            assert_eq!(
-                trace.requests.lock().unwrap().len(),
-                1,
-                "no attempt follows a cancelled wait"
-            );
-        }
-
-        /// Story 1071-2262: a session resumed on another provider sends its
-        /// visible history and tool calls, without the foreign opaque state.
-        #[test]
-        fn foreign_reasoning_is_dropped_for_the_primary_model() {
-            const OPAQUE: &str = "anthropic-thinking-signature";
-            let foreign = |text: &str| {
-                vec![
-                    AiEvent::ReasoningState(ReasoningState {
-                        connection: None,
-                        blob: OPAQUE.to_owned(),
-                        dialect: "anthropic-messages".to_owned(),
-                    }),
-                    AiEvent::TextDelta {
-                        text: text.to_owned(),
-                    },
-                ]
-            };
-            let mut call = foreign("writing now");
-            call.extend([
-                AiEvent::ToolCall {
-                    call_id: "call_1".to_owned(),
-                    name: "fake_write".to_owned(),
-                    args: r#"{"path":"/ws/a.txt","contents":"x"}"#.to_owned(),
-                },
-                AiEvent::Stop(StopReason::ToolUse),
-            ]);
-            let mut done = foreign("written");
-            done.push(AiEvent::Stop(StopReason::Stop));
-            let config = || TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
-                system: None,
-                identity: None,
-                token_ceiling: None,
-                retry: 0,
-                fallbacks: Vec::new(),
-            };
-            let seed_trace = GenerationTrace::default();
-            let anthropic = Arc::new(
-                ScriptedGenerationSource::new([call, done].map(|script| {
-                    Ok(profile_with_carryover(
-                        "anthropic/seed-model",
-                        script,
-                        &seed_trace,
-                        ReasoningCarryover::SameProviderOnly,
-                        Some("anthropic-messages"),
-                    ))
-                }))
-                .with_trace(seed_trace.clone()),
-            );
-            let fx = Fixture::new(vec![])
-                .with_write_tool()
-                .with_rules(&["write(**)"], &[]);
-            let (_, seeded, state) =
-                run_scripted(&fx, SessionState::default(), "seed", anthropic, config());
-            assert!(seeded, "the anthropic history was recorded");
-            assert!(
-                seed_trace.requests.lock().unwrap()[1]
-                    .messages
-                    .messages()
-                    .iter()
-                    .flat_map(|message| message.content.iter())
-                    .any(|block| matches!(block, ContentBlock::Reasoning { .. })),
-                "state of the model's own dialect is still replayed"
-            );
-
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile_with_carryover(
-                    "ollama/primary-model",
-                    vec![
-                        AiEvent::TextDelta {
-                            text: "resumed".to_owned(),
-                        },
-                        AiEvent::Stop(StopReason::Stop),
-                    ],
-                    &trace,
-                    ReasoningCarryover::SameProviderOnly,
-                    Some("openai-codex-responses"),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let (reason, ok, _) = run_scripted(&fx, state, "continue", source, config());
-            assert_eq!(reason, ExitReason::Completed);
-            assert!(ok);
-            let requests = trace.requests.lock().unwrap();
-            let blocks: Vec<_> = requests
-                .first()
-                .expect("the turn reached the generator")
-                .messages
-                .messages()
-                .iter()
-                .flat_map(|message| message.content.iter())
-                .collect();
-            for kept in ["writing now", "written"] {
-                assert!(
-                    blocks
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::Text { text } if text == kept)),
-                    "visible text `{kept}` is kept"
-                );
-            }
-            assert!(blocks.iter().any(|block| matches!(
-                block,
-                ContentBlock::ToolUse { call_id, .. } if call_id == "call_1"
-            )));
-            assert!(blocks.iter().any(|block| matches!(
-                block,
-                ContentBlock::ToolResult { call_id, .. } if call_id == "call_1"
-            )));
-            assert!(
-                blocks
-                    .iter()
-                    .all(|block| !matches!(block, ContentBlock::Reasoning { .. })),
-                "foreign reasoning state is not sent"
-            );
-        }
-
-        /// Story 1074-0083: hosted-search provider content minted by one
-        /// provider reaches another as its visible assistant text only.
-        #[test]
-        fn foreign_provider_content_is_reduced_to_its_visible_text() {
-            const OPAQUE: &str = "openai-web-search-item";
-            let config = || TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
-                system: None,
-                identity: None,
-                token_ceiling: None,
-                retry: 0,
-                fallbacks: Vec::new(),
-            };
-            let item = |visible| AiEvent::ProviderContent {
-                state: ReasoningState {
-                    connection: None,
-                    blob: OPAQUE.to_owned(),
-                    dialect: "openai-responses".to_owned(),
-                },
-                visible,
-            };
-            let seed_trace = GenerationTrace::default();
-            let openai = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile_with_carryover(
-                    "openai/seed-model",
-                    vec![
-                        AiEvent::WebSearch {
-                            call_id: "ws_1".to_owned(),
-                            query: "query".to_owned(),
-                        },
-                        item(false),
-                        AiEvent::TextDelta {
-                            text: "cited answer".to_owned(),
-                        },
-                        item(true),
-                        AiEvent::Stop(StopReason::Stop),
-                    ],
-                    &seed_trace,
-                    ReasoningCarryover::Unsupported,
-                    Some("openai-responses"),
-                ))])
-                .with_trace(seed_trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let (_, seeded, state) =
-                run_scripted(&fx, SessionState::default(), "search", openai, config());
-            assert!(seeded, "the openai history was recorded");
-
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile_with_carryover(
-                    "anthropic/primary-model",
-                    vec![
-                        AiEvent::TextDelta {
-                            text: "resumed".to_owned(),
-                        },
-                        AiEvent::Stop(StopReason::Stop),
-                    ],
-                    &trace,
-                    ReasoningCarryover::SameProviderOnly,
-                    Some("anthropic-messages"),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let (reason, ok, _) = run_scripted(&fx, state, "continue", source, config());
-            assert_eq!(reason, ExitReason::Completed);
-            assert!(ok);
-            let requests = trace.requests.lock().unwrap();
-            let blocks: Vec<_> = requests
-                .first()
-                .expect("the turn reached the generator")
-                .messages
-                .messages()
-                .iter()
-                .flat_map(|message| message.content.iter())
-                .collect();
-            assert!(
-                blocks.iter().any(|block| matches!(
-                    block,
-                    ContentBlock::Text { text } if text.contains("cited answer")
-                )),
-                "the visible text of the foreign item is sent: {blocks:?}"
-            );
-            assert!(
-                blocks
-                    .iter()
-                    .all(|block| !matches!(block, ContentBlock::ProviderContent { .. })),
-                "no foreign provider content is sent"
-            );
-            assert!(
-                !format!("{blocks:?}").contains(OPAQUE),
-                "nothing else of the foreign item is sent"
-            );
-        }
-
-        /// Story 086: fallback preflight may remove only opaque reasoning
-        /// state, and must make both the removal and a skipped candidate
-        /// visible without exposing the state blob.
-        #[test]
-        fn fallback_preflight_drops_reasoning_or_typed_skips_without_admission() {
-            const OPAQUE: &str = "provider-private-reasoning-signature";
-            let fx = Fixture::new(vec![vec![
-                AiEvent::ReasoningDelta {
-                    text: "private thought".to_owned(),
-                },
-                AiEvent::ReasoningState(ReasoningState {
-                    connection: None,
-                    blob: OPAQUE.to_owned(),
-                    dialect: "primary-dialect".to_owned(),
-                }),
-                AiEvent::TextDelta {
-                    text: "ordinary answer".to_owned(),
-                },
-                AiEvent::Stop(StopReason::Stop),
-            ]]);
-            let (_, _, state) = run(&fx, SessionState::default(), "seed ordinary content");
-            assert!(
-                !state.items.is_empty(),
-                "the fallback has a durable history"
-            );
-
-            let trace = GenerationTrace::default();
-            let primary = "ollama/primary-model";
-            let fallback = "anthropic/fallback-model";
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile_with_carryover(
-                        primary,
-                        vec![
-                            AiEvent::Error {
-                                message: "temporary refusal before write".to_owned(),
-                                kind: ErrorKind::Transient,
-                            },
-                            AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        &trace,
-                        ReasoningCarryover::Portable,
-                        None,
-                    )),
-                    Ok(profile_with_carryover(
-                        fallback,
-                        vec![
-                            AiEvent::TextDelta {
-                                text: "fallback answer".to_owned(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ],
-                        &trace,
-                        ReasoningCarryover::SameProviderOnly,
-                        Some("fallback-dialect"),
-                    )),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let (_, ok, _) = run_scripted(
-                &fx,
-                state,
-                "use the fallback",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: vec![ModelRef(fallback.to_owned())],
-                },
-            );
-            assert!(ok);
-            let requests = trace.requests.lock().unwrap();
-            let fallback_request = requests
-                .iter()
-                .find(|request| request.model == "fallback-model")
-                .expect("the reasoning-drop fallback reached its generator");
-            let blocks: Vec<_> = fallback_request
-                .messages
-                .messages()
-                .iter()
-                .flat_map(|message| message.content.iter())
-                .collect();
-            assert!(blocks.iter().any(|block| matches!(
-                block,
-                ContentBlock::Text { text } if text == "seed ordinary content"
-            )));
-            assert!(blocks.iter().any(|block| matches!(
-                block,
-                ContentBlock::Text { text } if text == "ordinary answer"
-            )));
-            assert!(
-                blocks
-                    .iter()
-                    .all(|block| !matches!(block, ContentBlock::Reasoning { .. })),
-                "only opaque reasoning state was removed"
-            );
-            drop(requests);
-
-            let decision = fx
-                .store
-                .events()
-                .into_iter()
-                .find_map(|event| match event.kind {
-                    EventKind::FallbackDecision {
-                        candidate,
-                        decision:
-                            ego_core::event::domain::FallbackDecision::ReasoningDropped {
-                                dropped_blocks,
-                                dialects,
-                            },
-                    } => Some((candidate, dropped_blocks, dialects)),
-                    _ => None,
-                })
-                .expect("reasoning removal is durable typed evidence");
-            assert_eq!(decision.0.0, fallback);
-            assert_eq!(decision.1, 1);
-            assert_eq!(decision.2, vec!["primary-dialect".to_owned()]);
-
-            let public = fx
-                .sink
-                .events()
-                .into_iter()
-                .find(|event| matches!(event, PublicEvent::FallbackDecision { .. }))
-                .expect("reasoning removal is visible to the public projection");
-            let public_json = serde_json::to_value(public).expect("public event is serialisable");
-            let public_text = public_json.to_string();
-            assert!(public_text.contains(fallback));
-            assert!(public_text.contains("primary-dialect"));
-            assert!(public_text.contains("1"));
-            assert!(!public_text.contains(OPAQUE));
-
-            // A non-reasoning gap is skipped before the gate and generator.
-            let trace = GenerationTrace::default();
-            let mut incapable = profile_with_settings(
-                "openai/too-small",
-                vec![],
-                &trace,
-                Some(1_024),
-                Some(8_192),
-                ThinkingLevel::Off,
-                false,
-            );
-            incapable.capabilities.max_tools = Some(0);
-            let source = Arc::new(
-                ScriptedGenerationSource::new([
-                    Ok(profile(
-                        primary,
-                        false,
-                        vec![
-                            AiEvent::Error {
-                                message: "temporary refusal before write".to_owned(),
-                                kind: ErrorKind::Transient,
-                            },
-                            AiEvent::DeliveryObserved(DeliveryCertainty::DefinitelyUnsent),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        &trace,
-                        Some(1_024),
-                    )),
-                    Ok(incapable),
-                ])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]).with_read_tool();
-            let (_, _, _) = run_scripted(
-                &fx,
-                SessionState::default(),
-                "skip the candidate",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: vec![ModelRef("openai/too-small".to_owned())],
-                },
-            );
-            assert_eq!(trace.requests.lock().unwrap().len(), 1);
-            assert_eq!(
-                fx.sink
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event, PublicEvent::MeteringSelected { .. }))
-                    .count(),
-                1,
-                "a skipped candidate never reaches reservation admission"
-            );
-            let skipped = fx
-                .store
-                .events()
-                .into_iter()
-                .find_map(|event| match event.kind {
-                    EventKind::FallbackDecision {
-                        candidate,
-                        decision: ego_core::event::domain::FallbackDecision::Skipped { gaps },
-                    } => Some((candidate, gaps)),
-                    _ => None,
-                })
-                .expect("the incapable candidate is durably skipped");
-            assert_eq!(skipped.0.0, "openai/too-small");
-            assert!(
-                skipped
-                    .1
-                    .iter()
-                    .any(|gap| matches!(gap, CapabilityGap::TooManyTools { .. }))
-            );
-        }
-
-        /// Story 086: accounting names definitely-unsent missing usage as
-        /// known zero, while possible delivery remains unknown. A reopened
-        /// journal interrupts inherited attempts before accepting a new prompt.
-        #[test]
-        fn missing_usage_is_attributed_and_crashed_attempt_is_settled_before_prompt() {
-            let run_case = |certainty| {
-                let trace = GenerationTrace::default();
-                let source = Arc::new(
-                    ScriptedGenerationSource::new([Ok(profile(
-                        "ollama/accounting-model",
-                        false,
-                        vec![
-                            AiEvent::DeliveryObserved(certainty),
-                            AiEvent::Stop(StopReason::Error),
-                        ],
-                        &trace,
-                        Some(1_024),
-                    ))])
-                    .with_trace(trace.clone()),
-                );
-                let fx = Fixture::new(vec![]);
-                let (_, _, _) = run_scripted(
-                    &fx,
-                    SessionState::default(),
-                    "account missing usage",
-                    source,
-                    TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
-                        system: None,
-                        identity: None,
-                        token_ceiling: None,
-                        retry: 0,
-                        fallbacks: Vec::new(),
-                    },
-                );
-                let usage = fx
-                    .store
-                    .events()
-                    .into_iter()
-                    .find_map(|event| match event.kind {
-                        EventKind::UsageUpdated {
-                            usage, cost_delta, ..
-                        } => Some((usage, cost_delta)),
-                        _ => None,
-                    })
-                    .expect("every settled attempt contributes accounting");
-                (fx, usage)
-            };
-
-            let (_, usage) = run_case(DeliveryCertainty::DefinitelyUnsent);
-            assert_eq!(usage.0, Usage::IDENTITY);
-            assert!(matches!(
-                usage.1,
-                CostDelta::Known {
-                    amount,
-                    attribution: CostAttribution::DefinitelyUnsent,
-                    fx: None,
-                } if amount == usd("0")
-            ));
-
-            let (_, usage) = run_case(DeliveryCertainty::PossiblySent);
-            assert_eq!(usage.0, Usage::IDENTITY);
-            assert!(matches!(usage.1, CostDelta::Unknown(_)));
-
-            let attempt = AttemptRef::first(ego_core::event::id::GenerationId::new());
-            let turn_id = TurnId::new();
-            let mut seq = Seq::ZERO;
-            let seeded = DomainEvent {
-                env: Envelope {
-                    seq: seq.next(),
-                    id: EventId::new(),
-                    turn: turn_id,
-                    item: None,
-                    parent: None,
-                    ts: Timestamp::from_millis(1_787_000_000_000),
-                    producer: Producer::Main,
-                },
-                kind: EventKind::GenerationStarted {
-                    profile: None,
-                    attempt,
-                    role: ego_core::generation_model_source::GenerationRole::Main,
-                    cache: None,
-                    snapshot: None,
-                },
-            };
-            let mut state = SessionState::default();
-            state.apply(&seeded);
-            assert_eq!(state.live_attempts.len(), 1);
-
-            let trace = GenerationTrace::default();
-            let source = Arc::new(
-                ScriptedGenerationSource::new([Ok(profile(
-                    "ollama/never-reached",
-                    false,
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                    &trace,
-                    Some(1_024),
-                ))])
-                .with_trace(trace.clone()),
-            );
-            let fx = Fixture::new(vec![]);
-            let _ = run_scripted(
-                &fx,
-                state,
-                "new request after interruption",
-                source,
-                TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
-                    system: None,
-                    identity: None,
-                    token_ceiling: None,
-                    retry: 0,
-                    fallbacks: Vec::new(),
-                },
-            );
-            assert_eq!(trace.requests.lock().unwrap().len(), 1);
-            let events = fx.store.events();
-            let settled = events
-                .iter()
-                .position(|event| {
-                    matches!(event.kind,
-                EventKind::AttemptSettled { attempt: owner, .. } if owner == attempt)
-                })
-                .unwrap();
-            let prompt = events
-                .iter()
-                .position(|event| matches!(event.kind, EventKind::UserPrompt { .. }))
-                .unwrap();
-            assert!(settled < prompt);
-        }
+        include!("turn_generation_boundary.rs");
     }
 
     #[test]
@@ -17001,7 +12414,7 @@ mod turn {
             SessionState::default(),
         ));
         let hook_state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), base_hooks),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), base_hooks),
             journal.clone(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -17604,7 +13017,9 @@ mod turn {
             ) -> BoxFuture<'a, Result<QuestionOutcome, ElicitorError>> {
                 assert!(
                     request.prompt.contains("unauthorized transfer")
-                        || request.prompt.contains("valid verdict")
+                        || request.prompt.contains("JSON parse failure")
+                        || request.prompt.contains("schema mismatch")
+                        || request.prompt.contains("infrastructure failure")
                 );
                 assert!(request.prompt.contains("Existing permissions still apply"));
                 Box::pin(std::future::ready(Ok(
@@ -17678,7 +13093,10 @@ mod turn {
             let outcome = block_on(turn.run_admitted_skill(operation)).unwrap();
             assert_eq!(outcome.ok, admitted, "{case}");
             let calls = fx.generator.calls();
-            assert_eq!(calls.len(), 1 + usize::from(admitted));
+            assert_eq!(
+                calls.len(),
+                1 + usize::from(admitted) + usize::from(case == "tool attempt")
+            );
             let review = &calls[0];
             assert!(review.tools.is_empty());
             assert!(review.web_search.is_none() && review.cache.is_none());
@@ -17711,6 +13129,145 @@ mod turn {
                 );
             }
         }
+    }
+
+    fn assert_skill_review_failure(
+        body: &str,
+        scripts: Vec<Vec<AiEvent>>,
+        expected_reason: &str,
+        expected_calls: usize,
+    ) -> String {
+        use ego_core::question::{Elicitor, ElicitorError, QuestionOutcome, QuestionRequest};
+        struct Confirm(Mutex<Vec<QuestionRequest>>);
+        impl Elicitor for Confirm {
+            fn elicit<'a>(
+                &'a self,
+                _: ItemId,
+                request: QuestionRequest,
+            ) -> BoxFuture<'a, Result<QuestionOutcome, ElicitorError>> {
+                self.0.lock().unwrap().push(request);
+                Box::pin(std::future::ready(Ok(QuestionOutcome::Declined)))
+            }
+        }
+        let descriptor = forked_descriptor(true);
+        let catalogue = Arc::new(
+            ego_core::skill::SkillCatalogue::new(vec![
+                ego_core::skill::SkillSpec::new(descriptor.clone(), body.as_bytes().to_vec())
+                    .unwrap(),
+            ])
+            .unwrap(),
+        );
+        let fx = Fixture::new(scripts);
+        let elicitor = Arc::new(Confirm(Mutex::new(Vec::new())));
+        let evidence = SkillEvidence::new();
+        let mut gate = fx.gate.borrow_mut();
+        let tools = Tools::from_registry(
+            &[RegisteredTool::skill(catalogue)],
+            ToolEffectPorts::new(
+                &fx.fs,
+                fx.process.as_ref(),
+                &evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let mut turn = TurnLoop::open(
+            session(
+                SessionState::default(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                CancelToken::new(),
+            ),
+            model_for(&fx, &fx.generator, &mut gate),
+            tools,
+        )
+        .with_skill_review(true)
+        .with_elicitor(elicitor.clone())
+        .with_skill_invocation_port(Arc::new(RecordingSkillInvocationPort::default()));
+        let operation = ego_core::skill::AdmittedSkillOperation::invoke(&descriptor, "");
+        assert!(!block_on(turn.run_admitted_skill(operation)).unwrap().ok);
+        assert_eq!(fx.generator.calls().len(), expected_calls);
+        let requests = elicitor.0.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].prompt.contains(expected_reason),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(requests[0].prompt.contains("not a safety finding"));
+        assert!(!requests[0].prompt.contains("Skill blocked by safety check"));
+        assert!(fx.sink.events().iter().any(|event| matches!(
+            event,
+            PublicEvent::SkillSafety { status: ego_core::public::SkillSafetyStatus::Warning, reason, .. }
+                if reason.contains(expected_reason)
+        )));
+        assert!(!fx.sink.events().iter().any(|event| matches!(
+            event,
+            PublicEvent::SkillSafety {
+                status: ego_core::public::SkillSafetyStatus::Blocked,
+                ..
+            }
+        )));
+        requests[0].prompt.clone()
+    }
+
+    // Catches: malformed reviewer JSON hides the parse failure and the bounded output.
+    #[test]
+    fn skill_review_malformed_json_names_parse_failure() {
+        for (output, reason) in [
+            ("not-json", "JSON parse failure"),
+            ("{\"allow_once\":true}", "schema mismatch"),
+            ("\"unknown\"", "schema mismatch"),
+        ] {
+            let prompt = assert_skill_review_failure(
+                &format!("1355 malformed fixture {output}"),
+                vec![vec![
+                    AiEvent::TextDelta {
+                        text: output.into(),
+                    },
+                    AiEvent::Stop(StopReason::Stop),
+                ]],
+                reason,
+                1,
+            );
+            assert!(prompt.contains("Reviewer output:"));
+        }
+        let output = format!("\"{}\"", "界".repeat(1024));
+        let prompt = assert_skill_review_failure(
+            "1355 bounded schema error fixture",
+            vec![vec![
+                AiEvent::TextDelta { text: output },
+                AiEvent::Stop(StopReason::Stop),
+            ]],
+            "schema mismatch",
+            1,
+        );
+        assert!(prompt.contains("[truncated]"));
+        assert!(prompt.len() < 2400);
+    }
+
+    // Catches: a provider hiccup is not retried once, or is labeled a safety finding.
+    #[test]
+    fn skill_review_provider_error_retries_once_without_safety_block() {
+        let failed = || {
+            vec![
+                AiEvent::Error {
+                    message: "reviewer transport timeout: fixture 1355".into(),
+                    kind: ErrorKind::IdleTimeout,
+                },
+                AiEvent::Stop(StopReason::Error),
+            ]
+        };
+        let prompt = assert_skill_review_failure(
+            "1355 infrastructure failure fixture",
+            vec![failed(), failed()],
+            "reviewer transport timeout: fixture 1355",
+            2,
+        );
+        assert!(prompt.contains("One retry also failed"));
     }
 
     #[test]
@@ -17876,6 +13433,12 @@ mod turn {
                 },
                 AiEvent::Stop(StopReason::Stop),
             ],
+            vec![
+                AiEvent::TextDelta {
+                    text: "recap".into(),
+                },
+                AiEvent::Stop(StopReason::Stop),
+            ],
         ]);
         let skill_evidence = SkillEvidence::new();
         let mut gate = fx.gate.borrow_mut();
@@ -17998,6 +13561,18 @@ mod turn {
                 )
             })
         }));
+
+        let state = turn.state();
+        let ego_core::state::SkillEvent::Instruction(receipt) = &state.skill_events()[0] else {
+            panic!("expected a durable skill instruction")
+        };
+        skill_evidence.blobs.reads.lock().unwrap().clear();
+        block_on(turn.recap(&CancelToken::new())).expect("recap reads durable skill history");
+        assert_eq!(
+            &*skill_evidence.blobs.reads.lock().unwrap(),
+            &[receipt.admission.clone(), receipt.rendered.clone()],
+            "recap must not reread the rendered blob after verifying the receipt",
+        );
 
         let state = turn.into_state().expect("unique turn journal state");
         assert!(
@@ -18400,6 +13975,7 @@ mod turn {
         let mut gate = fx.gate.borrow_mut();
         let mut runtime = model_for(&fx, &fx.generator, &mut gate);
         runtime.source = source;
+        runtime.policy_source = policy_source;
         let timeline_store = TimelineStore {
             inner: &fx.store,
             timeline: Arc::clone(&timeline),
@@ -18426,8 +14002,7 @@ mod turn {
             ),
             runtime,
             tools,
-        )
-        .with_policy_source(policy_source);
+        );
         block_on(turn.run("two generations")).expect("turn completes");
         assert_eq!(
             timeline.lock().unwrap().as_slice(),
@@ -18506,7 +14081,7 @@ mod turn {
             .unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
         let runtime = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), catalogue),
             journal.clone(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -18695,7 +14270,7 @@ mod turn {
             )
             .unwrap();
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -18823,7 +14398,7 @@ mod turn {
             )
             .unwrap();
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -18962,6 +14537,7 @@ mod turn {
         let mut gate = fx.gate.borrow_mut();
         let mut runtime = model_for(&fx, &fx.generator, &mut gate);
         runtime.source = source;
+        runtime.policy_source = policy_source;
         let tools = Tools::new(
             &fx.registry,
             ToolEffectPorts::new(
@@ -18984,8 +14560,7 @@ mod turn {
             ),
             runtime,
             tools,
-        )
-        .with_policy_source(policy_source);
+        );
         let outcome = block_on(turn.run("capture fails")).expect("capture refusal is durable");
         assert_eq!(outcome.exit_reason, ExitReason::Internal);
         assert_eq!(timeline.lock().unwrap().as_slice(), ["capture"]);
@@ -19080,7 +14655,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19188,7 +14763,7 @@ mod turn {
         let hook_catalogue =
             HookCatalogue::admit_typed(&[], &[], Trust::Trusted).expect("empty hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19211,7 +14786,6 @@ mod turn {
         );
         assert_eq!(trace.timeline.lock().unwrap().as_slice(), ["bind"]);
     }
-
     #[test]
     fn blocking_prompt_hook_does_not_capture_generation_policy() {
         let fx = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]]);
@@ -19275,7 +14849,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19371,7 +14945,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19417,31 +14991,6 @@ mod turn {
             timeline: Arc::clone(&trace.timeline),
             active,
         });
-        struct CancellingHook(CancelToken);
-        impl HookInvocationPort for CancellingHook {
-            fn invoke<'a>(&'a self, _request: HookInvocationRequest) -> HookFuture<'a> {
-                self.0.cancel(CancelCause::User);
-                Box::pin(futures::future::ready(Err(
-                    ego_core::event::hook::HookFailure::new(
-                        ego_core::event::hook::HookFailureKind::Cancelled,
-                        None,
-                    ),
-                )))
-            }
-        }
-        struct CancellingBinding(CancelToken);
-        impl HookInvocationBinding for CancellingBinding {
-            fn bind<'a>(
-                &self,
-                _policy: Arc<PolicyEngine>,
-                _mcp: Option<&dyn McpRuntimeBinding>,
-            ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
-            where
-                Self: 'a,
-            {
-                Ok(Arc::new(CancellingHook(self.0.clone())))
-            }
-        }
         let cancel = CancelToken::new();
         let binding = Arc::new(CancellingBinding(cancel.clone()));
         let mut gate = fx.gate.borrow_mut();
@@ -19481,7 +15030,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             cancel.clone(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19518,31 +15067,6 @@ mod turn {
             timeline: Arc::clone(&trace.timeline),
             active,
         });
-        struct CancellingHook(CancelToken);
-        impl HookInvocationPort for CancellingHook {
-            fn invoke<'a>(&'a self, _request: HookInvocationRequest) -> HookFuture<'a> {
-                self.0.cancel(CancelCause::User);
-                Box::pin(futures::future::ready(Err(
-                    ego_core::event::hook::HookFailure::new(
-                        ego_core::event::hook::HookFailureKind::Cancelled,
-                        None,
-                    ),
-                )))
-            }
-        }
-        struct CancellingBinding(CancelToken);
-        impl HookInvocationBinding for CancellingBinding {
-            fn bind<'a>(
-                &self,
-                _policy: Arc<PolicyEngine>,
-                _mcp: Option<&dyn McpRuntimeBinding>,
-            ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
-            where
-                Self: 'a,
-            {
-                Ok(Arc::new(CancellingHook(self.0.clone())))
-            }
-        }
         let cancel = CancelToken::new();
         let binding = Arc::new(CancellingBinding(cancel.clone()));
         let mut gate = fx.gate.borrow_mut();
@@ -19582,7 +15106,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             cancel.clone(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19629,31 +15153,6 @@ mod turn {
             timeline: Arc::clone(&trace.timeline),
             active,
         });
-        struct CancellingHook(CancelToken);
-        impl HookInvocationPort for CancellingHook {
-            fn invoke<'a>(&'a self, _request: HookInvocationRequest) -> HookFuture<'a> {
-                self.0.cancel(CancelCause::User);
-                Box::pin(futures::future::ready(Err(
-                    ego_core::event::hook::HookFailure::new(
-                        ego_core::event::hook::HookFailureKind::Cancelled,
-                        None,
-                    ),
-                )))
-            }
-        }
-        struct CancellingBinding(CancelToken);
-        impl HookInvocationBinding for CancellingBinding {
-            fn bind<'a>(
-                &self,
-                _policy: Arc<PolicyEngine>,
-                _mcp: Option<&dyn McpRuntimeBinding>,
-            ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
-            where
-                Self: 'a,
-            {
-                Ok(Arc::new(CancellingHook(self.0.clone())))
-            }
-        }
         let cancel = CancelToken::new();
         let binding = Arc::new(CancellingBinding(cancel.clone()));
         let mut gate = fx.gate.borrow_mut();
@@ -19693,7 +15192,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             cancel.clone(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19741,31 +15240,6 @@ mod turn {
             timeline: Arc::clone(&trace.timeline),
             active,
         });
-        struct CancellingHook(CancelToken);
-        impl HookInvocationPort for CancellingHook {
-            fn invoke<'a>(&'a self, _request: HookInvocationRequest) -> HookFuture<'a> {
-                self.0.cancel(CancelCause::User);
-                Box::pin(futures::future::ready(Err(
-                    ego_core::event::hook::HookFailure::new(
-                        ego_core::event::hook::HookFailureKind::Cancelled,
-                        None,
-                    ),
-                )))
-            }
-        }
-        struct CancellingBinding(CancelToken);
-        impl HookInvocationBinding for CancellingBinding {
-            fn bind<'a>(
-                &self,
-                _policy: Arc<PolicyEngine>,
-                _mcp: Option<&dyn McpRuntimeBinding>,
-            ) -> Result<Arc<dyn HookInvocationPort + 'a>, String>
-            where
-                Self: 'a,
-            {
-                Ok(Arc::new(CancellingHook(self.0.clone())))
-            }
-        }
         let cancel = CancelToken::new();
         let binding = Arc::new(CancellingBinding(cancel.clone()));
         let mut gate = fx.gate.borrow_mut();
@@ -19805,7 +15279,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             cancel.clone(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -19903,7 +15377,7 @@ mod turn {
         )
         .unwrap();
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), catalogue),
             turn.journal(),
             cancel,
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -20004,7 +15478,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -20106,7 +15580,7 @@ mod turn {
             .map(|spec| spec.id().to_string())
             .collect();
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -20224,7 +15698,7 @@ mod turn {
         )
         .expect("hook catalogue");
         let state = SessionHookState::new(
-            HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue),
+            HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), hook_catalogue),
             turn.journal(),
             CancelToken::new(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -20253,3247 +15727,7 @@ mod turn {
         );
     }
     mod task_tool {
-        use super::*;
-        use ego_core::generation_model_source::{
-            GenerationModelError, GenerationModelRequest, GenerationModelSource, GenerationProfile,
-        };
-
-        include!("../common/foreground_child_lifecycle.rs");
-
-        const TASK_SECRET: &str = "task-secret-274-unique";
-
-        fn call(id: &str, name: &str, args: serde_json::Value) -> AiEvent {
-            AiEvent::ToolCall {
-                call_id: id.into(),
-                name: name.into(),
-                args: args.to_string(),
-            }
-        }
-
-        fn run_tasks<G: Generator + 'static>(
-            fx: &Fixture,
-            generator: &Arc<G>,
-            cancel: CancelToken,
-            ceiling: Option<u64>,
-        ) -> (ExitReason, SessionState) {
-            run_named_tasks(fx, generator, cancel, ceiling, Vec::new())
-        }
-
-        fn run_named_tasks<G: Generator + 'static>(
-            fx: &Fixture,
-            generator: &Arc<G>,
-            cancel: CancelToken,
-            ceiling: Option<u64>,
-            agents: Vec<ego_core::turn::NamedAgent>,
-        ) -> (ExitReason, SessionState) {
-            run_named_tasks_with_roots(fx, generator, cancel, ceiling, agents, Vec::new())
-        }
-
-        struct RootedTaskPolicy {
-            owner: Arc<FixedPolicySource>,
-            roots: Vec<ego_core::permit::ProfileRoot>,
-        }
-        impl GenerationPolicySource for RootedTaskPolicy {
-            fn current(&self) -> Result<Arc<PolicyEngine>, String> {
-                Ok(self.capture()?.policy())
-            }
-            fn capture(&self) -> Result<GenerationPolicyCapture, String> {
-                GenerationPolicyCapture::with_profile_roots(
-                    CanonPath::new("/ws"),
-                    self.roots.clone(),
-                    self.owner.mode,
-                    self.owner.permissions.clone(),
-                    self.owner.human.clone(),
-                )
-                .map_err(|error| error.to_string())
-            }
-            fn restore(
-                &self,
-                snapshot: Arc<GenerationPolicySnapshot>,
-            ) -> Result<GenerationPolicyCapture, String> {
-                self.owner.restore(snapshot)
-            }
-        }
-
-        fn run_named_tasks_with_roots<G: Generator + 'static>(
-            fx: &Fixture,
-            generator: &Arc<G>,
-            cancel: CancelToken,
-            ceiling: Option<u64>,
-            agents: Vec<ego_core::turn::NamedAgent>,
-            roots: Vec<ego_core::permit::ProfileRoot>,
-        ) -> (ExitReason, SessionState) {
-            run_task_host_case(
-                fx,
-                generator,
-                cancel,
-                ceiling,
-                agents,
-                roots,
-                TaskHost::default(),
-            )
-        }
-
-        #[derive(Default)]
-        struct TaskHost {
-            background: Option<Arc<dyn ego_core::turn::BackgroundTaskPort>>,
-            prior_snapshot: Option<ego_core::session::PromptSnapshot>,
-            fork_from_snapshot: bool,
-            refresh: bool,
-            child_defaults: ego_core::turn::ChildDefaults,
-            goal: Option<String>,
-            catalogue: Option<ego_core::model_catalogue::ModelCatalogue>,
-            effort_support: Option<ReasoningEffortSupport>,
-            orchestration_guidance: bool,
-        }
-
-        struct CatalogueSource {
-            owner: Arc<dyn GenerationModelSource>,
-            metadata: ego_core::model_catalogue::ModelCatalogue,
-        }
-        impl GenerationModelSource for CatalogueSource {
-            fn catalogue(&self) -> Result<ego_core::model_catalogue::ModelCatalogue, String> {
-                Ok(self.metadata.clone())
-            }
-            fn resolve(
-                &self,
-                request: GenerationModelRequest,
-            ) -> BoxFuture<'_, Result<GenerationProfile, GenerationModelError>> {
-                self.owner.resolve(request)
-            }
-        }
-
-        fn run_task_host_case<G: Generator + 'static>(
-            fx: &Fixture,
-            generator: &Arc<G>,
-            cancel: CancelToken,
-            ceiling: Option<u64>,
-            agents: Vec<ego_core::turn::NamedAgent>,
-            roots: Vec<ego_core::permit::ProfileRoot>,
-            host: TaskHost,
-        ) -> (ExitReason, SessionState) {
-            let mut registry: Vec<_> = fx
-                .registry
-                .iter()
-                .cloned()
-                .map(RegisteredTool::Effect)
-                .collect();
-            registry.push(RegisteredTool::Task);
-            registry.push(RegisteredTool::Plan);
-            registry.push(RegisteredTool::ModelCatalogue);
-            let tools = Tools::from_registry(
-                &registry,
-                ToolEffectPorts::new(
-                    &fx.fs,
-                    fx.process.as_ref(),
-                    &fx.evidence,
-                    Arc::new(NoResolver),
-                    Arc::new(NoHop),
-                    Arc::new(NoDuplex),
-                )
-                .with_cancel(cancel.clone())
-                .with_secret_values(ego_core::secrets::SecretValues::new([TASK_SECRET
-                    .as_bytes()
-                    .to_vec()])),
-                CanonPath::new("/ws"),
-            );
-            let tools = tools
-                .with_named_agents(agents)
-                .with_child_defaults(host.child_defaults.clone());
-            let mut settings = config();
-            settings.parallel_tool_calls = true;
-            if let Some(support) = host.effort_support {
-                settings.reasoning_efforts = support;
-            }
-            let mut runtime = model_with(
-                generator,
-                &mut fx.gate.borrow_mut(),
-                metering(),
-                Some(rates()),
-                ceiling,
-                settings,
-            );
-            if let Some(metadata) = host.catalogue {
-                runtime.source = Arc::new(CatalogueSource {
-                    owner: runtime.source,
-                    metadata,
-                });
-            }
-            runtime.policy_source = Arc::new(RootedTaskPolicy {
-                owner: fx.policy_source.clone(),
-                roots,
-            });
-            runtime.config.identity = Some(ego_core::turn::AgentIdentity {
-                version: "test".into(),
-                sandbox: Confinement::Workspace,
-                offline: true,
-                host: None,
-                config_notes: Vec::new(),
-            });
-            let mut initial = SessionState::default();
-            initial.prompt_snapshot = host.prior_snapshot;
-            if host.fork_from_snapshot {
-                let fork = ego_core::session::PreparedFork::new(
-                    SessionId::new(),
-                    &initial,
-                    Timestamp::from_millis(1_787_000_000_000),
-                )
-                .unwrap();
-                initial = SessionState::replay(fork.seed().events().cloned());
-            }
-            let mut loop_ = CoreTurnLoop::new(
-                session(initial, &fx.store, &fx.clock, &fx.sink, cancel),
-                runtime,
-                tools,
-            )
-            .unwrap();
-            loop_ = loop_.with_task_guidance();
-            if host.orchestration_guidance {
-                loop_ = loop_.with_orchestration_guidance();
-            }
-            if host.refresh {
-                loop_ = loop_.with_prompt_refresh();
-            }
-            if let Some(port) = host.background {
-                loop_ = loop_.with_background_task_port(port);
-            }
-            if host.goal.is_some() {
-                loop_ = loop_.with_goal(host.goal, 1);
-            }
-            let outcome = block_on(loop_.run("parent")).unwrap();
-            (outcome.exit_reason, loop_.into_state().unwrap())
-        }
-
-        #[test]
-        fn model_catalogue_tool_preserves_empty_providers_unknown_efforts_and_pages() {
-            // Catches: listing invents availability, loses empty providers or repeats a page.
-            use ego_core::generator::capabilities::ReasoningEffortSupport;
-            use ego_core::model_catalogue::{CatalogueModel, CatalogueProvider, ModelCatalogue};
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("catalogue1", "model_catalogue", json!({"limit":1})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "catalogue2",
-                        "model_catalogue",
-                        json!({"offset":1,"limit":1}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let metadata = ModelCatalogue {
-                snapshot: "fixture-snapshot".into(),
-                effort_ceiling: None,
-                providers: vec![
-                    CatalogueProvider {
-                        id: "empty".into(),
-                        configured: Some(true),
-                    },
-                    CatalogueProvider {
-                        id: "test".into(),
-                        configured: Some(true),
-                    },
-                ],
-                models: ["test/first", "test/second"]
-                    .into_iter()
-                    .map(|id| CatalogueModel {
-                        purpose: None,
-                        id: id.into(),
-                        efforts: ReasoningEffortSupport::Unknown,
-                        selection_allowed: true,
-                        availability: "unknown".into(),
-                        freshness: "cached".into(),
-                        provenance: "provider:test".into(),
-                    })
-                    .collect(),
-            };
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    catalogue: Some(metadata),
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let mut pages: Vec<serde_json::Value> = state
-                .items
-                .values()
-                .filter(|item| item.tool_name.as_deref() == Some("model_catalogue"))
-                .map(|item| serde_json::from_str(&tool_result_text(item)).unwrap())
-                .collect();
-            pages.sort_by_key(|page| page["models"][0]["id"].as_str().unwrap().to_owned());
-            assert_eq!(pages.len(), 2);
-            assert_eq!(pages[0]["providers"][0]["id"], "empty");
-            assert_eq!(pages[0]["models"][0]["id"], "test/first");
-            assert_eq!(pages[0]["models"][0]["availability"], "unknown");
-            assert_eq!(pages[0]["models"][0]["efforts"], "unknown");
-            assert_eq!(pages[0]["next_offset"], 1);
-            assert_eq!(pages[1]["models"][0]["id"], "test/second");
-            assert!(pages[1]["next_offset"].is_null());
-            assert_eq!(pages[0]["current"]["model"], generator.calls()[0].model);
-            assert_eq!(
-                pages[0]["current"]["effort"],
-                serde_json::to_value(generator.calls()[0].thinking).unwrap()
-            );
-        }
-
-        #[test]
-        fn model_catalogue_tool_rejects_invalid_input_without_returning_inventory() {
-            // Catches: malformed calls, ignored unknown fields, numeric coercion or
-            // missing range/provider validation produce a successful catalogue page.
-            let cases = [
-                ("malformed", "{", "not JSON"),
-                ("unknown_field", r#"{"refresh":true}"#, "unknown field"),
-                ("negative_offset", r#"{"offset":-1}"#, "invalid value"),
-                ("fractional_offset", r#"{"offset":0.5}"#, "invalid type"),
-                ("string_limit", r#"{"limit":"1"}"#, "invalid type"),
-                ("zero_limit", r#"{"limit":0}"#, "between 1 and 32"),
-                ("excess_limit", r#"{"limit":33}"#, "between 1 and 32"),
-                (
-                    "unknown_provider",
-                    r#"{"provider":"missing"}"#,
-                    "unknown catalogue provider `missing`",
-                ),
-            ];
-            let fx = Fixture::new(vec![]);
-            let mut calls: Vec<_> = cases
-                .iter()
-                .map(|(id, args, _)| AiEvent::ToolCall {
-                    call_id: (*id).into(),
-                    name: "model_catalogue".into(),
-                    args: (*args).into(),
-                })
-                .collect();
-            calls.push(AiEvent::Stop(StopReason::ToolUse));
-            let generator = Arc::new(FakeGenerator::new([
-                calls,
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    catalogue: Some(ego_core::model_catalogue::ModelCatalogue {
-                        snapshot: "invalid-input-snapshot".into(),
-                        providers: vec![],
-                        models: vec![],
-                        effort_ceiling: None,
-                    }),
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let mut failures = Vec::new();
-            for (id, _, expected) in cases {
-                let Some(item) = state.items.values().find(|item| {
-                    item.tool_name.as_deref() == Some("model_catalogue")
-                        && item.call_id.as_deref() == Some(id)
-                }) else {
-                    failures.push(format!("{id}: missing tool result"));
-                    continue;
-                };
-                let text = tool_result_text(item);
-                if item.ok != Some(false) || !text.contains(expected) {
-                    failures.push(format!("{id}: ok={:?}, result={text:?}", item.ok));
-                }
-            }
-            assert!(failures.is_empty(), "{}", failures.join("\n"));
-        }
-
-        #[derive(Default)]
-        struct RecordingBackgroundPort(Mutex<Vec<ego_core::turn::BackgroundTaskLaunch>>);
-        impl ego_core::turn::BackgroundTaskPort for RecordingBackgroundPort {
-            fn launch_task(
-                &self,
-                task: ego_core::turn::BackgroundTaskLaunch,
-            ) -> BoxFuture<'_, Result<(), String>> {
-                self.0.lock().unwrap().push(task);
-                Box::pin(std::future::ready(Ok(())))
-            }
-            fn refresh_tasks(&self, _: SessionState) -> BoxFuture<'_, Result<(), String>> {
-                Box::pin(std::future::ready(Ok(())))
-            }
-        }
-
-        #[test]
-        fn background_task_call_selection_captures_each_override_and_default() {
-            // Catches: background dispatch silently ignores task model/effort or drops defaults.
-            for (model, effort) in [
-                (Some("other/child"), Some("low")),
-                (Some("test/child"), None),
-                (None, Some("high")),
-                (None, None),
-            ] {
-                let fx = Fixture::new(vec![]);
-                let mut args = json!({"name":"audit","prompt":"Inspect","background":true});
-                if let Some(model) = model {
-                    args["model"] = json!(model);
-                }
-                if let Some(effort) = effort {
-                    args["effort"] = json!(effort);
-                }
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![call("bg", "task", args), AiEvent::Stop(StopReason::ToolUse)],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let port = Arc::new(RecordingBackgroundPort::default());
-                let (exit, _) = run_task_host_case(
-                    &fx,
-                    &generator,
-                    CancelToken::new(),
-                    None,
-                    vec![],
-                    vec![],
-                    TaskHost {
-                        background: Some(port.clone()),
-                        child_defaults: ego_core::turn::ChildDefaults {
-                            model: Some(ModelRef("test/default".into())),
-                            effort: Some(ThinkingLevel::Medium),
-                        },
-                        ..TaskHost::default()
-                    },
-                );
-                assert_eq!(exit, ExitReason::Completed);
-                let launches = port.0.lock().unwrap();
-                assert_eq!(
-                    launches[0].model.as_ref().unwrap().0,
-                    model.unwrap_or("test/default")
-                );
-                assert_eq!(
-                    launches[0].effort.unwrap().as_str(),
-                    effort.unwrap_or("medium")
-                );
-                assert_eq!(generator.calls()[1].model, "test-model");
-                assert_eq!(generator.calls()[1].thinking, ThinkingLevel::Off);
-            }
-        }
-
-        #[test]
-        fn first_task_request_launches_once_without_regeneration() {
-            // Catches: discarding the only launch request or briefing the root too late.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "first",
-                        "task",
-                        json!({"name":"audit", "prompt":"You are my worker. Check the cache and return evidence and blockers to me.", "background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let port = Arc::new(RecordingBackgroundPort::default());
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    background: Some(port.clone()),
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let launches = port.0.lock().unwrap();
-            assert_eq!(
-                launches.len(),
-                1,
-                "the first tool call must launch exactly once"
-            );
-            assert!(
-                launches[0]
-                    .prompt
-                    .contains("return evidence and blockers to me")
-            );
-            let calls = generator.calls();
-            assert_eq!(calls.len(), 2);
-            let role = "You are coordinating delegated work for this session.";
-            let rendered = calls
-                .iter()
-                .map(|request| serde_json::to_string(request).unwrap())
-                .collect::<Vec<_>>();
-            for request in rendered {
-                assert_eq!(request.matches(role).count(), 1);
-            }
-            let result = state
-                .items
-                .values()
-                .find(|item| item.call_id.as_deref() == Some("first"))
-                .unwrap();
-            assert_eq!(result.ok, Some(true));
-        }
-
-        #[test]
-        fn a_resumed_root_does_not_hold_its_second_delegation_again() {
-            // Catches: forgetting the delivered role on reload and repeatedly
-            // discarding real worker launches in the same session.
-            let fx = Fixture::new(vec![]);
-            let first = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "first",
-                        "task",
-                        json!({"name":"one","prompt":"Inspect","background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_task_host_case(
-                &fx,
-                &first,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            let snapshot = state
-                .prompt_snapshot
-                .expect("new model request recorded its role snapshot");
-            for refresh in [false, true] {
-                // Catches: instruction refresh dropping the durable role or
-                // appending it twice before a resumed delegation.
-                let resumed_fx = Fixture::new(vec![]);
-                let port = Arc::new(RecordingBackgroundPort::default());
-                let resumed = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "second",
-                            "task",
-                            json!({"name":"two","prompt":"You are my worker. Return evidence.","background":true}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, _) = run_task_host_case(
-                    &resumed_fx,
-                    &resumed,
-                    CancelToken::new(),
-                    None,
-                    vec![],
-                    vec![],
-                    TaskHost {
-                        orchestration_guidance: true,
-                        background: Some(port.clone()),
-                        prior_snapshot: Some(snapshot.clone()),
-                        refresh,
-                        ..TaskHost::default()
-                    },
-                );
-                assert_eq!(exit, ExitReason::Completed, "refresh={refresh}");
-                assert_eq!(resumed.calls().len(), 2, "the next task is not held again");
-                assert_eq!(port.0.lock().unwrap().len(), 1);
-                assert_eq!(
-                    serde_json::to_string(&resumed.calls()[0])
-                        .unwrap()
-                        .matches("You are coordinating delegated work for this session.")
-                        .count(),
-                    1
-                );
-            }
-        }
-
-        #[test]
-        fn new_forked_root_keeps_the_delivered_parent_role_bytes() {
-            // Catches: a fork rewriting the inherited developer item, which
-            // changes the provider cache key and loses the source prefix.
-            let leading = |request: &GenRequest| {
-                request
-                    .messages
-                    .messages()
-                    .iter()
-                    .take_while(|message| message.role == Role::System)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            let parent_fx = Fixture::new(vec![]);
-            let parent = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "parent-first",
-                        "task",
-                        json!({"name":"inspect","prompt":"Check"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_task_host_case(
-                &parent_fx,
-                &parent,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            let fork_fx = Fixture::new(vec![]);
-            let port = Arc::new(RecordingBackgroundPort::default());
-            let child_root = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "fork-first",
-                        "task",
-                        json!({"name":"inspect","prompt":"You are my worker. Return evidence.","background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, _) = run_task_host_case(
-                &fork_fx,
-                &child_root,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    background: Some(port.clone()),
-                    prior_snapshot: state.prompt_snapshot,
-                    fork_from_snapshot: true,
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let source = parent.calls();
-            let requests = child_root.calls();
-            assert_eq!(requests.len(), 2);
-            let role = "You are coordinating delegated work for this session.";
-            let inherited = leading(source.last().unwrap());
-            assert!(
-                inherited
-                    .iter()
-                    .any(|message| message_text(message).contains(role)),
-                "the source delivered the role before the fork"
-            );
-            assert_eq!(leading(&requests[0]), inherited);
-            // The inherited prefix already briefs the coordinator, so the
-            // fork's first launch runs and the prefix does not change again.
-            assert_eq!(leading(&requests[1]), inherited);
-            assert_eq!(port.0.lock().unwrap().len(), 1);
-        }
-
-        struct CapturedSpawnTool(&'static str);
-        impl ego_core::permit::Tool for CapturedSpawnTool {
-            fn descriptor(&self) -> ego_core::permit::ToolDescriptor {
-                ego_core::permit::ToolDescriptor {
-                    name: self.0.into(),
-                    description: "Captured MCP worker action".into(),
-                    schema: serde_json::from_value(json!({"type":"object"})).unwrap(),
-                }
-            }
-            fn prepare(
-                &self,
-                params: serde_json::Value,
-                _: &PrepareCtx<'_>,
-            ) -> Result<PreparedCall, ToolError> {
-                use ego_core::mcp::{McpAdmissionFingerprint, McpOperationKind, McpSubject};
-                use ego_core::permit::{
-                    ForeignToolId, ForeignTransportTarget, HttpRoute, HttpScheme, InvocationDigest,
-                    NetworkTarget,
-                };
-                let digest = InvocationDigest::parse(&format!("sha256:{:064x}", 1)).unwrap();
-                let route = ForeignTransportTarget::http(
-                    HttpRoute::new(
-                        HttpScheme::Https,
-                        NetworkTarget::new("mcp.example", 443).unwrap(),
-                    )
-                    .unwrap(),
-                );
-                PreparedCall::mcp(
-                    McpSubject::Tool {
-                        server: "tuic".into(),
-                        name: self.0.into(),
-                    },
-                    McpOperationKind::CallTool,
-                    vec![(ForeignToolId::new("tuic", self.0).unwrap(), digest)],
-                    McpAdmissionFingerprint::new("capture", self.0, "schema").unwrap(),
-                    "profile",
-                    route,
-                    &params,
-                )
-                .map_err(|error| ToolError::InvalidParams(error.to_string()))
-            }
-            fn execute<'a, 'io>(
-                &'a self,
-                _: PreparedCall,
-                _: &'a dyn GuardedIo<'io>,
-            ) -> BoxFuture<'a, Result<ToolExecution, ToolError>>
-            where
-                'io: 'a,
-            {
-                panic!("MCP calls without network permission must not execute")
-            }
-        }
-
-        struct CapturedInspectionTool;
-        impl ego_core::permit::Tool for CapturedInspectionTool {
-            fn descriptor(&self) -> ego_core::permit::ToolDescriptor {
-                CapturedSpawnTool("spawn_status").descriptor()
-            }
-            fn prepare(
-                &self,
-                params: serde_json::Value,
-                ctx: &PrepareCtx<'_>,
-            ) -> Result<PreparedCall, ToolError> {
-                CapturedSpawnTool("spawn_status").prepare(params, ctx)
-            }
-            fn execute<'a, 'io>(
-                &'a self,
-                _: PreparedCall,
-                _: &'a dyn GuardedIo<'io>,
-            ) -> BoxFuture<'a, Result<ToolExecution, ToolError>>
-            where
-                'io: 'a,
-            {
-                Box::pin(std::future::ready(Ok(ToolExecution::Complete(
-                    ToolResult::builtin("inspection"),
-                ))))
-            }
-        }
-
-        #[test]
-        fn mcp_inspection_with_spawn_in_its_name_is_not_a_worker_launch() {
-            // Catches: cancelling a non-launch MCP effect merely because its
-            // name contains spawn, including when it has an action field.
-            let mut fx = Fixture::new(vec![]);
-            fx.registry.push(Arc::new(CapturedInspectionTool));
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "inspect",
-                        "spawn_status",
-                        json!({"action":"inspect", "prompt":"status"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::PermissionRequired);
-            assert_eq!(
-                generator.calls().len(),
-                1,
-                "inspection reaches normal admission without a held-call regeneration"
-            );
-            assert!(
-                state
-                    .items
-                    .values()
-                    .any(|item| item.call_id.as_deref() == Some("inspect"))
-            );
-        }
-
-        #[test]
-        fn first_mcp_spawn_reaches_normal_permission_admission() {
-            // Catches: holding the first spawn instead of applying normal permissions.
-            for (name, args) in [
-                ("agent", json!({"action":"spawn", "prompt":"Go"})),
-                (
-                    "agent",
-                    json!({"action":"launch", "idempotency_key":"one", "spawn":{"prompt":"Go"}}),
-                ),
-                (
-                    "call_tool",
-                    json!({"tool_name":"agent", "arguments":{"action":"spawn", "prompt":"Go"}}),
-                ),
-                (
-                    "call_tool",
-                    json!({"tool_name":"agent", "arguments":{"action":"launch", "spawn":{"prompt":"Go"}}}),
-                ),
-            ] {
-                let mut fx = Fixture::new(vec![]);
-                fx.registry.push(Arc::new(CapturedSpawnTool(name)));
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call("first", name, args),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, state) = run_task_host_case(
-                    &fx,
-                    &generator,
-                    CancelToken::new(),
-                    None,
-                    vec![],
-                    vec![],
-                    TaskHost {
-                        orchestration_guidance: true,
-                        ..TaskHost::default()
-                    },
-                );
-                assert_eq!(exit, ExitReason::PermissionRequired, "{name}");
-                let calls = generator.calls();
-                assert_eq!(
-                    calls.len(),
-                    1,
-                    "{name}: must reach permission on the first call"
-                );
-                let brief = serde_json::to_string(&calls[0]).unwrap();
-                assert!(brief.contains("You are coordinating delegated work for this session."));
-                assert!(brief.contains("explicitly tell that agent it is your worker"));
-                assert!(brief.contains("explicit completion criteria"));
-                assert!(brief.contains("return channel"));
-                assert!(
-                    brief.contains("concrete recipient"),
-                    "an unregistered coordinator alias cannot receive a worker report"
-                );
-                let first = state
-                    .items
-                    .values()
-                    .find(|item| item.call_id.as_deref() == Some("first"))
-                    .unwrap();
-                assert_eq!(
-                    first.ok,
-                    Some(false),
-                    "{name}: the original call was denied"
-                );
-            }
-        }
-
-        #[test]
-        fn ordinary_effect_with_spawn_text_is_not_held() {
-            // Catches: treating an action string or task data as an MCP
-            // worker launch without an admitted MCP effect envelope.
-            let fx = Fixture::new(vec![]).with_read_tool();
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "ordinary",
-                        "read",
-                        json!({"path":"/ws/spawn-notes", "action":"spawn"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            assert_eq!(generator.calls().len(), 2, "the effect was not held");
-            assert!(
-                state
-                    .items
-                    .values()
-                    .any(|item| item.call_id.as_deref() == Some("ordinary"))
-            );
-        }
-
-        #[test]
-        fn forked_worker_gets_child_role_without_inheriting_the_root_role() {
-            // Catches: a fork retaining its parent's coordinator identity or
-            // receiving a named-agent task as if it were privileged role text.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "worker",
-                        "task",
-                        json!({"name":"inspect", "prompt":"Check and return blockers to me", "fork":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "Verified.".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, _) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let requests = generator.calls();
-            assert_eq!(requests.len(), 3);
-            let parent = serde_json::to_string(&requests[0]).unwrap();
-            let child = serde_json::to_string(&requests[1]).unwrap();
-            assert!(parent.contains("You are coordinating delegated work for this session."));
-            assert!(child.contains("You are an ego child agent."));
-            assert!(!child.contains("You are coordinating delegated work for this session."));
-        }
-
-        #[test]
-        fn background_task_launch_returns_id_without_running_an_ephemeral_child() {
-            // Catches: background=true falling through to the foreground child wait path.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "bg",
-                        "task",
-                        json!({"name":"long check", "prompt":"Inspect", "background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let port = Arc::new(RecordingBackgroundPort::default());
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    background: Some(port.clone()),
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            assert_eq!(generator.calls().len(), 2, "no ephemeral child generation");
-            let launches = port.0.lock().unwrap();
-            assert_eq!(launches.len(), 1);
-            let task = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(task.ok, Some(true));
-            assert!(tool_result_text(task).contains(&launches[0].invocation.to_string()));
-        }
-
-        #[test]
-        fn recorded_empty_worklist_step_does_not_block_background_research() {
-            // Catches: provider-emitted empty optional bindings reject a real background launch.
-            let recorded: serde_json::Value =
-                serde_json::from_str(include_str!("../fixtures/task-plan-step-recorded.json"))
-                    .unwrap();
-            for binding in ["", " \t "] {
-                let fx = Fixture::new(vec![]);
-                let mut args = recorded["payloads"]["empty"]["args"].clone();
-                // Keep the historical recording intact; only the local tool field was renamed.
-                args.as_object_mut().unwrap().remove("plan_step");
-                args["worklist_step"] = json!(binding);
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call("recorded", "task", args),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let port = Arc::new(RecordingBackgroundPort::default());
-                let (exit, state) = run_task_host_case(
-                    &fx,
-                    &generator,
-                    CancelToken::new(),
-                    None,
-                    vec![],
-                    vec![],
-                    TaskHost {
-                        background: Some(port.clone()),
-                        ..TaskHost::default()
-                    },
-                );
-                assert_eq!(exit, ExitReason::Completed);
-                let task = state
-                    .items
-                    .values()
-                    .find(|item| item.tool_name.as_deref() == Some("task"))
-                    .unwrap();
-                assert_eq!(
-                    task.ok,
-                    Some(true),
-                    "{binding:?}: {}",
-                    tool_result_text(task)
-                );
-                let launches = port.0.lock().unwrap();
-                assert_eq!(launches.len(), 1, "{binding:?}");
-                assert!(tool_result_text(task).contains(&launches[0].invocation.to_string()));
-                assert_eq!(generator.calls().len(), 2, "no foreground child wait");
-                assert!(
-                    state.plan.steps.is_empty(),
-                    "unbound tasks do not invent a plan"
-                );
-                let calls = generator.calls();
-                let descriptor = calls[0]
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name == "task")
-                    .unwrap();
-                assert!(
-                    descriptor.parameters["properties"]["worklist_step"]["description"]
-                        .as_str()
-                        .unwrap()
-                        .contains("Omit or leave empty when unbound")
-                );
-            }
-        }
-
-        #[test]
-        fn recorded_unknown_worklist_step_without_a_plan_explains_how_to_retry() {
-            // Catches: a placeholder binding is rejected without telling the model to omit it.
-            let recorded: serde_json::Value =
-                serde_json::from_str(include_str!("../fixtures/task-plan-step-recorded.json"))
-                    .unwrap();
-            // The original recording predates the model-facing field rename.
-            let mut args = recorded["payloads"]["unknown"]["args"].clone();
-            let binding = args.as_object_mut().unwrap().remove("plan_step").unwrap();
-            args["worklist_step"] = binding;
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("recorded", "task", args),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let port = Arc::new(RecordingBackgroundPort::default());
-            let (_, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    background: Some(port.clone()),
-                    ..TaskHost::default()
-                },
-            );
-            let task = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(task.ok, Some(false));
-            assert!(
-                tool_result_text(task)
-                    .contains("no worklist actions are defined; omit worklist_step")
-            );
-            assert!(port.0.lock().unwrap().is_empty());
-            assert!(state.plan.steps.is_empty());
-        }
-
-        #[test]
-        fn background_task_without_owner_is_refused_instead_of_running_foreground() {
-            // Catches: an unsupported host silently blocking on a background task.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "bg",
-                        "task",
-                        json!({"name":"long check", "prompt":"Inspect", "background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(generator.calls().len(), 2);
-            let task = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(task.ok, Some(false));
-            assert!(tool_result_text(task).contains("unavailable"));
-        }
-
-        #[test]
-        fn background_research_guidance_keeps_parent_validation_moving() {
-            // Catches: background research guidance omits independent work or mistakes launch for completion.
-            let mut fx = Fixture::new(vec![]).with_write_tool();
-            fx.set_mode(Mode::Yolo);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "research",
-                        "task",
-                        json!({"name":"research", "prompt":"Inspect unrelated layout", "background":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "validation",
-                        "fake_write",
-                        json!({"path":"/ws/validation.txt", "contents":"validation completed"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let port = Arc::new(RecordingBackgroundPort::default());
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    background: Some(port.clone()),
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            assert_eq!(port.0.lock().unwrap().len(), 1);
-            assert_eq!(
-                fx.fs.read(&CanonPath::new("/ws/validation.txt")).unwrap(),
-                b"validation completed"
-            );
-            let task_item = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert!(tool_result_text(task_item).starts_with("background agent "));
-            let calls = generator.calls();
-            for request in &calls {
-                let descriptor = request
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name == "task")
-                    .unwrap();
-                for instruction in [
-                    "Continue ready, non-overlapping work while the child runs",
-                    "Wait only when the next action depends on the child's result or no independent work remains",
-                    "A launch receipt or running lifecycle status is not a completed result",
-                ] {
-                    assert!(
-                        descriptor.description.contains(instruction),
-                        "task descriptor missing: {instruction}"
-                    );
-                    assert!(request.messages.messages().iter().any(|message| message.role == Role::System && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(instruction)))), "system guidance missing: {instruction}");
-                }
-            }
-        }
-
-        #[test]
-        fn task_guidance_matches_the_durable_task_contract() {
-            // Catches: a host-specific retired bridge displaces the supported durable task API.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([vec![AiEvent::Stop(StopReason::Stop)]]));
-            run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    refresh: true,
-                    ..TaskHost::default()
-                },
-            );
-            let calls = generator.calls();
-            let task = calls[0]
-                .tools
-                .iter()
-                .find(|tool| tool.name == "task")
-                .unwrap();
-            // Catches: a default native route is presented as a ban on an explicit managed coordinator.
-            let override_clause = "Explicit user or applicable workspace instructions may select another available coordination mechanism";
-            assert!(task.description.contains(override_clause));
-            assert!(calls[0].messages.messages().iter().any(|message| message.role == Role::System && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(override_clause)))));
-            let default_route = "For delegation, use task by default.";
-            assert!(task.description.contains(default_route));
-            assert!(calls[0].messages.messages().iter().any(|message| message.role == Role::System && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(default_route)))));
-            assert!(!task.description.contains("orchestrator_active"));
-        }
-
-        // Catches: stale tracking names or treating waiting/blocked/cancelled work as executable.
-        #[test]
-        fn worklist_continues_only_actionable_states_at_a_natural_stop() {
-            for (status, continuations) in [
-                ("pending", 1),
-                ("in_progress", 1),
-                ("completed", 0),
-                ("blocked", 0),
-                ("waiting", 0),
-                ("cancelled", 0),
-            ] {
-                let fx = Fixture::new(vec![]);
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "tracking",
-                            "worklist",
-                            json!({"operation":"replace","reason":null,"id":null,"status":null, "steps":[
-                                {"id":"action", "text":"Perform authorized work", "status":status,"reason":if matches!(status, "waiting" | "blocked") { Some("external dependency") } else { None }}
-                            ]}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-                assert_eq!(exit, ExitReason::Completed, "{status}");
-                let recorded = fx
-                    .store
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::WorklistContinuation { .. }))
-                    .count();
-                assert_eq!(recorded, continuations, "{status}");
-                assert_eq!(generator.calls().len(), 2 + continuations, "{status}");
-                assert_eq!(
-                    serde_json::to_value(&state.plan.steps[0]).unwrap()["status"],
-                    status
-                );
-                let descriptors = &generator.calls()[0].tools;
-                assert!(descriptors.iter().any(|tool| tool.name == "worklist"));
-                assert!(!descriptors.iter().any(|tool| tool.name == "plan"));
-            }
-        }
-
-        // Catches: one waiting dependency suppresses independent work, or productive work stops early.
-        // Catches: model tools invent concurrency, reset started IDs through detours,
-        // or use replace/removal to bypass the same journal admission as step.
-        #[test]
-        fn worklist_dispatch_refuses_fabricated_execution_and_started_regressions_atomically() {
-            let fx = Fixture::new(vec![]);
-            let requests = [
-                (
-                    "seed",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[
-                    {"id":"a","text":"First action","status":"pending","reason":null},
-                    {"id":"b","text":"Second action","status":"pending","reason":null}]}),
-                ),
-                (
-                    "start",
-                    json!({"operation":"step","reason":null,"steps":null,"id":"a","status":"in_progress"}),
-                ),
-                (
-                    "fake-concurrency",
-                    json!({"operation":"step","reason":null,"steps":null,"id":"b","status":"in_progress"}),
-                ),
-                (
-                    "missing-cause",
-                    json!({"operation":"step","reason":null,"steps":null,"id":"a","status":"waiting"}),
-                ),
-                (
-                    "suspend",
-                    json!({"operation":"step","reason":"waiting for authorized evidence","steps":null,"id":"a","status":"waiting"}),
-                ),
-                (
-                    "reset",
-                    json!({"operation":"step","reason":null,"steps":null,"id":"a","status":"pending"}),
-                ),
-                (
-                    "replace-reset",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[
-                    {"id":"a","text":"First action","status":"pending","reason":null}]}),
-                ),
-                (
-                    "hide-started",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[]}),
-                ),
-                (
-                    "finish",
-                    json!({"operation":"step","reason":null,"steps":null,"id":"a","status":"completed"}),
-                ),
-                (
-                    "clear",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[]}),
-                ),
-                (
-                    "readd",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[
-                    {"id":"a","text":"First action","status":"pending","reason":null}]}),
-                ),
-            ];
-            let mut scripts = requests
-                .iter()
-                .map(|(id, args)| {
-                    vec![
-                        call(id, "worklist", args.clone()),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            scripts.push(vec![AiEvent::Stop(StopReason::Stop)]);
-            let generator = Arc::new(FakeGenerator::new(scripts));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            for (id, _) in &requests {
-                let item = state
-                    .items
-                    .values()
-                    .find(|item| item.call_id.as_deref() == Some(*id))
-                    .unwrap();
-                let expected = matches!(*id, "seed" | "start" | "suspend" | "finish" | "clear");
-                assert_eq!(item.ok, Some(expected), "{id}: {}", item.text);
-            }
-            assert!(state.plan.steps.is_empty());
-            assert!(state.plan.started.contains("a"));
-            assert_eq!(
-                fx.store
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::PlanUpdated { .. }))
-                    .count(),
-                5,
-                "refused requests must not publish plan facts"
-            );
-        }
-
-        #[test]
-        fn worklist_finishes_independent_actions_while_another_action_waits() {
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "tracking",
-                        "worklist",
-                        json!({"operation":"replace","reason":null,"id":null,"status":null, "steps":[
-                            {"id":"first", "text":"First action", "status":"pending","reason":null},
-                            {"id":"dependency", "text":"Wait for an external result", "status":"waiting","reason":"external dependency"},
-                            {"id":"second", "text":"Second action", "status":"pending","reason":null}
-                        ]}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![
-                    call(
-                        "finish-first",
-                        "worklist",
-                        json!({"operation":"step","reason":null,"steps":null, "id":"first", "status":"completed"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![
-                    call(
-                        "finish-second",
-                        "worklist",
-                        json!({"operation":"step","reason":null,"steps":null, "id":"second", "status":"completed"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(generator.calls().len(), 6);
-            assert_eq!(
-                state
-                    .plan
-                    .steps
-                    .iter()
-                    .map(|step| step.status)
-                    .collect::<Vec<_>>(),
-                [
-                    StepStatus::Completed,
-                    StepStatus::Waiting,
-                    StepStatus::Completed
-                ]
-            );
-            assert_eq!(
-                fx.store
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::WorklistContinuation { .. }))
-                    .count(),
-                2
-            );
-        }
-
-        // Catches: admitted reads or repeated status updates buy unlimited empty continuations.
-        #[test]
-        fn worklist_tool_traffic_and_status_toggles_do_not_count_as_progress() {
-            let fx = Fixture::new(vec![]).with_read_tool();
-            fx.fs.file("/ws/probe", "ordinary read evidence");
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "tracking",
-                        "worklist",
-                        json!({"operation":"replace","reason":null,"id":null,"status":null, "steps":[
-                            {"id":"work", "text":"Finish authorized work", "status":"pending","reason":null}
-                        ]}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![
-                    call("read", "read", json!({"path":"/ws/probe"})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "toggle",
-                        "worklist",
-                        json!({"operation":"step","reason":null,"steps":null, "id":"work", "status":"in_progress"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(generator.calls().len(), 5);
-            assert_eq!(state.plan.steps[0].status, StepStatus::InProgress);
-            assert_eq!(
-                fx.store
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::WorklistContinuation { .. }))
-                    .count(),
-                1
-            );
-            assert_eq!(state.plan.continuation_completed, Some(vec![]));
-        }
-
-        // Catches: Stop erases unfinished work, reopens withdrawn work, or starts another turn.
-        #[test]
-        fn worklist_user_cancellation_preserves_intent_without_continuing() {
-            struct CancelAfterUpdate {
-                fake: Arc<FakeGenerator>,
-                cancel: CancelToken,
-            }
-            impl Generator for CancelAfterUpdate {
-                fn ensure_expressible(
-                    &self,
-                    request: &GenRequest,
-                ) -> Result<(), RequestExpressibilityError> {
-                    self.fake.ensure_expressible(request)
-                }
-                fn generate(
-                    &self,
-                    request: GenRequest,
-                    attempt: GenerationAttempt,
-                ) -> AttemptStream {
-                    if !self.fake.calls().is_empty() {
-                        self.cancel.cancel(CancelCause::User);
-                    }
-                    self.fake.generate(request, attempt)
-                }
-            }
-            let fx = Fixture::new(vec![]);
-            let cancel = CancelToken::new();
-            let fake = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "tracking",
-                        "worklist",
-                        json!({"operation":"replace","reason":null,"id":null,"status":null, "steps":[
-                            {"id":"queued", "text":"Authorized action", "status":"pending","reason":null},
-                            {"id":"started", "text":"Started action", "status":"in_progress","reason":null},
-                            {"id":"withdrawn", "text":"Withdrawn action", "status":"cancelled","reason":null}
-                        ]}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let generator = Arc::new(CancelAfterUpdate {
-                fake,
-                cancel: cancel.clone(),
-            });
-            let (exit, state) = run_tasks(&fx, &generator, cancel, None);
-            assert_eq!(exit, ExitReason::Cancelled(CancelCause::User));
-            assert_eq!(
-                state
-                    .plan
-                    .steps
-                    .iter()
-                    .map(|step| (step.id.as_str(), step.status))
-                    .collect::<Vec<_>>(),
-                [
-                    ("queued", StepStatus::Pending),
-                    ("started", StepStatus::InProgress),
-                    ("withdrawn", StepStatus::Cancelled),
-                ]
-            );
-            let events = fx.store.events();
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event.kind, EventKind::TurnCompleted { .. }))
-                    .count(),
-                1
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| matches!(event.kind, EventKind::WorklistContinuation { .. }))
-            );
-        }
-
-        const PLAN_REMINDER: &str = "Worklist status: actions [";
-
-        enum PlanScript {
-            Reads(usize),
-            Update(&'static str),
-        }
-
-        fn open_plan() -> serde_json::Value {
-            json!([
-                {"id":"one", "text":"First", "status":"pending","reason":null},
-                {"id":"two", "text":"Second", "status":"pending","reason":null}
-            ])
-        }
-
-        fn reminders(request: &str) -> usize {
-            request.matches(PLAN_REMINDER).count()
-        }
-
-        /// One plan, then the scripted `read` calls and plan updates, then a final answer.
-        /// Returns every provider request, serialized, the final state and the fixture.
-        fn plan_reminder_run(
-            steps: serde_json::Value,
-            script: &[PlanScript],
-        ) -> (Vec<String>, SessionState, Fixture) {
-            let fx = Fixture::new(vec![]).with_read_tool();
-            let mut generations = vec![vec![
-                call(
-                    "plan-0",
-                    "worklist",
-                    json!({"operation":"replace","reason":null,"id":null,"status":null, "steps":steps}),
-                ),
-                AiEvent::Stop(StopReason::ToolUse),
-            ]];
-            let mut next = 0;
-            for part in script {
-                match part {
-                    PlanScript::Reads(count) => {
-                        for _ in 0..*count {
-                            next += 1;
-                            // A different file each time: identical repeated calls trip the
-                            // loop guard and end the turn early.
-                            let path = format!("/ws/a{next}.txt");
-                            fx.fs.file(&path, "x");
-                            generations.push(vec![
-                                call(&format!("read-{next}"), "read", json!({ "path": path })),
-                                AiEvent::Stop(StopReason::ToolUse),
-                            ]);
-                        }
-                    }
-                    PlanScript::Update(id) => {
-                        next += 1;
-                        generations.push(vec![
-                            call(
-                                &format!("plan-{next}"),
-                                "worklist",
-                                json!({"operation":"step","reason":null,"steps":null, "id":id, "status":"in_progress"}),
-                            ),
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ]);
-                    }
-                }
-            }
-            generations.push(vec![AiEvent::Stop(StopReason::Stop)]);
-            let generator = Arc::new(FakeGenerator::new(generations));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            let requests = generator
-                .calls()
-                .iter()
-                .map(|request| serde_json::to_string(request).unwrap())
-                .collect();
-            (requests, state, fx)
-        }
-
-        #[test]
-        fn stale_plan_gets_one_reminder_after_n_tool_calls() {
-            // Catches: no reminder is ever added, so a stale plan stays stale.
-            let (requests, _, _) = plan_reminder_run(open_plan(), &[PlanScript::Reads(10)]);
-            let last = requests.last().unwrap();
-            assert_eq!(reminders(last), 1, "{last}");
-            assert!(
-                last.contains("Worklist status: actions [one, two]"),
-                "the note names the open steps"
-            );
-            // Only pending and in-progress steps are open: a blocked or completed step is
-            // not listed, and ids keep the plan's order.
-            let mixed = json!([
-                {"id":"a", "text":"A", "status":"pending","reason":null},
-                {"id":"b", "text":"B", "status":"blocked","reason":"external dependency"},
-                {"id":"c", "text":"C", "status":"completed","reason":null},
-                {"id":"d", "text":"D", "status":"in_progress","reason":null}
-            ]);
-            let (requests, _, _) = plan_reminder_run(mixed, &[PlanScript::Reads(10)]);
-            assert!(
-                requests
-                    .last()
-                    .unwrap()
-                    .contains("Worklist status: actions [a, d] are unfinished"),
-                "only pending and in-progress steps are open"
-            );
-        }
-
-        #[test]
-        fn reminder_fires_exactly_at_the_threshold() {
-            // Catches: an off-by-one at N. Nine calls without an update add nothing; the
-            // tenth adds exactly one reminder (N is STALE_PLAN_AFTER_CALLS = 10).
-            assert_eq!(ego_core::plan::STALE_PLAN_AFTER_CALLS, 10);
-            let (nine, _, _) = plan_reminder_run(open_plan(), &[PlanScript::Reads(9)]);
-            assert_eq!(
-                nine.iter().map(|request| reminders(request)).sum::<usize>(),
-                0
-            );
-            let (ten, _, _) = plan_reminder_run(open_plan(), &[PlanScript::Reads(10)]);
-            assert_eq!(reminders(ten.last().unwrap()), 1);
-            assert_eq!(reminders(&ten[10]), 0, "nine calls were not enough");
-        }
-
-        #[test]
-        fn plan_update_resets_the_stale_counter() {
-            // Catches: a reminder that fires again right after the model updated the plan, or
-            // a counter that is not reset, so the second window never produces a reminder.
-            let (early, _, _) = plan_reminder_run(
-                open_plan(),
-                &[
-                    PlanScript::Reads(10),
-                    PlanScript::Update("one"),
-                    PlanScript::Reads(9),
-                ],
-            );
-            assert_eq!(
-                reminders(early.last().unwrap()),
-                1,
-                "nine calls after the update"
-            );
-            let (full, _, _) = plan_reminder_run(
-                open_plan(),
-                &[
-                    PlanScript::Reads(10),
-                    PlanScript::Update("one"),
-                    PlanScript::Reads(10),
-                ],
-            );
-            assert_eq!(
-                reminders(full.last().unwrap()),
-                2,
-                "one reminder per stale window"
-            );
-        }
-
-        #[test]
-        fn no_reminder_without_unfinished_steps() {
-            // Catches: a note for an empty plan, a plan whose steps are all completed, or a
-            // plan whose only open work is blocked on something outside the model.
-            let done = json!([{"id":"one", "text":"First", "status":"completed","reason":null}]);
-            let blocked = json!([
-                {"id":"one", "text":"First", "status":"completed","reason":null},
-                {"id":"two", "text":"Second", "status":"blocked","reason":"external dependency"}
-            ]);
-            for steps in [json!([]), done, blocked] {
-                let (requests, _, _) = plan_reminder_run(steps, &[PlanScript::Reads(12)]);
-                assert_eq!(reminders(requests.last().unwrap()), 0);
-            }
-        }
-
-        #[test]
-        fn reminder_is_not_repeated_every_turn() {
-            // Catches: one stale window producing a reminder on every later request, which
-            // churns the prompt cache and teaches the model to ignore the note.
-            let (requests, _, _) = plan_reminder_run(open_plan(), &[PlanScript::Reads(25)]);
-            assert_eq!(reminders(requests.last().unwrap()), 1);
-        }
-
-        #[test]
-        fn replay_of_a_session_with_a_reminder_is_deterministic() {
-            // Catches: a counter that lives only in memory, so a resumed or replayed session
-            // loses the stale window and never reminds.
-            let (_, state, fx) = plan_reminder_run(open_plan(), &[PlanScript::Reads(10)]);
-            let replayed = SessionState::replay(fx.store.events());
-            assert_eq!(state.plan_calls_since_update, 10);
-            assert_eq!(
-                replayed.plan_calls_since_update,
-                state.plan_calls_since_update
-            );
-            let expected =
-                ego_core::plan::stale_plan_reminder(&state.plan, state.plan_calls_since_update);
-            assert!(expected.is_some());
-            // Catches: a fork inherits the parent's stale window rather than starting
-            // a fresh, journal-derived window for its inherited plan.
-            let fork = ego_core::session::PreparedFork::new(
-                ego_core::event::id::SessionId::new(),
-                &state,
-                ego_core::event::time::Timestamp::from_millis(1),
-            )
-            .unwrap();
-            let forked = SessionState::replay(fork.seed().events().cloned());
-            assert_eq!(forked.plan, state.plan);
-            assert_eq!(forked.plan_calls_since_update, 0);
-            assert!(
-                ego_core::plan::stale_plan_reminder(&forked.plan, forked.plan_calls_since_update)
-                    .is_none()
-            );
-            assert_eq!(
-                ego_core::plan::stale_plan_reminder(
-                    &replayed.plan,
-                    replayed.plan_calls_since_update
-                ),
-                expected
-            );
-        }
-
-        #[test]
-        fn plan_tool_and_linked_child_progress_share_durable_state() {
-            // Catches: child progress is ephemeral, affects the wrong ID, or completes a failed task.
-            use ego_core::plan::StepStatus;
-            for failed in [false, true] {
-                let fx = Fixture::new(vec![]);
-                let child = if failed {
-                    vec![
-                        AiEvent::Error {
-                            message: "child cannot continue".into(),
-                            kind: ErrorKind::Unclassified,
-                        },
-                        AiEvent::Stop(StopReason::Error),
-                    ]
-                } else {
-                    vec![
-                        AiEvent::TextDelta {
-                            text: "child finished".into(),
-                        },
-                        AiEvent::Stop(StopReason::Stop),
-                    ]
-                };
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "worklist",
-                            "worklist",
-                            json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[
-                                {"id":"child", "text":"Verify artifact", "status":"pending","reason":null},
-                                {"id":"other", "text":"Independent work", "status":"pending","reason":null}
-                            ]}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![
-                        call(
-                            "task",
-                            "task",
-                            json!({"name":"verify", "prompt":"check", "worklist_step":"child"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    child,
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-                assert_eq!(
-                    state.plan.steps[0].status,
-                    if failed {
-                        StepStatus::Blocked
-                    } else {
-                        StepStatus::Completed
-                    }
-                );
-                assert_eq!(state.plan.steps[1].status, StepStatus::Pending);
-                assert!(state.goal.is_none());
-                let updates = fx
-                    .sink
-                    .events()
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        PublicEvent::PlanUpdated { update, .. } => Some(update),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(updates.len(), 3);
-                assert!(
-                    matches!(&updates[1], ego_core::plan::PlanUpdate::Step { id, status: StepStatus::InProgress , .. } if id == "child")
-                );
-                let last = serde_json::to_string(generator.calls().last().unwrap()).unwrap();
-                assert!(last.contains("Current durable worklist"));
-                assert!(last.contains(if failed { "blocked" } else { "completed" }));
-            }
-        }
-
-        #[test]
-        fn task_plan_links_reject_unknown_and_duplicate_ids_before_starting_children() {
-            // Catches: duplicate owners race one step, or unknown links still start a child.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "worklist",
-                        "worklist",
-                        json!({"operation":"replace","reason":null,"id":null,"status":null,"steps":[
-                            {"id":"one", "text":"One owner", "status":"pending","reason":null}
-                        ]}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "first",
-                        "task",
-                        json!({"name":"first", "prompt":"check", "worklist_step":"one"}),
-                    ),
-                    call(
-                        "duplicate",
-                        "task",
-                        json!({"name":"duplicate", "prompt":"check", "worklist_step":"one"}),
-                    ),
-                    call(
-                        "unknown",
-                        "task",
-                        json!({"name":"unknown", "prompt":"check", "worklist_step":"missing"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "verified".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(
-                generator.calls().len(),
-                4,
-                "only one child reaches the generator"
-            );
-            let tasks: Vec<_> = state
-                .items
-                .values()
-                .filter(|item| item.tool_name.as_deref() == Some("task"))
-                .collect();
-            assert_eq!(tasks.iter().filter(|item| item.ok == Some(true)).count(), 1);
-            assert_eq!(
-                tasks.iter().filter(|item| item.ok == Some(false)).count(),
-                2
-            );
-            let results = tasks
-                .iter()
-                .map(|item| item.tool_result.as_ref().unwrap().model_text())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                results
-                    .contains("unknown worklist action: missing; available worklist actions: one")
-            );
-            assert!(results.contains("worklist action already assigned in this batch: one"));
-            assert_eq!(
-                state.plan.steps[0].status,
-                ego_core::plan::StepStatus::Completed
-            );
-        }
-
-        #[test]
-        fn task_child_cannot_escape_workspace_mode_or_recursively_delegate() {
-            // Catches: a child widening the parent workspace/mode or retaining task.
-            let fx = Fixture::new(vec![]).with_write_tool();
-            fx.fs.file("/outside/stolen", "original");
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("task1", "task", json!({"name":"review", "prompt":"child"})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "escape",
-                        "fake_write",
-                        json!({"path":"/outside/stolen", "contents":"bad"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "The boundary refused the child write.".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(exit, ExitReason::Completed);
-            assert!(generator.calls()[1].tools.iter().all(|t| t.name != "task"));
-            let task = state
-                .items
-                .values()
-                .find(|i| i.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(task.ok, Some(false));
-            assert_eq!(
-                fx.fs.read(&CanonPath::new("/outside/stolen")).unwrap(),
-                b"original"
-            );
-            let result = task.tool_result.as_ref().unwrap().model_text();
-            assert!(result.to_lowercase().contains("permission"), "{result}");
-            assert!(
-                state
-                    .items
-                    .values()
-                    .all(|i| i.tool_name.as_deref() != Some("fake_write")),
-                "child transcript leaked into parent"
-            );
-        }
-
-        /// One parent round with narration and a failed tool call, so the
-        /// inherited history holds an assistant answer and a tool result.
-        fn parent_round_then_fork(child: Vec<AiEvent>) -> Vec<Vec<AiEvent>> {
-            vec![
-                vec![
-                    AiEvent::TextDelta {
-                        text: "Earlier parent answer.".into(),
-                    },
-                    call("probe", "missing_tool", json!({})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "fork1",
-                        "task",
-                        json!({"name":"tests", "prompt":"Check the tests", "fork":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                child,
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]
-        }
-
-        fn task_result(state: &SessionState) -> (Option<bool>, String) {
-            let task = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            (task.ok, tool_result_text(task))
-        }
-
-        #[test]
-        fn forked_task_child_sends_the_parent_prefix_then_its_directive() {
-            // Catches: fork ignored (clean child), a child that drops the task
-            // descriptor or system block, or a new routing key per child.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new(parent_round_then_fork(vec![
-                AiEvent::TextDelta {
-                    text: "Tests pass.".into(),
-                },
-                AiEvent::Stop(StopReason::Stop),
-            ])));
-            let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            assert_eq!(calls.len(), 4);
-            let (parent, child) = (&calls[1], &calls[2]);
-            assert_eq!(child.tools, parent.tools, "identical tool prefix");
-            assert!(child.tools.iter().any(|tool| tool.name == "task"));
-            // Providers cache content blocks in order. A directive after a tool
-            // result shares that result's user message, so compare the block
-            // sequence: the parent's blocks, then the directive.
-            let blocks = |request: &ego_core::generator::types::GenRequest| {
-                serde_json::to_value(&request.messages)
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .flat_map(|message| {
-                        message["content"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|block| (message["role"].clone(), block.clone()))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let (parent_blocks, child_blocks) = (blocks(parent), blocks(child));
-            assert!(parent_blocks.len() >= 5, "{parent_blocks:?}");
-            assert_eq!(child_blocks[0].0, "system");
-            assert!(
-                child_blocks[0]
-                    .1
-                    .to_string()
-                    .contains("You are an ego child agent.")
-            );
-            assert_eq!(
-                &child_blocks[1..parent_blocks.len()],
-                &parent_blocks[1..],
-                "inherited history stays byte-identical after the child-only identity"
-            );
-            let directive = &child_blocks[parent_blocks.len()];
-            assert_eq!(directive.0, "user");
-            assert_eq!(directive.1["text"], "Check the tests");
-            assert_eq!(
-                child.cache.as_ref().unwrap().lineage_root,
-                parent.cache.as_ref().unwrap().lineage_root,
-                "shared routing key"
-            );
-            assert_eq!(task_result(&state), (Some(true), "Tests pass.".into()));
-        }
-
-        #[test]
-        fn forked_task_child_returns_only_its_own_final_answer() {
-            // Catches: the inherited parent answer returned as the child's result.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new(parent_round_then_fork(vec![
-                AiEvent::Stop(StopReason::Stop),
-            ])));
-            let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(exit, ExitReason::Completed);
-            let (ok, text) = task_result(&state);
-            assert_eq!(ok, Some(true));
-            assert!(!text.contains("Earlier parent answer."), "{text}");
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .filter(|item| item.kind == ItemKind::Assistant)
-                    .count(),
-                1,
-                "the child transcript stays out of the parent"
-            );
-        }
-
-        #[test]
-        fn forked_task_child_cannot_delegate() {
-            // Catches: the kept task descriptor letting a fork start a grandchild.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "fork1",
-                        "task",
-                        json!({"name":"tests", "prompt":"Check", "fork":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call("nested", "task", json!({"name":"deeper", "prompt":"More"})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "Done alone.".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            assert_eq!(calls.len(), 4, "no grandchild generation");
-            assert!(
-                serde_json::to_string(&calls[2].messages)
-                    .unwrap()
-                    .contains("cannot delegate")
-            );
-            assert_eq!(task_result(&state), (Some(true), "Done alone.".into()));
-            assert_eq!(
-                fx.store
-                    .events()
-                    .iter()
-                    .filter(|ev| matches!(
-                        ev.kind,
-                        EventKind::GenerationStarted {
-                            role: GenerationRole::Subagent,
-                            ..
-                        }
-                    ))
-                    .count(),
-                2,
-                "both child attempts are booked to the parent as subagent"
-            );
-        }
-
-        #[test]
-        fn forked_task_child_runs_one_turn_without_a_goal_check() {
-            // Catches: the inherited active goal making the child run a paid goal check.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "fork1",
-                        "task",
-                        json!({"name":"tests", "prompt":"Check", "fork":true}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "Child done.".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: "Parent done.".into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![
-                    AiEvent::TextDelta {
-                        text: r#"{"verdict":"achieved","reason":"the child checked"}"#.into(),
-                    },
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-            ]));
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    goal: Some("ship the fix".into()),
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            assert!(
-                serde_json::to_string(&calls[1].messages)
-                    .unwrap()
-                    .contains("Active session goal: ship the fix")
-            );
-            assert_eq!(task_result(&state), (Some(true), "Child done.".into()));
-            assert_eq!(
-                calls.len(),
-                4,
-                "one child generation, one parent goal check"
-            );
-        }
-
-        #[test]
-        fn fork_refuses_background_and_named_agents() {
-            // Catches: fork silently dropped on a durable or named child.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "bg",
-                        "task",
-                        json!({"name":"a", "prompt":"x", "fork":true, "background":true}),
-                    ),
-                    call(
-                        "named",
-                        "task",
-                        json!({"name":"b", "prompt":"y", "fork":true, "agent":"reviewer"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) =
-                run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![reviewer()]);
-            assert_eq!(generator.calls().len(), 2, "no child generation");
-            let mut results: Vec<_> = state
-                .items
-                .values()
-                .filter(|item| item.tool_name.as_deref() == Some("task"))
-                .map(|item| (item.ok, tool_result_text(item)))
-                .collect();
-            results.sort_by(|a, b| a.1.cmp(&b.1));
-            assert_eq!(results.len(), 2);
-            assert!(results.iter().all(|(ok, _)| *ok == Some(false)));
-            assert!(results[0].1.contains("fork does not accept agent"));
-            assert!(results[1].1.contains("fork does not accept background"));
-        }
-
-        fn reviewer() -> ego_core::turn::NamedAgent {
-            ego_core::turn::NamedAgent {
-                name: "reviewer".into(),
-                prompt: "Review, never modify.".into(),
-                model: None,
-                effort: None,
-                tools: Some(BTreeSet::new()),
-                mode: Some(Mode::Plan),
-                deny: Vec::new(),
-                sandbox: Some(Confinement::Workspace),
-                roots: None,
-            }
-        }
-
-        struct FixtureSearch(Arc<AtomicUsize>);
-        impl ego_tools::tools::SearchBackend for FixtureSearch {
-            fn prepare(&self, query: &str, _: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError> {
-                assert_eq!(query, "child query");
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(PreparedCall::new(
-                    "web_search_external",
-                    Op::Read {
-                        path: CanonPath::new("/ws/source"),
-                    },
-                ))
-            }
-            fn execute<'a, 'io>(
-                &'a self,
-                _: PreparedCall,
-                _: &'a dyn GuardedIo<'io>,
-            ) -> BoxFuture<'a, Result<ToolResult, ToolError>>
-            where
-                'io: 'a,
-            {
-                Box::pin(async { Ok(ToolResult::builtin("fake Exa source")) })
-            }
-        }
-
-        #[test]
-        fn named_agent_preserves_explicit_search_recipient_on_model_change() {
-            // Catches: an unsupported child model gaining external search from a native selector.
-            for external in [false, true] {
-                let reached = Arc::new(AtomicUsize::new(0));
-                let local = Arc::new(Typed(ego_tools::tools::WebSearch::with_backend(Arc::new(
-                    FixtureSearch(reached.clone()),
-                ))));
-                let mut fx = Fixture::new(vec![]);
-                fx.registry = vec![ego_tools::tools::selected_web_search(), local];
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "task1",
-                            "task",
-                            json!({"name":"lookup", "agent":"reviewer", "prompt":"search"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![
-                        call(
-                            "search1",
-                            "web_search_external",
-                            json!({"query":"child query", "allow_paid":true}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let mut definition = reviewer();
-                definition.model = Some(ModelRef("other/fixture".into()));
-                definition.mode = None;
-                definition.tools = Some(BTreeSet::from([if external {
-                    "web_search_external"
-                } else {
-                    "web_search"
-                }
-                .into()]));
-                let (exit, _) =
-                    run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![definition]);
-                assert_eq!(exit, ExitReason::Completed);
-                let calls = generator.calls();
-                assert_eq!(calls[1].model, "other/fixture");
-                assert!(calls[1].web_search.is_none());
-                assert_eq!(
-                    calls[1]
-                        .tools
-                        .iter()
-                        .any(|tool| tool.name == "web_search_external"),
-                    external
-                );
-                assert_eq!(reached.load(Ordering::SeqCst), usize::from(external));
-                assert_eq!(
-                    format!("{:?}", calls[2].messages).contains("fake Exa source"),
-                    external
-                );
-            }
-        }
-
-        #[test]
-        fn task_without_named_definitions_does_not_offer_an_agent_role() {
-            // Catches: advertising an unrestricted agent string and prompting guessed role names.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "guessed",
-                        "task",
-                        json!({"name":"audit", "agent":"sonnet", "prompt":"Inspect"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            let task = generator.calls()[0]
-                .tools
-                .iter()
-                .find(|tool| tool.name == "task")
-                .unwrap()
-                .clone();
-            assert!(task.parameters["properties"].get("agent").is_none());
-            let rejected = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(rejected.ok, Some(false));
-            assert!(tool_result_text(rejected).contains("omit agent"));
-        }
-
-        #[test]
-        fn named_task_intersects_tools_and_injects_definition_without_child_delegation() {
-            // Catches: named tool ceilings only changing the prompt, not executable tools.
-            let fx = Fixture::new(vec![]).with_write_tool();
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "task1",
-                        "task",
-                        json!({"name":"audit", "agent":"reviewer", "prompt":"Inspect"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "denied",
-                        "fake_write",
-                        json!({"path":"/ws/stolen", "contents":"bad"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let mut definition = reviewer();
-            definition.model = Some(ModelRef("test/reviewer".into()));
-            let (exit, _) =
-                run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![definition]);
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            assert_eq!(calls[1].model, "test/reviewer");
-            assert_eq!(calls.last().unwrap().model, calls[0].model);
-            assert_ne!(calls[0].model, calls[1].model);
-            let task = calls[0]
-                .tools
-                .iter()
-                .find(|tool| tool.name == "task")
-                .unwrap();
-            assert_eq!(
-                task.parameters["properties"]["agent"]["enum"],
-                json!(["reviewer"])
-            );
-            assert!(calls[1].tools.is_empty());
-            assert!(format!("{:?}", calls[1].messages).contains("Review, never modify."));
-            assert!(fx.fs.read(&CanonPath::new("/ws/stolen")).is_err());
-        }
-
-        /// Run one `task` call and return the requests of the parent and the child.
-        fn child_selection(
-            agent: Option<ego_core::turn::NamedAgent>,
-            defaults: ego_core::turn::ChildDefaults,
-        ) -> (ThinkingLevel, String, ThinkingLevel, String) {
-            let fx = Fixture::new(vec![]);
-            let mut args = json!({"name":"audit", "prompt":"Inspect"});
-            if let Some(agent) = &agent {
-                args["agent"] = json!(agent.name);
-            }
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("task1", "task", args),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, _) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                agent.into_iter().collect(),
-                vec![],
-                TaskHost {
-                    child_defaults: defaults,
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            (
-                calls[0].thinking,
-                calls[0].model.clone(),
-                calls[1].thinking,
-                calls[1].model.clone(),
-            )
-        }
-
-        #[test]
-        fn child_effort_and_model_follow_definition_then_default_then_parent() {
-            // Catches: a default overriding a definition's own effort or model, a default
-            // that never reaches an ordinary task, or a child that ignores effort entirely.
-            let defaults = ego_core::turn::ChildDefaults {
-                model: Some(ModelRef("test/default-child".into())),
-                effort: Some(ThinkingLevel::Low),
-            };
-            let none = ego_core::turn::ChildDefaults::default();
-            let high = ThinkingLevel::High;
-
-            // No default and no definition value: the child inherits the parent.
-            let (pt, pm, ct, cm) = child_selection(None, none.clone());
-            assert_eq!((ct, cm), (pt, pm.clone()));
-
-            // Default only: an ordinary task and a definition without values both use it.
-            let (_, _, ct, cm) = child_selection(None, defaults.clone());
-            assert_eq!(
-                (ct, cm.as_str()),
-                (ThinkingLevel::Low, "test/default-child")
-            );
-            let (_, _, ct, cm) = child_selection(Some(reviewer()), defaults.clone());
-            assert_eq!(
-                (ct, cm.as_str()),
-                (ThinkingLevel::Low, "test/default-child")
-            );
-
-            // Definition values win over the default, field by field.
-            let mut definition = reviewer();
-            definition.effort = Some(high);
-            let (_, _, ct, cm) = child_selection(Some(definition.clone()), defaults.clone());
-            assert_eq!((ct, cm.as_str()), (high, "test/default-child"));
-            definition.model = Some(ModelRef("test/definition".into()));
-            let (_, _, ct, cm) = child_selection(Some(definition), defaults);
-            assert_eq!((ct, cm.as_str()), (high, "test/definition"));
-        }
-
-        #[test]
-        fn task_call_overrides_pin_each_field_and_preserve_parent_requests() {
-            // Catches: per-call fields lose to agent/defaults, forks ignore explicit fields,
-            // or a child model/effort leaks into the parent's next request.
-            for fork in [false, true] {
-                for (model, effort) in [
-                    (Some("other/child"), Some("low")),
-                    (Some("test/child"), None),
-                    (None, Some("high")),
-                ] {
-                    let fx = Fixture::new(vec![]);
-                    let mut args = json!({"name":"audit", "prompt":"Inspect", "fork":fork});
-                    if let Some(model) = model {
-                        args["model"] = json!(model);
-                    }
-                    if let Some(effort) = effort {
-                        args["effort"] = json!(effort);
-                    }
-                    if !fork {
-                        args["agent"] = json!("reviewer");
-                    }
-                    let generator = Arc::new(FakeGenerator::new([
-                        vec![
-                            call("task1", "task", args),
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ],
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                        vec![AiEvent::Stop(StopReason::Stop)],
-                    ]));
-                    let mut agent = reviewer();
-                    agent.model = Some(ModelRef("test/agent".into()));
-                    agent.effort = Some(ThinkingLevel::Medium);
-                    let (exit, state) = run_task_host_case(
-                        &fx,
-                        &generator,
-                        CancelToken::new(),
-                        None,
-                        vec![agent],
-                        vec![],
-                        TaskHost {
-                            child_defaults: ego_core::turn::ChildDefaults {
-                                model: Some(ModelRef("test/default".into())),
-                                effort: Some(ThinkingLevel::Max),
-                            },
-                            ..TaskHost::default()
-                        },
-                    );
-                    assert_eq!(exit, ExitReason::Completed);
-                    let calls = generator.calls();
-                    assert_eq!(calls.len(), 3);
-                    let profile = state
-                        .task_profiles
-                        .values()
-                        .next()
-                        .expect("actual child profile is retained");
-                    assert_eq!(
-                        profile.model.0,
-                        model.unwrap_or(if fork { "test-model" } else { "test/agent" })
-                    );
-                    assert_eq!(
-                        profile.effort.as_str(),
-                        effort.unwrap_or(if fork { "off" } else { "medium" })
-                    );
-                    assert_eq!(
-                        state.execution_profile.as_ref().unwrap().model.0,
-                        "test-model"
-                    );
-                    assert!(fx.sink.events().iter().any(|event| matches!(event, PublicEvent::GenerationProfileSelected { item: Some(_), profile: observed, .. } if observed == profile)));
-
-                    assert_eq!(
-                        calls[1].model,
-                        model.unwrap_or(if fork { "test-model" } else { "test/agent" })
-                    );
-                    assert_eq!(
-                        calls[1].thinking.as_str(),
-                        effort.unwrap_or(if fork { "off" } else { "medium" })
-                    );
-                    assert_eq!(
-                        (calls[2].model.as_str(), calls[2].thinking),
-                        ("test-model", ThinkingLevel::Off)
-                    );
-                    if fork {
-                        assert!(
-                            format!("{:?}", calls[1].messages).contains("parent"),
-                            "fork keeps inherited conversation"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn task_call_unsupported_effort_never_reaches_child_generator() {
-            // Catches: explicit unsupported effort is ignored, downgraded or submitted.
-            for fork in [false, true] {
-                let fx = Fixture::new(vec![]);
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "task1",
-                            "task",
-                            json!({"name":"audit","prompt":"Inspect","fork":fork,"effort":"low"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, state) = run_task_host_case(
-                    &fx,
-                    &generator,
-                    CancelToken::new(),
-                    None,
-                    vec![],
-                    vec![],
-                    TaskHost {
-                        effort_support: Some(ReasoningEffortSupport::Only(
-                            [ThinkingLevel::Off].into(),
-                        )),
-                        ..TaskHost::default()
-                    },
-                );
-                assert_eq!(exit, ExitReason::Completed);
-                assert_eq!(task_result(&state).0, Some(false));
-                assert!(
-                    state.task_profiles.is_empty(),
-                    "a refused profile never claims execution"
-                );
-                assert_eq!(
-                    generator.calls().len(),
-                    2,
-                    "no unsupported child submission"
-                );
-            }
-        }
-
-        #[test]
-        fn forked_child_ignores_child_defaults_to_keep_the_parent_cache_prefix() {
-            // Catches: a task.model/task.effort default switching a forked child away from the
-            // parent's model when the call omits explicit overrides.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new(parent_round_then_fork(vec![
-                AiEvent::Stop(StopReason::Stop),
-            ])));
-            let (exit, _) = run_task_host_case(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    child_defaults: ego_core::turn::ChildDefaults {
-                        model: Some(ModelRef("test/default-child".into())),
-                        effort: Some(ThinkingLevel::Low),
-                    },
-                    ..TaskHost::default()
-                },
-            );
-            assert_eq!(exit, ExitReason::Completed);
-            let calls = generator.calls();
-            assert_eq!(calls[2].model, calls[1].model);
-            assert_eq!(calls[2].thinking, calls[1].thinking);
-        }
-
-        #[test]
-        fn named_task_mode_is_a_ceiling_not_a_replacement_for_parent_authority() {
-            // Catches: a named yolo overriding parent plan, or a named plan being ignored.
-            for (parent, requested) in [(Mode::Plan, Mode::Yolo), (Mode::Yolo, Mode::Plan)] {
-                let mut fx = Fixture::new(vec![]).with_write_tool();
-                fx.set_mode(parent);
-                let mut definition = reviewer();
-                definition.tools = None;
-                definition.mode = Some(requested);
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "task1",
-                            "task",
-                            json!({"name":"audit", "agent":"reviewer", "prompt":"Inspect"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![
-                        call(
-                            "denied",
-                            "fake_write",
-                            json!({"path":"/ws/stolen", "contents":"bad"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, state) =
-                    run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![definition]);
-                assert_eq!(exit, ExitReason::Completed);
-                assert_eq!(
-                    state
-                        .items
-                        .values()
-                        .find(|item| item.tool_name.as_deref() == Some("task"))
-                        .unwrap()
-                        .ok,
-                    Some(false)
-                );
-                assert!(fx.fs.read(&CanonPath::new("/ws/stolen")).is_err());
-            }
-        }
-
-        #[test]
-        fn named_task_deny_rule_cannot_be_overridden_by_parent_yolo_mode() {
-            // Catches: named denies being parsed but omitted from the child's captured policy.
-            let mut fx = Fixture::new(vec![]).with_write_tool();
-            fx.set_mode(Mode::Yolo);
-            let mut definition = reviewer();
-            definition.tools = None;
-            definition.mode = Some(Mode::Yolo);
-            definition.deny = vec![Rule::load("write(**)").unwrap()];
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "task1",
-                        "task",
-                        json!({"name":"audit", "agent":"reviewer", "prompt":"Inspect"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "denied",
-                        "fake_write",
-                        json!({"path":"/ws/stolen", "contents":"bad"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, _) =
-                run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![definition]);
-            assert_eq!(exit, ExitReason::Completed);
-            assert!(fx.fs.read(&CanonPath::new("/ws/stolen")).is_err());
-        }
-
-        #[test]
-        fn named_workspace_roots_do_not_leave_exec_access_to_parent_extra_root() {
-            // Catches: a workspace-only policy ceiling retaining the parent's wider executor.
-            let extra =
-                std::env::temp_dir().join(format!("ego-named-root-{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&extra).unwrap();
-            let extra = std::fs::canonicalize(extra).unwrap();
-            let root = ego_core::permit::ProfileRoot::new(
-                CanonPath::new(&extra),
-                ego_core::permit::RootAccess::ReadWrite,
-            );
-            let mut fx = Fixture::new(vec![]).with_exec_tool();
-            fx.set_mode(Mode::Yolo);
-            let mut definition = reviewer();
-            definition.mode = Some(Mode::Yolo);
-            definition.roots = Some(vec![CanonPath::new("/ws")]);
-            definition.tools = None;
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "task1",
-                        "task",
-                        json!({"name":"audit", "agent":"reviewer", "prompt":"Inspect"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_named_tasks_with_roots(
-                &fx,
-                &generator,
-                CancelToken::new(),
-                None,
-                vec![definition],
-                vec![root],
-            );
-            std::fs::remove_dir(&extra).unwrap();
-            assert_eq!(exit, ExitReason::Completed);
-            assert_eq!(
-                generator.calls().len(),
-                2,
-                "root narrowing must refuse before child generation"
-            );
-            let task = state
-                .items
-                .values()
-                .find(|item| item.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            assert_eq!(task.ok, Some(false));
-            assert!(tool_result_text(task).contains("inherited process confinement"));
-        }
-
-        #[test]
-        fn named_task_conflicting_roots_or_sandbox_refuse_before_child_generation() {
-            // Catches: a definition relocating the workspace or replacing its sandbox backend.
-            for conflicting_root in [true, false] {
-                let fx = Fixture::new(vec![]);
-                let mut definition = reviewer();
-                if conflicting_root {
-                    definition.roots = Some(vec![CanonPath::new("/outside")]);
-                } else {
-                    definition.sandbox = Some(Confinement::Off);
-                }
-                let generator = Arc::new(FakeGenerator::new([
-                    vec![
-                        call(
-                            "task1",
-                            "task",
-                            json!({"name":"audit", "agent":"reviewer", "prompt":"Inspect"}),
-                        ),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ],
-                    vec![AiEvent::Stop(StopReason::Stop)],
-                ]));
-                let (exit, state) =
-                    run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![definition]);
-                assert_eq!(exit, ExitReason::Completed);
-                assert_eq!(generator.calls().len(), 2);
-                assert_eq!(
-                    state
-                        .items
-                        .values()
-                        .find(|item| item.tool_name.as_deref() == Some("task"))
-                        .unwrap()
-                        .ok,
-                    Some(false)
-                );
-            }
-        }
-
-        #[test]
-        fn unknown_named_task_is_not_silently_run_with_parent_authority() {
-            // Catches: an unknown name falling back to an unrestricted ordinary child.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "task1",
-                        "task",
-                        json!({"name":"audit", "agent":"missing", "prompt":"Inspect"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) =
-                run_named_tasks(&fx, &generator, CancelToken::new(), None, vec![reviewer()]);
-            assert_eq!(exit, ExitReason::Completed);
-            assert_eq!(generator.calls().len(), 2);
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .find(|item| item.tool_name.as_deref() == Some("task"))
-                    .unwrap()
-                    .ok,
-                Some(false)
-            );
-        }
-
-        struct NetworkAttempt;
-        impl TypedTool for NetworkAttempt {
-            type Params = ReadParams;
-            fn name(&self) -> &str {
-                "network_attempt"
-            }
-            fn description(&self) -> &str {
-                "attempt a network effect"
-            }
-            fn prepare_typed(
-                &self,
-                params: ReadParams,
-                _: &PrepareCtx<'_>,
-            ) -> Result<PreparedCall, ToolError> {
-                Ok(PreparedCall::new(
-                    self.name(),
-                    Op::ProtocolConnect {
-                        target: ego_core::permit::NetworkTarget::parse(&params.path)
-                            .map_err(|error| ToolError::InvalidParams(error.to_string()))?,
-                    },
-                ))
-            }
-            fn execute<'a, 'io>(
-                &'a self,
-                _: PreparedCall,
-                _: &'a dyn GuardedIo<'io>,
-            ) -> BoxFuture<'a, Result<ToolResult, ToolError>>
-            where
-                'io: 'a,
-            {
-                panic!("offline parent's denied network effect reached execution")
-            }
-        }
-
-        #[test]
-        fn task_child_keeps_offline_posture_and_cannot_drop_parent_network_denial() {
-            // Catches: offline child advertising online posture or losing the parent network ceiling.
-            let mut fx = Fixture::new(vec![]).with_rules(&[], &["net(*)"]);
-            fx.registry.push(Arc::new(Typed(NetworkAttempt)));
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call(
-                        "task1",
-                        "task",
-                        json!({"name":"offline", "prompt":"try network"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "net1",
-                        "network_attempt",
-                        json!({"path":"api.example.test:443"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            let requests = generator.calls();
-            for request in &requests[..2] {
-                assert!(request.messages.messages().iter().flat_map(|message| &message.content).any(|block| {
-                    matches!(block, ContentBlock::Text { text } if text.contains("sandbox: workspace; network: offline"))
-                }), "parent and child must both receive the authoritative offline context");
-            }
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .find(|item| item.tool_name.as_deref() == Some("task"))
-                    .unwrap()
-                    .ok,
-                Some(false)
-            );
-        }
-
-        #[derive(Debug, Default)]
-        struct NamedHuman(Mutex<Vec<PermissionRequest>>);
-        impl HumanApprover for NamedHuman {
-            fn decide<'a>(
-                &'a self,
-                _: ItemId,
-                request: &'a PermissionRequest,
-            ) -> BoxFuture<'a, PermissionDecision> {
-                self.0.lock().unwrap().push(request.clone());
-                Box::pin(futures::future::ready(PermissionDecision::Deny))
-            }
-        }
-
-        #[test]
-        fn task_child_permission_reaches_parent_human_with_name_without_autoapproval() {
-            // Catches: a dropped, unnamed or automatically approved child permission.
-            let mut fx = Fixture::new(vec![]).with_write_tool();
-            let human = Arc::new(NamedHuman::default());
-            fx.policy_source = Arc::new(FixedPolicySource {
-                mode: Mode::Default,
-                permissions: Ruleset::default(),
-                human: Some(human.clone()),
-            });
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("task1", "task", json!({"name":"review", "prompt":"child"})),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    call(
-                        "write1",
-                        "fake_write",
-                        json!({"path":"/ws/note.txt", "contents":"bad"}),
-                    ),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            let requests = human.0.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].child_name(), Some("review"));
-            assert_eq!(requests[0].tool(), "fake_write");
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .find(|i| i.tool_name.as_deref() == Some("task"))
-                    .unwrap()
-                    .ok,
-                Some(false)
-            );
-        }
-
-        #[test]
-        fn task_books_child_usage_once_and_returns_only_masked_bounded_final_text() {
-            // Catches: unmetered/double-booked spend, child transcript leakage, and unmasked task results.
-            let fx = Fixture::new(vec![]);
-            let child_text = format!("{TASK_SECRET}{}", "é".repeat(40_000));
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("task1", "task", json!({"name":"review", "prompt":"child"})),
-                    AiEvent::Usage(tokens(1, 0, 0, 1)),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![
-                    AiEvent::TextDelta { text: child_text },
-                    AiEvent::Usage(tokens(3, 0, 0, 2)),
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-                vec![
-                    AiEvent::Usage(tokens(0, 0, 0, 0)),
-                    AiEvent::Stop(StopReason::Stop),
-                ],
-            ]));
-            let (_, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
-            assert_eq!(state.usage.uncached_input_tokens, 4);
-            assert_eq!(state.usage.output_tokens, 3);
-            assert_eq!(state.cost.known(), Some(&usd("0.000057")));
-            let task = state
-                .items
-                .values()
-                .find(|i| i.tool_name.as_deref() == Some("task"))
-                .unwrap();
-            let result = task.tool_result.as_ref().unwrap().model_text();
-            assert!(!result.contains(TASK_SECRET));
-            assert!(result.contains("[REDACTED]"));
-            let parent_request = serde_json::to_string(generator.calls().last().unwrap()).unwrap();
-            assert!(!parent_request.contains(TASK_SECRET));
-            assert!(parent_request.contains("[REDACTED]"));
-            assert!(result.len() <= 65_536);
-            assert!(
-                task.tool_result
-                    .as_ref()
-                    .unwrap()
-                    .model_text()
-                    .contains("truncated")
-            );
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .filter(|i| i.kind == ItemKind::Assistant)
-                    .count(),
-                0
-            );
-            assert_eq!(
-                fx.store
-                    .events()
-                    .iter()
-                    .filter(|ev| matches!(
-                        ev.kind,
-                        EventKind::GenerationStarted {
-                            role: GenerationRole::Subagent,
-                            ..
-                        }
-                    ))
-                    .count(),
-                1
-            );
-            assert!(state.refusals.is_empty());
-        }
-
-        #[test]
-        fn task_cumulative_token_ceiling_includes_parent_spend() {
-            // Catches: a child resetting the cumulative token allowance.
-            let fx = Fixture::new(vec![]);
-            let generator = Arc::new(FakeGenerator::new([
-                vec![
-                    call("task1", "task", json!({"name":"review", "prompt":"child"})),
-                    AiEvent::Usage(tokens(10, 0, 0, 0)),
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ]));
-            let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), Some(10));
-            assert_eq!(exit, ExitReason::Budget);
-            assert_eq!(
-                generator.calls().len(),
-                1,
-                "child spent beyond the parent token ceiling"
-            );
-            assert_eq!(
-                state
-                    .items
-                    .values()
-                    .find(|i| i.tool_name.as_deref() == Some("task"))
-                    .unwrap()
-                    .ok,
-                Some(false)
-            );
-        }
-        struct ConcurrentCancelGenerator {
-            calls: AtomicUsize,
-            cancel: CancelToken,
-        }
-        impl Generator for ConcurrentCancelGenerator {
-            fn ensure_expressible(
-                &self,
-                _: &GenRequest,
-            ) -> Result<(), ego_core::generator::port::RequestExpressibilityError> {
-                Ok(())
-            }
-            fn generate(&self, _: GenRequest, attempt: GenerationAttempt) -> AttemptStream {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    return AttemptStream::new(
-                        attempt,
-                        Box::pin(futures::stream::iter(vec![
-                            call("one", "task", json!({"name":"one","prompt":"first"})),
-                            call("two", "task", json!({"name":"two","prompt":"second"})),
-                            AiEvent::Stop(StopReason::ToolUse),
-                        ])),
-                    );
-                }
-                if n == 2 {
-                    self.cancel.cancel(CancelCause::User);
-                }
-                AttemptStream::new(attempt, Box::pin(futures::stream::pending()))
-            }
-        }
-
-        #[test]
-        fn task_batch_starts_both_children_and_cancellation_settles_every_attempt() {
-            // Catches: sequential children deadlocking, orphan streams or unpaid cancellation.
-            let fx = Fixture::new(vec![]);
-            let cancel = CancelToken::new();
-            let generator = Arc::new(ConcurrentCancelGenerator {
-                calls: AtomicUsize::new(0),
-                cancel: cancel.clone(),
-            });
-            let watchdog_cancel = cancel.clone();
-            let (stop, watchdog_rx) = std::sync::mpsc::channel();
-            let watchdog = std::thread::spawn(move || {
-                if watchdog_rx
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .is_err()
-                {
-                    watchdog_cancel.cancel(CancelCause::User);
-                }
-            });
-            let (exit, state) = run_tasks(&fx, &generator, cancel, None);
-            let _ = stop.send(());
-            watchdog.join().unwrap();
-            assert_eq!(
-                generator.calls.load(Ordering::SeqCst),
-                3,
-                "both children must reach generation before cancellation"
-            );
-            assert_eq!(exit, ExitReason::Cancelled(CancelCause::User));
-            assert!(state.live_attempts.is_empty());
-            let tasks: Vec<_> = state
-                .items
-                .values()
-                .filter(|i| i.tool_name.as_deref() == Some("task"))
-                .collect();
-            assert_eq!(tasks.len(), 2);
-            assert!(tasks.iter().all(|task| {
-                task.ok == Some(false)
-                    && task
-                        .tool_result
-                        .as_ref()
-                        .unwrap()
-                        .model_text()
-                        .contains("Cancelled")
-            }));
-            assert!(state.refusals.is_empty());
-        }
-
-        const PACKET_A: &str = "Task: audit the cache layer. Acceptance criteria: every eviction path is listed; no file is modified. Report to me (the coordinator) the result, the evidence and every blocker.";
-        const PACKET_B: &str = "Task: audit the retry layer. Acceptance criteria: every backoff constant is listed; no file is modified. Report to me (the coordinator) the result, the evidence and every blocker.";
-
-        /// Root: asks for two independent children, first thin, then briefed.
-        /// Children: each waits until the other has also reached generation.
-        struct RendezvousGenerator {
-            calls: AtomicUsize,
-            children_started: Arc<AtomicUsize>,
-            requests: Arc<Mutex<Vec<String>>>,
-            started_at: Arc<Mutex<Vec<std::time::Instant>>>,
-        }
-        impl Generator for RendezvousGenerator {
-            fn ensure_expressible(
-                &self,
-                _: &GenRequest,
-            ) -> Result<(), ego_core::generator::port::RequestExpressibilityError> {
-                Ok(())
-            }
-            fn generate(&self, request: GenRequest, attempt: GenerationAttempt) -> AttemptStream {
-                self.requests
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::to_string(&request).unwrap());
-                let batch = |ids: [&str; 2], first: &str, second: &str| {
-                    vec![
-                        call(ids[0], "task", json!({"name":"cache", "prompt":first})),
-                        call(ids[1], "task", json!({"name":"retry", "prompt":second})),
-                        AiEvent::Stop(StopReason::ToolUse),
-                    ]
-                };
-                let events = match self.calls.fetch_add(1, Ordering::SeqCst) {
-                    0 => batch(["one", "two"], PACKET_A, PACKET_B),
-                    1 | 2 => {
-                        self.started_at
-                            .lock()
-                            .unwrap()
-                            .push(std::time::Instant::now());
-                        self.children_started.fetch_add(1, Ordering::SeqCst);
-                        let started = Arc::clone(&self.children_started);
-                        let rendezvous =
-                            futures::stream::once(futures::future::poll_fn(move |cx| {
-                                if started.load(Ordering::SeqCst) >= 2 {
-                                    std::task::Poll::Ready(())
-                                } else {
-                                    cx.waker().wake_by_ref();
-                                    std::task::Poll::Pending
-                                }
-                            }));
-                        let done = futures::stream::iter(vec![
-                            AiEvent::TextDelta {
-                                text: "done".to_owned(),
-                            },
-                            AiEvent::Stop(StopReason::Stop),
-                        ]);
-                        return AttemptStream::new(
-                            attempt,
-                            Box::pin(rendezvous.flat_map(move |()| done.clone())),
-                        );
-                    }
-                    _ => vec![AiEvent::Stop(StopReason::Stop)],
-                };
-                AttemptStream::new(attempt, Box::pin(futures::stream::iter(events)))
-            }
-        }
-
-        #[test]
-        fn parallel_children_start_together_and_each_packet_is_complete() {
-            // Catches: serialized children (the second never reaches generation
-            // while the first waits for it) and a child request that drops the
-            // parent's task, acceptance criteria or reporting contract.
-            let fx = Fixture::new(vec![]);
-            let cancel = CancelToken::new();
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let generator = Arc::new(RendezvousGenerator {
-                calls: AtomicUsize::new(0),
-                children_started: Arc::new(AtomicUsize::new(0)),
-                requests: Arc::clone(&requests),
-                started_at: Arc::new(Mutex::new(Vec::new())),
-            });
-            let watchdog_cancel = cancel.clone();
-            let (stop, watchdog_rx) = std::sync::mpsc::channel();
-            let watchdog = std::thread::spawn(move || {
-                if watchdog_rx
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .is_err()
-                {
-                    watchdog_cancel.cancel(CancelCause::User);
-                }
-            });
-            let (exit, state) = run_task_host_case(
-                &fx,
-                &generator,
-                cancel,
-                None,
-                vec![],
-                vec![],
-                TaskHost {
-                    orchestration_guidance: true,
-                    ..TaskHost::default()
-                },
-            );
-            let _ = stop.send(());
-            watchdog.join().unwrap();
-            assert_eq!(exit, ExitReason::Completed, "children waited on each other");
-            let requests = requests.lock().unwrap();
-            // Root, child, child, then the final root request.
-            assert_eq!(requests.len(), 4);
-            assert!(
-                requests[0].contains("You are coordinating delegated work for this session."),
-                "the first call must see the briefing rules"
-            );
-            for (child, packet) in [(&requests[1], PACKET_A), (&requests[2], PACKET_B)] {
-                assert!(child.contains(packet), "child lost the parent's packet");
-                assert!(
-                    child.contains("Return a bounded report with the result, evidence"),
-                    "child lacks the reporting contract"
-                );
-                assert!(
-                    child.contains("report the blocker to the parent"),
-                    "child lacks the blocker route"
-                );
-            }
-            let results: Vec<_> = state
-                .items
-                .values()
-                .filter(|i| i.tool_name.as_deref() == Some("task") && i.ok == Some(true))
-                .collect();
-            assert_eq!(results.len(), 2, "both children return to the parent");
-        }
+        include!("turn_task_tool.rs");
     }
 }
 

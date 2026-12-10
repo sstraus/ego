@@ -5,7 +5,7 @@ use super::*;
 /// The generation controls this session offers, or nothing.
 ///
 /// Absent controls stay absent rather than becoming an empty picker, which is
-/// the same fallback rule `docs/internals/06-acp.md` §3 applies to usage and cost. A
+/// the same fallback rule `docs/integrations/acp.md` applies to usage and cost. A
 /// seat that cannot be read is a warning and an omission, not a refusal to
 /// open the session: creating a session has never depended on the picker.
 pub(crate) fn config_options(
@@ -267,5 +267,7 @@ pub(crate) fn session_prompt(
     }
     serde_json::from_value(serde_json::Value::Object(fields))
         .map(Some)
-        .map_err(|error| Error::invalid_params().data(format!("_meta[it.straus.ego/*]: {error}")))
+        .map_err(|error| {
+            Error::invalid_params().data(format!("{}: {error}", ego_acp::ns::field("*")))
+        })
 }

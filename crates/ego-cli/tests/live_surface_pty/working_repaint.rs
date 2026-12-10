@@ -64,7 +64,7 @@ fn repaint_contract(case: &str) {
     input.write_all(b"\x1b[201~\r").unwrap();
     input.flush().unwrap();
     until(&reader, &mut output, b"REPAINT-HELD");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let transition = output.len();
     let mut parser = vt100::Parser::new(8, 80, 100);
     parser.process(&output);
@@ -80,7 +80,6 @@ fn repaint_contract(case: &str) {
         }
         "resize" => {
             session
-                .pair
                 .master
                 .resize(PtySize {
                     rows: 8,
@@ -96,13 +95,13 @@ fn repaint_contract(case: &str) {
     let visible = if case == "fast" {
         gate.release();
         until_idle_status_ready(&reader, &mut output, transition);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         parser.process(&output[transition..]);
         parser.screen().contents()
     } else {
         // Wait for a fresh repaint, not for an exact elapsed second.
         until_normalized(&reader, &mut output, transition, "Working ");
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         parser.process(&output[transition..]);
         let visible = parser.screen().contents();
         let end = output.len();

@@ -1,6 +1,6 @@
 //! The profiles the conformance suite is parameterised over.
 //!
-//! `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §9:
+//! `ARCHITECTURE.md`:
 //! the suite runs **per provider**, not per code path, and every profile gets
 //! its own fixtures even where several select the same adapter. That is what
 //! makes the fixtures non-redundant rather than copies of one test — a fixture
@@ -12,6 +12,11 @@
 // Each integration test compiles this module separately, so an item only one
 // binary needs is dead code in the other.
 #![allow(dead_code)]
+
+mod openrouter_families;
+pub use openrouter_families::{
+    OPENROUTER_DEEPSEEK, OPENROUTER_GLM, OPENROUTER_KIMI, OPENROUTER_QWEN,
+};
 
 use std::path::PathBuf;
 
@@ -110,7 +115,28 @@ pub struct Profile {
     /// Data in this table and not a branch in either suite, exactly like
     /// [`Self::error_message_at`].
     pub thinking: ThinkingLevel,
+    /// The output ceilings the canonical and tool-calling requests carry.
+    ///
+    /// Per profile because a model that always reasons spends [`CEILING`] on
+    /// reasoning before the word arrives, and a recording of a turn cut off
+    /// before any text is evidence of nothing check 2 asks about.
+    pub ceilings: Ceilings,
 }
+
+/// The output ceilings of one profile's two live requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ceilings {
+    /// The canonical plain turn.
+    pub text: u64,
+    /// The tool-calling turn.
+    pub tool: u64,
+}
+
+/// [`CEILING`] and [`TOOL_CEILING`]: enough for the word or the call alone.
+pub const STANDARD: Ceilings = Ceilings {
+    text: CEILING,
+    tool: TOOL_CEILING,
+};
 
 /// `{"error": {"message": …}}` — the envelope OpenAI defined and most of the
 /// family copied.
@@ -151,6 +177,7 @@ pub const OLLAMA: Profile = Profile {
     source: OLLAMA_BASE,
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// The hosted row: schema-derived, and said so.
@@ -183,6 +210,7 @@ pub const OPENAI: Profile = Profile {
     source: "the OpenAI Responses reference, reasoning guide and streaming guide, read 2026-09-07",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// xAI: schema-derived, and a **candidate** rather than a member.
@@ -227,6 +255,7 @@ pub const OPENROUTER: Profile = Profile {
     source: "the OpenRouter Chat Completions streaming specification",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// Anthropic: schema-derived, selectable, and the first profile that is not on
@@ -255,6 +284,7 @@ pub const ANTHROPIC: Profile = Profile {
     source: "the Anthropic Messages API streaming specification",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// Gemini: schema-derived, a candidate, and the third wire format.
@@ -279,6 +309,7 @@ pub const GEMINI: Profile = Profile {
     source: "the stable Gemini v1 Interactions API specification (read 2026-09-04)",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// Exact pinned client sources for the subscription profiles below.
@@ -298,6 +329,7 @@ pub const OPENAI_CODEX: Profile = Profile {
     source: PI_SOURCE,
     subscription: true,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 pub const GITHUB_COPILOT: Profile = Profile {
@@ -311,6 +343,7 @@ pub const GITHUB_COPILOT: Profile = Profile {
     source: PI_SOURCE,
     subscription: true,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 pub const XAI_OAUTH: Profile = Profile {
@@ -324,6 +357,7 @@ pub const XAI_OAUTH: Profile = Profile {
     source: "docs.x.ai Responses, streaming, function-calling, reasoning and cost-tracking (read 2026-08-24)",
     subscription: true,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 pub const MINIMAX_OAUTH: Profile = Profile {
@@ -337,6 +371,7 @@ pub const MINIMAX_OAUTH: Profile = Profile {
     source: HERMES_SOURCE,
     subscription: true,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 pub const NOUS: Profile = Profile {
@@ -350,6 +385,7 @@ pub const NOUS: Profile = Profile {
     source: HERMES_SOURCE,
     subscription: true,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 pub const SUBSCRIPTION: &[&Profile] = &[
@@ -377,6 +413,7 @@ pub const BEDROCK: Profile = Profile {
     source: "Claude in Amazon Bedrock (platform.claude.com), read 2026-11-05",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// Claude Models on Google Cloud (Google managed): schema-derived.
@@ -397,6 +434,7 @@ pub const VERTEX: Profile = Profile {
     source: "Claude Models on Google Cloud, Google managed (platform.claude.com), read 2026-11-05",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// DeepSeek: schema-derived, selectable, on its own Chat Completions mapping.
@@ -419,6 +457,7 @@ pub const DEEPSEEK: Profile = Profile {
     source: "api-docs.deepseek.com Chat Completions reference, thinking mode guide and error codes (read 2026-11-14)",
     subscription: false,
     error_message_at: NESTED,
+    ceilings: STANDARD,
 };
 
 /// The project the canonical Vertex request names.
@@ -438,6 +477,10 @@ pub const ALL: &[&Profile] = &[
     &BEDROCK,
     &VERTEX,
     &DEEPSEEK,
+    &OPENROUTER_DEEPSEEK,
+    &OPENROUTER_GLM,
+    &OPENROUTER_KIMI,
+    &OPENROUTER_QWEN,
 ];
 
 // --- fixtures ---
@@ -652,7 +695,7 @@ pub fn canonical(profile: &Profile) -> GenRequest {
             .expect("one user message is a conversation"),
         tools: Vec::new(),
         thinking: profile.thinking,
-        max_output_tokens: Some(CEILING),
+        max_output_tokens: Some(profile.ceilings.text),
         parallel_tool_calls: false,
     }
 }
@@ -681,7 +724,7 @@ pub fn tool_calling(profile: &Profile) -> GenRequest {
                 "required": ["path"],
             }),
         }],
-        max_output_tokens: Some(TOOL_CEILING),
+        max_output_tokens: Some(profile.ceilings.tool),
         ..canonical(profile)
     }
 }

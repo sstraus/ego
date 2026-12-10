@@ -3,8 +3,6 @@
 //! Retain only successful connection-local state; durable reasoning uses core history.
 use std::{sync::Arc, time::Duration};
 
-use async_io::Timer;
-
 use ego_core::generator::attempt::DeliveryCertainty;
 use ego_core::permit::{TransportError, TransportFailure};
 use ego_core::usage::CacheTransport;
@@ -15,6 +13,8 @@ use futures::{
     stream,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::time::{self, Instant};
 
 use crate::http::{
     AdmittedHttpProfile, ByteStream, Http, HttpError, HttpRequest, HttpResponse, HttpWebSocket,
@@ -102,6 +102,19 @@ fn normalize_output(output: &[Value]) -> Option<Vec<Value>> {
     Some(items)
 }
 
+fn input_prefix_digests(body: &Value) -> Vec<String> {
+    let mut prefix = Sha256::new();
+    body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            prefix.update(serde_json::to_vec(item).expect("Codex JSON serializes"));
+            ego_core::digest::lower_hex(&prefix.clone().finalize())
+        })
+        .collect()
+}
+
 // Allowlist routing metadata only: never hash or log authorization/account headers.
 fn fingerprint(request: &HttpRequest, body: &Value, transport: &str) {
     if !tracing::enabled!(target: "ego_ai::codex_session", tracing::Level::DEBUG) {
@@ -112,16 +125,7 @@ fn fingerprint(request: &HttpRequest, body: &Value, transport: &str) {
         .as_object_mut()
         .expect("Codex body object")
         .remove("type");
-    let mut prefix = Vec::new();
-    let prefix_digests: Vec<_> = body["input"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|item| {
-            prefix.extend(serde_json::to_vec(item).expect("Codex JSON serializes"));
-            ego_core::digest::sha256_hex(&prefix)
-        })
-        .collect();
+    let prefix_digests = input_prefix_digests(body);
     let routing: Vec<_> = request
         .headers
         .iter()
@@ -227,16 +231,7 @@ pub(crate) async fn execute(
         .map_or_else(|| body.clone(), |prior| prior.request(&body));
     // Diagnostic evidence contains hashes only, never prompt text or transport headers.
     if tracing::enabled!(target: "ego_ai::codex_session", tracing::Level::DEBUG) {
-        let mut prefix = Vec::new();
-        let prefix_digests: Vec<_> = body["input"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                prefix.extend(serde_json::to_vec(item).expect("Codex JSON serializes"));
-                ego_core::digest::sha256_hex(&prefix)
-            })
-            .collect();
+        let prefix_digests = input_prefix_digests(&body);
         let mut settings = body.clone();
         settings
             .as_object_mut()
@@ -342,13 +337,13 @@ fn response_chunks(
     observe_quota: impl Fn(&Value) + Send + 'static,
     progress_timeout: Duration,
 ) -> ByteStream {
-    let progress = Timer::after(progress_timeout);
+    let progress = Box::pin(time::sleep(progress_timeout));
     stream::unfold(
         Some((owner, socket, body, host, progress, observe_quota)),
         move |state| async move {
             let (mut owner, mut socket, body, host, mut progress, observe_quota) = state?;
             // Poll progress first: even a constantly ready stream of metadata must not starve it.
-            let received = match select(&mut progress, socket.receive()).await {
+            let received = match select(progress.as_mut(), socket.receive()).await {
                 Either::Left(_) => {
                     return Some((
                         Err(HttpError::codex_generation_stall(host, progress_timeout)),
@@ -375,7 +370,7 @@ fn response_chunks(
                         }
                     };
                     if generation_progress(&event) {
-                        progress.set_after(progress_timeout);
+                        progress.as_mut().reset(Instant::now() + progress_timeout);
                     }
                     if event["type"] == "codex.rate_limits" {
                         observe_quota(&event);
@@ -385,7 +380,12 @@ fn response_chunks(
                     sse.extend_from_slice(b"\n\n");
                     let terminal = matches!(
                         event["type"].as_str(),
-                        Some("response.completed" | "response.failed" | "error")
+                        Some(
+                            "response.completed"
+                                | "response.incomplete"
+                                | "response.failed"
+                                | "error"
+                        )
                     );
                     if terminal {
                         if event["type"] == "response.completed"
@@ -424,6 +424,41 @@ fn response_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_prefix_hashing_scales_with_input_bytes() {
+        let fixture = |count| {
+            let item = json!({"role":"tool","content":"x".repeat(1024)});
+            json!({"input":vec![item; count]})
+        };
+        let measure = |body: &Value| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let digests = input_prefix_digests(body);
+                    std::hint::black_box(digests);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let small = fixture(32);
+        let large = fixture(256);
+        let digests = input_prefix_digests(&large);
+        let item = serde_json::to_vec(&large["input"][0]).unwrap();
+        assert_eq!(digests.len(), 256);
+        for count in [1, 17, 256] {
+            assert_eq!(
+                digests[count - 1],
+                ego_core::digest::sha256_hex(&item.repeat(count))
+            );
+        }
+        let small = measure(&small);
+        let large = measure(&large);
+        eprintln!("input prefix hashing: 32 items {small:?}, 256 items {large:?}");
+        // Eight times the input must not approach the 62-fold prefix rehash cost.
+        assert!(large <= small * 20, "prefix hashing grows superlinearly");
+    }
 
     fn body() -> Value {
         json!({"model":"codex", "prompt_cache_key":"lineage-a", "input":[{"role":"user","content":"read"}], "store":false})
@@ -465,7 +500,7 @@ mod tests {
             Box::pin(async move {
                 // Let the outer harness run if a regression keeps receiving forever.
                 if yield_now {
-                    Timer::after(Duration::from_millis(1)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Ok(Some(bytes))
             })
@@ -479,8 +514,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn control_only_progress_deadline_closes_socket_and_reports_retryable_idle() {
+    #[tokio::test(start_paused = true)]
+    async fn control_only_progress_deadline_closes_socket_and_reports_retryable_idle() {
         use crate::wire::{WireFormat, openai_codex_responses::OpenAiCodexResponses};
         use ego_core::generator::{
             port::AiEvent,
@@ -505,52 +540,52 @@ mod tests {
             next: 0,
             frames,
         };
-        futures::executor::block_on(async {
-            let session = Arc::new(Mutex::new(Session::default()));
-            let chunks = response_chunks(
-                session.clone().lock_owned().await,
-                Box::new(socket),
-                body(),
-                "example.invalid".into(),
-                |_| {},
-                Duration::from_millis(25),
-            );
-            let response = HttpResponse {
-                status: 200,
-                headers: vec![],
-                body: chunks,
-            };
-            let decoded = OpenAiCodexResponses.decode(Ok(response), None).fuse();
-            // Bound a regression that otherwise reads an infinite control stream.
-            let events = futures::future::select(
-                Timer::after(Duration::from_secs(2)),
-                decoded.take(8).collect::<Vec<_>>(),
-            )
-            .await;
-            let Either::Right((events, _)) = events else {
-                panic!("control events renewed or starved the generation deadline");
-            };
-            assert!(events.iter().any(|event| matches!(
-                event,
-                AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent)
-            )));
-            assert!(events.iter().any(|event| matches!(
-                event,
-                AiEvent::Error {
-                    kind: ErrorKind::IdleTimeout,
-                    message,
-                } if message.contains("no generation progress")
-            )));
-            assert!(events.iter().all(|event| !matches!(event,
-                AiEvent::LocalFailure { cause } if cause.contains("Retry manually")
-            )));
-            assert!(matches!(
-                events.last(),
-                Some(AiEvent::Stop(StopReason::Error))
-            ));
-            assert!(dropped.load(Ordering::Relaxed));
-            assert!(session.lock().await.socket.is_none());
-        });
+        let session = Arc::new(Mutex::new(Session::default()));
+        let started = tokio::time::Instant::now();
+        let chunks = response_chunks(
+            session.clone().lock_owned().await,
+            Box::new(socket),
+            body(),
+            "example.invalid".into(),
+            |_| {},
+            Duration::from_millis(25),
+        );
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: chunks,
+        };
+        let decoded = OpenAiCodexResponses.decode(Ok(response), None).fuse();
+        // Bound a regression that otherwise reads an infinite control stream.
+        let events = futures::future::select(
+            Box::pin(tokio::time::sleep(Duration::from_millis(100))),
+            decoded.take(8).collect::<Vec<_>>(),
+        )
+        .await;
+        let Either::Right((events, _)) = events else {
+            panic!("control events renewed or starved the generation deadline");
+        };
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AiEvent::Error {
+                kind: ErrorKind::IdleTimeout,
+                message,
+            } if message.contains("no generation progress")
+        )));
+        assert!(events.iter().all(|event| !matches!(event,
+            AiEvent::LocalFailure { cause } if cause.contains("Retry manually")
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(AiEvent::Stop(StopReason::Error))
+        ));
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(session.lock().await.socket.is_none());
     }
 
     struct PacedOutputSocket {
@@ -573,14 +608,14 @@ mod tests {
                 .next()
                 .map(|event| serde_json::to_vec(&event).unwrap());
             Box::pin(async move {
-                Timer::after(Duration::from_millis(150)).await;
+                time::sleep(Duration::from_millis(150)).await;
                 Ok(bytes)
             })
         }
     }
 
-    #[test]
-    fn reasoning_output_and_search_progress_renew_websocket_deadline_until_completion() {
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_output_and_search_progress_renew_websocket_deadline_until_completion() {
         use crate::wire::{WireFormat, openai_codex_responses::OpenAiCodexResponses};
         use ego_core::generator::{port::AiEvent, types::StopReason};
 
@@ -598,39 +633,77 @@ mod tests {
             ]
             .into_iter(),
         };
-        futures::executor::block_on(async {
-            let session = Arc::new(Mutex::new(Session::default()));
-            let chunks = response_chunks(
-                session.clone().lock_owned().await,
-                Box::new(socket),
-                body(),
-                "example.invalid".into(),
-                |_| {},
-                Duration::from_millis(270),
-            );
-            let response = HttpResponse {
-                status: 200,
-                headers: vec![],
-                body: chunks,
-            };
-            let events: Vec<_> = OpenAiCodexResponses
-                .decode(Ok(response), None)
-                .collect()
-                .await;
-            assert!(events.iter().any(
+        let session = Arc::new(Mutex::new(Session::default()));
+        let chunks = response_chunks(
+            session.clone().lock_owned().await,
+            Box::new(socket),
+            body(),
+            "example.invalid".into(),
+            |_| {},
+            Duration::from_millis(270),
+        );
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: chunks,
+        };
+        let events: Vec<_> = OpenAiCodexResponses
+            .decode(Ok(response), None)
+            .collect()
+            .await;
+        assert!(
+            events.iter().any(
                 |event| matches!(event, AiEvent::ReasoningDelta { text } if text == "thinking")
-            ));
-            assert!(
-                events
-                    .iter()
-                    .any(|event| matches!(event, AiEvent::TextDelta { text } if text == "done"))
-            );
-            assert!(matches!(
-                events.last(),
-                Some(AiEvent::Stop(StopReason::Stop))
-            ));
-            assert!(session.lock().await.socket.is_some());
-        });
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AiEvent::TextDelta { text } if text == "done"))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AiEvent::Stop(StopReason::Stop))
+        ));
+        assert!(session.lock().await.socket.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_terminal_frame_stops_without_another_socket_read() {
+        use crate::wire::{WireFormat, openai_codex_responses::OpenAiCodexResponses};
+        use ego_core::generator::{port::AiEvent, types::StopReason};
+
+        let socket = PacedOutputSocket {
+            next: vec![json!({"type":"response.incomplete", "response":{"status":"incomplete"}})]
+                .into_iter(),
+        };
+        let session = Arc::new(Mutex::new(Session::default()));
+        let start = Instant::now();
+        let body = response_chunks(
+            session.clone().lock_owned().await,
+            Box::new(socket),
+            body(),
+            "example.invalid".into(),
+            |_| {},
+            Duration::from_secs(2),
+        );
+        let events: Vec<_> = OpenAiCodexResponses
+            .decode(
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                }),
+                None,
+            )
+            .collect()
+            .await;
+        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(matches!(
+            events.last(),
+            Some(AiEvent::Stop(StopReason::Length))
+        ));
+        assert!(session.lock().await.socket.is_none());
     }
 
     #[test]

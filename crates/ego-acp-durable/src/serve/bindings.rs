@@ -84,7 +84,7 @@ impl EventSinkFactory for AcpSinkFactory {
         self.connection
             .send_notification(v1::SessionNotification::new(
                 self.session.clone(),
-                crate::project::notice_v1(None, message, None),
+                crate::project::notice_v1(None, message),
             ))
             .map_err(|error| error.to_string())
     }

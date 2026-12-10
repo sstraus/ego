@@ -1,7 +1,7 @@
 //! The binding: a `Generator` that actually reaches a provider.
 //!
 //! See `plans/m0b-vertical-slice.md` Step 13.5 and
-//! `docs/internals/decisions/2026-08-21-a-generator-that-actually-reaches-a-provider.md`.
+//! `docs/guides/providers.md`.
 //!
 //! Steps 8, 9 and 10 shipped the `Http` seam, the openai-completions wire
 //! format and the turn loop, each green in isolation and none of them joined
@@ -174,6 +174,7 @@ fn hosted_search_capability_follows_the_resolved_wire_not_the_provider_label() {
     let mut req = request();
     req.web_search = Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(5).unwrap(),
+        used_in_turn: 0,
         allow_live_access: true,
     });
     let function_only = generator(http.clone());
@@ -308,7 +309,7 @@ async fn named_connections_bind_decoded_private_items_before_persistence() {
 /// The fixture row's credential, resolved.
 ///
 /// A generator cannot be built without one, which is the type-level half of
-/// `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §6:
+/// `ARCHITECTURE.md`:
 /// there is no longer a state in which a generation exists and its credential
 /// does not.
 fn credential(creds: &dyn ego_ai::provider::Credentials) -> ResolvedCredential {
@@ -826,7 +827,7 @@ async fn a_streamed_response_decodes_to_what_the_wire_format_decodes() {
 /// The row is asked for its headers *first*, and inspected after. That
 /// ordering is the test. It used to be true only that a held [`Secret`]
 /// declined to print itself — a redaction one `derive` away from being wrong
-/// (`docs/internals/decisions/2026-08-21-a-profile-is-not-a-protocol.md` §3). Resolving
+/// (`docs/guides/providers.md`). Resolving
 /// a credential now leaves the row exactly as it was, so there is nothing for
 /// a future `Serialize` to leak.
 #[test]
@@ -3357,41 +3358,71 @@ async fn protocol_filter_inbound_failures_override_complete_provider_terminal() 
     }
 }
 
-// Catches: truncating a filtered HTTP error before EOF hides final filter
-// failure, or treating oversized filtered diagnostics as provider retry advice.
+// Catches: turning a large provider error into a local size failure, or
+// publishing the provider error before the filter has validated the tail.
 #[tokio::test]
-async fn protocol_filter_error_responses_require_bounded_final_validation() {
-    for (mode, body) in [
-        ("late failure", "provider refused".to_owned()),
-        ("pass", "x".repeat(65_537)),
-    ] {
-        let http = StubHttp::responding(429, &body);
+async fn protocol_filter_large_error_preserves_class_after_final_validation() {
+    let chunks = [
+        include_bytes!("../goldens/openrouter_provider_error.json").to_vec(),
+        vec![b' '; 64 * 1024],
+        b" ".to_vec(),
+    ];
+    for mode in ["pass", "late failure"] {
+        let http = StubHttp::new(Ok(OneHopResponse::streaming_response(
+            429,
+            vec![],
+            Box::pin(futures::stream::iter(chunks.clone().into_iter().map(Ok))),
+        )));
         let generator = generator(http.clone())
             .with_protocol_filter(protocol_config(), Arc::new(InboundFailureCommand(mode)));
         let mut gate = BudgetGate::new(usd("10"));
         let attempt = attempt_for(&mut gate, &request());
         let mut stream = generator.generate(request(), attempt);
         let events = observe_filtered(&mut stream, None).await;
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AiEvent::LocalFailure { .. })),
-            "{mode}: {events:?}"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AiEvent::ProviderFailure { .. })),
-            "{mode}: {events:?}"
-        );
+        if mode == "pass" {
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AiEvent::Error {
+                        kind: ErrorKind::Transient,
+                        ..
+                    }
+                )),
+                "{events:?}"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AiEvent::ProviderFailure {
+                        cause, capacity: true, ..
+                    } if cause.contains("Rate limit exceeded")
+                )),
+                "{events:?}"
+            );
+        } else {
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AiEvent::LocalFailure { cause } if cause.contains("invalid result")
+                )),
+                "{events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AiEvent::ProviderFailure { .. })),
+                "{events:?}"
+            );
+        }
         assert_eq!(events.last(), Some(&AiEvent::Stop(StopReason::Error)));
         let settlement = stream.settle(&mut gate).unwrap();
         assert_eq!(
             settlement.outcome.delivery(),
             DeliveryCertainty::PossiblySent
         );
-        assert_eq!(settlement.outcome.stop(), StopReason::Error);
-        assert!(!settlement.outcome.retry_is_safe());
+        if mode == "late failure" {
+            assert!(!settlement.outcome.retry_is_safe());
+        }
         assert_eq!(http.calls(), 1);
     }
 }

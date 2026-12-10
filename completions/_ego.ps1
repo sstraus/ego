@@ -192,6 +192,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
         'ego;resume' {
             [CompletionResult]::new('--answer', '--answer', [CompletionResultType]::ParameterName, 'Settle a pending question. Repeat for multiple sibling questions')
             [CompletionResult]::new('--title', '--title', [CompletionResultType]::ParameterName, 'Resume the session of this workspace whose title is exactly TITLE')
+            [CompletionResult]::new('--rank', '--rank', [CompletionResultType]::ParameterName, 'Select the Nth session in this workspace''s `ego ls` order (1 = first)')
             [CompletionResult]::new('--name', '--name', [CompletionResultType]::ParameterName, 'Read or change the session title without starting a turn: show, set=TEXT, clear')
             [CompletionResult]::new('--goal-operation', '--goal-operation', [CompletionResultType]::ParameterName, 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON')
             [CompletionResult]::new('--input-format', '--input-format', [CompletionResultType]::ParameterName, 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session')
@@ -270,6 +271,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
         'ego;continue' {
             [CompletionResult]::new('--answer', '--answer', [CompletionResultType]::ParameterName, 'Settle a pending question. Repeat for multiple sibling questions')
             [CompletionResult]::new('--title', '--title', [CompletionResultType]::ParameterName, 'Resume the session of this workspace whose title is exactly TITLE')
+            [CompletionResult]::new('--rank', '--rank', [CompletionResultType]::ParameterName, 'Select the Nth session in this workspace''s `ego ls` order (1 = first)')
             [CompletionResult]::new('--name', '--name', [CompletionResultType]::ParameterName, 'Read or change the session title without starting a turn: show, set=TEXT, clear')
             [CompletionResult]::new('--goal-operation', '--goal-operation', [CompletionResultType]::ParameterName, 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON')
             [CompletionResult]::new('--input-format', '--input-format', [CompletionResultType]::ParameterName, 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session')
@@ -510,8 +512,8 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--no-skill-safety-check', '--no-skill-safety-check', [CompletionResultType]::ParameterName, 'Skip the skill safety review for this launch without changing permissions')
             [CompletionResult]::new('--exclusive-read-only', '--exclusive-read-only', [CompletionResultType]::ParameterName, 'Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list')
             [CompletionResult]::new('--allow-public-bind', '--allow-public-bind', [CompletionResultType]::ParameterName, 'Serve on an address reachable from outside this machine')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             break
         }
         'ego;a2a' {

@@ -219,50 +219,6 @@ fn the_sandbox_flag_is_parsed_in_both_clap_spellings() {
     }
 }
 
-/// §4.3: flags are never removed silently — a retired flag errors **by name**
-/// with its replacement. The table is empty today, so this tests the mechanism
-/// rather than an entry: the moment the rule is easiest to forget is the first
-/// retirement, when there is nothing but a note in a changelog.
-#[test]
-fn a_retired_flag_would_be_refused_with_its_replacement() {
-    for (retired, replacement) in cli::RETIRED {
-        let refusal = refused(["run", retired, "Ask"]);
-        assert!(refusal.contains(retired), "{refusal}");
-        assert!(refusal.contains(replacement), "{refusal}");
-    }
-}
-
-/// §2 documents fourteen commands and this build implements three. The other
-/// eleven were reaching the *interactive* refusal, which told a caller who
-/// typed `ego fork` that the permission dialog was missing — a true sentence
-/// about a surface they did not ask for.
-///
-/// The standard is already written down for the other half of the grammar
-/// (`CLI.md` §3.1: "refused **by name**, with the subsystem it waits on — not
-/// swallowed, and not reported as an unknown argument"). This is that rule
-/// applied to §2, and the failure it prevents is the one §3.1 exists to
-/// prevent: a documented surface whose absence is invisible to anyone who has
-/// not read the source.
-#[test]
-fn a_documented_subcommand_this_build_lacks_is_refused_by_its_own_name() {
-    for (name, waiting_on) in cli::UNBUILT {
-        let refusal = refused([name]);
-        assert!(
-            refusal.contains(name),
-            "`ego {name}` must be refused by name: {refusal}"
-        );
-        assert!(
-            refusal.contains(waiting_on),
-            "`ego {name}` must say what it waits on: {refusal}"
-        );
-        assert!(
-            !refusal.contains("interactive"),
-            "`ego {name}` named a command, so the interactive surface is not \
-             the thing it is missing: {refusal}"
-        );
-    }
-}
-
 /// The complement, and the reason the check above is a table rather than "any
 /// unrecognised word". §2's first line is `ego [PROMPT]`, so a word that is
 /// *not* a documented command is a prompt and the interactive refusal is the
@@ -272,65 +228,6 @@ fn a_documented_subcommand_this_build_lacks_is_refused_by_its_own_name() {
 fn a_word_that_is_not_a_documented_command_is_still_a_prompt() {
     for word in ["hello", "resumee", "explain this failing test"] {
         assert_eq!(converses([word]).prompt.as_deref(), Some(word), "{word}");
-    }
-}
-
-/// Collapse every run of whitespace to one space, so a Rust string broken
-/// across lines with `\` continuations and a markdown table cell on one long
-/// line can be compared as the same sentence. Nothing else is normalised:
-/// backticks, em dashes and `**M3**` must match exactly, because they are what
-/// the operator reads.
-fn normalised(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The reason is bound to the document, not just the name.
-///
-/// The first version of this file bound only the command *name* to §2 and left
-/// `waiting_on` free on both sides. `ego rules` then went stale in the code and
-/// in §2.1 independently, within an hour, when the permission rule grammar
-/// shipped and both surfaces went on blaming it — caught by a person, which is
-/// the mechanism this test replaces.
-///
-/// Two prose surfaces that agree today, with nothing that can say when they
-/// stop, are the same defect as a field that is omitted when empty: two
-/// different states, identical bytes. The code string is the source and the
-/// table quotes it.
-#[test]
-fn every_waiting_on_reason_is_the_one_the_document_prints() {
-    let doc = normalised(include_str!("../../../../CLI.md"));
-    for (name, waiting_on) in cli::UNBUILT {
-        assert!(
-            doc.contains(&normalised(waiting_on)),
-            "`{name}`'s reason is not in CLI.md §2.1 verbatim. The code says:\n\
-             {waiting_on}\n\
-             Change the table to quote it, or change both."
-        );
-    }
-}
-
-/// Every name the code refuses is one the document actually offers. Without
-/// this the table could drift into refusing a command `CLI.md` never promised,
-/// which is a worse answer than the interactive fallback it replaced: it would
-/// advertise a roadmap item that does not exist.
-///
-/// Binding a test to the document rather than to a copy of it follows
-/// `ego-ai/tests/it/http.rs:552`, which reads `Cargo.toml` for the same reason.
-#[test]
-fn every_unbuilt_subcommand_is_one_the_document_offers() {
-    let doc = include_str!("../../../../CLI.md");
-    let commands = doc
-        .split("<!-- ego-cli-command-set:start -->")
-        .nth(1)
-        .expect("CLI.md has the command-set start anchor")
-        .split("<!-- ego-cli-command-set:end -->")
-        .next()
-        .expect("CLI.md has the command-set end anchor");
-    for (name, _) in cli::UNBUILT {
-        assert!(
-            commands.contains(&format!("ego {name}")),
-            "`{name}` is refused as documented but CLI.md §2 does not list it"
-        );
     }
 }
 
@@ -980,7 +877,7 @@ fn a2a_takes_no_session_dir() {
 /// untrusted, and an untrusted resolution discards the Project and Local
 /// layers, so the config file an operator would have written the key into is
 /// read by nobody. See
-/// `docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`.
+/// `docs/guides/permissions.md`.
 #[test]
 fn acp_takes_a_confinement_ceiling_by_name() {
     for (spelling, expected) in [
@@ -1167,11 +1064,11 @@ fn acp_takes_no_positional() {
 /// It used to be refused. clap reports `--help` through `Err` alongside the
 /// genuine failures, and one `map_err` turned every `Err` into a `UsageError`
 /// — so help went to stderr behind an `ego:` prefix and exited 2, the code
-/// `CLI.md` §4.3 reserves for a usage error. A script that piped `--help` got
+/// `CLI.md`  reserves for a usage error. A script that piped `--help` got
 /// an empty stdout and a failure.
 #[test]
 fn asking_a_built_command_what_it_does_is_answered_and_not_refused() {
-    for name in cli::BUILT {
+    for name in cli::built_commands() {
         let text = answered([name, "--help"]);
         assert!(
             text.contains("Usage:"),
@@ -1190,7 +1087,7 @@ fn asking_a_built_command_what_it_does_is_answered_and_not_refused() {
 /// interactive refusal.
 #[test]
 fn a_usage_line_names_the_subcommand_it_belongs_to() {
-    for name in cli::BUILT {
+    for name in cli::built_commands() {
         let text = answered([name, "--help"]);
         assert!(
             text.contains(&format!("Usage: ego {name}")),
@@ -1208,7 +1105,7 @@ fn a_usage_line_names_the_subcommand_it_belongs_to() {
 #[test]
 fn the_bare_help_lists_every_command_this_build_has() {
     let text = answered(["--help"]);
-    for name in cli::BUILT {
+    for name in cli::built_commands() {
         assert!(
             text.contains(name),
             "`ego --help` does not mention `{name}`: {text}"
@@ -1225,7 +1122,7 @@ fn top_help_and_readme_offer_the_same_runnable_ollama_quickstart() {
         assert!(help.contains(fact), "top help omits `{fact}`: {help}");
         assert!(readme.contains(fact), "README omits `{fact}`");
     }
-    for command in cli::BUILT {
+    for command in cli::built_commands() {
         assert!(
             readme.contains(&format!("ego {command}")),
             "README omits `ego {command}`"
@@ -1235,22 +1132,6 @@ fn top_help_and_readme_offer_the_same_runnable_ollama_quickstart() {
         readme.contains("ego run") && readme.contains("--output json"),
         "README has no headless scripting example"
     );
-}
-
-/// And it offers nothing this build refuses.
-///
-/// The complement, and the reason the overview reads `BUILT` rather than being
-/// typed out: an entry here for a command that is waiting on a subsystem would
-/// be `CLI.md` §2.1's hole again, in the one place a caller looks first.
-#[test]
-fn the_bare_help_offers_no_command_that_is_not_built() {
-    let text = answered(["--help"]);
-    for (name, _) in cli::UNBUILT {
-        assert!(
-            !text.contains(&format!("  {name} ")) && !text.contains(&format!("  {name}\n")),
-            "`ego --help` offers `{name}`, which this build refuses: {text}"
-        );
-    }
 }
 
 /// `--version` is answered too, and says a version.
@@ -1282,39 +1163,8 @@ fn the_separator_still_stops_the_new_subcommand_names() {
     }
 }
 
-/// **The two tables must not both claim a command.**
-///
-/// `UNBUILT` is checked before the subcommand is dispatched, so a name in both
-/// places would be refused as unavailable *even though it runs* — a working
-/// command answering that it does not exist. Nothing could have caught that
-/// before: the existing bindings tie each table to `CLI.md`, and a command in
-/// both tables is consistent with the document, which offers it either way.
-///
-/// This is the check one link further along than
-/// `every_waiting_on_reason_is_the_one_the_document_prints`. That one stops the
-/// prose from drifting from `cli.rs`; this one stops `cli.rs` from drifting
-/// from the binary.
 #[test]
-fn no_command_is_both_built_and_waiting_on_something() {
-    for name in cli::BUILT {
-        assert!(
-            !cli::UNBUILT.iter().any(|(unbuilt, _)| unbuilt == name),
-            "`ego {name}` is dispatched and also refused as unavailable; the \
-             refusal runs first, so it would never reach the code that \
-             implements it"
-        );
-    }
-}
-
-/// Every command `CLI.md` §2 offers is accounted for by exactly one of the two
-/// tables — implemented, or refused by name with what it waits on.
-///
-/// The gap this closes is a command §2 promises that neither table mentions.
-/// It would fall through to the *interactive* refusal, which is the failure
-/// §2.1 was written to end: a caller who typed a documented command told about
-/// a surface they had not asked for.
-#[test]
-fn every_command_the_document_offers_is_in_exactly_one_table() {
+fn every_command_the_document_offers_is_built() {
     let doc = include_str!("../../../../CLI.md");
     let block = doc
         .split("<!-- ego-cli-command-set:start -->")
@@ -1344,68 +1194,15 @@ fn every_command_the_document_offers_is_in_exactly_one_table() {
             continue;
         }
         documented.insert(name);
-        let built = cli::BUILT.contains(&name);
-        let unbuilt = cli::UNBUILT.iter().any(|(listed, _)| *listed == name);
         assert!(
-            built ^ unbuilt,
-            "`ego {name}` is offered by CLI.md §2 but is {}",
-            match (built, unbuilt) {
-                (false, false) =>
-                    "in neither table, so it falls through to the \
-                                   interactive refusal",
-                _ => "in both tables",
-            }
+            cli::built_commands().contains(&name),
+            "ego {name} is documented but missing"
         );
     }
     assert_eq!(
         documented.len(),
-        cli::BUILT.len() + cli::UNBUILT.len(),
+        cli::built_commands().len(),
         "every table entry must be a command §2 actually offers, and every command in the tables must be documented: {documented:?}"
-    );
-}
-
-/// The two by-name refusal rules, exercised without their tables.
-///
-/// `UNBUILT` and `RETIRED` are both empty: everything `CLI.md` §2 documents is
-/// built, and nothing has been retired. Every other test about them therefore
-/// loops over nothing and passes, which is the shape a rule has right before
-/// somebody deletes it as dead code and reinvents it badly under deadline.
-/// These two hold the rules themselves against a fixture table.
-#[test]
-fn a_documented_but_unbuilt_command_is_refused_by_name_with_what_it_waits_on() {
-    let table = [("teleport", "a transporter")];
-
-    let refusal = cli::unbuilt_refusal("ego", "teleport", &table)
-        .expect("a name in the table is refused")
-        .to_string();
-    assert!(
-        refusal.contains("ego teleport") && refusal.contains("a transporter"),
-        "the refusal must name the command and the subsystem: {refusal}"
-    );
-
-    // The other half, and the more important one: an unrecognised first token
-    // is a *prompt*, not a typo, so refusing it by name would break `ego what
-    // does this do`.
-    assert!(
-        cli::unbuilt_refusal("ego", "explain", &table).is_none(),
-        "a word that is not in the table is a prompt"
-    );
-}
-
-#[test]
-fn a_retired_flag_is_refused_by_name_with_its_replacement() {
-    let table = [("--warp", "--fold")];
-
-    let refusal = cli::retired_refusal("--warp", &table)
-        .expect("a retired flag is refused")
-        .to_string();
-    assert!(
-        refusal.contains("--warp") && refusal.contains("--fold"),
-        "the refusal must name both spellings: {refusal}"
-    );
-    assert!(
-        cli::retired_refusal("--budget", &table).is_none(),
-        "a live flag is not refused"
     );
 }
 

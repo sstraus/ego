@@ -1,6 +1,5 @@
 //! Wire prepared CLI authority into executable run inputs.
 
-use super::driver_runtime::activate_headless_successor;
 use super::*;
 
 pub(super) fn run_budget_spec(budget: &Budget) -> Result<String, RunTermination> {
@@ -211,7 +210,7 @@ impl CliPrepared {
         apply_preparation_selections(&mut args, &request.selections)?;
         ego_core::config::validate_prompt_options(args.bare, args.instructions.is_some())
             .map_err(|message| usage(UsageError(message.to_owned())))?;
-        if args.profile.as_deref() == Some("ci") {
+        if ego_core::config::is_ci(args.profile.as_deref()) {
             return Err(RunTermination::UsageError {
                 message: "profile 'ci' is available only through 'ego run' or 'ego resume'"
                     .to_owned(),
@@ -341,7 +340,7 @@ impl CliPrepared {
         let child_root = RunRoot::new(self.root.clone())
             .map_err(|error| RunExecutorError::new(error.to_string()))?;
         let clock = SystemClock;
-        let opened = Opened::Durable(Box::new(
+        let opened = Opened(Box::new(
             session::open_run(self.store.as_ref(), &self.session_id, &clock, self.child)
                 .map_err(|error| RunExecutorError::new(error.to_string()))?,
         ));
@@ -410,8 +409,13 @@ impl CliPrepared {
             }
             self.confinement = self.confinement.clone().with_roots(roots);
         }
-        let mut active = ActiveSession::durable(opened, opening.clone(), EVIDENCE_CAP)
-            .map_err(|error| RunExecutorError::new(error.to_string()))?;
+        let mut active = ActiveSession::durable(
+            opened,
+            opening.clone(),
+            EVIDENCE_CAP,
+            self.effective.checkpoints,
+        )
+        .map_err(|error| RunExecutorError::new(error.to_string()))?;
         if let Some(desk) = bindings.residual_desk() {
             desk.configure_limits(self.effective.residual_limits);
         }
@@ -523,7 +527,7 @@ impl CliPrepared {
         // an escalation becomes a question the operator can answer instead of
         // an internal error the host can only render as a failure.
         let (profile_roots, config_notes) =
-            super::profile_roots::admit_noted(&self.effective, self.confinement.workspace())
+            super::profile_roots::admit_for_generation(&self.effective, &self.confinement)
                 .map_err(RunExecutorError::new)?;
         let policy_source: Arc<dyn GenerationPolicySource> = Arc::new(
             CliGenerationPolicySource::new(
@@ -536,13 +540,14 @@ impl CliPrepared {
             .with_root_ceilings(super::profile_roots::write_ceilings(&self.effective).0),
         );
         let config = TurnConfig {
-            cache: self.effective.cache,
+            cache: Some(self.effective.cache),
             system: self.system,
             identity: Some(AgentIdentity {
                 version: crate::build_info::VERSION.to_owned(),
                 sandbox: self.confinement.level(),
                 offline: self.confinement.offline(),
                 host: bindings.host(),
+                background_completion_wakes: false,
                 config_notes,
             }),
             token_ceiling: self.effective.ceilings.tokens,
@@ -568,112 +573,118 @@ impl CliPrepared {
         });
         // A host that follows the transition gets the in-process compaction of
         // `ego run`; any other host keeps explicit recovery with `_it.straus.ego/compact`.
-        let compaction_host = !self.child && bindings.sink_factory.follows_session_transitions();
-        // DEFERRED (2026-11-04) — only the first segment takes the host's
-        // steering control: a `_it.straus.ego/steer` accepted while the summary is
-        // written is not delivered to the successor (story 850-9beb review F2).
+        // A task child has no host to follow it: its parent reads the run artifact,
+        // so it compacts in process rather than lose its work at the limit (1261-f404).
+        let compaction_host = self.child || bindings.sink_factory.follows_session_transitions();
+        // Only the first segment takes host steering. The driver closes
+        // admission before summarizing rather than acknowledging undeliverable input.
         let mut control = bindings.take_interactive_control();
-        let mut opening = opening;
-        let mut input = HeadlessInput::Prompt(prompt);
-        let mut turns_taken: u32 = 0;
-        let (termination, state, result) = loop {
-            let (ports, observation, probe_evidence) = match effects.take() {
-                Some(effects) => effects,
-                None => match segment_effects(
-                    &self.confinement,
-                    self.run_deadline,
-                    self.admitted_sandbox_observation.as_ref(),
-                    (&active, &bindings, cancel),
-                )
-                .await
-                {
-                    Ok(effects) => effects,
-                    Err(settled) => return settled,
-                },
-            };
-            // The compaction successor journals the source's session roots.
-            let automatic_compaction =
-                compaction_host.then_some(self.effective.compaction.threshold);
-            let segment_turns = Turns {
-                parent_cancel: turns.parent_cancel.clone(),
-                schema: turns.schema,
-                retries: turns.retries,
-                max_turns: turns.max_turns.map(|max| max.saturating_sub(turns_taken)),
-                deadline: turns.deadline,
-            };
-            let driven = drive_headless_turn(
-                HeadlessSession {
-                    active: &mut active,
-                    opening,
-                    clock: &clock,
-                    sink: sink.as_ref(),
-                    cancel,
-                    pause,
-                    control: control.take(),
-                },
-                HeadlessGeneration {
-                    source: Arc::clone(&source),
-                    model_ceiling: bindings.model_selection_ceiling().cloned(),
-                    model_catalogue: bindings.model_catalogue(),
-                    admission: Arc::clone(&admission),
-                    invocation,
-                    config: config.clone(),
-                    provider_recovery: self.provider_recovery,
-                    goal: self.goal.clone(),
-                    goal_turns: self.goal_turns,
-                    goal_ceilings: self.effective.ceilings.clone(),
-                    child_defaults: self.effective.task.clone(),
-                    gate: gate.clone(),
-                    hook_layers: self.profile_layers.as_deref(),
-                    hooks_off: self.no_hooks,
-                    skill_review: self.effective.skill_safety_review && !self.no_skill_safety_check,
-                    hook_trust: self.trust,
-                    policy_source: Arc::clone(&policy_source),
-                    judge_available,
-                },
-                HeadlessChild {
-                    worker: self.child,
-                    parent_run: run_id,
-                    root: child_root.clone(),
-                    store: Arc::clone(&self.store),
-                    executor: Arc::clone(&child_executor),
-                    inherited_effect_tools: inherited_effect_tools.clone(),
-                },
-                HeadlessEffects {
-                    mcp_runtime: mcp_runtime.clone(),
-                    registry: &self.registry,
-                    admitted_tools: admitted_tools.clone(),
-                    cwd: &self.cwd,
-                    confinement: &self.confinement,
-                    run_deadline: self.run_deadline,
-                    ports,
-                    observation,
-                    probe_evidence,
-                    elicitor: bindings.elicitor.clone(),
-                    root_grants: if !self.child
-                        && bindings.human().is_some()
-                        && !self.effective.deny_prompts
+        let run_context = Some(self.run_context.clone());
+        let driven = drive_headless_segments!(
+            &mut active,
+            HeadlessInput::Prompt(prompt),
+            &turns,
+            self.store.as_ref(),
+            &clock,
+            (self.admission.as_ref(), &run_context),
+            sink.as_ref(),
+            session_started,
+            |termination| run_settlement(termination, self.child),
+            |active, input, segment_turns| {
+                let (ports, observation, probe_evidence) = match effects.take() {
+                    Some(effects) => effects,
+                    None => match segment_effects(
+                        &self.confinement,
+                        self.run_deadline,
+                        self.admitted_sandbox_observation.as_ref(),
+                        (active, &bindings, cancel),
+                    )
+                    .await
                     {
-                        bindings.elicitor.as_ref().map(|elicitor| {
-                            let target = self.effective.active_profile.as_ref().map_or(
-                                UserConfigTarget::Base,
-                                |profile| {
-                                    UserConfigTarget::Profile(
-                                        ego_core::config::ProfileName::parse(&profile.name).expect(
-                                            "the active profile was validated at admission",
-                                        ),
-                                    )
-                                },
-                            );
-                            Arc::new(SeatRootGrants {
-                                resume_turn: false,
-                                transition: None,
-                                elicitor: Arc::clone(elicitor),
-                                effective: self.effective.clone(),
-                                workspace: CanonPath::new(&self.root),
-                                rule_writer: crate::config::ego_home().and_then(|home| {
-                                    let layers = self.profile_layers.as_ref()?;
-                                    Some(Arc::new(
+                        Ok(effects) => effects,
+                        Err(settled) => return Err(settled),
+                    },
+                };
+                // The compaction successor journals the source's session roots.
+                let automatic_compaction =
+                    compaction_host.then_some(self.effective.compaction.threshold);
+                let opening = active.state().clone();
+                drive_headless_turn(
+                    HeadlessSession {
+                        active,
+                        opening,
+                        clock: &clock,
+                        sink: sink.as_ref(),
+                        cancel,
+                        pause,
+                        control: control.take(),
+                    },
+                    HeadlessGeneration {
+                        source: Arc::clone(&source),
+                        model_ceiling: bindings.model_selection_ceiling().cloned(),
+                        model_catalogue: bindings.model_catalogue(),
+                        admission: Arc::clone(&admission),
+                        invocation,
+                        config: config.clone(),
+                        provider_recovery: self.provider_recovery,
+                        goal: self.goal.clone(),
+                        goal_turns: self.goal_turns,
+                        goal_ceilings: self.effective.ceilings.clone(),
+                        child_defaults: self.effective.task.clone(),
+                        gate: gate.clone(),
+                        hook_layers: self.profile_layers.as_deref(),
+                        hooks_off: self.no_hooks,
+                        skill_review: self.effective.skill_safety_review
+                            && !self.no_skill_safety_check,
+                        hook_trust: self.trust,
+                        policy_source: Arc::clone(&policy_source),
+                        judge_available,
+                    },
+                    HeadlessChild {
+                        worker: self.child,
+                        parent_run: run_id,
+                        root: child_root.clone(),
+                        store: Arc::clone(&self.store),
+                        executor: Arc::clone(&child_executor),
+                        inherited_effect_tools: inherited_effect_tools.clone(),
+                    },
+                    HeadlessEffects {
+                        mcp_runtime: mcp_runtime.clone(),
+                        registry: &self.registry,
+                        admitted_tools: admitted_tools.clone(),
+                        root: &self.root,
+                        cwd: &self.cwd,
+                        confinement: &self.confinement,
+                        run_deadline: self.run_deadline,
+                        ports,
+                        observation,
+                        probe_evidence,
+                        elicitor: bindings.elicitor.clone(),
+                        root_grants: if !self.child
+                            && bindings.human().is_some()
+                            && !self.effective.deny_prompts
+                        {
+                            bindings.elicitor.as_ref().map(|elicitor| {
+                                let target = self.effective.active_profile.as_ref().map_or(
+                                    UserConfigTarget::Base,
+                                    |profile| {
+                                        UserConfigTarget::Profile(
+                                            ego_core::config::ProfileName::parse(&profile.name)
+                                                .expect(
+                                                    "the active profile was validated at admission",
+                                                ),
+                                        )
+                                    },
+                                );
+                                Arc::new(SeatRootGrants {
+                                    resume_turn: false,
+                                    transition: None,
+                                    elicitor: Arc::clone(elicitor),
+                                    effective: self.effective.clone(),
+                                    workspace: CanonPath::new(&self.root),
+                                    rule_writer: crate::config::ego_home().and_then(|home| {
+                                        let layers = self.profile_layers.as_ref()?;
+                                        Some(Arc::new(
                                         crate::acp_permission::CliAcpPermissionRules::new(
                                             home.join("config.toml"),
                                             target.clone(),
@@ -695,59 +706,31 @@ impl CliPrepared {
                                         as Arc<
                                             dyn ego_acp_durable::permission::PermissionRuleWriter,
                                         >)
-                                }),
-                                target,
-                                store_root: self.store.root().to_path_buf(),
-                            }) as Arc<dyn ego_core::turn::RootGrantPort>
-                        })
-                    } else {
-                        None
+                                    }),
+                                    target,
+                                    store_root: self.store.root().to_path_buf(),
+                                })
+                                    as Arc<dyn ego_core::turn::RootGrantPort>
+                            })
+                        } else {
+                            None
+                        },
                     },
-                },
-                HeadlessTurn {
-                    turns: &segment_turns,
-                    attachment_specs: &[],
-                    input,
-                    diagnostics: &Stderr,
-                    automatic_compaction,
-                },
-            )
-            .await;
-            let (termination, state, result, compaction) = match driven {
-                Ok(outcome) => outcome,
-                Err(termination) => return run_settlement(termination, self.child),
-            };
-            let Some(compaction) = compaction else {
-                break (termination, state, result);
-            };
-            active.replace_state(state);
-            if let Err(termination) = activate_headless_successor(
-                &mut active,
-                &compaction.receipt,
-                self.store.as_ref(),
-                &clock,
-                (self.admission.as_ref(), &Some(self.run_context.clone())),
-            ) {
-                sink.compaction_progress(
-                    compaction.receipt.target,
-                    ego_core::sink::CompactionProgress::Failed,
-                );
-                return run_settlement(termination, self.child);
-            }
-            opening = active.state().clone();
-            sink.publish(
-                &PublicEvent::SessionCompacted {
-                    source: compaction.receipt.source,
-                    source_seq: compaction.receipt.source_seq,
-                    target: active.id(),
-                },
-                &opening,
-            );
-            sink.publish(&session_started(active.id()), &opening);
-            turns_taken = turns_taken.saturating_add(compaction.turns_taken);
-            input = HeadlessInput::Checkpoint {
-                request: compaction.request,
-            };
+                    HeadlessTurn {
+                        turns: segment_turns,
+                        attachment_specs: &[],
+                        input,
+                        diagnostics: &Stderr,
+                        automatic_compaction,
+                    },
+                )
+                .await
+                .map_err(|termination| run_settlement(termination, self.child))
+            },
+        );
+        let (termination, state, result) = match driven {
+            Ok(outcome) => outcome,
+            Err(settled) => return settled,
         };
         active.replace_state(state);
         settle_run_artifact(termination, artifacts, run_id, result, self.child)
@@ -922,18 +905,20 @@ pub(super) async fn select_startup_model(
             RunTermination::Failed { message }
         }
     })?;
-    let (snapshot, defaults) = models::build_startup_catalogue_snapshot(
+    let (snapshot, defaults) = models::build_interactive_catalogue_snapshot(
         scope.http(),
         &crate::onboarding::ProcessEnvironment,
         &observed,
         settings.effective.connection.as_deref(),
         None,
         &settings.effective,
+        false,
     )
     .await?;
     if !settings.effective.connections.is_empty() {
         let selected = ego_core::config::select_connection(
             &settings.effective.connections,
+            &settings.effective.account_numbers,
             settings.effective.connection.as_deref(),
             None,
         )
@@ -958,8 +943,8 @@ pub(super) async fn select_startup_model(
         .map(|entry| entry.slug.provider.clone())
         .collect();
     let seat = match driver {
-        Driver::Interactive { seat, .. } if seat.has_human() => Some(seat),
-        Driver::Once | Driver::Interactive { .. } => None,
+        Driver::Interactive(InteractiveDriver { seat, .. }) if seat.has_human() => Some(seat),
+        Driver::Once | Driver::Interactive(_) => None,
     };
     let decision = crate::onboarding::decide_missing_model(
         Arc::new(snapshot),
@@ -1315,21 +1300,22 @@ pub(super) fn with_selected_mcp_executables(
 }
 
 fn resolve_executable(command: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = if command.contains('/') {
+    // Selected scripts need a file grant even when only their interpreter is executable.
+    let existing_file = |candidate: PathBuf| {
+        std::fs::canonicalize(candidate)
+            .ok()
+            .filter(|path| path.is_file())
+    };
+    if command.contains('/') {
         let base = match cwd {
             Some(cwd) => cwd.to_path_buf(),
             None => std::env::current_dir().ok()?,
         };
-        vec![base.join(command)]
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|directory| directory.join(command))
-            .collect()
-    };
-    candidates
-        .into_iter()
-        .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
-        .find(|resolved| resolved.is_file())
+        return existing_file(base.join(command));
+    }
+    let path = std::env::var_os("PATH");
+    ego_tools::exec::path_candidates(std::ffi::OsStr::new(command), path.as_deref(), None)
+        .find_map(existing_file)
 }
 
 /// Tell the user once why a configured server did not start, and which

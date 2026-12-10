@@ -264,6 +264,11 @@ impl RunProcessContext {
             if let Ok(mut entries) = registry.lock()
                 && let Some(entry) = entries.get_mut(&id)
             {
+                if let Ok(mut output) = entry.output.lock()
+                    && let Some((monitor, _)) = output.monitor.as_mut()
+                {
+                    monitor.arm_deadline(None);
+                }
                 entry.outcome = Some(if entry.cancelled {
                     DetachedExecOutcome::Cancelled
                 } else {
@@ -401,6 +406,15 @@ impl RunProcessContext {
         request: DetachedExecMonitor,
     ) -> Result<(), ProcessError> {
         let compiled = monitor::compile(&request)?;
+        let started = Instant::now();
+        let deadline = request
+            .until_ms
+            .map(|ms| {
+                started
+                    .checked_add(Duration::from_millis(ms))
+                    .ok_or_else(|| ProcessError::Invariant("monitor until_ms is too large".into()))
+            })
+            .transpose()?;
         let entries = self.background.lock().map_err(|_| {
             ProcessError::Backend("background process registry lock poisoned".into())
         })?;
@@ -427,33 +441,78 @@ impl RunProcessContext {
                 ));
             }
         }
+        let token = deadline.map(|_| (Arc::new(()), tokio_util::sync::CancellationToken::new()));
+        output
+            .monitor
+            .as_mut()
+            .expect("monitor installed")
+            .0
+            .arm_deadline(token.clone());
+        if let (Some(deadline), Some((token, cancel))) = (deadline, token) {
+            let registry = Arc::clone(&self.background);
+            let waker = Arc::clone(&self.background_waker);
+            super::runtime_handle().spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                    _ = cancel.cancelled() => return,
+                }
+                let wake = registry
+                    .lock()
+                    .ok()
+                    .and_then(|entries| {
+                        let entry = entries.get(&id)?;
+                        if entry.outcome.is_some() || entry.cancelled {
+                            return None;
+                        }
+                        let mut output = entry.output.lock().ok()?;
+                        Some(
+                            output
+                                .monitor
+                                .as_mut()?
+                                .0
+                                .expire_deadline(&token, started.elapsed().as_millis()),
+                        )
+                    })
+                    .unwrap_or(false);
+                if wake {
+                    wake_background(&waker);
+                }
+            });
+        }
         Ok(())
     }
 
-    /// Take queued monitor lines. Once the exec has settled this also ends
-    /// its monitor: no further output can arrive.
-    pub(crate) fn take_background_output(
+    /// Keep unconfirmed output queued even after the process settles.
+    pub(crate) fn deliver_background_output(
         &self,
         id: DetachedExecId,
-    ) -> Result<Option<DetachedExecLines>, ProcessError> {
-        let entries = self.background.lock().map_err(|_| {
-            ProcessError::Backend("background process registry lock poisoned".into())
-        })?;
-        let Some(entry) = entries.get(&id) else {
-            return Ok(None);
+        commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+    ) -> Result<bool, ProcessError> {
+        let (output, settled) = {
+            let entries = self.background.lock().map_err(|_| {
+                ProcessError::Backend("background process registry lock poisoned".into())
+            })?;
+            let Some(entry) = entries.get(&id) else {
+                return Ok(false);
+            };
+            (Arc::clone(&entry.output), entry.outcome.is_some())
         };
-        let mut output = entry
-            .output
+        let mut output = output
             .lock()
             .map_err(|_| ProcessError::Backend("background output lock poisoned".into()))?;
-        let taken = output
+        let delivered = output
             .monitor
             .as_mut()
-            .and_then(|(monitor, _)| monitor.take(id));
-        if entry.outcome.is_some() {
+            .is_some_and(|(monitor, _)| monitor.deliver(id, commit));
+        if settled
+            && !output
+                .monitor
+                .as_ref()
+                .is_some_and(|(monitor, _)| monitor.ready())
+        {
             output.monitor = None;
         }
-        Ok(taken)
+        Ok(delivered)
     }
 
     pub(crate) fn background_output_ready(&self, id: DetachedExecId) -> bool {
@@ -921,17 +980,19 @@ async fn execute(
     };
     let stdin = child.take_stdin();
     let Some(stdout) = child.take_stdout() else {
-        child.terminate(limits.termination_grace()).await;
+        let cleaned = child.terminate(limits.termination_grace()).await;
         let _ = abort_writers([stdout_writer, stderr_writer]).await;
-        return Err(ProcessError::Invariant(
-            "stdout pipe was not installed".into(),
+        return Err(after_abort(
+            ProcessError::Invariant("stdout pipe was not installed".into()),
+            cleaned,
         ));
     };
     let Some(stderr) = child.take_stderr() else {
-        child.terminate(limits.termination_grace()).await;
+        let cleaned = child.terminate(limits.termination_grace()).await;
         let _ = abort_writers([stdout_writer, stderr_writer]).await;
-        return Err(ProcessError::Invariant(
-            "stderr pipe was not installed".into(),
+        return Err(after_abort(
+            ProcessError::Invariant("stderr pipe was not installed".into()),
+            cleaned,
         ));
     };
 
@@ -951,16 +1012,17 @@ async fn execute(
     ));
     if let Some((input, scope)) = &handler {
         let Some(mut stdin) = stdin else {
-            child.terminate(limits.termination_grace()).await;
+            let cleaned = child.terminate(limits.termination_grace()).await;
             let _ = abort_outputs(stdout_task.take(), stderr_task.take(), None, None).await;
-            return Err(ProcessError::Invariant(
-                "stdin pipe was not installed".into(),
+            return Err(after_abort(
+                ProcessError::Invariant("stdin pipe was not installed".into()),
+                cleaned,
             ));
         };
         if let Err(error) = write_handler_input(&mut stdin, input, &cancel, scope).await {
-            child.terminate(limits.termination_grace()).await;
+            let cleaned = child.terminate(limits.termination_grace()).await;
             let _ = abort_outputs(stdout_task.take(), stderr_task.take(), None, None).await;
-            return Err(error);
+            return Err(after_abort(error, cleaned));
         }
     } else {
         // An EOF pipe gives the child null input without handing a sandboxed
@@ -974,7 +1036,7 @@ async fn execute(
         stderr_task,
         status: None,
         descendants_cleaned: false,
-        stopped_descendants: false,
+        descendants: Descendants::None,
         stdout_pending: None,
         stderr_pending: None,
     };
@@ -990,8 +1052,8 @@ async fn execute(
             )
             .await
         {
-            running.abort(limits.termination_grace()).await;
-            return Err(error);
+            let cleaned = running.abort(limits.termination_grace()).await;
+            return Err(after_abort(error, cleaned));
         }
         if running.outputs_ready() {
             break;
@@ -1000,7 +1062,7 @@ async fn execute(
     }
     let RunningProcess {
         status,
-        stopped_descendants,
+        descendants,
         stdout_pending,
         stderr_pending,
         ..
@@ -1015,10 +1077,8 @@ async fn execute(
     };
     let stderr = commit_stream(stderr_pending.expect("stderr reached EOF")).await?;
     let mut result = ToolResult::new(vec![stdout, stderr]);
-    if stopped_descendants {
-        result
-            .content
-            .push(ToolContentBlock::builtin(STOPPED_DESCENDANTS_NOTE));
+    if let Some(note) = descendants.note() {
+        result.content.push(ToolContentBlock::builtin(note));
     }
     let status = status.expect("loop exits only with process status");
     if !status.success() {
@@ -1034,14 +1094,46 @@ const STOPPED_DESCENDANTS_NOTE: &str = "processes that this command left running
      (for example a nohup or & child) were stopped when the command ended; \
      to keep a process running, start it with exec background=true";
 
+/// What cleanup after the child's exit confirmed about processes it left behind.
+#[derive(Clone, Copy)]
+enum Descendants {
+    None,
+    Stopped,
+    /// A process outlived the child and cleanup could not confirm it stopped.
+    Unconfirmed,
+}
+
+impl Descendants {
+    fn observed(outlived: bool, cleaned: bool) -> Self {
+        match (outlived, cleaned) {
+            (false, _) => Self::None,
+            (true, true) => Self::Stopped,
+            (true, false) => Self::Unconfirmed,
+        }
+    }
+
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Stopped => Some(STOPPED_DESCENDANTS_NOTE),
+            Self::Unconfirmed => Some(UNCONFIRMED_DESCENDANTS_NOTE),
+        }
+    }
+}
+
+/// Said instead of the note above when the group was still present after the
+/// grace period.
+const UNCONFIRMED_DESCENDANTS_NOTE: &str = "processes that this command left running \
+     (for example a nohup or & child) may still be running: stopping them when the command \
+     ended could not be confirmed";
+
 struct RunningProcess {
     child: ManagedChild,
     stdout_task: Option<DrainHandle>,
     stderr_task: Option<DrainHandle>,
     status: Option<ExitStatus>,
     descendants_cleaned: bool,
-    /// A process in the group outlived the child and cleanup stopped it.
-    stopped_descendants: bool,
+    descendants: Descendants,
     stdout_pending: Option<PendingStream>,
     stderr_pending: Option<PendingStream>,
 }
@@ -1051,10 +1143,10 @@ impl RunningProcess {
         self.status.is_some() && self.stdout_pending.is_some() && self.stderr_pending.is_some()
     }
 
-    async fn abort(&mut self, grace: Duration) {
+    async fn abort(&mut self, grace: Duration) -> bool {
         request_abort(&mut self.stdout_task);
         request_abort(&mut self.stderr_task);
-        self.child.terminate(grace).await;
+        let cleaned = self.child.terminate(grace).await;
         let _ = abort_outputs(
             self.stdout_task.take(),
             self.stderr_task.take(),
@@ -1062,6 +1154,7 @@ impl RunningProcess {
             self.stderr_pending.take(),
         )
         .await;
+        cleaned
     }
 
     fn check_stop(
@@ -1142,8 +1235,9 @@ impl RunningProcess {
                 .map_err(|error| ProcessError::Backend(error.to_string()))?;
         }
         if self.status.is_some() && !self.descendants_cleaned {
-            self.stopped_descendants = self.child.group_outlived_child().await;
-            self.child.cleanup_after_exit(grace).await;
+            let outlived = self.child.group_outlived_child().await;
+            let cleaned = self.child.cleanup_after_exit(grace).await;
+            self.descendants = Descendants::observed(outlived, cleaned);
             self.descendants_cleaned = true;
         }
         Ok(())
@@ -1269,24 +1363,27 @@ async fn spawn_duplex(
         }
     };
     let Some(stdin) = child.take_stdin() else {
-        child.terminate(context.limits.termination_grace()).await;
+        let cleaned = child.terminate(context.limits.termination_grace()).await;
         let _ = abort_writer(stderr_writer).await;
-        return Err(process_before_spawn(ProcessError::Invariant(
-            "stdin pipe was not installed".into(),
+        return Err(process_before_spawn(after_abort(
+            ProcessError::Invariant("stdin pipe was not installed".into()),
+            cleaned,
         )));
     };
     let Some(stdout) = child.take_stdout() else {
-        child.terminate(context.limits.termination_grace()).await;
+        let cleaned = child.terminate(context.limits.termination_grace()).await;
         let _ = abort_writer(stderr_writer).await;
-        return Err(process_before_spawn(ProcessError::Invariant(
-            "stdout pipe was not installed".into(),
+        return Err(process_before_spawn(after_abort(
+            ProcessError::Invariant("stdout pipe was not installed".into()),
+            cleaned,
         )));
     };
     let Some(stderr) = child.take_stderr() else {
-        child.terminate(context.limits.termination_grace()).await;
+        let cleaned = child.terminate(context.limits.termination_grace()).await;
         let _ = abort_writer(stderr_writer).await;
-        return Err(process_before_spawn(ProcessError::Invariant(
-            "stderr pipe was not installed".into(),
+        return Err(process_before_spawn(after_abort(
+            ProcessError::Invariant("stderr pipe was not installed".into()),
+            cleaned,
         )));
     };
 
@@ -1315,6 +1412,16 @@ async fn spawn_duplex(
         delivery,
         _context: context,
     }))
+}
+
+fn after_abort(error: ProcessError, cleaned: bool) -> ProcessError {
+    if cleaned {
+        error
+    } else {
+        ProcessError::CleanupUnconfirmed {
+            cause: Box::new(error),
+        }
+    }
 }
 
 fn detached_outcome(result: Result<ToolResult, ProcessError>) -> DetachedExecOutcome {
@@ -2052,6 +2159,40 @@ fn status_error(status: ExitStatus, result: ToolResult) -> ProcessError {
 
 #[cfg(test)]
 mod duplex_tests;
+
+#[cfg(test)]
+mod descendant_note_tests {
+    use super::{Descendants, ProcessError, after_abort};
+
+    #[test]
+    fn abort_failure_reports_unconfirmed_cleanup() {
+        let error = after_abort(ProcessError::Cancelled, false);
+        assert_eq!(
+            error,
+            ProcessError::CleanupUnconfirmed {
+                cause: Box::new(ProcessError::Cancelled)
+            }
+        );
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("may still be running"));
+        assert_eq!(
+            after_abort(ProcessError::Cancelled, true),
+            ProcessError::Cancelled
+        );
+    }
+
+    // Catches: a group that survived the grace period is reported as stopped.
+    #[test]
+    fn only_a_confirmed_cleanup_reports_stopped() {
+        let stopped = Descendants::observed(true, true).note().unwrap();
+        assert!(stopped.contains("were stopped"));
+        let unconfirmed = Descendants::observed(true, false).note().unwrap();
+        assert!(
+            unconfirmed.contains("may still be running") && !unconfirmed.contains("were stopped")
+        );
+        assert!(Descendants::observed(false, false).note().is_none());
+    }
+}
 
 #[cfg(test)]
 mod preview_tests {

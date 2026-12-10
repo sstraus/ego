@@ -22,7 +22,7 @@ fn editing_keeps_prompt_and_status_layout_stable() {
     let (session, mut input, reader) = PtySession::start(&ego, 24, 100, Some((24, 100)));
     let mut output = Vec::new();
     until_normalized(&reader, &mut output, 0, "STABLE ollama/qwen3");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut frames = vec![("empty", screen_rows(&output, 24, 100))];
     for (label, bytes, expected) in [
         ("typed", b"layout-probe".as_slice(), "layout-probe"),
@@ -38,7 +38,7 @@ fn editing_keeps_prompt_and_status_layout_stable() {
         if !expected.is_empty() && label != "cursor-left" {
             until_normalized(&reader, &mut output, start, expected);
         }
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         frames.push((label, screen_rows(&output, 24, 100)));
     }
     input.write_all(b"\x05\x15/quit\r").unwrap();
@@ -52,17 +52,22 @@ fn editing_keeps_prompt_and_status_layout_stable() {
     let mut failures = Vec::new();
     for (label, frame) in &frames[1..] {
         if frame.get(..prompt_row) != Some(&baseline[..prompt_row])
-            || !frame
-                .get(prompt_row)
-                .is_some_and(|row| row.starts_with("> "))
+            || !frame.get(prompt_row).is_some_and(|row| {
+                if *label == "clear" {
+                    row.trim_end() == ">"
+                } else {
+                    row.starts_with("> ")
+                }
+            })
         {
             failures.push(format!("{label}: {frame:#?}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "baseline: {baseline:#?}\n{}",
-        failures.join("\n")
+        "baseline: {baseline:#?}\n{}\nraw terminal bytes: {:?}",
+        failures.join("\n"),
+        String::from_utf8_lossy(&output)
     );
     assert!(stub.generations().is_empty());
 }

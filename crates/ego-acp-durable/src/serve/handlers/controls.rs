@@ -158,7 +158,7 @@ where
     /// effort, and sandbox under `_it.straus.ego/sandbox`), answered with the
     /// whole replacement set and, after a change, one `config_option_update`.
     /// Only a session this connection holds can be configured (`-32002`).
-    pub(super) fn set_config_option_v2_durable(
+    pub(super) fn set_config_option_v2(
         &self,
         request: agent_client_protocol_schema::v2::SetSessionConfigOptionRequest,
         responder: Responder<agent_client_protocol_schema::v2::SetSessionConfigOptionResponse>,
@@ -250,7 +250,7 @@ where
         responder: Responder<serde_json::Value>,
         _cx: ConnectionTo<Client>,
     ) -> BackendFuture {
-        let compaction = self.compaction(request);
+        let compaction = self.compaction(request, false);
         Box::pin(async move {
             match compaction.await {
                 Ok(receipt) => match serde_json::to_value(AcpCompactResponse::from(receipt)) {

@@ -1,5 +1,6 @@
 //! A native wait exists only while the terminal owns a human presentation.
 
+use super::question::tell_host_current;
 use super::*;
 use crate::render::osc::State;
 use ego_core::event::id::TurnId;

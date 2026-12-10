@@ -226,7 +226,7 @@ fn context_and_cost_follow_the_durable_usage_events_of_the_session() {
                 },
                 fx: None,
             },
-            attempt: Some(attempt),
+            attempt,
         },
     );
     push(
@@ -321,29 +321,40 @@ fn context_beyond_the_window_saturates_the_bar_but_preserves_the_count() {
 // Replay the same settlement facts consumed by the live status snapshot.
 fn replay_costs(costs: impl IntoIterator<Item = CostDelta>) -> SessionState {
     let mut seq = Seq::default();
-    SessionState::replay(costs.into_iter().map(|cost_delta| {
-        let current = seq;
-        seq.next();
-        DomainEvent {
-            env: Envelope {
-                seq: current,
-                id: EventId::new(),
-                turn: TurnId::new(),
-                item: None,
-                parent: None,
-                ts: Timestamp::from_millis(1),
-                producer: Producer::Main,
-            },
-            kind: EventKind::UsageUpdated {
+    let turn = TurnId::new();
+    let attempt =
+        ego_core::generator::attempt::AttemptRef::first(ego_core::event::id::GenerationId::new());
+    let mut event = |kind| DomainEvent {
+        env: Envelope {
+            seq: seq.next(),
+            id: EventId::new(),
+            turn,
+            item: None,
+            parent: None,
+            ts: Timestamp::from_millis(1),
+            producer: Producer::Main,
+        },
+        kind,
+    };
+    let started = event(EventKind::GenerationStarted {
+        profile: None,
+        attempt,
+        role: ego_core::event::domain::GenerationRole::Main,
+        cache: None,
+        snapshot: None,
+    });
+    SessionState::replay(
+        std::iter::once(started).chain(costs.into_iter().map(|cost_delta| {
+            event(EventKind::UsageUpdated {
                 usage: Usage {
                     uncached_input_tokens: 1000,
                     ..Usage::IDENTITY
                 },
                 cost_delta,
-                attempt: None,
-            },
-        }
-    }))
+                attempt,
+            })
+        })),
+    )
 }
 
 fn subscription_cost() -> CostDelta {

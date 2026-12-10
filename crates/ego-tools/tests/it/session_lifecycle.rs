@@ -4,6 +4,9 @@
 //! header-only operation; appending a conversation event is intentionally not
 //! used as a proxy for session creation.
 
+use crate::fixed_clock::FixedClock;
+use crate::store_io::{Fault, FaultIo, Operation};
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,7 +15,6 @@ use std::time::Duration;
 use ego_core::ceiling::Ceilings;
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
-use ego_core::event::time::Clock;
 use ego_core::event::time::Timestamp;
 use ego_core::goal::{GoalOwner, GoalTransition};
 use ego_core::run::RequestId;
@@ -23,7 +25,7 @@ use ego_core::session_lifecycle::{
 };
 use ego_core::state::SessionState;
 use ego_core::store::session_store::{SessionEntry, SessionStore};
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, LeaseInputs, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, LeaseInputs, OsIo, StoreIo};
 use futures::StreamExt;
 use tempfile::tempdir;
 
@@ -48,18 +50,7 @@ impl SessionRunLifecycle for InactiveRuns {
     }
 }
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(1_000)
-    }
-}
-
-struct RecordingIo {
-    inner: OsIo,
-    calls: Arc<Mutex<Vec<IoCall>>>,
-}
+const CLOCK: FixedClock = FixedClock::at_millis(1_000);
 
 #[derive(Clone, Copy, Default)]
 enum PublicationCut {
@@ -89,58 +80,26 @@ impl CutControl {
     }
 }
 
-struct CutIo {
-    inner: OsIo,
-    control: Arc<CutControl>,
-}
-
-impl StoreIo for CutIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        if *self.control.fail_manifest.lock().unwrap() {
-            return Err(io::Error::other("injected manifest rebuild failure"));
+fn cut_io(control: Arc<CutControl>) -> FaultIo {
+    FaultIo::new(move |operation, path| match operation {
+        Operation::Replace
+            if path.file_name().is_some_and(|name| name == "manifest.json")
+                && *control.fail_manifest.lock().unwrap() =>
+        {
+            Fault::Fail("injected manifest rebuild failure")
         }
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        *self.control.publication_calls.lock().unwrap() += 1;
-        match *self.control.cut.lock().unwrap() {
-            PublicationCut::None => self.inner.replace_atomic_publication(path, bytes),
-            PublicationCut::BeforeRename => {
-                Err(io::Error::other("injected pre-publication failure"))
-            }
-            PublicationCut::AfterRename => {
-                self.inner.replace_atomic(path, bytes)?;
-                Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-                    diagnostic: "injected post-publication uncertainty".into(),
-                })
+        Operation::Publish => {
+            *control.publication_calls.lock().unwrap() += 1;
+            match *control.cut.lock().unwrap() {
+                PublicationCut::None => Fault::Pass,
+                PublicationCut::BeforeRename => Fault::Fail("injected pre-publication failure"),
+                PublicationCut::AfterRename => {
+                    Fault::PublishUncertain("injected post-publication uncertainty")
+                }
             }
         }
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
+        _ => Fault::Pass,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,51 +110,18 @@ enum IoCall {
     ReplaceAtomicPublication,
 }
 
-impl RecordingIo {
-    fn new(calls: Arc<Mutex<Vec<IoCall>>>) -> Self {
-        Self { inner: OsIo, calls }
-    }
-    fn record(&self, operation: IoCall) {
-        self.calls.lock().unwrap().push(operation);
-    }
-}
-
-impl StoreIo for RecordingIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.record(IoCall::AppendLine);
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.record(IoCall::Fsync);
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.record(IoCall::ReplaceAtomic);
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.record(IoCall::ReplaceAtomicPublication);
-        self.inner.replace_atomic_publication(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
+fn recording_io(calls: Arc<Mutex<Vec<IoCall>>>) -> FaultIo {
+    FaultIo::new(move |operation, _| {
+        let call = match operation {
+            Operation::Append => IoCall::AppendLine,
+            Operation::Fsync => IoCall::Fsync,
+            Operation::Replace => IoCall::ReplaceAtomic,
+            Operation::Publish => IoCall::ReplaceAtomicPublication,
+            _ => return Fault::Pass,
+        };
+        calls.lock().unwrap().push(call);
+        Fault::Pass
+    })
 }
 
 const ALIVE: &dyn Fn(u32) -> bool = &|_| true;
@@ -230,21 +156,14 @@ fn store(root: &Path, calls: Arc<Mutex<Vec<IoCall>>>) -> JsonlStore {
     JsonlStore::new(
         root.join("sessions"),
         workspace,
-        Box::new(RecordingIo::new(calls)),
+        Box::new(recording_io(calls)),
     )
 }
 
 fn cut_store(root: &Path, control: Arc<CutControl>) -> JsonlStore {
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    JsonlStore::new(
-        root.join("sessions"),
-        workspace,
-        Box::new(CutIo {
-            inner: OsIo,
-            control,
-        }),
-    )
+    JsonlStore::new(root.join("sessions"), workspace, Box::new(cut_io(control)))
 }
 
 fn session_entries(store: &JsonlStore, id: &SessionId) -> Vec<SessionEntry> {
@@ -513,14 +432,11 @@ fn lifecycle_create_prepublication_failure_is_hidden_and_retry_safe() {
     let store = JsonlStore::new(
         &root,
         &workspace,
-        Box::new(CutIo {
-            inner: OsIo,
-            control: Arc::new(CutControl {
-                cut: Mutex::new(PublicationCut::BeforeRename),
-                publication_calls: Mutex::new(0),
-                fail_manifest: Mutex::new(false),
-            }),
-        }),
+        Box::new(cut_io(Arc::new(CutControl {
+            cut: Mutex::new(PublicationCut::BeforeRename),
+            publication_calls: Mutex::new(0),
+            fail_manifest: Mutex::new(false),
+        }))),
     );
     let id = SessionId::new();
     assert!(
@@ -540,14 +456,11 @@ fn lifecycle_create_postpublication_uncertainty_remains_visible_and_nonretryable
     let store = JsonlStore::new(
         &root,
         &workspace,
-        Box::new(CutIo {
-            inner: OsIo,
-            control: Arc::new(CutControl {
-                cut: Mutex::new(PublicationCut::AfterRename),
-                publication_calls: Mutex::new(0),
-                fail_manifest: Mutex::new(false),
-            }),
-        }),
+        Box::new(cut_io(Arc::new(CutControl {
+            cut: Mutex::new(PublicationCut::AfterRename),
+            publication_calls: Mutex::new(0),
+            fail_manifest: Mutex::new(false),
+        }))),
     );
     let id = SessionId::new();
     let publication = store
@@ -692,11 +605,7 @@ fn reopened_lifecycle_preserves_title_lineage_and_keyset_catalogue_order() {
     std::fs::create_dir_all(&workspace).unwrap();
     let make_service = || {
         let store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
-        SessionLifecycle::new(
-            Arc::new(store),
-            Arc::new(InactiveRuns),
-            Arc::new(FixedClock),
-        )
+        SessionLifecycle::new(Arc::new(store), Arc::new(InactiveRuns), Arc::new(CLOCK))
     };
 
     let service = make_service();
@@ -707,7 +616,7 @@ fn reopened_lifecycle_preserves_title_lineage_and_keyset_catalogue_order() {
     service.create_with_id(peer, workspace.clone()).unwrap();
     service.create_with_id(third, workspace.clone()).unwrap();
     let mutation_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
-    let metadata = SessionMetadata::new(Arc::new(mutation_store), Arc::new(FixedClock));
+    let metadata = SessionMetadata::new(Arc::new(mutation_store), Arc::new(CLOCK));
     let writer_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
     let writer = writer_store.open_writer(&source, lease()).unwrap();
     metadata
@@ -722,7 +631,7 @@ fn reopened_lifecycle_preserves_title_lineage_and_keyset_catalogue_order() {
     let reopened = make_service();
     let reopened_meta = SessionMetadata::new(
         Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo))),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let child_meta = reopened_meta.meta(child).unwrap();
     assert_eq!(child_meta.title.as_deref(), Some("source title"));
@@ -757,7 +666,7 @@ fn catalogue_does_not_refuse_healthy_sessions_when_a_cached_session_log_is_missi
         SessionLifecycle::new(
             Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo))),
             Arc::new(InactiveRuns),
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
         )
     };
     let service = make_service();
@@ -812,7 +721,7 @@ fn lifecycle_title_requires_the_session_writer_lease() {
     let service = SessionLifecycle::new(
         Arc::new(lifecycle_store),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let id = service.create(workspace.clone()).unwrap().id;
     let holder_store = JsonlStore::new(dir.path().join("sessions"), workspace, Box::new(OsIo));
@@ -822,7 +731,7 @@ fn lifecycle_title_requires_the_session_writer_lease() {
         dir.path().join("workspace"),
         Box::new(OsIo),
     );
-    let metadata = SessionMetadata::new(Arc::new(metadata_store), Arc::new(FixedClock));
+    let metadata = SessionMetadata::new(Arc::new(metadata_store), Arc::new(CLOCK));
     let blocked_writer_store = JsonlStore::new(
         dir.path().join("sessions"),
         dir.path().join("workspace"),
@@ -846,14 +755,14 @@ fn reopened_fork_seed_accepts_active_goal_and_plan_with_and_without_title() {
         SessionLifecycle::new(
             Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo))),
             Arc::new(InactiveRuns),
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
         )
     };
 
     let service = make_service();
     let titled = service.create(workspace.clone()).unwrap().id;
     let mutation_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
-    let metadata = SessionMetadata::new(Arc::new(mutation_store), Arc::new(FixedClock));
+    let metadata = SessionMetadata::new(Arc::new(mutation_store), Arc::new(CLOCK));
     let writer_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
     let titled_writer = writer_store.open_writer(&titled, lease()).unwrap();
     metadata
@@ -897,7 +806,7 @@ fn reopened_fork_seed_accepts_active_goal_and_plan_with_and_without_title() {
 
     let untitled = service.create(workspace.clone()).unwrap().id;
     let untitled_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
-    let untitled_metadata = SessionMetadata::new(Arc::new(untitled_store), Arc::new(FixedClock));
+    let untitled_metadata = SessionMetadata::new(Arc::new(untitled_store), Arc::new(CLOCK));
     let untitled_writer_store = JsonlStore::new(&sessions, &workspace, Box::new(OsIo));
     let untitled_writer = untitled_writer_store
         .open_writer(&untitled, lease())
@@ -932,7 +841,7 @@ fn reopened_fork_seed_accepts_active_goal_and_plan_with_and_without_title() {
     let _reopened = make_service();
     let reopened_meta = SessionMetadata::new(
         Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo))),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     for (child, source_goal) in [(titled_child, titled_goal), (untitled_child, untitled_goal)] {
         let inherited = reopened_meta.goal(child).unwrap().unwrap();
@@ -969,7 +878,7 @@ fn a_hold_and_its_release_survive_the_real_session_log() {
                 Box::new(OsIo),
             )),
             Arc::new(InactiveRuns),
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
         )
     };
     let held = RequestId::from_uuid(uuid::Uuid::from_u128(0x96));
@@ -1022,7 +931,7 @@ fn lifecycle_log_visible_when_manifest_projection_rebuild_fails() {
         .unwrap();
     control.fail_manifest();
     let metadata_store = cut_store(dir.path(), Arc::clone(&control));
-    let metadata = SessionMetadata::new(Arc::new(metadata_store), Arc::new(FixedClock));
+    let metadata = SessionMetadata::new(Arc::new(metadata_store), Arc::new(CLOCK));
     let writer_store = cut_store(dir.path(), control);
     let writer = writer_store.open_writer(&id, lease()).unwrap();
     let mutation = metadata
@@ -1036,6 +945,7 @@ fn lifecycle_log_visible_when_manifest_projection_rebuild_fails() {
 }
 
 /// Counts the bytes handed back for every `events.jsonl` read.
+// Retains the result byte lengths as well as counts by log path; the pre-I/O hook cannot observe returned bytes.
 struct LogReadCounter {
     inner: OsIo,
     log_bytes: Arc<Mutex<usize>>,
@@ -1043,15 +953,10 @@ struct LogReadCounter {
 }
 
 impl StoreIo for LogReadCounter {
-    fn file_revision(&self, path: &Path) -> io::Result<Option<ego_tools::store::FileRevision>> {
-        self.inner.file_revision(path)
-    }
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
+    crate::store_io::forward_store_io!(self => self.inner;
+        file_revision, append_line, fsync, exists, replace_atomic, replace_atomic_publication,
+        truncate, remove_file, list_dirs
+    );
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         let bytes = self.inner.read(path)?;
         if path.file_name().is_some_and(|name| name == "events.jsonl") {
@@ -1064,28 +969,6 @@ impl StoreIo for LogReadCounter {
                 .or_default() += 1;
         }
         Ok(bytes)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.inner.replace_atomic_publication(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
     }
 }
 
@@ -1109,7 +992,7 @@ fn listing_sessions_reads_no_event_log_bytes() {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let ids = (0..3)
         .map(|_| service.create(workspace.clone()).unwrap().id)
@@ -1199,7 +1082,7 @@ fn a_listed_page_with_hold_and_lineage_reads_no_event_log_bytes() {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let plain = service.create(workspace.clone()).unwrap().id;
     let paused = service.create(workspace.clone()).unwrap().id;
@@ -1287,7 +1170,7 @@ fn bounded_lineage_listing(damage: ManifestDamage) {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let source = service.create(workspace.clone()).unwrap().id;
     append_big_prompt(&sessions, &workspace, &source);
@@ -1326,7 +1209,7 @@ fn bounded_lineage_listing(damage: ManifestDamage) {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     log_reads.lock().unwrap().clear();
 
@@ -1390,14 +1273,11 @@ fn catalogue_message_markers_follow_source_revision() {
         let io: Box<dyn StoreIo> = if supports_revisions {
             Box::new(OsIo)
         } else {
-            Box::new(RecordingIo::new(Default::default()))
+            Box::new(FaultIo::new(|_, _| Fault::Pass))
         };
         let store = Arc::new(JsonlStore::new(dir.path().join("sessions"), &workspace, io));
-        let service = SessionLifecycle::new(
-            Arc::clone(&store),
-            Arc::new(InactiveRuns),
-            Arc::new(FixedClock),
-        );
+        let service =
+            SessionLifecycle::new(Arc::clone(&store), Arc::new(InactiveRuns), Arc::new(CLOCK));
         let id = service.create(workspace).unwrap().id;
         let mut items = Vec::new();
         for seq in 1..=2 {
@@ -1431,11 +1311,8 @@ fn missing_manifest_catalogue_preserves_models_at_distinct_fork_cutoffs() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
-    let service = SessionLifecycle::new(
-        Arc::clone(&store),
-        Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
-    );
+    let service =
+        SessionLifecycle::new(Arc::clone(&store), Arc::new(InactiveRuns), Arc::new(CLOCK));
     let source = service.create(workspace.clone()).unwrap().id;
     let invocation = ego_core::evidence::RunInvocationId::new();
     let evidence = ego_core::evidence::EvidenceAdmissionService::new();
@@ -1502,7 +1379,7 @@ fn missing_manifest_catalogue_preserves_models_at_distinct_fork_cutoffs() {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let page = fresh.list(None, 10, Some(&workspace)).unwrap();
     assert_eq!(page.items.len(), 3);
@@ -1529,11 +1406,8 @@ fn missing_ancestor_keeps_readable_catalogue_row() {
             let workspace = dir.path().join("workspace");
             std::fs::create_dir_all(&workspace).unwrap();
             let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
-            let service = SessionLifecycle::new(
-                Arc::clone(&store),
-                Arc::new(InactiveRuns),
-                Arc::new(FixedClock),
-            );
+            let service =
+                SessionLifecycle::new(Arc::clone(&store), Arc::new(InactiveRuns), Arc::new(CLOCK));
             let source = service.create(workspace.clone()).unwrap().id;
             let child = if compaction {
                 let child = service.create(workspace.clone()).unwrap().id;
@@ -1627,7 +1501,7 @@ fn a_manifest_without_pause_is_completed_once_from_the_log() {
             }),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     let id = service.create(workspace.clone()).unwrap().id;
     futures::executor::block_on(service.pause(id, RequestId::from_uuid(uuid::Uuid::from_u128(1))))
@@ -1665,53 +1539,6 @@ fn a_manifest_without_pause_is_completed_once_from_the_log() {
     );
 }
 
-/// Counts every `manifest.json` read.
-struct ManifestReadCounter {
-    inner: OsIo,
-    reads: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl StoreIo for ManifestReadCounter {
-    fn file_revision(&self, path: &Path) -> io::Result<Option<ego_tools::store::FileRevision>> {
-        self.inner.file_revision(path)
-    }
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        if path.file_name().is_some_and(|name| name == "manifest.json") {
-            self.reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.inner.replace_atomic_publication(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
-}
-
 type ReadCount = Arc<std::sync::atomic::AtomicUsize>;
 
 /// A lifecycle over `sessions` whose manifest reads are counted.
@@ -1724,13 +1551,23 @@ fn counted_lifecycle(
         Arc::new(JsonlStore::new(
             sessions,
             workspace,
-            Box::new(ManifestReadCounter {
-                inner: OsIo,
-                reads: Arc::clone(&reads),
-            }),
+            Box::new(
+                FaultIo::new({
+                    let reads = Arc::clone(&reads);
+                    move |operation, path| {
+                        if operation == Operation::Read
+                            && path.file_name().is_some_and(|name| name == "manifest.json")
+                        {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Fault::Pass
+                    }
+                })
+                .with_file_revisions(),
+            ),
         )),
         Arc::new(InactiveRuns),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     );
     (lifecycle, reads)
 }
@@ -1769,7 +1606,7 @@ fn one_listed_page_reads_only_the_manifests_of_that_page() {
     for _ in 0..4 {
         lifecycle.create(elsewhere.clone()).unwrap();
     }
-    // FixedClock gives every session one creation time, so ids break the tie.
+    // The fixed clock gives every session one creation time, so ids break the tie.
     ids.sort();
 
     reads_since(&reads);
@@ -1832,16 +1669,12 @@ const DAY: u64 = 86_400_000;
 const RETAIN: Duration = Duration::from_secs(30 * 86_400);
 const NOW: u64 = 100 * DAY;
 
-struct At(u64);
-
-impl Clock for At {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(self.0)
-    }
-}
-
 fn lifecycle_at(store: &Arc<JsonlStore>, at: u64) -> SessionLifecycle<JsonlStore> {
-    SessionLifecycle::new(Arc::clone(store), Arc::new(InactiveRuns), Arc::new(At(at)))
+    SessionLifecycle::new(
+        Arc::clone(store),
+        Arc::new(InactiveRuns),
+        Arc::new(FixedClock::at_millis(at)),
+    )
 }
 
 /// Append a user prompt written at `at`.
@@ -1878,6 +1711,44 @@ fn history_rows(sessions: &Path, id: SessionId) -> i64 {
             .unwrap()
     })
     .sum()
+}
+
+#[test]
+fn retention_keeps_source_of_leased_fork_created_with_a_backward_clock() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
+    let parent_at = NOW - 40 * DAY;
+    let parent = lifecycle_at(&store, parent_at)
+        .create(workspace.clone())
+        .unwrap()
+        .id;
+    prompt_at(&store, parent, 1, parent_at);
+    let fork = futures::executor::block_on(lifecycle_at(&store, parent_at - DAY).fork(parent))
+        .unwrap()
+        .id;
+    // Acquire the actual writer lease without publishing any opening activity.
+    let writer = store.open_candidate(&fork, lease()).unwrap();
+    let now = Timestamp::from_millis(NOW);
+    let report = store
+        .prune_expired_sessions(RETAIN, now, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        report.deleted.is_empty(),
+        "the leased fork still needs its source"
+    );
+    assert_eq!(report.kept_in_use, 1);
+    assert!(store.read(&parent).is_ok(), "the source remains readable");
+
+    drop(writer);
+    let report = store
+        .prune_expired_sessions(RETAIN, now, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.deleted, vec![fork, parent]);
 }
 
 // Catches: retention that deletes a session opened 29 days ago, or that removes
@@ -1970,6 +1841,48 @@ fn retention_keeps_open_held_resumed_and_source_sessions() {
     }
 }
 
+// Catches: rebuilding the derived index makes retention treat an unknown
+// open time as an old write, or protects recovered sessions indefinitely.
+#[test]
+fn retention_grants_recovered_sessions_one_interval_when_open_times_are_lost() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
+    let old = NOW - 40 * DAY;
+    let id = lifecycle_at(&store, old)
+        .create(workspace.clone())
+        .unwrap()
+        .id;
+    prompt_at(&store, id, 1, old);
+
+    let recent = lifecycle_at(&store, NOW - DAY);
+    drop(futures::executor::block_on(recent.attach(id, &workspace)).unwrap());
+    std::fs::remove_file(sessions.join("history.sqlite")).unwrap();
+    // Listing can rebuild the index before retention sees it.
+    assert_eq!(
+        recent.list(None, 10, Some(&workspace)).unwrap().items[0].id,
+        id
+    );
+
+    let prune = |at| {
+        store
+            .prune_expired_sessions(RETAIN, Timestamp::from_millis(at), false)
+            .unwrap()
+            .expect("an explicit pass runs")
+    };
+    let session_dir = sessions.join(id.to_string());
+    prune(NOW);
+    assert!(
+        session_dir.is_dir(),
+        "the rebuilt index lost recent activity"
+    );
+    assert!(prune(NOW + 29 * DAY).deleted.is_empty());
+    assert_eq!(prune(NOW + 30 * DAY + 1).deleted, vec![id]);
+    assert!(!session_dir.exists());
+}
+
 /// Every id `list_recent` lists under `workspace`, page by page.
 fn recent_ids(lifecycle: &SessionLifecycle<JsonlStore>, workspace: &Path) -> Vec<SessionId> {
     let mut after = None;
@@ -2002,7 +1915,7 @@ fn recent_listing_pages_by_last_update_from_the_session_table() {
         // Updated in an order unrelated to creation; two share an instant.
         let at = 10_000 + (index * 3 % 6) * 100;
         let writer = store.open_writer(&id, lease()).unwrap();
-        SessionMetadata::new(Arc::clone(&store), Arc::new(At(at)))
+        SessionMetadata::new(Arc::clone(&store), Arc::new(FixedClock::at_millis(at)))
             .set_title(&writer.writer, Seq::ZERO, Some(format!("session {index}")))
             .unwrap();
         drop(writer);
@@ -2035,4 +1948,46 @@ fn recent_listing_pages_by_last_update_from_the_session_table() {
         expected,
         "the row was not corrected"
     );
+}
+
+// Catches: repairing a lookahead row moves the next cursor back over emitted IDs.
+#[test]
+fn recent_pagination_keeps_its_order_when_the_session_index_is_stale() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
+    let [a, b, c, d] = [1_100, 1_090, 1_200, 1_070].map(|at| {
+        lifecycle_at(&store, at)
+            .create(workspace.clone())
+            .unwrap()
+            .id
+    });
+    rusqlite::Connection::open(sessions.join("history.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET updated=1080 WHERE id=?1",
+            [c.to_string()],
+        )
+        .unwrap();
+
+    let lifecycle = lifecycle_at(&store, 1_200);
+    let list = || {
+        let mut after = None;
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let page = lifecycle.list_recent(after, 1, Some(&workspace)).unwrap();
+            assert_eq!(page.items.len(), 1);
+            let id = page.items[0].id;
+            ids.push(id);
+            if !page.has_more {
+                return ids;
+            }
+            after = Some(id);
+        }
+        panic!("session listing did not finish: {ids:?}");
+    };
+    assert_eq!(list(), [a, b, c, d], "current traversal keeps its order");
+    assert_eq!(list(), [c, a, b, d], "fresh traversal sees the repair");
 }

@@ -1,5 +1,5 @@
 //! Everything that reaches a terminal or a pipe: the three `--output` modes
-//! of `CLI.md` §4, and the rule that stdout is protocol-clean.
+//! of `CLI.md` , and the rule that stdout is protocol-clean.
 //!
 //! §4.5: "stdout is protocol-clean in json/jsonl/acp modes, all diagnostics on
 //! stderr". That is enforced here by there being exactly one type that can
@@ -721,7 +721,7 @@ impl EventSink for JsonDiagnosticSink {
 
 /// The live view of a run: one `PublicEvent` per line, as it happens.
 ///
-/// `CLI.md` §4.2 says *live*, and the only way a sink can be live is to write
+/// `CLI.md`  says *live*, and the only way a sink can be live is to write
 /// on `publish` — which is what this does, flushing every line, so a consumer
 /// reading a pipe sees an event before the turn that produced it has ended.
 pub struct JsonlSink<'a> {
@@ -788,42 +788,42 @@ pub(crate) fn refused(ok: bool, exit_reason: ego_core::event::domain::ExitReason
 }
 
 impl ProviderTurnNotices {
-    pub(crate) fn observe(&self, event: &PublicEvent) -> Option<String> {
-        self.failure(event)?.provider_notice()
-    }
-
     /// The failure of a turn, once, at its completion.
     pub(crate) fn failure(&self, event: &PublicEvent) -> Option<TurnFailure> {
-        match event {
-            PublicEvent::Error { turn, message, .. } => {
-                self.0
-                    .lock()
-                    .expect("turn diagnostic lock")
-                    .insert(*turn, ego_core::permit::terminal_safe(message));
-                None
-            }
-            PublicEvent::ProviderRetrying { turn, .. } => {
-                self.0.lock().expect("turn diagnostic lock").remove(turn);
-                None
-            }
-            PublicEvent::TurnCompleted {
-                turn,
-                ok,
-                exit_reason,
-            } => {
-                let cause = self.0.lock().expect("turn diagnostic lock").remove(turn);
-                (!*ok).then_some(TurnFailure {
-                    exit_reason: *exit_reason,
-                    cause,
-                })
-            }
-            _ => None,
+        observe_turn_failure(&mut self.0.lock().expect("turn diagnostic lock"), event)
+    }
+}
+
+fn observe_turn_failure(
+    causes: &mut HashMap<TurnId, String>,
+    event: &PublicEvent,
+) -> Option<TurnFailure> {
+    match event {
+        PublicEvent::Error { turn, message, .. } => {
+            causes.insert(*turn, ego_core::permit::terminal_safe(message));
+            None
         }
+        PublicEvent::ProviderRetrying { turn, .. } => {
+            causes.remove(turn);
+            None
+        }
+        PublicEvent::TurnCompleted {
+            turn,
+            ok,
+            exit_reason,
+        } => {
+            let cause = causes.remove(turn);
+            (!*ok).then_some(TurnFailure {
+                exit_reason: *exit_reason,
+                cause,
+            })
+        }
+        _ => None,
     }
 }
 
 /// The default text mode: line-oriented, closer to a Unix tool than a TUI
-/// (`SPEC.md` §2.3, `ARCHITECTURE.md` §6).
+/// (`SPEC.md` , `ARCHITECTURE.md` ).
 ///
 /// Assistant text is written as it streams, with no line of its own, so
 /// `ego run "…" > answer.txt` contains the answer and nothing else. Everything
@@ -832,30 +832,8 @@ impl ProviderTurnNotices {
 pub struct TextSink<'a> {
     out: &'a dyn TextOutput,
     quiet: bool,
-    /// The answer being written, and whether it has left a partial line
-    /// outstanding so the run can close it before anything else is printed.
-    ///
-    /// One mutex over both because they are one fact: what was written last
-    /// decides whether a newline is owed, and two locks would let a tool note
-    /// interleave between the write and the bookkeeping about it.
     text: Mutex<Streaming>,
-    /// The last ceiling and rate source this sink considered, so a
-    /// per-generation event does not repeat one warning per generation while
-    /// a change in the evidence behind the ceiling remains visible. See
-    /// [`ceiling_note`].
-    ///
-    /// [`ceiling_note`]: TextSink::ceiling_note
-    ceiling: Mutex<Option<(CeilingEffect, RateSource)>>,
-    /// Tool calls that have started and not finished: what the row needs from
-    /// the start event, kept until the completion event arrives.
-    calls: Mutex<HashMap<ItemId, StartedCall>>,
     capabilities: Capabilities,
-    retry_cause: Mutex<Option<String>>,
-    provider_notices: ProviderTurnNotices,
-    goal: Mutex<Option<ego_core::goal::GoalRecord>>,
-    turn_started: Mutex<HashMap<TurnId, Instant>>,
-    edited_lines: Mutex<HashMap<TurnId, ego_core::permit::LineChange>>,
-    last_cache: Mutex<Option<(ego_core::generator::attempt::CachePrefix, bool)>>,
     /// Remembers which MCP attention notes earlier launches already showed.
     attention: Option<crate::mcp_attention::AttentionLedger>,
 }
@@ -870,6 +848,14 @@ struct Streaming {
     answer: Answer,
     tools: tool_row::ToolRows,
     open: bool,
+    provider_causes: HashMap<TurnId, String>,
+    ceiling: Option<(CeilingEffect, RateSource)>,
+    calls: HashMap<ItemId, StartedCall>,
+    retry_cause: Option<String>,
+    goal: Option<ego_core::goal::GoalRecord>,
+    turn_started: HashMap<TurnId, Instant>,
+    edited_lines: HashMap<TurnId, ego_core::permit::LineChange>,
+    last_cache: Option<(ego_core::generator::attempt::CachePrefix, bool)>,
 }
 
 impl<'a> TextSink<'a> {
@@ -892,16 +878,16 @@ impl<'a> TextSink<'a> {
                 answer: Answer::new(capabilities, workspace),
                 tools: tool_row::ToolRows::new(workspace),
                 open: false,
+                provider_causes: HashMap::new(),
+                ceiling: None,
+                calls: HashMap::new(),
+                retry_cause: None,
+                goal: None,
+                turn_started: HashMap::new(),
+                edited_lines: HashMap::new(),
+                last_cache: None,
             }),
-            ceiling: Mutex::new(None),
-            calls: Mutex::new(HashMap::new()),
             capabilities,
-            retry_cause: Mutex::new(None),
-            provider_notices: ProviderTurnNotices::default(),
-            goal: Mutex::new(None),
-            turn_started: Mutex::new(HashMap::new()),
-            edited_lines: Mutex::new(HashMap::new()),
-            last_cache: Mutex::new(None),
             attention: None,
         }
     }
@@ -918,9 +904,9 @@ impl<'a> TextSink<'a> {
 
     /// Compare reduced goal facts, not provider prose, at the live output boundary.
     /// One path renders set/update, admitted continuation and stop receipts.
-    fn goal_receipts(&self, event: &PublicEvent, state: &SessionState) {
+    fn goal_receipts(&self, output: &mut Streaming, event: &PublicEvent, state: &SessionState) {
         use ego_core::goal::{GoalOwner, GoalState};
-        let mut previous = self.goal.lock().expect("goal receipt lock");
+        let previous = &output.goal;
         let current = state.goal.as_ref();
         let updated_by_tool = matches!(event, PublicEvent::ItemCompleted {
             item, kind: ItemKind::Tool, ok: true, ..
@@ -1020,18 +1006,18 @@ impl<'a> TextSink<'a> {
                 }
             }
             for receipt in receipts {
-                self.finish();
+                self.finish_output(output);
                 self.out.note(&receipt);
             }
         }
-        *previous = current.cloned();
+        output.goal = current.cloned();
     }
 
     /// What an operator has to be told about the ceiling they asked for, and
     /// `None` when the flag does exactly what its spelling says.
     ///
     /// Two of [`CeilingEffect`]'s three values are a flag that behaves
-    /// differently from how it reads, and `CLI.md` §5 spells `--budget` as a
+    /// differently from how it reads, and `CLI.md`  spells `--budget` as a
     /// **hard cap**: `Inapplicable` is not a cap at all, and a clamped `Binds`
     /// caps at a figure nobody typed. Both are already on
     /// [`PublicEvent::MeteringSelected`] for `--output json/jsonl`; this is the
@@ -1101,7 +1087,11 @@ impl<'a> TextSink<'a> {
             .text
             .lock()
             .expect("a poisoned lock means a writer panicked mid-line");
-        self.finish_text(&mut text);
+        self.finish_output(&mut text);
+    }
+
+    fn finish_output(&self, text: &mut Streaming) {
+        self.finish_text(text);
         text.tools.separate();
         self.out.settle_shell();
     }
@@ -1121,11 +1111,7 @@ impl<'a> TextSink<'a> {
         }
     }
 
-    fn stream(&self, delta: &str) {
-        let mut text = self
-            .text
-            .lock()
-            .expect("a poisoned lock means a writer panicked mid-line");
+    fn stream(&self, text: &mut Streaming, delta: &str) {
         text.answer
             .resize(self.capabilities.with_current_width().width);
         let ready = text.answer.push(delta);
@@ -1163,7 +1149,8 @@ impl EventSink for TextSink<'_> {
         if !self.capabilities.on_screen() || self.quiet {
             return;
         }
-        let mut last = self.last_cache.lock().expect("cache observation lock");
+        let mut output = self.text.lock().expect("text sink lock");
+        let last = &mut output.last_cache;
         let Some(usage) = usage.filter(|usage| {
             usage.cache_read_tokens > 0
                 || usage.uncached_input_tokens > 0
@@ -1183,21 +1170,22 @@ impl EventSink for TextSink<'_> {
             .as_ref()
             .is_some_and(|(previous, hit_before)| previous == prefix && *hit_before && !hit);
         *last = Some((prefix.clone(), hit));
-        drop(last);
         if probable_loss {
-            self.finish();
+            self.finish_output(&mut output);
             self.out.note("cache reuse was reported on an earlier request with the same marked input, but not this one; cached entries may have expired or changed at the provider");
         }
     }
 
     fn publish(&self, event: &PublicEvent, state: &SessionState) {
-        let provider_notice = self.provider_notices.observe(event);
+        let mut output = self.text.lock().expect("text sink lock");
+        let provider_notice = observe_turn_failure(&mut output.provider_causes, event)
+            .and_then(|failure| failure.provider_notice());
         if matches!(event, PublicEvent::TurnCompleted { .. }) {
             self.out.clear_tools();
         }
-        self.goal_receipts(event, state);
+        self.goal_receipts(&mut output, event, state);
         if matches!(event, PublicEvent::TurnCompleted { .. }) {
-            self.finish();
+            self.finish_output(&mut output);
             if !self.quiet {
                 self.out.finish_plan(self.capabilities.with_current_width());
             }
@@ -1222,10 +1210,10 @@ impl EventSink for TextSink<'_> {
             )
         {
             self.out.retry_status(None);
-            if let Some(cause) = self.retry_cause.lock().expect("retry cause lock").take()
+            if let Some(cause) = output.retry_cause.take()
                 && provider_notice.is_none()
             {
-                self.finish();
+                self.finish_output(&mut output);
                 let failed = matches!(event, PublicEvent::TurnCompleted { ok: false, .. });
                 let cancelled = matches!(
                     event,
@@ -1279,61 +1267,53 @@ impl EventSink for TextSink<'_> {
                     ..
                 }
         ) {
-            self.finish();
+            self.finish_output(&mut output);
         }
         match event {
             PublicEvent::TurnStarted { turn } if self.capabilities.on_screen() => {
-                self.turn_started
-                    .lock()
-                    .expect("turn clock lock")
-                    .insert(*turn, Instant::now());
+                output.turn_started.insert(*turn, Instant::now());
             }
             PublicEvent::TurnCompleted {
                 turn,
                 ok,
                 exit_reason,
             } if self.capabilities.on_screen() => {
-                let started = self
-                    .turn_started
-                    .lock()
-                    .expect("turn clock lock")
-                    .remove(turn);
-                let lines = self
-                    .edited_lines
-                    .lock()
-                    .expect("edit count lock")
-                    .remove(turn);
+                let started = output.turn_started.remove(turn);
+                let lines = output.edited_lines.remove(turn);
                 if let Some(started) = started
                     && state.turns.contains_key(turn)
                     && (!self.quiet || provider_notice.is_some())
                     && (*exit_reason != ego_core::event::domain::ExitReason::ContextOverflow
                         || provider_notice.is_some())
                 {
-                    self.finish();
+                    self.finish_output(&mut output);
                     let elapsed = tool_row::duration(started.elapsed());
                     let clock = jiff::Zoned::now().strftime("%-I:%M %p").to_string();
                     let outcome = if *ok { "done" } else { "stopped" };
-                    let mut receipt = format!("Turn elapsed {elapsed} · {outcome} {clock}");
+                    use crate::render::{Line, Palette, Span, Style};
+                    let mut row =
+                        Line::plain(format!("Turn elapsed {elapsed} · {outcome} {clock}"));
                     if let Some(lines) = lines {
-                        let (green, red, reset) = if self.capabilities.coloured() {
-                            ("\x1b[32m", "\x1b[31m", "\x1b[0m")
-                        } else {
-                            ("", "", "")
-                        };
-                        receipt.push_str(&format!(
-                            " · tracked edits {green}+{}{reset} {red}-{}{reset}",
-                            lines.added, lines.removed
+                        row.push(Span::plain(" · tracked edits "));
+                        row.push(Span::new(
+                            format!("+{}", lines.added),
+                            Style::fg(Palette::ADDED_FG),
+                        ));
+                        row.push(Span::plain(" "));
+                        row.push(Span::new(
+                            format!("-{}", lines.removed),
+                            Style::fg(Palette::REMOVED_FG),
                         ));
                     }
                     if let Some(notice) = provider_notice {
                         let capabilities = self.capabilities.with_current_width();
-                        let mut row =
-                            crate::render::Line::plain(format!("{DISPLAY_NAME}: {receipt} · "));
-                        row.push(crate::render::Span::new(
-                            notice,
-                            crate::render::style::Style::fg(crate::render::style::Palette::ERROR),
-                        ));
-                        let rendered = row
+                        let mut diagnostic = Line::plain(format!("{DISPLAY_NAME}: "));
+                        for span in row.spans {
+                            diagnostic.push(span);
+                        }
+                        diagnostic.push(Span::plain(" · "));
+                        diagnostic.push(Span::new(notice, Style::fg(Palette::ERROR)));
+                        let rendered = diagnostic
                             .wrap(capabilities.width)
                             .into_iter()
                             .map(|line| line.render(capabilities.depth))
@@ -1341,12 +1321,12 @@ impl EventSink for TextSink<'_> {
                             .join("\n");
                         self.out.line(&rendered);
                     } else {
-                        self.out.note(&receipt);
+                        self.out.note(&row.render(self.capabilities.depth));
                     }
                 }
             }
             PublicEvent::PlanUpdated { .. } if !self.quiet => {
-                self.finish();
+                self.finish_output(&mut output);
                 if !self.out.plan_status(&state.plan) {
                     self.out.notice_block(&plan_block(
                         &state.plan,
@@ -1360,7 +1340,7 @@ impl EventSink for TextSink<'_> {
                         ledger.unseen(&[]);
                     }
                 } else {
-                    self.finish();
+                    self.finish_output(&mut output);
                     if self.capabilities.on_screen() {
                         let fresh = match &self.attention {
                             Some(ledger) => ledger.unseen(mcp_errors),
@@ -1389,14 +1369,13 @@ impl EventSink for TextSink<'_> {
                 kind: ItemKind::AgentMessage,
                 text,
                 ..
-            } => self.stream(text),
+            } => self.stream(&mut output, text),
             PublicEvent::ItemStarted {
                 kind: ItemKind::Tool,
                 name,
                 ..
             } if self.quiet || name.as_deref() == Some(ego_core::question::ASK_QUESTION_TOOL) => {
-                let mut streaming = self.text.lock().expect("streaming output lock");
-                self.finish_text(&mut streaming);
+                self.finish_text(&mut output);
             }
             // Show the unresolved request without inventing an outcome; completion
             // replaces it with the existing compact receipt.
@@ -1411,8 +1390,7 @@ impl EventSink for TextSink<'_> {
                 ..
             } if !self.quiet && name != ego_core::question::ASK_QUESTION_TOOL => {
                 {
-                    let mut streaming = self.text.lock().expect("streaming output lock");
-                    self.finish_text(&mut streaming);
+                    self.finish_text(&mut output);
                 }
                 if (self.capabilities.on_screen() || name == "exec")
                     && tool_row::can_show_request(name, text.as_deref().unwrap_or(""))
@@ -1426,16 +1404,13 @@ impl EventSink for TextSink<'_> {
                         ),
                     );
                 }
-                self.calls
-                    .lock()
-                    .expect("a poisoned lock means a writer panicked mid-line")
-                    .insert(
-                        *item,
-                        StartedCall {
-                            name: name.clone(),
-                            args: text.clone().unwrap_or_default(),
-                        },
-                    );
+                output.calls.insert(
+                    *item,
+                    StartedCall {
+                        name: name.clone(),
+                        args: text.clone().unwrap_or_default(),
+                    },
+                );
             }
             PublicEvent::ItemCompleted {
                 kind: ItemKind::Tool,
@@ -1452,7 +1427,7 @@ impl EventSink for TextSink<'_> {
                         .and_then(|item| item.tool_result.as_ref())
                         .and_then(|result| result.line_change())
                 {
-                    let mut lines = self.edited_lines.lock().expect("edit count lock");
+                    let lines = &mut output.edited_lines;
                     let total = lines.entry(*turn).or_insert(ego_core::permit::LineChange {
                         added: 0,
                         removed: 0,
@@ -1460,15 +1435,10 @@ impl EventSink for TextSink<'_> {
                     total.added = total.added.saturating_add(change.added);
                     total.removed = total.removed.saturating_add(change.removed);
                 }
-                let started = self
-                    .calls
-                    .lock()
-                    .expect("a poisoned lock means a writer panicked mid-line")
-                    .remove(item);
+                let started = output.calls.remove(item);
                 if let Some(started) = started {
                     self.out.finish_tool(*item);
-                    let mut streaming = self.text.lock().expect("streaming output lock");
-                    self.finish_text(&mut streaming);
+                    self.finish_text(&mut output);
                     let reissue = state
                         .items
                         .get(item)
@@ -1496,7 +1466,7 @@ impl EventSink for TextSink<'_> {
                             timing: state.items.get(item).and_then(|item| item.tool_timing),
                             before_image: None,
                         };
-                        for record in streaming.tools.record_writes(
+                        for record in output.tools.record_writes(
                             &call,
                             result.file_writes(),
                             self.capabilities.with_current_width(),
@@ -1510,7 +1480,7 @@ impl EventSink for TextSink<'_> {
                             tool_row::ToolRows::record
                         };
                         let record = record(
-                            &mut streaming.tools,
+                            &mut output.tools,
                             &Finished {
                                 name: &started.name,
                                 args: &started.args,
@@ -1522,11 +1492,7 @@ impl EventSink for TextSink<'_> {
                                     .and_then(|item| item.tool_result.as_ref())
                                     .map(|result| result.content.as_slice()),
                                 timing: state.items.get(item).and_then(|item| item.tool_timing),
-                                before_image: state
-                                    .items
-                                    .get(item)
-                                    .and_then(|item| item.tool_result.as_ref())
-                                    .and_then(|result| result.before_image()),
+                                before_image: None,
                             },
                             self.capabilities.with_current_width(),
                         );
@@ -1550,11 +1516,11 @@ impl EventSink for TextSink<'_> {
                 reason,
                 ..
             } => {
-                self.finish();
+                self.finish_output(&mut output);
                 self.out.skill_safety(*status, location, reason);
             }
             PublicEvent::FilterNotice { text, .. } => {
-                self.finish();
+                self.finish_output(&mut output);
                 self.out.filter_notice(text);
             }
             PublicEvent::CostAnomaly {
@@ -1563,12 +1529,9 @@ impl EventSink for TextSink<'_> {
                 cause,
                 ..
             } => {
-                let uncapped = matches!(
-                    self.ceiling.lock().expect("ceiling state lock").as_ref(),
-                    Some((CeilingEffect::None, _))
-                );
+                let uncapped = matches!(output.ceiling.as_ref(), Some((CeilingEffect::None, _)));
                 if !uncapped {
-                    self.finish();
+                    self.finish_output(&mut output);
                     self.out.note(&ego_core::public::cost_anomaly_message(
                         model,
                         estimated_upper_bound.as_ref(),
@@ -1577,10 +1540,7 @@ impl EventSink for TextSink<'_> {
                 }
             }
             PublicEvent::MeteringSelected { ceiling, rates, .. } => {
-                let mut last = self
-                    .ceiling
-                    .lock()
-                    .expect("a poisoned lock means a writer panicked mid-line");
+                let last = &mut output.ceiling;
                 // Announced on *change*, not once: the event is per-generation
                 // because a fallback chain can switch rows mid-turn, and a
                 // switch from a metered row to an unmetered one changes whether
@@ -1592,9 +1552,9 @@ impl EventSink for TextSink<'_> {
                 }
                 let message = Self::ceiling_note(ceiling, rates);
                 *last = Some((ceiling.clone(), rates.clone()));
-                drop(last);
+
                 if let Some(message) = message {
-                    self.finish();
+                    self.finish_output(&mut output);
                     self.out.note(&message);
                 }
             }
@@ -1607,7 +1567,7 @@ impl EventSink for TextSink<'_> {
                 recovery_remaining_ms,
                 ..
             } if !self.quiet || recovery_remaining_ms.is_some() => {
-                self.finish();
+                self.finish_output(&mut output);
                 let counter = if let Some(remaining) = recovery_remaining_ms {
                     format!(
                         "attempt {attempt}, recovery horizon {:.0}s; retry now: /retry or Meta-r",
@@ -1633,7 +1593,7 @@ impl EventSink for TextSink<'_> {
                     *delay_ms as f64 / 1_000.0
                 );
                 if self.capabilities.on_screen() && self.out.live_retry() {
-                    *self.retry_cause.lock().expect("retry cause lock") = Some(cause.clone());
+                    output.retry_cause = Some(cause.clone());
                     self.out.retry_status(Some((&message, *delay_ms)));
                 } else {
                     self.out.note(&message);
@@ -1646,12 +1606,12 @@ impl EventSink for TextSink<'_> {
                     .and_then(|goal| goal.check_stop.as_deref())
                     == Some(message.as_str()) => {}
             PublicEvent::Error { message, kind, .. } => {
-                self.finish();
+                self.finish_output(&mut output);
                 if self.capabilities.on_screen()
                     && self.out.live_retry()
                     && *kind == ego_core::generator::types::ErrorKind::Transient
                 {
-                    *self.retry_cause.lock().expect("retry cause lock") = Some(message.clone());
+                    output.retry_cause = Some(message.clone());
                     self.out.retry_status(Some((message, 0)));
                 } else {
                     self.out.error(message);
@@ -1671,7 +1631,7 @@ pub struct ContextReport {
     pub provenance: OccupancyProvenance,
 }
 
-/// The single object `--output json` writes at completion (`CLI.md` §4.1).
+/// The single object `--output json` writes at completion (`CLI.md` ).
 ///
 /// `ok` and `exit_reason` are both read off one [`RunTermination`], so they
 /// cannot disagree — §4.2's "one error field" rule, and the Claude
@@ -1712,7 +1672,7 @@ pub struct Report {
     /// non-empty — a CI gate is a presence check" — so a key that appears only
     /// on exit 3 is additive under a rule that was written down rather than
     /// under one asserted here. See
-    /// `docs/internals/decisions/2026-08-21-an-exit-code-that-names-who-refused.md` §4.
+    /// `CLI.md`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denied_by: Option<Authority>,
     pub turns: usize,
@@ -2335,7 +2295,7 @@ mod tests {
         }
         let out = Output::default();
         let sink = TextSink::new(&out, false, Capabilities::plain(), None);
-        sink.stream("Before notice.");
+        sink.stream(&mut sink.text.lock().unwrap(), "Before notice.");
         sink.publish(
             &PublicEvent::FilterNotice {
                 turn: TurnId::new(),
@@ -2343,7 +2303,7 @@ mod tests {
             },
             &SessionState::default(),
         );
-        sink.stream("After notice.");
+        sink.stream(&mut sink.text.lock().unwrap(), "After notice.");
         sink.finish();
         let answer = out.answer.lock().unwrap();
         assert!(answer.contains("Before notice."));
@@ -2394,7 +2354,7 @@ mod tests {
                 },
                 kind,
             });
-            sink.goal_receipts(
+            sink.publish(
                 &PublicEvent::TurnCompleted {
                     turn,
                     ok: true,
@@ -2502,7 +2462,7 @@ mod tests {
                 },
                 kind,
             });
-            sink.goal_receipts(
+            sink.publish(
                 &PublicEvent::TurnCompleted {
                     turn,
                     ok: true,
@@ -3102,7 +3062,7 @@ mod tests {
     /// sequences when colour was disabled.
     #[test]
     fn turn_receipt_colours_only_observed_edit_counts() {
-        for (colour, green, red) in [(false, "", ""), (true, "\x1b[32m", "\x1b[31m")] {
+        for colour in [false, true] {
             let out = Recorded::default();
             let mut caps = Capabilities::plain();
             caps.osc = crate::render::caps::OscProfile::Standard;
@@ -3114,7 +3074,7 @@ mod tests {
             let turn = TurnId::new();
             state.turns.insert(turn, Default::default());
             sink.publish(&PublicEvent::TurnStarted { turn }, &state);
-            sink.edited_lines.lock().unwrap().insert(
+            sink.text.lock().unwrap().edited_lines.insert(
                 turn,
                 ego_core::permit::LineChange {
                     added: 3,
@@ -3130,11 +3090,20 @@ mod tests {
                 &state,
             );
             let notes = out.notes.lock().unwrap();
-            let reset = if colour { "\x1b[0m" } else { "" };
-            assert!(
-                notes[0].contains(&format!("tracked edits {green}+3{reset} {red}-1{reset}")),
-                "{notes:?}"
+            let receipt = &notes[0];
+            let plain = receipt.split('\x1b').enumerate().fold(
+                String::new(),
+                |mut plain, (index, part)| {
+                    plain.push_str(if index == 0 {
+                        part
+                    } else {
+                        part.split_once('m').unwrap().1
+                    });
+                    plain
+                },
             );
+            assert!(plain.contains("tracked edits +3 -1"), "{notes:?}");
+            assert_eq!(receipt.contains('\x1b'), colour, "{notes:?}");
         }
     }
 
@@ -3511,7 +3480,7 @@ mod tests {
         let out = Visible::default();
         let sink = TextSink::new(&out, false, Capabilities::plain(), None);
         let state = SessionState::default();
-        sink.stream("Starting the resume now.");
+        sink.stream(&mut sink.text.lock().unwrap(), "Starting the resume now.");
         let item = ItemId::new();
         sink.publish(
             &started(item, "exec", r#"{"argv":["coord-resume.sh"]}"#),
@@ -3571,7 +3540,7 @@ mod tests {
                 let state = SessionState::default();
                 let turn = TurnId::new();
                 let item = ItemId::new();
-                sink.stream("Previous answer.");
+                sink.stream(&mut sink.text.lock().unwrap(), "Previous answer.");
                 let event = match boundary {
                     "message" => PublicEvent::ItemCompleted {
                         turn,
@@ -3597,7 +3566,7 @@ mod tests {
                     _ => started(item, "read", r#"{"path":"a.rs"}"#),
                 };
                 sink.publish(&event, &state);
-                sink.stream("intent: Next answer.");
+                sink.stream(&mut sink.text.lock().unwrap(), "intent: Next answer.");
                 sink.finish();
                 let snapshot = out.0.lock().unwrap().clone();
                 assert!(
@@ -3695,7 +3664,7 @@ mod tests {
             );
             sink.publish(&completed(item, true, "one\ntwo\nthree"), &state);
         }
-        sink.stream("parent prose\n\n");
+        sink.stream(&mut sink.text.lock().unwrap(), "parent prose\n\n");
         let item = ItemId::new();
         sink.publish(
             &started(item, "alpha › read", r#"{"files":[{"path":"b.rs"}]}"#),

@@ -14,6 +14,401 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-10
+
+- Update the JSON parser to 1.0.157 to include fixes for malformed raw JSON values, excessive nesting, and non-UTF-8 map-key diagnostics; refresh the serialization dependencies to non-yanked 1.0.230 releases (#1462-ca33).
+
+<!-- internal: #1462-ca33 preserves the Rust 1.95 schema-counter API and executable admission predicate, and keeps one replay-measurement dispatcher with thread-local counters without changing replay assertions. -->
+
+- Retain exact Session write approvals when rebuilding generation authority beneath configured read-only directories, so retry and later-turn writes do not ask again; preserve Permanent approvals and immutable flag/host-ceiling refusals (#1472-5b27).
+- Let cache-less models run with default configuration while preserving explicit cache-control refusals across provider contracts (#1471-84be).
+
+- Preserve Unix picker cursor budgeting and startup-byte observations while keeping native Windows prompt anchors and modal viewport compensation platform-specific (#732-5e09).
+
+- Internal: reconcile the audited snapshot source guard with current version 23 and the version-derived replay fixture after master integration (#732-5e09).
+
+- Internal: recognize native mixed erased/padded empty rows without admitting visible text, compare complete picker frames at equal available modal geometry, and wait for the export reply tail before authorizing idle actions (#732-5e09).
+
+- Internal: use the existing geometry-aware ready-composer helper in the native catalogue PTY test so its import compiles (#732-5e09).
+
+- Size the model picker from the editor-owned prompt anchor rather than the insertion cursor, preserving the rows available to the rendered modal (#732-5e09).
+
+- Internal: observe the completed image-admission race frame without waiting for a duplicate prompt and exit the clipboard regression through explicit editor EOF (#732-5e09).
+
+- Recognize native Windows executable path separators when requiring owner approval for commands that change Ego's own authority or configuration, including under wildcard exec allow rules (#732-5e09).
+
+- Internal: establish and verify equal native cursor origins before comparing the complete slash and shortcut model picker frames (#732-5e09).
+
+- Fix clipboard image-file paths being inserted as draft text instead of following the same image admission as terminal paste; preserve ordinary-text and invalid-header fallback (#732-5e09).
+
+- Internal: observe the short-terminal picker banner from retained terminal rows and preserve raw bytes for unresolved picker geometry failures (#732-5e09).
+
+- Internal: preserve native empty-composer, one-row footer, unstyled-logo and wrapped-key-banner assertions using measured terminal cells and control bytes (#732-5e09).
+
+- Internal: prepare native image draft, receipt, race and queue-recall fixtures with real serialized clipboard producers while retaining their exact behavior assertions (#732-5e09).
+
+- Internal: preserve native task output with measured printf escapes and recognize the captured native cursor-restoration completion frame (#732-5e09).
+
+- Internal: report the actual first-row native host cursor origin and recognize wrapped acknowledgement questions without bypassing admission (#732-5e09).
+
+- Internal: observe owned drafts at their real terminal size and produce native multiline queue-recall pastes through the serialized clipboard (#732-5e09).
+
+- Internal: distinguish trailing native terminal padding from task activity content and retain raw task-frame diagnostics (#732-5e09).
+
+- Internal: import the native cursor-probe constant explicitly and give the Windows external-row fixture explicit unconfined startup admission (#732-5e09).
+
+- Internal: wait for the completed idle frame before the goal-stop fixture submits its next idle-only goal command (#732-5e09).
+
+- Internal: explicitly answer native unconfined startup admission and verify its actual sandbox provenance (#732-5e09).
+
+- Internal: drive pasted slash recall and tab receipts through the real serialized native clipboard, retaining delivery and scrollback assertions (#732-5e09).
+
+- Internal: attribute resized native tool rows to their own command and probe the real console host first-row cursor origin (#732-5e09).
+
+- Internal: record raw native layout/width failures and drive the image-path refusal fixture through the real Windows clipboard (#732-5e09).
+
+- Internal: wait for current setup pages and coherent review scrollbar ranges without skipping review content (#732-5e09).
+
+- Internal: distinguish the captured native cursor-hide control from logo rendition while retaining exact no-colour and logo assertions (#732-5e09).
+
+- Internal: complete the native console host cursor handshake before testing suppression of application cursor replies (#732-5e09).
+
+- Internal: produce native whitespace pastes through the real serialized Windows clipboard while preserving exact draft and history assertions (#732-5e09).
+
+- Internal: keep native root-continuation effects covered in unconfined mode and verify explicit workspace confinement refuses before effects on Windows (#732-5e09).
+
+- Internal: assert the native console keyboard fallback and real input-mode unwind cleanup while retaining keyboard protocol assertions on supported hosts (#732-5e09).
+
+<!-- internal: #732-5e09 waits for the real steered-turn stop receipt on the native Windows console rather than legacy pending text absent from the native footer; exact delivery, interruption, continuation and settled-status assertions remain unchanged. -->
+
+<!-- internal: #732-5e09 resolves the installed absolute native shell for both root-readmission PTY effect counters on Windows, preserving the Unix interpreter, exact once-only file effects, approval boundaries, and original-turn assertions. -->
+
+<!-- internal: #732-5e09 separates the recorded native console startup envelope from application output in logo/no-colour PTY checks, retaining strict payload styling and logo assertions and adding an independent plain producer. -->
+
+<!-- internal: #732-5e09 renews the conservative snapshot source guard after auditing all27 inputs and proving its sole delta is the non-serialized runtime monitor deadline; persisted state is unchanged and integration retains master's snapshot version23. -->
+- Renew the snapshot source contract after the monitor deadline change; older snapshots are rebuilt from the journal (#1468-e370).
+
+- Tell models their call and wake capabilities and clarify tool-use guidance. (#1470-e59a)
+
+- Add an optional non-cancelling deadline to background output monitors. (#1468-e370)
+
+- Clarify that MCP catalogue signatures are change indicators, not schema tokens. (#1469-fb59)
+<!-- internal: #732-5e09 waits for the latest completed idle composer frame before the OAuth PTY fixture submits its idle-only login command. -->
+
+<!-- internal: #732-5e09 gives the Windows OAuth PTY fixture the same process main-stack reservation as its production CLI entry point, preserving unchanged login, credential and cancellation assertions. -->
+
+<!-- internal: #732-5e09 validates catalogue JSON on piped stdout, matching the machine-consumer boundary after an independent producer proved native PTY controls; strict JSON parsing and every current/superseded slug assertion remain unchanged. -->
+
+<!-- internal: #732-5e09 checks the Windows permission editor prefilled cwd against actual native directory identity rather than a POSIX root display spelling, using the launcher's measured native interpreter lookup while retaining fresh approval and the unchanged Unix root contract. -->
+
+<!-- internal: #732-5e09 captures actual request count and durable fixture events when the held-turn cancellation successor marker is absent, retaining the exact marker and post-reply readiness contract. -->
+
+<!-- internal: #732-5e09 resolves the installed native Windows shell for the held-turn cancellation/config PTY fixture, retaining the Unix interpreter and all original approval, effect, receipt, generation and output-history assertions. -->
+
+<!-- internal: #732-5e09 records escaped terminal output when the held-turn cancellation fixture's approved foreground child does not start, without changing its deadline or successful path. -->
+
+<!-- internal: #732-5e09 preserves escaped terminal control bytes and the observed child completion in detached-settlement PTY failure diagnostics; the exact-one owner-receipt contract is unchanged. -->
+
+<!-- internal: #732-5e09 targets the native platform launcher in the terminal-shell deny fixture, retaining the explicit refusal, prompt recovery, absent-effect and zero-model-generation assertions. -->
+
+<!-- internal: #732-5e09 recognizes recorded ConPTY space-filled blank rows before the completed empty composer cursor restoration; draft, visible-text and cursor-completion checks remain required. -->
+
+<!-- internal: #732-5e09 checks the recorded native Windows directory-target I/O diagnostic in the session-log failure PTY fixture, while preserving Unix wording, prompt recovery, single-receipt and zero-generation assertions. -->
+
+<!-- internal: #732-5e09 checks task PTY parent posture against the fixture's platform sandbox and decodes the host snapshot before requiring both child posture and workspace-root facts to equal the parent. -->
+
+<!-- internal: #732-5e09 serializes the missing-program PTY fixture arguments so Windows source-path backslashes reach real admission instead of failing JSON parsing; approval and not-found assertions retain the exact executable identity using its quoted diagnostic spelling. -->
+
+<!-- internal: #3422-1dd8 -->
+<!-- internal: #732-5e09 restores the foreign-judge PTY fixture's absolute shell identity on Linux while resolving the installed shell explicitly on Windows; the exact MCP child environment and judge-reason assertions remain unchanged. -->
+
+### Added
+
+- Ask for hands-on help in an existing terminal or file preview on ACP v2 hosts that advertise intervention support (#3422-1dd8).
+
+### Fixed
+
+- Continue native interactive work exactly once when a background result first settles after turn completion, without enabling automatic owned-evidence wakes for headless or ACP hosts (#732-5e09).
+
+- Publish native compaction start and end events so terminal hosts can keep foreground compaction busy without inferring activity from screen text (#1467-39e5).
+
+- Retain canonical missing read receipts consistently in measured and restored root policies, and omit their unbindable paths from Linux Landlock's additive grants, so removing an approved read path does not block the next root grant or discard native-tool restrictions (#1123-f131).
+- Extend native `model_catalogue` with redacted stable provider-account metadata and explicit account-scoped captured model inspection, without shell execution, authentication changes or session rebinding (#1466-9798).
+- Scope help-skill selection to the task's actual application rather than the serving model provider, while retaining matching host-independent skills (#1465-e72d).
+- Distinguish the local `just gate` from the CI `gate` aggregate and run portable-path regression cases and the source scan through one entry point (#1464-2f5f).
+<!-- internal: #732-5e09 recognizes the recorded ConPTY empty prompt after cancellation in the native Windows test gate, preserves raw ANSI captures as binary data, and matches visible modal field labels without relying on ConPTY to forward trailing empty cells. Semantic modified-Enter tests inject native Windows key records while retaining Unix CSI-u input; MCP fixtures select an absolute path to the platform's installed interpreter without granting the exact child environment ambient PATH. Framed retained-draft waits share the VT parser across platforms while preserving strict native empty-frame recognition when row clearing exceeds the parser grid; catalogue assertions wait for the full provider-qualified final row rather than an earlier label prefix. Whitespace-draft failures report submitted fixture user messages and busy-expand fixtures use printf newline escapes and report tool results without weakening their assertions; startup build-identity assertions parse visible fields rather than treating terminal SGR as part of the profile name. Windows child-PTY probes record raw and decoded whitespace input before editor handling. Catalogue JSON failures preserve escaped terminal bytes in their diagnostic. Windows identity stamping relies on the existing nofollow-open reparse check rather than duplicating it; the composed-input vendor delta and pin-removal contract are documented. Two Bash/workspace recovery contracts are Unix-only, preserving the existing Windows explicit-workspace fail-closed process contract. -->
+
+### Fixed
+
+- Preserve composed Unicode input on Windows instead of discarding Alt-code text as a physical key release (#732-5e09).
+
+- Acquire stable native Windows executable identities for MCP admission, preserving content, replacement and reparse-target checks; unavailable native identity remains fail-closed (#732-5e09).
+
+- Compact native Windows status paths by component, including backslash-separated paths (#732-5e09).
+
+- Keep absent configured paths in the measured root approval proposal when admission still recognizes them, so an exact session grant can resume without a false policy mismatch (#1123-f131).
+
+<!-- internal: #1153-cd2b, #1288-3161, #1295-2f57, #1305-a97c, #1314-53a2, #1349-5722, #1360-c8dd, #1365-30d1, #1366-7cf8, #1367-818b, #1374-bf08, #1379-6c08, #1382-06f1, #1383-fbd2, #1386-a466, #1387-1114, #1388-3ec6, #1391-2cd3, #1395-db54, #1442-36c5, #1443-f3e0, #1444-7896, #1445-ca16, #1446-a98b, #1447-4905, #1448-53fb, #1452-5948, #1455-1075 -->
+
+### Added
+
+- `ego resume --rank N` and `ego continue --rank N` select the Nth session in the current workspace’s `ego ls` order (#1458-5008).
+
+### Changed
+
+- The CLI's verbose-flag refusal now points directly to `EGO_LOG` and `EGO_LOG_FILE` (#1378-26ce).
+
+### Removed
+
+- Retired the standalone scratch-copy version-bump test runner from #570-9159. Regular workspace tests and the release tag check remain in place.
+
+### Fixed
+
+- With several saved accounts for the model's provider and no `--account`, fixed or remembered choice, ego uses account 1 from `ego auth status PROVIDER` (the lowest number) in interactive and headless launches instead of refusing as ambiguous (#1463-7544).
+- A changelog audit with `--ref` reads release files and history from the same commit, so newer unreleased entries do not invalidate the pinned audit (#1123-f131).
+
+- On Windows, skill maintenance approval can offer the canonical skills directory instead of only the individual file (#732-5e09).
+
+- On Windows, checkpoint restore and rewind distinguish file replacements that share a creation time. A retry of an interrupted rewind accepts an already absent file after a recorded erase without claiming who removed it (#1434-36ae).
+
+- After explicit compaction, ACP v2 continues the same session from the successor checkpoint instead of the source history (#1461-9ce3).
+
+- Restore Windows builds without enabling macOS-only adaptive confinement (#1339-4e31).
+
+- Session catalogue errors identify the session and physical record when a payload cannot be decoded; concurrent run-status reads no longer see ordinary journal appends as torn writes (#1385-c40c).
+
+- Linux Workspace commands using bubblewrap can launch children with null standard input and use the system `cc` alternative, allowing Cargo to compile and link (#1289-d142).
+
+- The required CI gate no longer waits for the nonblocking Windows PTY job. Its result still appears in the workflow summary (#1208-097a).
+
+- `/compact` typed during a turn shares recall and interruption with queued input. Accepted prompts drain before compaction; input typed during the checkpoint waits for the successor. Older snapshot caches are rebuilt from the session journal (#1371-19ac).
+
+- Direct OAuth login stops on Ctrl-C without waiting for Enter. Browser login can finish from the callback while the terminal is idle (#1417-0491).
+
+- Refreshing a saved login no longer holds the shared credential-store lock during the provider exchange. Image and model requests share refresh coordination without changing image login requirements (#1419-11ed, #1377-798d).
+
+- Publish the ACP version policy, deviation register, and crate design with the guide, and remove links to private reports. (#1451-4d09)
+
+- Replace operator home paths in recorded test fixtures with a neutral fixture home. (#1449-3e3a)
+
+- Keep deterministic read-only proof for ordinary source paths containing previously reserved operator-specific names. (#1453-5e29)
+
+- Permission details show the full judge reason whenever the compact prompt clips it, including wide text and visibly escaped controls (#1415-c01d).
+
+- Setup and REPL question labels keep combining marks and joined emoji intact when clipped. Setup titles wrap by terminal cells, and picker labels use the same clipping rule (#1375-bf48).
+
+- Each ACP session uses its own admitted checkpoint setting, even when another session opens after the owner edits the configuration (#1418-5019).
+
+- Bulk checkpoint preview compares each file’s history against one live observation, rather than rereading the file for every checkpoint (#1434-36ae).
+
+- Session retention keeps a leased fork’s source even if the system clock moved backward between creating the source and the fork (#1436-f23b).
+
+- ACP prompt preparation no longer holds the shared seat lock or blocks an async worker while reading trusted workspace settings (#1420-86ed).
+
+- ACP v1 load and resume refuse task-child sessions and direct clients to the parent session (#1424-c26c).
+
+- ACP v1 reports a failed configuration update if its deferred initial sandbox measurement times out (#1426-5b40).
+
+- ACP v2 resume restores the current context usage and known monetary cost, with or without transcript replay (#1427-56c2).
+
+- ACP v2 automatic compaction reports a terminal failure if recording a queued context request's consumption fails (#1441-5a20).
+
+- Generated images with a truncated PNG container are rejected before writing an output file (#1435-23ff).
+
+- History rebuild logs why it substituted a receipt for an unreadable stored tool image (#1406-ceac).
+
+- Reuse the decoded built-in model catalogue without caching administrator or user model overrides (#1421-212a).
+
+- End a Responses WebSocket request promptly on an incomplete terminal event, and no longer report a cancelled terminal status as success (#1425-31ef).
+
+- A local hosted-search refusal no longer claims the turn is out of budget when no search was sent (#1405-0dd1).
+
+- Release-feed collection uses multi-entry pages and queues large backlogs in chronological batches without advancing past unqueued records (#1457-6419).
+
+- Aborted commands warn when stopping their process tree could not be confirmed, instead of silently reporting only the original failure (#1437-3380).
+
+- Skill recovery and historical instructions reuse verified admission and rendered blobs rather than opening them multiple times (#1402-35bd).
+
+- Opt-in doctor network probes include configured deployment instances and use their admitted endpoint URLs (#1422-730a).
+
+- Transcript follow revalidates replaced session journals even when the replacement is at least as large as the old journal (#1416-2230).
+
+- A2A parse errors return an explicit JSON-RPC `null` ID instead of inventing ID `0`. An unreadable HTTP body is no longer reported as oversized (#1429-de07).
+
+- Harness evaluation change detection covers the full turn module tree and includes untracked surface files in its working-tree digest. Evaluation records hash the named candidate commit, not local edits (#1440-6e53).
+
+- Use the same instruction file names for discovery and protection; when a directory has no `AGENTS.md`, try its `CLAUDE.md` (#1369-065e).
+
+- Resolve the user home consistently for profile roots, instruction discovery and command execution, with a `USERPROFILE` fallback on Windows (#1372-2a89).
+
+- Enforce a UTF-8-safe fallback limit on builtin text results while preserving the smaller tool-specific limits (#1368-ce60).
+
+- Headless compaction refuses steering before summarizing when the successor cannot inherit the input channel (#1389-4e10).
+
+- A device-code login prints one link that opens the provider page with the code already entered: the server's `verification_uri_complete`, or the verification URI with a `user_code` parameter. The code stays in the line (#1459-75a2).
+
+- MCP discovery publishes ACP resource notes only for admitted candidates and before exposing the new tool catalogue; slow discovery no longer blocks unrelated schema admissions (#1428-2811).
+
+- An idle interactive session recomputes its MCP task timer when a new task becomes due sooner than an existing task (#1414-754b).
+
+- Adaptive sandbox confinement no longer grants write access through aliased Cargo cache children (#1439-1224).
+
+- Session replay rejects unrecognized complete records instead of silently omitting them; a torn final line remains recoverable (#1385-c40c).
+
+- A fresh interactive launch remembers the account chosen with `--account` for later launches with the same provider when no default account is configured (#1456-c94c).
+
+- A cold run append refuses a session log whose final newline was lost, instead of joining two records and reporting a commit that recovery cannot read (#1431-789e).
+
+- A queued interactive prompt now observes process cancellation and deadlines through the same bounded turn driver as a typed prompt (#1410-405e).
+
+- A successful pressure compaction consumes a queued `/compact`, rather than immediately compacting the fresh successor again; failures retain the queued retry (#1411-1b39).
+
+- ACP v2 compact retries confirm the original transition after rebinding or reconnecting. Deleting a compacted conversation also deletes its hidden successors, while independent forks remain available (#1423-6afc).
+
+- A refused ACP v2 resume no longer applies its requested system prompt. Concurrent resumes of the same session on one connection cannot replace each other's registration (#1430-7243).
+
+- LSP queries reject non-regular or oversized sources and overlong server headers, and no longer retain idle per-file locks (#1432-3291).
+
+- LSP diagnostics require a matching document version so stale results cannot be mistaken for the current text (#1433-efc1).
+
+- Preserve the human-readable child failure reason when a task result exceeds 64 KiB (#1403-9b26).
+
+- Keep the same hosted-search allowance when a suspended turn resumes in a recreated loop, without counting earlier turns or child searches (#1404-d971).
+
+- Internal task children are explicitly told to return their final report through ego, rather than duplicate it through an inherited external peer identity (#1450-e6e0).
+
+- Session navigation cannot discard prompts still held by `/sleep`; retry the transition after those prompts run (#1412-5813).
+
+- A paused or cancelled turn no longer starts queued task children after reaching its stop boundary (#1408-cd81).
+
+- Retrying a committed run cancellation redelivers a failed interrupt. Replaying a running request before recovery now observes the same settlement as its reattachment (#1407-59af).
+
+- Detached process monitor output stays queued until its journal entry is accepted (#1409-ecd3).
+
+- Interactive setup, side-question model resolution, and checkpoint preparation service cancellation, and read-only reports allow the active turn to keep progressing while the session log is decoded; accepted image submissions and doctor inspections retain their replies if the active turn completes first (#1413-b7ed).
+
+- Exit no longer waits for a Git status refresh that a slow filesystem blocks (#1293-df70).
+
+- The status line and permission prompts measure emoji and wide characters as the terminal draws them, so they no longer overflow or cut text too early (#1301-17b3).
+
+- A long fenced code block that streams in small parts no longer slows the output as it grows (#1299-1b73).
+
+- Following a long transcript reads only the new entries on each update, instead of decoding the whole journal again (#1361-c348).
+
+- A failed background task child's notice states how long its journal ran, next to its child session id (#1261-f404).
+
+- A foreground task child that ends at a limit reports how long it ran and its last assistant text, or that it produced none (#1261-f404).
+
+- `grep` results are bounded to 32 KiB of match lines with a count of the omitted lines, so one search cannot fill the model window (#1364-eab7).
+
+- `/compact` typed during a running turn is queued and runs when the turn settles, instead of printing that ego is busy; Up withdraws it (#1356-138e).
+
+- A background task child that reaches the context threshold compacts in process and continues, instead of settling as a context overflow with all its work lost (#1261-f404).
+
+- A v2 `session/prompt` over the queue bound (16 per session, 64 per connection) is refused at once with `1010` and `data.detail` `prompt_queue_full` (#1359-5c20).
+
+- A keyed v2 `session/prompt` is refused with an internal error when the run's retained receipts cannot be read, instead of starting its command again (#1296-ee27).
+
+- A tool image whose stored copy is lost becomes a text receipt in the model history instead of an error that stops the turn (#1362-ffdb).
+
+- The file credential backend refuses to run when neither `EGO_HOME` nor `HOME` is set (#1304-8d03).
+
+- A command result notes that descendants may still be running when ego could not confirm they stopped (#1292-8856).
+
+- `history.open` accepts the id that a task call returned and opens the child's session; a failed child's notification names that session (#1262-71ee).
+
+- A terminal host no longer sees an idle session between a context-limit turn and its automatic compaction; it stays busy until the compaction starts or the session reports an error (#1342-190c).
+
+- `mcp` search hits carry their schema token within a size budget, and a call that only lacks the schema field is told to fetch that tool's schema instead of searching again (#1258-8363).
+
+- The `model_catalogue` tool accepts a `query` that matches model IDs across providers and lists available models before those with missing credentials (#1260-bf24).
+
+- A long command output shows its first 1.5 KiB and last 2.5 KiB with the omitted byte count, so lines selected with `head` are no longer lost (#1259-020e).
+
+## [0.5.1] - 2026-12-05
+
+<!-- internal: #1278-8765, #1291-bd75, #1305-a97c, #1307-40d9, #1308-0d9b, #1314-53a2, #1315-dc29, #1316-5f7f, #1317-78fe, #1318-1d48, #1319-9d68, #1320-4f4b, #1321-a65e, #1326-2176, #1327-2957, #1329-0ac5, #1330-b8bd, #1331-341c, #1332-ef08, #1333-98df, #1334-e9e7, #1335-aa51, #1336-a74d, #1337-8c2c, #1338-8670, #1339-4e31, #1340-7f56, #1341-31ee, #1351-31e4, #1223-4eaa -->
+
+### Added
+
+- ACP v2 reports initial sandbox measurement failures as live notices, even without a prompt. If the client disconnects first, a successful resume on the same server delivers the pending notice (#1322-6ac4).
+
+- Session writers checkpoint long sessions privately. Resume applies only the events after a valid checkpoint and falls back to the journal if the checkpoint cannot be verified (#1324-3007).
+
+### Changed
+
+- A write to a skill file below `~/.codex/skills` or `~/.claude/skills` outside the workspace now asks once for the whole skills directory. After a `Session` or `Permanent` approval, other skill files below that directory need no new question. `AGENTS.md`, `CLAUDE.md` and Git controls below it, and other Markdown files under `~/.codex` or `~/.claude`, still ask for the exact file (#1365-30d1).
+
+- Ego no longer reads old per-provider credentials or digest-only workspace trust records (#1325-cbff). Use a named connection and confirm workspace trust again.
+
+- Skill frontmatter takes `medium` for standard reasoning effort. Replace any use of the undocumented `balanced` spelling (#1309-72fb).
+- ACP v1 and v2 report notebook edits as `edit`, URL fetches as `fetch`, and hosted and external web searches as `search` (#1311-47be).
+
+- A skill command entered while a turn runs (`/NAME` or `/skills invoke NAME`) is queued instead of refused. It runs as its own turn after the input queued before it, and it never steers the running turn. A skill that is no longer in the catalogue when its turn comes is refused and removed from the queue (#1256-d8b7).
+
+### Fixed
+
+- `/clear`, `/new` and switching to another session work in a session that holds session roots, instead of being refused. The new session starts without those roots and asks again when it needs one; `/compact` and `/fork` still carry them (#1357-1c3b).
+
+- A `glob` search that reaches its traversal limit without a match reports that matching files may still exist, rather than claiming that none exist (#1354-9b77).
+
+- A saved root whose receipt journal cannot be read reports the journal error instead of claiming the approval is missing and asking you to remove it. The root stays unadmitted until its receipt can be verified (#1358-4616).
+
+- `ego ls`, resume, fork, compaction and export read session logs written by ego 0.5.0 again, instead of reporting them as incompatible sessions. New sessions use the current log format, and appending to a 0.5.0 log does not rewrite its existing records (#1325-cbff).
+- Skill safety review reports provider failures, JSON parse errors, and schema mismatches instead of treating an unavailable review as a safety finding. Infrastructure failures retry once; exact-content Clear verdicts still skip the reviewer. Configured provider filters can run with isolated review-only state instead of failing before delivery (#1355-b7fb).
+
+- Custom commands with shell captures send their expanded prompt to the provider after the capture completes (#1325-cbff).
+
+- ACP v2 delivers final sandbox readiness to the resumed client and reports a failure if the background wait exceeds two minutes (#1352-ee0e).
+
+- Listing session checkpoints reads the checkpoint chain once, including sessions with repeated writes to the same file (#1306-052b).
+- Replaying tool completions avoids scanning previously settled questions (#1306-052b).
+- Request fingerprint logging scales with the size of the input history (#1306-052b).
+
+- Linux `workspace` runs under bwrap can write the Cargo registry and caches when a read-only root contains the Cargo home, as they already could under Landlock. A read-only root inside a writable root stays read-only for shell commands under bwrap whatever the order of the roots, as for the built-in tools. When a multiply linked ego config makes the sandbox refuse a run because a writable root is too large to scan, the error names that root (#1347-db06).
+
+- Terminal permission summaries and setup previews use display cells and keep whole graphemes when shortening Unicode text (#1300-f17c).
+- Session checkpoints hash journal bytes as they are appended and reuse the writer on an in-process reopen, avoiding repeated scans of long journals (#1348-aa6f).
+- A run on a named OpenAI subscription can generate PNGs with `image_gen` using its selected login and subscription allowance (#1323-25eb).
+- Subscription `image_gen` refreshes built-in OAuth five minutes before expiry, honors run cancellation and timeouts during refresh, and gives recovery guidance for both temporary failures and logins that need renewal (#1350-38d4).
+- Configuration and confinement honor non-UTF-8 `EGO_HOME` paths, using the same directory as auth and MCP (#1310-3177).
+- MCP discovery preserves failure classes and tells the model what to check before retrying. ACP and A2A share bearer authentication (#1313-d5c1).
+- Advanced compaction thresholds and provider protocol filters open in setup without crashing (#1312-a6fb).
+
+- When rewind refuses a checkpoint restore after an external save, later retries ignore that refused restore (#1344-5e5c).
+- Session retention preserves recent openings across catalogue write contention and rechecks activity before removing a session (#1343-4c83).
+- ACP sessions can resolve profile ceilings without `HOME` when neither profile declares filesystem paths (#1328-470d).
+- Provider-hosted `web_search` is limited to 5 searches per turn on every route, counted from the searches each response reports; a child agent's run has its own count. The runtime facts state the limit. Once a turn has used it, ego offers no hosted search for the rest of that turn, and a `web_search` call returns a STOP message that points to `web_fetch`, delegation or the next turn. Anthropic keeps the whole turn limit in `max_uses`; OpenAI `max_tool_calls` and xAI `max_turns` receive only the searches the turn has left; the ChatGPT subscription cutoff still bounds one response at 5 (#1346-e43c).
+- On Windows, executable identity lookup uses `PATHEXT` to resolve shims such as `npm.cmd` and `pnpm.cmd`. Worktree commands and the macOS sandbox select the same runnable `tuic` from `PATH` (#1290-c3b0).
+- On Linux, Workspace confinement admits existing Rust toolchains and Cargo registry, Git cache, and lock paths using the same policy as macOS (#1289-d142).
+
+- On Windows, an exclusive read-only ACP restart reports failure when the child returns an exit code outside the range 0–255 (#1284-6466).
+- Ctrl-C at the OAuth device or browser selection prompt cancels `ego auth login` without waiting for Enter (#1283-d426).
+- Language server writes respect the query deadline. A server that stops reading its input no longer blocks queries to other languages (#1285-d73e).
+- ACP v1 session listing keeps its page order when it discovers a stale index timestamp. A fresh listing picks up the repair (#1287-f672).
+- Private file checks reject extra hard links and a different Unix owner. Config edits enforce the owner-only DACL on Windows, and Landlock and Seatbelt refuse a symlink as their private scratch directory (#1288-3161).
+- Concurrent LSP queries use the document revision they synchronized, and versioned diagnostics for a different revision are ignored (#1286-8434).
+- Hook events capped at 64 KiB can omit oversized structured tool data and identify the omitted fields. Shortened text reports the exact number of bytes removed (#1280-ac37).
+- ACP v2 session replay preserves the file locations and diffs shown live for completed edits and writes (#1271-e77b).
+
+- Headless automatic compaction responds to cancellation and the run deadline. Manual CLI, ACP and MCP compaction evaluates PreCompact, and PostCompact runs when the successor is first used. Cold compaction reads source selections while it holds the source writer lease (#1270-2e04).
+- ACP v2 no longer advertises login and logout. Manage provider credentials with `ego auth` in the terminal (#1277-8c54).
+- A root session forked from a worker sends only root instructions on its first model request. The task tool carries its delegation guidance once per request (#1279-2769).
+- Retrying a failed `ego rewind` resumes from the restores that already reached disk, including multiple edits to one file (#1281-97d1).
+- `ego resume --queue` resolves a relative `--session-dir` from the workspace selected by `-C`, so it finds and leases the same session as ordinary resume (#1282-2e74).
+- Auto mode consults the permission judge for Git inspection options outside the read-only policy, including file output, external diff helpers, pager commands and alternate config files. Common read-only forms such as `git status -sb`, `git rev-parse --show-toplevel` and formatted `git log` run without judge review (#1264-0cc4).
+- Overlapping ACP v2 `session/close` and `session/delete` requests finish after the running turn sends its final idle update, including when the turn was recovered by `session/resume` (#1265-53b4).
+- Session retention gives recovered catalogue entries with unknown activity a full retention interval, protecting recently reopened sessions after the history index is rebuilt (#1266-67c4).
+- Checkpoint restore and rewind recheck the file immediately before replacing or deleting it, and refuse if an external save changed it during preparation (#1267-f55b).
+- Remote MCP skill consent granted for this session applies only to that conversation. A fresh conversation, fork, or compaction successor asks again (#1268-3fa9).
+- Headless skill invocations expand the workspace placeholder to the canonical project path, matching interactive invocations (#1269-f87f).
+- A late MCP HTTP 401 uses the newer credential on a fresh retry without refreshing it again. Temporary OAuth refresh failures no longer ask the user to sign in again (#1272-4a10).
+- A provider error with a large response body keeps its provider error class through a protocol filter that returns the body unchanged. Ego retains the diagnostic prefix and validates the remaining frames within the error-body limits (#1273-510a).
+- ACP v1 `session/delete` refuses to delete a child task's session directly, matching v2 (#1275-5c4f).
+- A turn waiting for a once-hook reservation now stops promptly on cancellation or when its deadline expires (#1278-8765).
+- Cancelled MCP server discovery reports the cancellation and tells the model to check the server status before retrying (#1276-191d).
+- Interactive compaction no longer waits for running background commands. Manual, pressure and idle compaction hand the live command to the new session, which receives its result and wakes on it. A session at its context limit no longer stays blocked behind a long or endless command (#1257-b351).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

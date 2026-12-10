@@ -87,6 +87,7 @@ fn failed_atomic_publish_preserves_the_previous_opaque_bytes() {
 }
 
 #[derive(Default)]
+// Provides an in-memory backing store and synthetic file contents without touching disk.
 struct MemoryIo {
     files: std::sync::Mutex<BTreeMap<PathBuf, Vec<u8>>>,
     fail_replace: AtomicBool,

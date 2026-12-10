@@ -11,6 +11,8 @@ section, as a listed change or in an `<!-- internal: ... -->` comment. The
 previous version starts at the oldest commit that set it in Cargo.toml; pass
 `--since REF` when it was released from a later commit. Public
 squash snapshots carry no story IDs, so the tag workflow omits `--history`.
+Pass `--ref REF` to audit that commit's manifest, changelog, and history
+instead of checking the working tree for a new release.
 
 `extract` prints the V section without internal comments, for release notes.
 """
@@ -20,31 +22,14 @@ import re
 import subprocess
 import sys
 
-HEADING = re.compile(r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?\s*$")
+from changelog import STORY_ID, section_body, sections, without_internal_comments
+
 ENTRY = re.compile(r"^\s*[-*] \S")
-INTERNAL = re.compile(r"<!--\s*internal:.*?-->", re.S)
+STORY = re.compile(rf"#({STORY_ID})\b")
 CHANGE = re.compile(r"^(feat|fix|perf)(\([^)]*\))?!?:")
-STORY = re.compile(r"#(\d{3,5}-[0-9a-f]{4})\b")
 
 
-def sections(text):
-    """Ordered (name, date, body) for every `## [name]` heading."""
-    found, name, date, body = [], None, None, []
-    for line in text.splitlines():
-        match = HEADING.match(line)
-        if match:
-            if name is not None:
-                found.append((name, date, "\n".join(body)))
-            name, date, body = match.group(1), match.group(2), []
-        elif name is not None:
-            body.append(line)
-    if name is not None:
-        found.append((name, date, "\n".join(body)))
-    return found
-
-
-def workspace_version(root):
-    text = (root / "Cargo.toml").read_text(encoding="utf-8")
+def workspace_version(text):
     block = re.search(r"^\[workspace\.package\]\n(.*?)(?=^\[|\Z)", text, re.M | re.S)
     match = block and re.search(r'^version = "([^"]+)"', block.group(1), re.M)
     if not match:
@@ -73,11 +58,8 @@ def missing_stories(root, previous, since, ref, body):
     return [f"#{story} is neither listed nor marked internal" for story in stories if f"#{story}" not in body]
 
 
-def check_release(root, version, history, since, ref):
-    path = root / "CHANGELOG.md"
-    if not path.is_file():
-        return ["CHANGELOG.md is missing"]
-    found = sections(path.read_text(encoding="utf-8"))
+def check_release(root, version, history, since, ref, text):
+    found = sections(text)
     errors = []
     if not found or found[0][0] != "Unreleased":
         errors.append("the first section must be ## [Unreleased]")
@@ -90,7 +72,7 @@ def check_release(root, version, history, since, ref):
     _, date, body = released[0]
     if date is None:
         errors.append(f"## [{version}] needs a release date: ## [{version}] - YYYY-MM-DD")
-    if not any(ENTRY.match(line) for line in INTERNAL.sub("", body).splitlines()):
+    if not any(ENTRY.match(line) for line in without_internal_comments(body).splitlines()):
         errors.append(f"## [{version}] lists no changes")
     if history and len(released) > 1:
         errors += missing_stories(root, released[1][0], since, ref, body)
@@ -98,10 +80,10 @@ def check_release(root, version, history, since, ref):
 
 
 def extract(root, version):
-    for name, _, body in sections((root / "CHANGELOG.md").read_text(encoding="utf-8")):
-        if name == version:
-            return INTERNAL.sub("", body).strip() + "\n"
-    sys.exit(f"CHANGELOG.md has no ## [{version}] section")
+    body = section_body((root / "CHANGELOG.md").read_text(encoding="utf-8"), version)
+    if body is None:
+        sys.exit(f"CHANGELOG.md has no ## [{version}] section")
+    return without_internal_comments(body).strip() + "\n"
 
 
 def main():
@@ -110,14 +92,28 @@ def main():
     parser.add_argument("--version")
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--since")
-    parser.add_argument("--ref", default="HEAD")
+    parser.add_argument("--ref")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    version = args.version or workspace_version(args.root)
+    def read(name):
+        if args.ref is not None:
+            try:
+                return git(args.root, "show", f"{args.ref}:{name}")
+            except subprocess.CalledProcessError:
+                sys.exit(f"CHANGELOG: cannot read {name} at {args.ref}")
+        try:
+            return (args.root / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            sys.exit(f"CHANGELOG: {name} is missing")
+
+    if args.command == "extract" and args.ref is not None:
+        parser.error("--ref applies to release checks only")
+    version = args.version or workspace_version(read("Cargo.toml"))
     if args.command == "extract":
         sys.stdout.write(extract(args.root, version))
         return
-    errors = check_release(args.root, version, args.history, args.since, args.ref)
+    errors = check_release(args.root, version, args.history, args.since,
+                           args.ref or "HEAD", read("CHANGELOG.md"))
     for error in errors:
         print(f"CHANGELOG: {error}", file=sys.stderr)
     if errors:

@@ -2,7 +2,7 @@
 //!
 //! # Why this is a third mapping
 //!
-//! `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §4
+//! `ARCHITECTURE.md`
 //! allows a provider to differ in exactly three places. Gemini's Interactions
 //! API differs in the request's *shape* and the stream's *event model*, like
 //! Anthropic — but it differs from Anthropic too, which is the point of having
@@ -1198,6 +1198,7 @@ fn native_search_is_a_google_tool_and_not_a_local_function() {
     let original: serde_json::Value = serde_json::from_slice(&request_body(&req).unwrap()).unwrap();
     req.web_search = Some(ego_core::generator::types::HostedSearch {
         max_requests: std::num::NonZeroU32::new(5).unwrap(),
+        used_in_turn: 0,
         allow_live_access: true,
     });
     let body: serde_json::Value = serde_json::from_slice(&request_body(&req).unwrap()).unwrap();

@@ -186,10 +186,15 @@ impl RemoteSkillCatalogue for FixtureCatalogue {
 struct MemoryConsent(Mutex<BTreeSet<RemoteSkillConsentKey>>);
 
 impl RemoteSkillConsentStore for MemoryConsent {
-    fn granted(&self, key: &RemoteSkillConsentKey) -> bool {
+    fn granted(&self, _: SessionId, key: &RemoteSkillConsentKey) -> bool {
         self.0.lock().unwrap().contains(key)
     }
-    fn grant(&self, key: &RemoteSkillConsentKey, _: RemoteSkillConsentScope) -> Result<(), String> {
+    fn grant(
+        &self,
+        _: SessionId,
+        key: &RemoteSkillConsentKey,
+        _: RemoteSkillConsentScope,
+    ) -> Result<(), String> {
         self.0.lock().unwrap().insert(key.clone());
         Ok(())
     }

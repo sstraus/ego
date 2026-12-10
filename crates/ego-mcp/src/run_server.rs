@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ego_core::ceiling::{Budget, Ceilings};
 use ego_core::compact::{CompactionCommand, CompactionReceipt, CompactionTransitionRequest};
 use ego_core::config::{Mode, ModelRef};
@@ -533,7 +535,7 @@ where
                     uri: uri.to_owned(),
                     mime_type: mime_type.to_string(),
                     text: String::new(),
-                    blob: Some(base64(&bytes)),
+                    blob: Some(STANDARD.encode(&bytes)),
                 })
             }
         }
@@ -893,8 +895,8 @@ fn tool_descriptors(compaction: bool) -> Vec<ToolDescriptor> {
                     "request_id":{"type":"string","format":"uuid"},
                     "root":{"type":"string"}, "prompt":{"type":"string"},
                     "model":{"type":"string"},
-                    "thinking":{"enum":["off","minimal","low","medium","high","xhigh","max"]},
-                    "mode":{"enum":["plan","default","auto","accept-edits","yolo","edits"]},
+                    "thinking":{"enum":ThinkingLevel::NAMES},
+                    "mode":{"enum":Mode::NAMES.iter().chain(Mode::ALIASES).copied().collect::<Vec<_>>()},
                     "budget":{"type":"string"}, "profile":{"type":"string"}
                 }
             }),
@@ -949,29 +951,6 @@ fn descriptor(name: &str, description: &str, parameters: Value) -> ToolDescripto
         description: description.to_owned(),
         parameters,
     }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        encoded.push(ALPHABET[((word >> 18) & 63) as usize] as char);
-        encoded.push(ALPHABET[((word >> 12) & 63) as usize] as char);
-        encoded.push(if chunk.len() > 1 {
-            ALPHABET[((word >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            ALPHABET[(word & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    encoded
 }
 
 fn run_error(error: RunError) -> McpError {

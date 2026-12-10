@@ -18,9 +18,13 @@ fn configured_invalid_shared_root_refuses_instructions_instead_of_using_raw_path
         format!("[instructions]\nshared_root={:?}\n", missing_home),
     )
     .unwrap();
+    // The missing HOME is also invalid for adaptive confinement. Select a
+    // posture that lets this fixture reach instruction discovery.
     let missing_home_result = ego
         .env("HOME", missing_home.to_str().expect("UTF-8 fixture path"))
         .args([
+            "--sandbox",
+            "off",
             "--model",
             "ollama/qwen3",
             "--instructions",
@@ -52,6 +56,8 @@ fn configured_invalid_shared_root_refuses_instructions_instead_of_using_raw_path
     .unwrap();
     let missing_shared_result = ego
         .args([
+            "--sandbox",
+            "off",
             "--model",
             "ollama/qwen3",
             "--instructions",

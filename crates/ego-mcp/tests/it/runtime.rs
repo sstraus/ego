@@ -20,7 +20,7 @@ struct LocalPeer {
     accepted: Arc<AtomicBool>,
     headers_sent: Arc<AtomicBool>,
     first_event_sent: Arc<AtomicBool>,
-    first_body_poll: Arc<AtomicBool>,
+    pending_tail_polled: Arc<AtomicBool>,
     tool_request_received: AtomicBool,
     peer_dropped: Arc<AtomicBool>,
     body_dropped: Arc<AtomicBool>,
@@ -34,7 +34,7 @@ impl LocalPeer {
             accepted: Arc::new(AtomicBool::new(false)),
             headers_sent: Arc::new(AtomicBool::new(false)),
             first_event_sent: Arc::new(AtomicBool::new(false)),
-            first_body_poll: Arc::new(AtomicBool::new(false)),
+            pending_tail_polled: Arc::new(AtomicBool::new(false)),
             tool_request_received: AtomicBool::new(false),
             peer_dropped: Arc::new(AtomicBool::new(false)),
             body_dropped: Arc::new(AtomicBool::new(false)),
@@ -143,9 +143,9 @@ impl LocalPeer {
         if let Ok((mut stream, _)) = self.listener.accept() {
             self.accepted.store(true, Ordering::Release);
             let _ = Self::read_request_headers(&mut stream);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{},\"ttlMs\":0,\"cacheScope\":\"private\"}}\n\n",
-            );
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"discovery in progress\"}}\n\n",
+            ).expect("write nonfinal SSE event");
             self.headers_sent.store(true, Ordering::Release);
             self.first_event_sent.store(true, Ordering::Release);
             let mut byte = [0_u8; 1];
@@ -308,7 +308,6 @@ impl McpHttpEffects for PeerBroker {
         call: PreparedMcpHttpCall,
     ) -> McpFuture<'static, Result<McpHttpResponse, McpError>> {
         let peer = Arc::clone(&self.peer);
-        let active = Arc::clone(&self.active);
         let responses = Arc::clone(&self.responses);
         let complete_body = self.complete_bodies.load(Ordering::Acquire);
         let request = Self::request_bytes(&call);
@@ -355,9 +354,8 @@ impl McpHttpEffects for PeerBroker {
             let mut response = response_headers;
             response.extend_from_slice(&first_event);
             responses.lock().expect("wire responses").push(response);
-            *active.lock().expect("active stream") = None;
             let body_dropped = Arc::clone(&peer.body_dropped);
-            let first_body_poll = Arc::clone(&peer.first_body_poll);
+            let pending_tail_polled = Arc::clone(&peer.pending_tail_polled);
             let body = futures::stream::unfold(
                 Some(if complete_body {
                     BodyState::Complete(first_event, BodyDropProbe(body_dropped))
@@ -365,21 +363,18 @@ impl McpHttpEffects for PeerBroker {
                     BodyState::First(first_event, BodyDropProbe(body_dropped))
                 }),
                 move |state| {
-                    let first_body_poll = Arc::clone(&first_body_poll);
+                    let pending_tail_polled = Arc::clone(&pending_tail_polled);
                     async move {
                         match state? {
-                            BodyState::First(chunk, probe) => {
-                                first_body_poll.store(true, Ordering::Release);
-                                futures::future::pending::<()>().await;
-                                Some((
-                                    Ok::<Vec<u8>, TransportError>(chunk),
-                                    Some(BodyState::Pending(probe)),
-                                ))
-                            }
+                            BodyState::First(chunk, probe) => Some((
+                                Ok::<Vec<u8>, TransportError>(chunk),
+                                Some(BodyState::Pending(probe)),
+                            )),
                             BodyState::Complete(chunk, _probe) => {
                                 Some((Ok::<Vec<u8>, TransportError>(chunk), None))
                             }
                             BodyState::Pending(probe) => {
+                                pending_tail_polled.store(true, Ordering::Release);
                                 futures::future::pending::<()>().await;
                                 Some((
                                     Ok::<Vec<u8>, TransportError>(Vec::new()),
@@ -622,27 +617,36 @@ fn real_peer_cancel_after_one_sse_event_closes_body_and_preserves_possible_deliv
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(client.discover())
+            .block_on(async {
+                let discovery = client.discover().await;
+                let settlement = client.settle().await.expect("client settlement");
+                (discovery, settlement)
+            })
     });
-    let first_poll_deadline = Instant::now() + Duration::from_secs(5);
-    while !peer.first_body_poll.load(Ordering::Acquire) {
+    let tail_deadline = Instant::now() + Duration::from_secs(5);
+    while !peer.pending_tail_polled.load(Ordering::Acquire) {
         if task.is_finished() {
-            let result = task.join().expect("discover thread");
-            panic!("discover completed before polling the response body: {result:?}");
+            let (result, _) = task.join().expect("discover thread");
+            panic!("discover completed before reaching the pending tail: {result:?}");
         }
         assert!(
-            Instant::now() < first_poll_deadline,
-            "discover did not poll the response body within five seconds"
+            Instant::now() < tail_deadline,
+            "discover did not reach the pending tail within five seconds"
         );
         thread::yield_now();
     }
     cancellation.cancel();
-    assert!(task.join().expect("discover thread").is_err());
+    let (discovery, settlement) = task.join().expect("discover thread");
+    assert!(discovery.is_err());
     thread.join().expect("peer thread");
     assert!(peer.body_dropped.load(Ordering::Acquire));
     assert!(peer.peer_dropped.load(Ordering::Acquire));
     assert_eq!(peer.active_tasks.load(Ordering::Acquire), 0);
-    assert_eq!(broker.calls.lock().expect("request ids").len(), 1);
+    let calls = broker.calls.lock().expect("request ids");
+    assert_eq!(calls.len(), 1);
+    let outcome = settlement.request(&calls[0]).expect("discovery settlement");
+    assert_eq!(outcome.end(), McpHttpEnd::Cancelled);
+    assert_eq!(outcome.delivery(), DeliveryCertainty::PossiblySent);
     assert_eq!(
         *broker.cancel_delivery.lock().expect("cancel delivery"),
         Some(DeliveryCertainty::PossiblySent)

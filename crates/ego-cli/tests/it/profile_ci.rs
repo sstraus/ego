@@ -24,6 +24,9 @@ use ego_tools::store::{AtomicReplacePublication, JsonlStore, OsIo, StoreIo};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+mod posture;
+
 use crate::support;
 
 use support::{Ego, Finished, Plan, Reply, Stub, costing};

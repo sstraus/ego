@@ -458,6 +458,10 @@ impl Painter {
             .saturating_sub(self.prompt_start_row.last_known_row())
     }
 
+    pub(crate) fn prompt_start_row(&self) -> u16 {
+        self.prompt_start_row.last_known_row()
+    }
+
     /// Computes layout values shared between rendering and snapshot creation.
     fn compute_layout(&self, lines: &PromptLines, menu: Option<&ReedlineMenu>) -> PromptLayout {
         let screen_width = self.screen_width();

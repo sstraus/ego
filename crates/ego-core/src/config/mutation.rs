@@ -5,9 +5,6 @@
 //! comment-preserving editing, strict validation, and durable publication as one
 //! mutation operation.
 
-use std::any::Any;
-use std::path::Path;
-
 use crate::generator::types::ThinkingLevel;
 use crate::permit::rule::{Rule, RuleId};
 
@@ -30,6 +27,8 @@ pub enum UserConfigMutation {
     },
     /// Assign stable numbers to existing accounts under the user-config lock.
     NumberAccounts,
+    /// Remember a saved connection for future interactive launches.
+    RememberAccount { id: String },
     /// Delete an unchanged account identity, leaving its number reserved.
     RemoveConnection {
         id: String,
@@ -117,7 +116,10 @@ impl UserConfigMutation {
             | Self::InsertConnection { id, connection } => {
                 connection.validate(id).map_err(UserConfigError::new)
             }
-            Self::Root { .. } | Self::GrantRoot { .. } | Self::NumberAccounts => Ok(()),
+            Self::Root { .. }
+            | Self::GrantRoot { .. }
+            | Self::NumberAccounts
+            | Self::RememberAccount { .. } => Ok(()),
             Self::ManagedSet { target, key, value } => {
                 validate_managed_target_key(target, key.clone())?;
                 if !managed_value_matches_key(key.clone(), value) {
@@ -199,6 +201,7 @@ impl UserConfigMutation {
             Self::ProviderInstance { .. }
             | Self::InsertConnection { .. }
             | Self::NumberAccounts
+            | Self::RememberAccount { .. }
             | Self::RemoveConnection { .. }
             | Self::ModelAndThinking { .. }
             | Self::Statusline { .. }
@@ -225,6 +228,9 @@ impl UserConfigMutation {
                 UserConfigMutationFacts::ConnectionRemoved { id: id.clone() }
             }
             Self::NumberAccounts => UserConfigMutationFacts::AccountsNumbered,
+            Self::RememberAccount { id } => {
+                UserConfigMutationFacts::AccountRemembered { id: id.clone() }
+            }
             Self::GrantRoot { root, .. } => UserConfigMutationFacts::Root {
                 path: root.path.clone(),
                 access: Some(root.access),
@@ -391,6 +397,9 @@ pub enum UserConfigMutationFacts {
         removed: bool,
     },
     AccountsNumbered,
+    AccountRemembered {
+        id: String,
+    },
     ConnectionRemoved {
         id: String,
     },
@@ -552,17 +561,6 @@ pub struct UserConfigSnapshot {
     pub values: Vec<(ManagedConfigKey, Option<ManagedConfigValue>)>,
 }
 
-/// One adapter-owned whole-document edit prepared from the current authority.
-///
-/// The CLI may discover only the candidate path. The adapter retains the
-/// compare-and-publish state and consumes the handle exactly once.
-pub trait UserConfigEditHandle: Any + Send {
-    fn candidate_path(&self) -> &Path;
-
-    #[doc(hidden)]
-    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
-}
-
 /// The final state of one successful whole-document edit transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserConfigEditResult {
@@ -582,15 +580,6 @@ pub struct RuleSnapshot {
     pub deny: Vec<Rule>,
 }
 
-/// An adapter-owned, in-memory preview of one complete setup transaction.
-/// Consumed once after the host confirms the exact displayed candidate.
-pub trait UserConfigBatch: Any + Send {
-    fn before(&self) -> &str;
-    fn candidate(&self) -> &str;
-    #[doc(hidden)]
-    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
-}
-
 /// The narrow consumer port for stored user configuration.
 pub trait UserConfigStore: Send + Sync {
     /// Read one stored user authority without resolving inherited values.
@@ -606,86 +595,4 @@ pub trait UserConfigStore: Send + Sync {
         &self,
         mutation: UserConfigMutation,
     ) -> Result<UserConfigMutationResult, UserConfigError>;
-
-    /// Validate and publish 1..64 managed operations to one exact target.
-    fn managed_batch(
-        &self,
-        _changes: Vec<UserConfigMutation>,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        Err(UserConfigError::new("managed batches are unavailable"))
-    }
-
-    /// Capture an opaque target-bound revision with its stored projection.
-    fn revision_snapshot(
-        &self,
-        _target: UserConfigTarget,
-    ) -> Result<(UserConfigSnapshot, String), UserConfigError> {
-        Err(UserConfigError::new("config revisions are unavailable"))
-    }
-
-    /// Compare and publish under the same cross-process lock as every writer.
-    fn managed_batch_conditional(
-        &self,
-        _changes: Vec<UserConfigMutation>,
-        _expected: &str,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        Err(UserConfigError::new(
-            "conditional config writes are unavailable",
-        ))
-    }
-
-    /// Preview without creating lock, directory, temporary file, or candidate.
-    fn prepare_batch(
-        &self,
-        _changes: Vec<UserConfigMutation>,
-    ) -> Result<Box<dyn UserConfigBatch>, UserConfigError> {
-        Err(UserConfigError::new(
-            "prepared batches are not supported by this config store",
-        ))
-    }
-
-    /// Compare and publish the exact preview once under the existing lock.
-    fn publish_batch(
-        &self,
-        _batch: Box<dyn UserConfigBatch>,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        Err(UserConfigError::new(
-            "prepared batches are not supported by this config store",
-        ))
-    }
-
-    /// Setup host rechecks policy/path identities while the publication lock is held.
-    fn publish_batch_checked(
-        &self,
-        _batch: Box<dyn UserConfigBatch>,
-        _check: &dyn Fn() -> Result<(), UserConfigError>,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        Err(UserConfigError::new(
-            "checked setup publication is unavailable",
-        ))
-    }
-
-    /// Copy the exact current user document into a private sibling candidate.
-    fn prepare_edit(&self) -> Result<Box<dyn UserConfigEditHandle>, UserConfigError> {
-        Err(UserConfigError::new(
-            "whole-document editing is not supported by this user config store",
-        ))
-    }
-
-    /// Strictly validate and compare-and-publish one prepared candidate.
-    fn publish_edit(
-        &self,
-        _edit: Box<dyn UserConfigEditHandle>,
-    ) -> Result<UserConfigEditResult, UserConfigError> {
-        Err(UserConfigError::new(
-            "whole-document editing is not supported by this user config store",
-        ))
-    }
-
-    /// Remove only the candidate named by one prepared edit handle.
-    fn discard_edit(&self, _edit: Box<dyn UserConfigEditHandle>) -> Result<(), UserConfigError> {
-        Err(UserConfigError::new(
-            "whole-document editing is not supported by this user config store",
-        ))
-    }
 }

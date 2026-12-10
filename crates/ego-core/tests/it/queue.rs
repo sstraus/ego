@@ -35,7 +35,6 @@ fn replay(kinds: impl IntoIterator<Item = EventKind>) -> SessionState {
             &kind,
             EventKind::UserPrompt { .. }
                 | EventKind::AssistantMessage { .. }
-                | EventKind::AssistantDelta { .. }
                 | EventKind::ToolCallStarted { .. }
                 | EventKind::ToolCallCompleted { .. }
         )
@@ -63,6 +62,7 @@ fn prompt_queued_has_the_final_durable_shape() {
         id,
         text: "inspect the failing test".to_owned(),
         images: Vec::new(),
+        skill: None,
     })
     .expect("prompt acceptance is serialisable");
 
@@ -132,12 +132,14 @@ fn replay_preserves_multiple_acceptances_in_fifo_sequence_order() {
             id: first,
             text: "first steer".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: second,
             text: "second steer".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
     ]);
 
@@ -159,6 +161,7 @@ fn replay_does_not_invent_a_pending_or_queued_class() {
         id,
         text: "idle prompt".to_owned(),
         images: Vec::new(),
+        skill: None,
     }]);
 
     // PromptQueued is intentionally class-free.  The live coordinator
@@ -184,12 +187,14 @@ fn expedited_tail_is_monotonic_and_repeated_esc_is_idempotent() {
             id: first,
             text: "first".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: second,
             text: "second".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::PromptDeliveryExpedited { through: first },
         EventKind::PromptDeliveryExpedited { through: first },
@@ -211,12 +216,14 @@ fn crash_before_correlated_ack_replays_the_prompt_once() {
             id: first,
             text: "first".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: second,
             text: "second".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::UserPrompt {
             audio: Vec::new(),
@@ -245,6 +252,7 @@ fn crash_after_correlated_ack_does_not_replay_the_prompt() {
             id,
             text: "once".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::UserPrompt {
             audio: Vec::new(),
@@ -274,12 +282,14 @@ fn a_delivery_batch_keeps_each_prompt_correlated_and_fifo() {
             id: first,
             text: "first".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: second,
             text: "second".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::UserPrompt {
             audio: Vec::new(),
@@ -315,6 +325,7 @@ fn queue_text_is_not_a_tool_result_or_a_call_result_boundary() {
                 id,
                 text: "follow up".to_owned(),
                 images: Vec::new(),
+                skill: None,
             },
         ),
         (
@@ -367,6 +378,7 @@ fn a_no_tool_final_still_leaves_the_follow_up_replayable_until_consumed() {
             id,
             text: "answer this next".to_owned(),
             images: Vec::new(),
+            skill: None,
         },
         EventKind::AssistantMessage {
             text: "final answer".to_owned(),
@@ -393,6 +405,7 @@ fn the_prompt_ledger_retains_accounting_across_labelled_interruption_phases() {
                 id,
                 text: format!("interrupt during {phase}"),
                 images: Vec::new(),
+                skill: None,
             },
             EventKind::PromptDeliveryExpedited { through: id },
         ]);
@@ -437,6 +450,7 @@ fn queue_status_replays_active_completed_and_expedited_turns_exactly_once() {
                 id: expedited_id,
                 text: "busy steer".to_owned(),
                 images: Vec::new(),
+                skill: None,
             },
         ),
         event(
@@ -465,6 +479,7 @@ fn queue_status_replays_active_completed_and_expedited_turns_exactly_once() {
                 id: ordinary_id,
                 text: "idle prompt".to_owned(),
                 images: Vec::new(),
+                skill: None,
             },
         ),
     ];
@@ -624,12 +639,14 @@ fn retracted_prompt_is_absent_on_replay_and_preserves_other_input() {
             id: first,
             text: "keep".into(),
             images: vec![],
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: last,
             text: "withdraw".into(),
             images: vec![],
+            skill: None,
         },
         EventKind::PromptRetracted { id: last },
         EventKind::PromptRetracted { id: last },
@@ -654,12 +671,14 @@ fn retraction_cannot_remove_a_non_tail_prompt() {
             id: first,
             text: "first".into(),
             images: vec![],
+            skill: None,
         },
         EventKind::PromptQueued {
             audio: Vec::new(),
             id: last,
             text: "last".into(),
             images: vec![],
+            skill: None,
         },
         EventKind::PromptRetracted { id: first },
     ]);
@@ -676,6 +695,7 @@ fn retraction_does_not_remove_consumed_conversation_text() {
             id,
             text: "delivered".into(),
             images: vec![],
+            skill: None,
         },
         EventKind::UserPrompt {
             audio: Vec::new(),
@@ -694,4 +714,54 @@ fn retraction_does_not_remove_consumed_conversation_text() {
             .count(),
         1
     );
+}
+
+// Catches: a skill accepted during a busy regular turn counted as a steer, or
+// a replayed log that runs a started queued skill a second time.
+#[test]
+fn queued_skill_is_never_a_steer_and_its_start_consumes_it_on_replay() {
+    let turn = TurnId::new();
+    let id = QueuedPromptId::new();
+    let mut seq = Seq::default();
+    let skill = EventKind::PromptQueued {
+        audio: Vec::new(),
+        id,
+        text: "/review src".to_owned(),
+        images: Vec::new(),
+        skill: Some(ego_core::event::domain::QueuedSkill {
+            name: "review".to_owned(),
+            arguments: "src".to_owned(),
+        }),
+    };
+    let encoded = serde_json::to_value(&skill).unwrap();
+    assert_eq!(
+        encoded["skill"],
+        json!({"name": "review", "arguments": "src"})
+    );
+    assert_eq!(serde_json::from_value::<EventKind>(encoded).unwrap(), skill);
+
+    let mut state = SessionState::default();
+    state.apply(&event(
+        &mut seq,
+        turn,
+        Some(ItemId::new()),
+        EventKind::UserPrompt {
+            audio: Vec::new(),
+            text: "running regular turn".to_owned(),
+            images: Vec::new(),
+            queued_prompt: None,
+        },
+    ));
+    state.apply(&event(&mut seq, turn, None, skill));
+    assert_eq!(state.queue_status().pending_steers, 0);
+    assert_eq!(state.queue_status().queued, 1);
+
+    state.apply(&event(
+        &mut seq,
+        TurnId::new(),
+        None,
+        EventKind::QueuedSkillStarted { id },
+    ));
+    assert!(state.unacknowledged_prompts().is_empty());
+    assert_eq!(state.queue_status().queued, 0);
 }

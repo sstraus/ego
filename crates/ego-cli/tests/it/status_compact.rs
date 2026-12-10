@@ -117,17 +117,22 @@ fn context_colour_uses_exact_thresholds_and_obeys_no_colour() {
 // Catches: home-prefix replacement abbreviates a sibling path as home.
 #[test]
 fn cwd_abbreviates_components_but_not_a_home_prefix_collision() {
-    let home = std::env::var("HOME").unwrap();
+    let home = ego_tools::paths::user_home().unwrap();
     let mut snapshot = surface(None);
-    snapshot.set_cwd(format!("{home}/Gits/personal/mdkb"));
+    snapshot.set_cwd(home.join("Gits/personal/mdkb").display().to_string());
     assert_eq!(
         StatusLine::render(&snapshot, &[S::Cwd], 120).text(),
         "~/G/p/mdkb"
     );
-    snapshot.set_cwd(format!("{home}-other/Gits/mdkb"));
+    snapshot.set_cwd(
+        std::path::PathBuf::from(format!("{}-other", home.display()))
+            .join("Gits/mdkb")
+            .display()
+            .to_string(),
+    );
     let line = StatusLine::render(&snapshot, &[S::Cwd], 120);
     assert!(!line.text().starts_with('~'));
     assert!(line.text().ends_with("/G/mdkb"));
-    snapshot.set_cwd(&home);
+    snapshot.set_cwd(home.display().to_string());
     assert_eq!(StatusLine::render(&snapshot, &[S::Cwd], 120).text(), "~");
 }

@@ -35,12 +35,12 @@ pub struct QueuedTurn {
 
 /// Wait until `args` may run its turn on the selected session.
 ///
-/// Pins `args.session` to the resolved id, so a newer session in the same
-/// workspace cannot become "latest" while this invocation waits, and charges
-/// the time spent waiting to `--timeout`.
+/// Pins the resolved store and session id before waiting, so execution
+/// resumes the same session this invocation leased. The wait counts toward
+/// `--timeout`.
 pub async fn wait_for_turn(args: &mut Args) -> Result<QueuedTurn, RunTermination> {
     let usage = |error: UsageError| RunTermination::UsageError { message: error.0 };
-    if args.profile.as_deref() == Some("ci") {
+    if ego_core::config::is_ci(args.profile.as_deref()) {
         return Err(usage(UsageError(
             "--queue cannot be combined with profile 'ci': the ci profile selects its own session store".into(),
         )));
@@ -54,11 +54,13 @@ pub async fn wait_for_turn(args: &mut Args) -> Result<QueuedTurn, RunTermination
         .map_err(usage)?
         .map(Duration::from_secs);
     let workspace = crate::run::workspace(args.directory.as_ref()).map_err(usage)?;
-    let store = session::jsonl(
+    let store_root = crate::run::rooted_path(
+        &workspace,
         session::store_root(args.session_dir.as_ref()).map_err(usage)?,
-        workspace.clone(),
     );
+    let store = session::jsonl(store_root.clone(), workspace.clone());
     let id = session::id_for(&args.session, &workspace, &store).map_err(usage)?;
+    args.session_dir = Some(store_root);
     args.session = SessionChoice::Resume(Some(crate::cli::ResumeTarget::Id(id.to_string())));
 
     let lease = loop {

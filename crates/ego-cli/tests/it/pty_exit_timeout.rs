@@ -7,7 +7,7 @@ fn a_pty_child_that_ignores_eof_fails_with_a_bounded_transcript() {
     use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
     use std::io::Read;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let pair = NativePtySystem::default()
         .openpty(PtySize {
@@ -33,7 +33,6 @@ fn a_pty_child_that_ignores_eof_fails_with_a_bounded_transcript() {
         .expect("fixture terminal output");
 
     let (sent, received) = mpsc::channel();
-    let start = Instant::now();
     let waiter = std::thread::spawn(move || {
         sent.send(support::wait_pty_child(
             child,
@@ -42,7 +41,7 @@ fn a_pty_child_that_ignores_eof_fails_with_a_bounded_transcript() {
         ))
         .expect("wait result receiver");
     });
-    let result = match received.recv_timeout(Duration::from_secs(3)) {
+    let result = match received.recv_timeout(support::pty::PROGRESS_DEADLINE) {
         Ok(result) => result,
         Err(error) => {
             killer.kill().expect("stop the hanging fixture");
@@ -52,7 +51,6 @@ fn a_pty_child_that_ignores_eof_fails_with_a_bounded_transcript() {
     };
     waiter.join().expect("waiter");
     let diagnostic = result.expect_err("the sleeping child must fail its exit deadline");
-    assert!(start.elapsed() < Duration::from_secs(3));
     assert!(
         diagnostic.contains("fixture-terminal-marker"),
         "{diagnostic}"

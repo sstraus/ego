@@ -29,12 +29,9 @@ fn browser_profile_adds_navigation_headers_only_to_its_requests() {
     assert_eq!(headers["sec-fetch-mode"], "navigate");
     assert_eq!(headers["sec-fetch-dest"], "document");
     assert_eq!(headers["sec-ch-ua-mobile"], "?0");
-    let platform = match std::env::consts::OS {
-        "macos" => "\"macOS\"",
-        "windows" => "\"Windows\"",
-        _ => "\"Linux\"",
-    };
+    let (platform, expected_user_agent) = super::PLATFORM;
     assert_eq!(headers["sec-ch-ua-platform"], platform);
+    assert_eq!(user_agent, expected_user_agent);
     assert!(headers["accept"].to_str().unwrap().starts_with("text/html"));
     assert!(headers.contains_key("accept-language"));
     for absent in ["accept-encoding", "cookie", "authorization"] {

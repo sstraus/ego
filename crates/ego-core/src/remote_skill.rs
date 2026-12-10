@@ -18,6 +18,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::event::id::SessionId;
 use crate::permit::{Tool, ToolResult};
 use crate::store::blob::BlobStore;
 
@@ -538,7 +539,8 @@ pub struct RemoteSkillConsentKey {
 /// How long a granted consent lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteSkillConsentScope {
-    /// Until this process ends.
+    /// For this session ID until the process ends. A new conversation,
+    /// compaction successor, or fork has its own ID and cannot inherit the grant.
     Session,
     /// Until the owner revokes it or the manifest changes.
     Always,
@@ -546,9 +548,10 @@ pub enum RemoteSkillConsentScope {
 
 /// The owner's stored consents. A real filesystem boundary in the product.
 pub trait RemoteSkillConsentStore: Send + Sync {
-    fn granted(&self, key: &RemoteSkillConsentKey) -> bool;
+    fn granted(&self, session: SessionId, key: &RemoteSkillConsentKey) -> bool;
     fn grant(
         &self,
+        session: SessionId,
         key: &RemoteSkillConsentKey,
         scope: RemoteSkillConsentScope,
     ) -> Result<(), String>;
@@ -626,20 +629,6 @@ pub enum RemoteSkillError {
         uri: String,
         cause: String,
     },
-}
-
-impl RemoteSkillError {
-    /// Whether the failure is a verification failure of fetched content.
-    pub fn is_verification(&self) -> bool {
-        matches!(
-            self,
-            Self::SizeMismatch { .. }
-                | Self::DigestMismatch { .. }
-                | Self::FrontmatterMismatch { .. }
-                | Self::MalformedSkillMd { .. }
-                | Self::NotLoaded { .. }
-        )
-    }
 }
 
 const CHANGED: &str = "The server content changed or is inconsistent with its listing, so the skill was not loaded and nothing from it entered this conversation. Retrying unchanged will not help; tell the user, who can ask the server owner, or invoke the skill again later to read its current entry and decide again.";

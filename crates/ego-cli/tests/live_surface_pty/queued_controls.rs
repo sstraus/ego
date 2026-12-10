@@ -1,31 +1,8 @@
 use super::*;
 
 fn start(ego: &Ego) -> (PtySession, PtyWriter, mpsc::Receiver<Vec<u8>>) {
-    let command = match std::env::var_os("EGO_614_BINARY") {
-        Some(binary) => ego.pty_command_with_program(binary),
-        None => ego.pty_command(),
-    };
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(command).expect("spawn");
-    let (input, responder, writer_join) = writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream(pair.master.try_clone_reader().expect("reader"), responder);
-    (
-        PtySession {
-            child,
-            pair,
-            reader_join,
-            writer_join,
-        },
-        input,
-        reader,
-    )
+    let command = ego.pty_command();
+    PtySession::start_command(command, 24, 100, None)
 }
 
 fn journal(ego: &Ego) -> String {
@@ -88,20 +65,19 @@ fn up_with_nonempty_first_line_withdraws_queued_prompt() {
     );
     // Always release and reap the real child, including the pre-fix failure.
     gate.release();
-    until_prompt_after_reply(&reader, &mut output, b"RECALL-614-DONE");
-    drain_until_quiet(&reader, &mut output);
+    until_reply_end(&reader, &mut output, b"RECALL-614-DONE");
+    until_screen(&reader, &mut output, (24, 100), |screen| {
+        !screen.contains("Working") && screen.contains("> unsent first-line draft")
+    });
     let visible = screen_rows(&output, 24, 100).join("\n");
     input.write_all(b"\x15/quit\r").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     if String::from_utf8_lossy(&output).contains("Exit with") {
         input.write_all(b"y\r").unwrap();
         input.flush().unwrap();
     }
     assert!(session.quit(input).success());
-    if let Some(path) = std::env::var_os("EGO_614_CAPTURE") {
-        std::fs::write(path, &output).expect("retain PTY bytes");
-    }
     assert_eq!(
         recalled.matches("PromptRetracted").count(),
         1,
@@ -160,14 +136,14 @@ fn esc_interrupt_status_clears_during_the_next_generation() {
     let interrupted = output.len();
     input.write_all(b"\x1b").unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, interrupted, "interrupt pending");
+    until_steer_stop(&reader, &mut output, interrupted);
     first_gate.release();
     until(&reader, &mut output, b"STATUS-642-NEXT");
     // A quiet window alone can close before the next generation's status row paints.
     until_screen(&reader, &mut output, (24, 100), |screen| {
         screen.contains("Working")
     });
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let visible = screen_rows(&output, 24, 100).join("\n");
     let consumed = journal(&ego);
     // Release and reap before asserting, including on the pre-fix failure.
@@ -250,7 +226,7 @@ fn steer_queued(composer: Option<&str>) {
     if let Some(composer) = composer {
         input.write_all(composer.as_bytes()).unwrap();
     }
-    input.write_all(b"\x1b[13;5u").unwrap();
+    input.write_all(CTRL_ENTER).unwrap();
     input.flush().unwrap();
     // A quiet PTY interval is not an acknowledgement of a host command.
     // Collect the real interrupt receipt, bounded so the pre-fix blank-input
@@ -357,6 +333,12 @@ fn steer_queued(composer: Option<&str>) {
 // or retracts a prompt while Up should move inside a multiline draft.
 #[test]
 fn repeated_up_withdraws_images_and_text_without_replaying_them_on_resume() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (initial, gate) = gated_paced_line("IMAGES-614-RUNNING");
     let stub = Stub::start_concurrent(Plan {
         completions: vec![initial, Reply::Sse(text("RESUMED-614-DONE"))],
@@ -389,6 +371,9 @@ fn repeated_up_withdraws_images_and_text_without_replaying_them_on_resume() {
     until(&reader, &mut output, b"IMAGES-614-RUNNING");
     let offset = output.len();
     input.write_all(b"image queued first").unwrap();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();
@@ -414,12 +399,19 @@ fn repeated_up_withdraws_images_and_text_without_replaying_them_on_resume() {
     // On the second logical line, Up remains cursor movement. A second Up
     // now on the first line must withdraw even though the draft is nonempty.
     let offset = output.len();
+    #[cfg(not(windows))]
     input
-        .write_all(b"first draft line\nsecond draft line\x1b[A")
+        .write_all(b"first draft line\nsecond draft line")
         .unwrap();
+    #[cfg(windows)]
+    {
+        paste.paste(&mut input, "first draft line\nsecond draft line");
+        until_screen_has(&reader, &mut output, (24, 100), "second draft line");
+    }
+    input.write_all(b"\x1b[A").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, offset, "second draft line");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     assert_eq!(
         journal(&ego).matches("PromptRetracted").count(),
         0,
@@ -431,7 +423,9 @@ fn repeated_up_withdraws_images_and_text_without_replaying_them_on_resume() {
     input.write_all(b"\x1b[A").unwrap();
     input.flush().unwrap();
     collect_retractions(&ego, &reader, &mut output, 2);
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (24, 100), |screen| {
+        screen.contains("image queued first") && screen.contains("recalled 1")
+    });
     let visible = screen_rows(&output, 24, 100).join("\n");
     assert!(visible.contains("image queued first"), "{visible}");
     assert!(
@@ -445,9 +439,13 @@ fn repeated_up_withdraws_images_and_text_without_replaying_them_on_resume() {
     );
     // Do not requeue either withdrawn prompt. Finish the original turn, then
     // discard only the unsent drafts at the normal explicit exit confirmation.
-    let offset = output.len();
     gate.release();
-    until_idle_image_composer(&reader, &mut output, offset);
+    // The recalled image and text stay in place until an idle frame is complete.
+    until_screen(&reader, &mut output, (24, 100), |screen| {
+        !screen.contains("Esc to interrupt")
+            && screen.trim_end().lines().last()
+                == Some("[image: recalled 1] | > image queued first")
+    });
     let offset = output.len();
     input.write_all(b"\x03").unwrap();
     input.flush().unwrap();
@@ -571,52 +569,16 @@ fn up_without_queued_prompts_keeps_history_navigation() {
     );
 }
 
-// The recalled image and text stay in place until an idle frame is complete.
-// Generic empty/text prompt helpers do not recognize this image-prefixed row.
-fn until_idle_image_composer(reader: &mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>, start: usize) {
-    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
-    const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
-    loop {
-        let ready = output[start..]
-            .windows(HIDE_CURSOR.len())
-            .enumerate()
-            .filter(|(_, bytes)| *bytes == HIDE_CURSOR)
-            .any(|(offset, _)| {
-                let frame = &output[start + offset..];
-                let Some(end) = frame
-                    .windows(SHOW_CURSOR.len())
-                    .position(|bytes| bytes == SHOW_CURSOR)
-                else {
-                    return false;
-                };
-                let mut screen = vt100::Parser::new(24, 100, 0);
-                screen.process(&frame[..end + SHOW_CURSOR.len()]);
-                let visible = screen.screen().contents();
-                !visible.contains("Esc to interrupt")
-                    && visible.trim_end().lines().last()
-                        == Some("[image: recalled 1] | > image queued first")
-            });
-        if ready {
-            return;
-        }
-        output.extend(
-            reader
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "idle image composer wait: {error}; {:?}",
-                        normalized(&output[start..])
-                    )
-                }),
-        );
-    }
-}
-
 // Catches: Up withdraws the durable prompt but leaves its queued row painted
 // above the working indicator, duplicating the restored composer text.
 #[test]
 fn recalled_queue_row_disappears_before_the_running_turn_finishes() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let mut failures = Vec::new();
     for queued in [
         "RECALL-1028-SINGLE",
@@ -645,9 +607,21 @@ fn recalled_queue_row_disappears_before_the_running_turn_finishes() {
         input.flush().unwrap();
         until(&reader, &mut output, b"RECALL-1028-RUNNING");
         let offset = output.len();
+        #[cfg(not(windows))]
         input
-            .write_all(format!("\x1b[200~{queued}\x1b[201~\r").as_bytes())
+            .write_all(format!("\x1b[200~{queued}\x1b[201~").as_bytes())
             .unwrap();
+        #[cfg(windows)]
+        {
+            paste.paste(&mut input, queued);
+            until_screen_has(
+                &reader,
+                &mut output,
+                (24, 100),
+                queued.lines().last().unwrap(),
+            );
+        }
+        input.write_all(b"\r").unwrap();
         input.flush().unwrap();
         until_normalized(
             &reader,
@@ -655,13 +629,21 @@ fn recalled_queue_row_disappears_before_the_running_turn_finishes() {
             offset,
             "Messages to be submitted after next tool call",
         );
-        drain_until_quiet(&reader, &mut output);
-        let before = screen_rows(&output, 24, 100).join("\n");
+        let before = until_screen_has(
+            &reader,
+            &mut output,
+            (24, 100),
+            "Messages to be submitted after next tool call",
+        );
         input.write_all(b"\x1b[A").unwrap();
         input.flush().unwrap();
         collect_retractions(&ego, &reader, &mut output, 1);
-        drain_until_quiet(&reader, &mut output);
-        let after = screen_rows(&output, 24, 100).join("\n");
+        let marker = queued.lines().last().unwrap();
+        let after = until_screen(&reader, &mut output, (24, 100), |screen| {
+            screen.contains("Working")
+                && !screen.contains("Messages to be submitted after next tool call")
+                && screen.matches(marker).count() == 1
+        });
         let retracted = journal(&ego).matches("PromptRetracted").count();
         // Save the running screen before any further key can force a redraw.
         // Resubmit the recalled text, then finish and reap before assertions.
@@ -679,7 +661,6 @@ fn recalled_queue_row_disappears_before_the_running_turn_finishes() {
         input.write_all(b"/quit\r").unwrap();
         input.flush().unwrap();
         assert!(session.quit(input).success());
-        let marker = queued.lines().last().unwrap();
         if !before.contains("Messages to be submitted after next tool call")
             || retracted != 1
             || !after.contains("Working")

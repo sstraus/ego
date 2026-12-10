@@ -64,12 +64,7 @@ fn lost_cursor_reply_after_wake_does_not_kill_the_question_owner() {
         cursor_query: None,
     };
     let (reader, reader_join) = stream_with_screen(Box::new(terminal), responder, Some((40, 120)));
-    let mut session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
+    let mut session = PtySession::from_parts(child, pair, reader_join, writer_join);
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
     input
@@ -81,7 +76,6 @@ fn lost_cursor_reply_after_wake_does_not_kill_the_question_owner() {
         session.child.try_wait().unwrap().is_none(),
         "the question must stay interactive"
     );
-    let question_end = output.len();
     input.write_all(b"continue\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "CURSOR-811-ANSWERED");
@@ -91,17 +85,6 @@ fn lost_cursor_reply_after_wake_does_not_kill_the_question_owner() {
     assert!(session.quit(input).success());
     // The process was reaped normally; the guard is only for failing runs.
     cleanup.0 = None;
-    if let Some(directory) = std::env::var_os("EGO_811_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("question.ansi"), &output[..question_end]).unwrap();
-        std::fs::write(directory.join("answered.ansi"), &output).unwrap();
-        std::fs::write(
-            directory.join("geometry.json"),
-            b"{\"rows\":40,\"cols\":120}",
-        )
-        .unwrap();
-    }
 }
 
 struct MissingCursorReply {
@@ -190,13 +173,13 @@ fn background_wake_question_keeps_the_terminal_alive() {
             input.flush().unwrap();
             until(&reader, &mut output, b"WAKE-811-RUNNING");
         }
-        let wake = "BG DONE exit=100 log=/Users/stefano.straus/Gits/.tmp/wake-question-red.log cmd=env TUIC_SESSION=8f982c66-afd5-4841-aef2-1bf914339810 env RB_FORCE=1 /Users/stefano.straus/Gits/personal/orchestrator/t…";
+        let wake = "BG DONE exit=100 log=/Users/fixture/Gits/.tmp/wake-question-red.log cmd=env TUIC_SESSION=8f982c66-afd5-4841-aef2-1bf914339810 env RB_FORCE=1 /Users/fixture/Gits/personal/orchestrator/t…";
         input.write_all(b"\x15").unwrap();
         input.write_all(wake.as_bytes()).unwrap();
         input.write_all(b"\r").unwrap();
         input.flush().unwrap();
         if busy {
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
             gate.release();
         }
         until_normalized(&reader, &mut output, 0, "Answer the wake question\n");

@@ -10,7 +10,7 @@ use std::sync::{
 
 use ego_core::event::domain::EventKind;
 use ego_core::event::id::SessionId;
-use ego_core::store::codec::{CODEC_VERSION, StoreLine, decode_line};
+use ego_core::store::codec::{CODEC_VERSION, StoreLine, decode_line, is_readable_codec};
 use ego_core::store::session_store::SessionEntry;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -495,7 +495,7 @@ impl HistoryIndex {
                 let StoreLine::Header(header) = decode_line(raw).map_err(invalid)? else {
                     return Err(invalid("history log has no header"));
                 };
-                if header.v != CODEC_VERSION || header.session != id {
+                if !is_readable_codec(header.v) || header.session != id {
                     return Err(invalid(
                         "history header has unsupported codec or wrong session",
                     ));
@@ -520,7 +520,8 @@ impl HistoryIndex {
                         EventKind::AssistantMessage { text } if event.env.item.is_some() => {
                             ("assistant", text.clone())
                         }
-                        EventKind::ToolCallStarted { .. } => ("tool_call", String::new()),
+                        EventKind::ToolCallStarted { .. }
+                        | EventKind::CommandCaptureStarted { .. } => ("tool_call", String::new()),
                         EventKind::ToolCallCompleted { .. } => ("tool_result", String::new()),
                         EventKind::SessionTitleChanged { title } => {
                             source.title = title.clone().unwrap_or_default();
@@ -657,7 +658,8 @@ fn event_text(kind: &EventKind) -> Option<String> {
         EventKind::AssistantMessage { text } => Some(format!("assistant: {text}")),
         EventKind::SessionTitleChanged { title } => Some(title.clone().unwrap_or_default()),
         EventKind::Compacted { summary } => Some(summary.clone()),
-        EventKind::ToolCallStarted { name, args, .. } => {
+        EventKind::ToolCallStarted { name, args, .. }
+        | EventKind::CommandCaptureStarted { name, args } => {
             Some(serde_json::json!({"name": name, "args": args}).to_string())
         }
         EventKind::ToolCallCompleted { result, .. } => serde_json::to_string(result).ok(),
@@ -703,10 +705,7 @@ fn corrupt_message(error: &HistoryError) -> bool {
     error.1
 }
 fn bounded(text: &str, bytes: usize) -> &str {
-    let mut end = text.len().min(bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = ego_core::text_bound::prefix(text, text.len().min(bytes));
     &text[..end]
 }
 impl ego_core::history::SessionHistory for HistoryIndex {

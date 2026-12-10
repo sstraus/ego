@@ -257,3 +257,111 @@ fn system_prompt_append_is_applied_and_override_is_refused() {
         "{capabilities}"
     );
 }
+
+#[test]
+fn hands_on_question_addresses_the_session_only_for_an_opted_in_host() {
+    use ego_acp_durable::question::CapabilityCapture;
+    use ego_core::question::{AskQuestionTool, Elicitor, HumanInputTool};
+
+    // Catches: opt-in lost between initialize and the model-visible question schema,
+    // or a host's Decline and Cancel being collapsed into the same result.
+    for (host, advertised) in [
+        (json!({"elicitation":{"form":{}}}), false),
+        (
+            json!({"_meta":{"it.straus.tuicommander/intervention":true}}),
+            false,
+        ),
+        (
+            json!({"elicitation":{"form":{}}, "_meta":{"it.straus.tuicommander/intervention":true}}),
+            true,
+        ),
+        (
+            json!({"elicitation":{"form":{}}, "_meta":{"it.straus.tuicommander/intervention":"true"}}),
+            false,
+        ),
+    ] {
+        let mut capabilities = CapabilityCapture::default();
+        capabilities.capture_initialize_v2(&serde_json::from_value(host.clone()).unwrap());
+        let adapter = AcpQuestionAdapter::new(
+            agent_client_protocol_schema::v1::SessionId::new("schema-session"),
+            capabilities,
+        );
+        let descriptor = AskQuestionTool.descriptor_for_host(adapter.intervention_available());
+        assert_eq!(
+            descriptor.parameters["properties"]
+                .get("intervention")
+                .is_some(),
+            advertised,
+            "{host}"
+        );
+        assert_eq!(
+            descriptor.description.contains("set intervention"),
+            advertised,
+            "{host}"
+        );
+    }
+    let v1 = AcpQuestionAdapter::new(
+        agent_client_protocol_schema::v1::SessionId::new("v1-session"),
+        CapabilityCapture::form(),
+    );
+    assert!(
+        AskQuestionTool
+            .descriptor_for_host(v1.intervention_available())
+            .parameters["properties"]
+            .get("intervention")
+            .is_none()
+    );
+    for (action, outcome) in [
+        (
+            "accept",
+            QuestionOutcome::Answered(QuestionAnswer::Form(serde_json::Map::new())),
+        ),
+        ("decline", QuestionOutcome::Declined),
+        ("cancel", QuestionOutcome::Cancelled),
+    ] {
+        let response = serde_json::from_value(json!({"action": action})).unwrap();
+        assert_eq!(
+            AcpQuestionAdapter::intervention_outcome_v2(&response).unwrap(),
+            outcome,
+            "{action}"
+        );
+    }
+
+    let question = AskQuestionTool
+        .parse(json!({
+            "prompt": "Check the preview",
+            "mode": { "form": { "schema": { "type": "object", "properties": {} } } },
+            "options": [], "free_text": false,
+            "intervention": { "kind": "preview", "target": "review.html" }
+        }))
+        .unwrap();
+    let mut capability = CapabilityCapture::default();
+    let mut host = v2::ClientCapabilities::new().elicitation(
+        v2::ElicitationCapabilities::new().form(v2::ElicitationFormCapabilities::new()),
+    );
+    capability.capture_initialize_v2(&host);
+    let session = agent_client_protocol_schema::v1::SessionId::new("chat-session");
+    let question_id = ItemId::new();
+    assert!(
+        AcpQuestionAdapter::new(session.clone(), capability)
+            .intervention_request(question_id, &question)
+            .unwrap()
+            .is_none()
+    );
+    host.meta = Some(serde_json::Map::from_iter([(
+        "it.straus.tuicommander/intervention".to_owned(),
+        json!(true),
+    )]));
+    capability.capture_initialize_v2(&host);
+    let request = AcpQuestionAdapter::new(session, capability)
+        .intervention_request(question_id, &question)
+        .unwrap()
+        .unwrap();
+    let wire = serde_json::to_value(request).unwrap();
+    assert_eq!(wire["sessionId"], "chat-session");
+    assert_eq!(wire["mode"], "form");
+    assert_eq!(
+        wire["_meta"]["it.straus.tuicommander/intervention"],
+        json!({"kind":"preview", "target":"review.html"})
+    );
+}

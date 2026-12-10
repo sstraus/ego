@@ -316,6 +316,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         let (prepared, presentation) = match self
             .tools
             .prepare_amendment(tool.as_ref(), serde_json::json!({}))
+            .await
         {
             Ok(prepared) => prepared,
             Err(refusal) => {
@@ -369,7 +370,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         if self
             .remote_skill_consent
             .as_ref()
-            .is_some_and(|store| store.granted(&key))
+            .is_some_and(|store| store.granted(self.session_id, &key))
         {
             return Ok(Consent::Granted);
         }
@@ -450,7 +451,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 }
             };
             if let Some(store) = &self.remote_skill_consent
-                && let Err(error) = store.grant(&key, scope)
+                && let Err(error) = store.grant(self.session_id, &key, scope)
             {
                 // The answer covers this invocation even when it cannot be kept.
                 tracing::warn!(%error, "remote skill consent could not be stored");
@@ -524,10 +525,7 @@ fn bounded(text: &str) -> String {
 }
 
 fn bounded_with(text: &str, limit: usize) -> String {
-    let mut end = text.len().min(limit);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(text, text.len().min(limit));
     let mut shown: String = text[..end]
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))

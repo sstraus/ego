@@ -1,6 +1,6 @@
 //! The `Generator` port: the one seam `ego-core` uses to talk to a model.
 //!
-//! See `ARCHITECTURE.md` §2 ("ports belong to the consumer") and §3.1.
+//! See `ARCHITECTURE.md`  ("ports belong to the consumer").
 //! `ego-ai` implements this trait; `ego-core` never opens a socket itself.
 
 use std::fmt;
@@ -120,7 +120,7 @@ pub enum AiEvent {
     /// produced a given figure except by reading the
     /// [`ProviderCostRevision`](crate::cost::ProviderCostRevision) that the
     /// *metering* carries. Adding a third decoder must not change this file.
-    /// See `docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §8.
+    /// See `docs/guides/providers.md`.
     ProviderCost { cost: Money },
     /// The transport's reading of whether the request bytes reached the
     /// provider.
