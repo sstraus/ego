@@ -271,3 +271,5 @@ fn rows_dropped_by_the_current_generation_rule_are_tombstoned() {
         assert!(!builtin().model.contains_key(old));
     }
 }
+
+mod tiers;

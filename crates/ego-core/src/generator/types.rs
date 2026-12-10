@@ -2,13 +2,14 @@
 //! `Message`, `ContentBlock`, `ToolDescriptor`, `StopReason`, `ErrorKind`,
 //! `ThinkingLevel`, `ReasoningState`.
 //!
-//! See `ARCHITECTURE.md` §3.1 and `docs/internals/02-pi.md` §2 (the pi taxonomy this
-//! borrows from), and `docs/internals/decisions/2026-08-21-tool-use-history.md` for why
+//! See `ARCHITECTURE.md`  and `internals/02-pi.md`  (the pi taxonomy this
+//! borrows from), and `docs/guides/sessions.md` for why
 //! a message is a list of blocks rather than a string plus an optional id.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::audio::Audio;
@@ -31,6 +32,17 @@ pub enum ImageMediaType {
 }
 
 impl ImageMediaType {
+    /// Resolve an exact MIME spelling accepted by the image model.
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        match mime {
+            "image/jpeg" => Some(Self::Jpeg),
+            "image/png" => Some(Self::Png),
+            "image/gif" => Some(Self::Gif),
+            "image/webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
     pub const fn mime(self) -> &'static str {
         match self {
             Self::Jpeg => "image/jpeg",
@@ -58,6 +70,32 @@ pub struct Image {
 }
 
 impl Image {
+    /// Decode padded base64 within the product's encoded size bound.
+    ///
+    /// `reserve_decoded` accounts for the decoded bytes before image validation,
+    /// including bytes that later fail format validation.
+    ///
+    /// # Errors
+    /// Returns an error for an exceeded byte budget, malformed base64 or invalid image.
+    pub fn from_base64(
+        data: &str,
+        media_type: ImageMediaType,
+        reserve_decoded: impl FnOnce(u64) -> bool,
+    ) -> Result<Self, ImageBase64Error> {
+        let encoded = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if encoded > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(ImageBase64Error::EncodedTooLarge);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(ImageBase64Error::InvalidBase64)?;
+        let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if !reserve_decoded(decoded) {
+            return Err(ImageBase64Error::DecodedBudgetExceeded);
+        }
+        Self::new(bytes, media_type).map_err(ImageBase64Error::InvalidImage)
+    }
+
     pub fn new(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Self, ImageError> {
         validate_image_byte_bounds(bytes.len())?;
         let (width, height) = decoded_dimensions(&bytes, media_type)?;
@@ -240,6 +278,15 @@ impl<'de> Deserialize<'de> for ImageRef {
             })
             .map_err(serde::de::Error::custom)
     }
+}
+
+/// The stage at which a base64 image was rejected.
+#[derive(Debug)]
+pub enum ImageBase64Error {
+    EncodedTooLarge,
+    InvalidBase64(base64::DecodeError),
+    DecodedBudgetExceeded,
+    InvalidImage(ImageError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,46 +548,32 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Reasoning effort, pi's scale (`docs/internals/02-pi.md` §2) plus `Off`: pi actually
-/// carries two related types (`ThinkingLevel` without `off`, and
-/// `ModelThinkingLevel` adding it for per-model defaults). A `GenRequest`
-/// needs to be able to say "no thinking" as well as an effort level, and the
-/// plan asks for one `ThinkingLevel` type, so this merges the two rather than
-/// introducing a second type the acceptance criteria doesn't ask for.
-/// The ordering is the effort ordering, not an accident of declaration: it is
-/// derived, and the variants are written from least to most so that deriving
-/// it says something true.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-
-impl ThinkingLevel {
-    /// The canonical spelling used by CLI and persisted configuration.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
+crate::control_vocabulary::control_vocabulary! {
+    /// Reasoning effort, pi's scale (`internals/02-pi.md` §2) plus `Off`: pi actually
+    /// carries two related types (`ThinkingLevel` without `off`, and
+    /// `ModelThinkingLevel` adding it for per-model defaults). A `GenRequest`
+    /// needs to be able to say "no thinking" as well as an effort level, and the
+    /// plan asks for one `ThinkingLevel` type, so this merges the two rather than
+    /// introducing a second type the acceptance criteria doesn't ask for.
+    /// The ordering is the effort ordering, not an accident of declaration: it is
+    /// derived, and the variants are written from least to most so that deriving
+    /// it says something true.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum ThinkingLevel {
+        Off => "off",
+        Minimal => "minimal",
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        XHigh => "xhigh",
+        Max => "max",
     }
 }
 
-/// Why a generation stopped, pi's scale (`docs/internals/02-pi.md` §2) minus `Pending`.
+/// Why a generation stopped, pi's scale (`internals/02-pi.md` §2) minus `Pending`.
 ///
 /// The one deliberate deviation from pi, decided in
-/// `docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`: pi's `Pending`
+/// `ARCHITECTURE.md`: pi's `Pending`
 /// means "no terminal state yet", which is the *absence* of the answer this
 /// type exists to give. Every variant here is terminal, so an
 /// [`Outcome`](super::attempt::Outcome) cannot be built around a value that
@@ -565,7 +598,7 @@ pub enum StopReason {
     /// The generation was cancelled.
     Aborted,
     /// The provider deferred delivery of the result (fetched later, not
-    /// streamed) — `docs/internals/02-pi.md` §2's `DeferredHandle`.
+    /// streamed) — `internals/02-pi.md` §2's `DeferredHandle`.
     Deferred,
 }
 
@@ -581,7 +614,7 @@ pub enum StopReason {
 /// rejected for the reason that a string only helps if something matches on
 /// it, and the only thing that would is `turn/` — matching on a provider's
 /// spelling in `turn/` being exactly what
-/// `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §5's
+/// `ARCHITECTURE.md`'s
 /// name-absence test exists to forbid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -757,6 +790,8 @@ pub enum HistoryError {
     ImagePromptInvalid {
         cause: String,
     },
+    /// A durable provider tool call has no correlation id.
+    MissingCallId,
     /// A result names a call that no earlier message made.
     ResultWithoutCall {
         call_id: String,
@@ -801,6 +836,9 @@ impl std::fmt::Display for HistoryError {
             }
             HistoryError::ImagePromptInvalid { cause } => {
                 write!(f, "durable image prompt cannot be replayed: {cause}")
+            }
+            HistoryError::MissingCallId => {
+                write!(f, "a recorded provider tool call has no call id")
             }
             HistoryError::ResultWithoutCall { call_id } => {
                 write!(f, "a result answers {call_id}, which nothing called")
@@ -974,13 +1012,47 @@ pub struct ReasoningState {
     pub dialect: String,
 }
 
-/// Maximum provider-side search uses authorized for one generation.
+/// Provider-side searches authorized for one turn, and how many the turn's
+/// usage reports already counted. Each adapter maps the pair onto its own
+/// limit: a turn-scoped limit (Anthropic `max_uses`) takes `max_requests`,
+/// a per-response request field (OpenAI, xAI) takes
+/// [`HostedSearch::remaining`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedSearch {
+    /// Searches the whole turn may use; [`HostedSearch::TURN_LIMIT`].
     pub max_requests: std::num::NonZeroU32,
+    /// Searches earlier generations of this turn reported in
+    /// `Usage::web_search_requests`. Always below `max_requests`: an
+    /// exhausted turn is offered no hosted search at all.
+    #[serde(default)]
+    pub used_in_turn: u32,
     /// Permit live external access on routes that support cached search.
     /// Other routes retain their own native search contract.
     pub allow_live_access: bool,
+}
+
+impl HostedSearch {
+    /// The single source of the per-turn search budget. A child agent's
+    /// whole run is its own turn with its own count.
+    pub const TURN_LIMIT: std::num::NonZeroU32 = std::num::NonZeroU32::new(5).expect("nonzero");
+
+    /// The hosted search one generation of a turn may offer, or `None` once
+    /// the turn's reported searches reached [`Self::TURN_LIMIT`].
+    pub fn for_turn(used_in_turn: u64, allow_live_access: bool) -> Option<Self> {
+        let used = u32::try_from(used_in_turn).ok()?;
+        (used < Self::TURN_LIMIT.get()).then_some(Self {
+            max_requests: Self::TURN_LIMIT,
+            used_in_turn: used,
+            allow_live_access,
+        })
+    }
+
+    /// Searches this turn has left, for routes whose limit counts one
+    /// response rather than the turn.
+    pub fn remaining(&self) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(self.max_requests.get().saturating_sub(self.used_in_turn))
+            .unwrap_or(std::num::NonZeroU32::MIN)
+    }
 }
 
 /// A request to generate the next assistant turn.

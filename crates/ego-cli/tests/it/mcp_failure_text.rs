@@ -369,33 +369,12 @@ fn http_429_keeps_the_retry_after_the_server_sent() {
 // Catches: a 401 or 403 exposes the response body, omits operator recovery,
 // or advises an unchanged retry. Each envelope exercises a distinct parser.
 #[test]
-fn http_401_plain_gives_safe_recovery() {
-    assert_http_auth_refusal("401", "plain", "check the credentials");
-}
-
-#[test]
-fn http_401_jsonrpc_gives_safe_recovery() {
-    assert_http_auth_refusal("401", "jsonrpc", "check the credentials");
-}
-
-#[test]
-fn http_401_sse_gives_safe_recovery() {
-    assert_http_auth_refusal("401", "sse", "check the credentials");
-}
-
-#[test]
-fn http_403_plain_gives_safe_recovery() {
-    assert_http_auth_refusal("403", "plain", "check access");
-}
-
-#[test]
-fn http_403_jsonrpc_gives_safe_recovery() {
-    assert_http_auth_refusal("403", "jsonrpc", "check access");
-}
-
-#[test]
-fn http_403_sse_gives_safe_recovery() {
-    assert_http_auth_refusal("403", "sse", "check access");
+fn http_auth_refusals_give_safe_recovery_for_every_envelope() {
+    for (status, remedy) in [("401", "check the credentials"), ("403", "check access")] {
+        for envelope in ["plain", "jsonrpc", "sse"] {
+            assert_http_auth_refusal(status, envelope, remedy);
+        }
+    }
 }
 
 fn assert_http_auth_refusal(status: &str, envelope: &str, remedy: &str) {
@@ -428,15 +407,17 @@ fn assert_http_auth_refusal(status: &str, envelope: &str, remedy: &str) {
     );
 }
 
-/// Catches: a connection lost mid-call reaches the model as Rust `Debug` text
-/// with transport type names.
+/// Catches: an HTTP disconnect loses the operation, delivery uncertainty or
+/// retry advice, or projects the Ego transport error as a Rust Debug value.
 #[test]
 fn connection_lost_mid_call_is_plain_text() {
-    assert_eq!(
-        model_text_for("http", "drop"),
-        failed(
-            "the HTTP exchange failed: error sending request: client error (SendRequest): \
-             connection closed before message completed"
-        )
+    let outcome = model_text_for("http", "drop");
+    assert!(
+        outcome.starts_with("MCP tool `ping` on server `fixture` failed: the HTTP exchange failed"),
+        "{outcome}"
     );
+    assert!(outcome.ends_with(UNKNOWN_EFFECT), "{outcome}");
+    for internal in ["TransportError", "Exchange(", "PossiblySent"] {
+        assert!(!outcome.contains(internal), "{outcome}");
+    }
 }

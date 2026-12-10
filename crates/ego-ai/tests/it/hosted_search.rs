@@ -15,6 +15,7 @@ fn request() -> GenRequest {
         cache: None,
         web_search: Some(HostedSearch {
             max_requests: std::num::NonZeroU32::new(5).unwrap(),
+            used_in_turn: 0,
             allow_live_access: true,
         }),
         model: "fixture-model".into(),
@@ -503,6 +504,34 @@ mod subscription_and_xai {
         assert_eq!(anthropic["tools"][0]["max_uses"], 1);
         // xAI documents a count of agentic turns, not of individual searches.
         assert_eq!(body(&req, false)["max_turns"], 1, "xAI Responses");
+    }
+
+    // Catches (1346-e43c): Anthropic max_uses changing within a turn. It
+    // counts the whole turn, so sending what is left counts earlier searches
+    // twice and changes the cached tool definition; routes whose limit counts
+    // one response must instead get what the turn has left.
+    #[test]
+    fn turn_budget_keeps_anthropic_max_uses_and_gives_per_response_routes_what_is_left() {
+        let mut first = request();
+        first.thinking = ThinkingLevel::Low;
+        let mut later = first.clone();
+        later.web_search.as_mut().unwrap().used_in_turn = 3;
+        let anthropic = |req: &GenRequest| -> Value {
+            serde_json::from_slice(&anthropic_messages::request_body(req).unwrap()).unwrap()
+        };
+        assert_eq!(anthropic(&later)["tools"][0]["max_uses"], 5);
+        assert_eq!(
+            anthropic(&first)["tools"],
+            anthropic(&later)["tools"],
+            "the Anthropic tool definition must not change within a turn"
+        );
+        let openai = |req: &GenRequest| -> Value {
+            serde_json::from_slice(&openai_responses::request_body(req).unwrap()).unwrap()
+        };
+        assert_eq!(openai(&first)["max_tool_calls"], 5);
+        assert_eq!(openai(&later)["max_tool_calls"], 2);
+        assert_eq!(body(&first, false)["max_turns"], 5, "xAI Responses");
+        assert_eq!(body(&later, false)["max_turns"], 2, "xAI Responses");
     }
 
     #[test]

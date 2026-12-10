@@ -1,7 +1,9 @@
 //! Coarse contract for durable MCP continuation authority.
 
+use crate::fixed_clock::FixedClock;
+
 use ego_core::config::{ConfigLayer, Mode, Ruleset, Source};
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::mcp::{McpAdmissionFingerprint, McpOperationKind, McpSubject};
 use ego_core::permit::{
     CanonPath, ForeignToolId, ForeignTransportTarget, InvocationDigest, PolicyEngine, PreparedCall,
@@ -29,13 +31,6 @@ struct FakeResumeKey {
 impl ResumeKeySource for FakeResumeKey {
     fn resume_key(&self) -> Result<Arc<[u8]>, ego_core::suspension::ContinuationError> {
         Ok(Arc::clone(&self.key))
-    }
-}
-
-struct FixedClock(Timestamp);
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        self.0
     }
 }
 

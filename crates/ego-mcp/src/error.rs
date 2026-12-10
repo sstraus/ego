@@ -21,20 +21,26 @@ pub enum McpFailure {
 #[derive(Debug)]
 pub struct McpError {
     failure: McpFailure,
-    message: String,
+    message: Option<String>,
     delivery: Option<DeliveryCertainty>,
     denied_executable: Option<ExecutableDenial>,
-    cancelled_before_claim: bool,
 }
 
 impl McpError {
     pub fn new(failure: McpFailure, message: impl Into<String>) -> Self {
         Self {
+            message: Some(message.into()),
+            ..Self::without_detail(failure)
+        }
+    }
+
+    /// Record a known failure class when no backend detail is available.
+    pub fn without_detail(failure: McpFailure) -> Self {
+        Self {
             failure,
-            message: message.into(),
+            message: None,
             delivery: None,
             denied_executable: None,
-            cancelled_before_claim: false,
         }
     }
 
@@ -44,25 +50,25 @@ impl McpError {
         delivery: DeliveryCertainty,
     ) -> Self {
         Self {
-            failure,
-            message: message.into(),
             delivery: Some(delivery),
-            denied_executable: None,
-            cancelled_before_claim: false,
+            ..Self::new(failure, message)
         }
-    }
-
-    pub(crate) fn mark_cancelled_before_claim(mut self) -> Self {
-        self.cancelled_before_claim = true;
-        self
-    }
-
-    pub(crate) fn cancelled_before_claim(&self) -> bool {
-        self.cancelled_before_claim
     }
 
     pub(crate) fn denied_executable(&self) -> Option<&ExecutableDenial> {
         self.denied_executable.as_ref()
+    }
+
+    pub(crate) fn with_failure(mut self, failure: McpFailure) -> Self {
+        self.failure = failure;
+        self
+    }
+
+    pub(crate) fn private_admission_detail(&self) -> Option<&str> {
+        if self.denied_executable.is_some() {
+            return None;
+        }
+        self.message.as_deref()
     }
 
     pub fn failure(&self) -> McpFailure {
@@ -76,7 +82,10 @@ impl McpError {
 
 impl std::fmt::Display for McpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        match &self.message {
+            Some(message) => f.write_str(message),
+            None => write!(f, "MCP request failed ({:?})", self.failure),
+        }
     }
 }
 
@@ -85,12 +94,14 @@ impl std::error::Error for McpError {}
 impl From<TransportError> for McpError {
     fn from(error: TransportError) -> Self {
         let delivery = error.delivery();
-        let mut result =
-            Self::with_delivery(McpFailure::Transport, transport_sentence(&error), delivery);
+        let message = transport_sentence(&error);
         if let TransportFailure::ExecutableDenied(denial) = error.failure() {
-            result.denied_executable = Some(denial.clone());
+            return Self {
+                denied_executable: Some(denial.clone()),
+                ..Self::with_delivery(McpFailure::Authority, message, delivery)
+            };
         }
-        result
+        Self::with_delivery(McpFailure::Transport, message, delivery)
     }
 }
 

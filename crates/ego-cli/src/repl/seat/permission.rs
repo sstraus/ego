@@ -447,8 +447,7 @@ pub(super) fn choose_policy_mode(
     let Some(current) = current else {
         return permission_failure(status, "the effective execution mode is unavailable");
     };
-    let mut controller = PolicyControlController::new();
-    let modes = controller.mode_options();
+    let modes = Mode::SELECTABLE;
     let options = modes
         .iter()
         .map(|mode| {
@@ -483,7 +482,7 @@ pub(super) fn choose_policy_mode(
             .iter()
             .copied()
             .find(|mode| mode.as_str() == id)
-            .and_then(|mode| controller.select_mode(mode))
+            .map(PolicyControlRequest::SetMode)
             .map(|request| Line::HostCommand(HostCommand::Policy(request))),
         PermissionField::Cancelled | PermissionField::Propagate(Line::Ended) => None,
         PermissionField::Propagate(line) => Some(line),

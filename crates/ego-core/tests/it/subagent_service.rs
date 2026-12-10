@@ -5,6 +5,9 @@
 //! pass through a fixture service, crash counters, an in-memory event
 //! projection, or an externally supplied child result.
 
+use crate::support::fixed_clock::FixedClock;
+
+use crate::common::pending_hook_deadline;
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,7 +31,7 @@ use ego_core::event::id::{
     EventId, ItemId, Producer, Seq, SessionId, SubagentInvocationId, TurnId,
 };
 use ego_core::event::skill::SkillSourceAuthority;
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::evidence::{EvidenceError, EvidenceWrite};
 use ego_core::generator::capabilities::{
     CacheRetention, CancelSemantics, ModelCapabilities, ReasoningCarryover, ReasoningEffortSupport,
@@ -813,14 +816,7 @@ impl SessionStore for Store {
     }
 }
 
-#[derive(Default)]
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::EPOCH
-    }
-}
+const CLOCK: FixedClock = FixedClock(Timestamp::EPOCH);
 
 #[derive(Default)]
 struct FixedIds;
@@ -974,7 +970,7 @@ fn catalogue_evidence(catalogue: &HookCatalogue) -> HookCatalogueEvidence {
 
 fn parent_runtime(journal: DurableJournal, port: ReturnHookPort) -> SessionHookRuntime<'static> {
     let store: &'static DurableJournal = Box::leak(Box::new(journal));
-    let clock: &'static FixedClock = Box::leak(Box::new(FixedClock));
+    let clock: &'static FixedClock = Box::leak(Box::new(CLOCK));
     let sink: &'static NullSink = Box::leak(Box::new(NullSink));
     let mut state = SessionState::default();
     let records = store.records();
@@ -1008,6 +1004,7 @@ fn parent_runtime(journal: DurableJournal, port: ReturnHookPort) -> SessionHookR
     let state = SessionHookState::new(
         HookLifecycleDispatcher::new(
             HookRunner::new_with_durable_started(
+                pending_hook_deadline,
                 records.iter().filter_map(HookStartedEvidence::from_event),
             ),
             catalogue,
@@ -1324,7 +1321,7 @@ impl Harness {
         let controller = Arc::new(RunController::new(
             Arc::clone(&store),
             Arc::clone(&executor),
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
             Arc::new(FixedIds),
             RunRetention::new(std::num::NonZeroUsize::new(8).expect("retention"))
                 .expect("retention"),

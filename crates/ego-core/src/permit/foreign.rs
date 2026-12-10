@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures::future::BoxFuture;
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::stream::BoxStream;
@@ -707,7 +709,7 @@ fn native_platform() -> &'static str {
 #[cfg(unix)]
 fn encode_native(value: &OsStr) -> String {
     use std::os::unix::ffi::OsStrExt as _;
-    base64url_encode(value.as_bytes())
+    URL_SAFE_NO_PAD.encode(value.as_bytes())
 }
 
 #[cfg(windows)]
@@ -717,12 +719,12 @@ fn encode_native(value: &OsStr) -> String {
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
-    base64url_encode(&bytes)
+    URL_SAFE_NO_PAD.encode(&bytes)
 }
 
 #[cfg(not(any(unix, windows)))]
 fn encode_native(value: &OsStr) -> String {
-    base64url_encode(value.to_string_lossy().as_bytes())
+    URL_SAFE_NO_PAD.encode(value.to_string_lossy().as_bytes())
 }
 
 #[cfg(unix)]
@@ -753,57 +755,11 @@ fn decode_native(value: &str) -> Result<OsString, &'static str> {
         .map_err(|_| "invalid native string encoding")
 }
 
-const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn base64url_encode(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        encoded.push(char::from(BASE64URL[((bits >> 18) & 63) as usize]));
-        encoded.push(char::from(BASE64URL[((bits >> 12) & 63) as usize]));
-        if chunk.len() > 1 {
-            encoded.push(char::from(BASE64URL[((bits >> 6) & 63) as usize]));
-        }
-        if chunk.len() > 2 {
-            encoded.push(char::from(BASE64URL[(bits & 63) as usize]));
-        }
-    }
-    encoded
-}
-
 fn base64url_decode(value: &str) -> Result<Vec<u8>, &'static str> {
-    if value.len() % 4 == 1 || value.bytes().any(|byte| decode_digit(byte).is_none()) {
-        return Err("invalid base64url native string");
-    }
-    let mut decoded = Vec::with_capacity(value.len() / 4 * 3 + 2);
-    for chunk in value.as_bytes().chunks(4) {
-        let mut bits = 0u32;
-        for byte in chunk {
-            bits = (bits << 6) | u32::from(decode_digit(*byte).expect("validated digit"));
-        }
-        bits <<= 6 * (4 - chunk.len());
-        decoded.push((bits >> 16) as u8);
-        if chunk.len() > 2 {
-            decoded.push((bits >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            decoded.push(bits as u8);
-        }
-    }
-    if base64url_encode(&decoded) == value {
-        Ok(decoded)
-    } else {
-        Err("non-canonical base64url native string")
-    }
-}
-
-fn decode_digit(byte: u8) -> Option<u8> {
-    BASE64URL
-        .iter()
-        .position(|candidate| *candidate == byte)
-        .map(|index| index as u8)
+    URL_SAFE_NO_PAD.decode(value).map_err(|error| match error {
+        base64::DecodeError::InvalidLastSymbol(..) => "non-canonical base64url native string",
+        _ => "invalid base64url native string",
+    })
 }
 
 #[derive(Debug)]
@@ -1511,6 +1467,25 @@ impl DuplexSettlement {
     }
 }
 
+// Catches: changing the durable Unix byte spelling or admitting base64 aliases.
+#[cfg(all(test, unix))]
+#[test]
+fn unix_native_string_uses_canonical_unpadded_base64url() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let native = OsStr::from_bytes(&[0xfb, 0xff]);
+    assert_eq!(encode_native(native), "-_8");
+    assert_eq!(decode_native("-_8").as_deref(), Ok(native));
+    assert_eq!(
+        decode_native("-_8="),
+        Err("invalid base64url native string")
+    );
+    assert_eq!(
+        decode_native("-_9"),
+        Err("non-canonical base64url native string")
+    );
+}
+
 #[cfg(all(test, windows))]
 mod windows_native_codec_tests {
     use super::*;
@@ -1530,7 +1505,7 @@ mod windows_native_codec_tests {
     #[test]
     fn native_decode_rejects_odd_bytes_instead_of_dropping_remainder() {
         assert_eq!(
-            decode_native(&base64url_encode(&[0x41, 0x00, 0x42])),
+            decode_native(&URL_SAFE_NO_PAD.encode([0x41, 0x00, 0x42])),
             Err("invalid native string encoding")
         );
     }

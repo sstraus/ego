@@ -167,7 +167,32 @@ fn native_goal_stop_settles_during_main_and_continuation_without_ending_session(
         let ordinary_reply = b"GOAL-STOP-ORDINARY-DONE";
         until(&reader, &mut output, ordinary_reply);
         ordinary_gate.0.release();
-        until_prompt_after_reply(&reader, &mut output, ordinary_reply);
+        let ordinary_reply_end = until_reply_end(&reader, &mut output, ordinary_reply);
+        // Busy turns also paint an empty editable composer. The next /goal
+        // changes session state and must wait for the completed idle frame.
+        until_observed(
+            &reader,
+            &mut output,
+            ordinary_reply_end,
+            PROGRESS_DEADLINE,
+            |bytes| {
+                let Some(frame) = bytes
+                    .windows(HIDE_CURSOR.len())
+                    .rposition(|window| window == HIDE_CURSOR)
+                    .map(|position| &bytes[position..])
+                else {
+                    return false;
+                };
+                !normalized(frame).contains("Esc to interrupt")
+                    && ready_prompt_count_at(frame, (40, 120)) > 0
+            },
+            || {
+                format!(
+                    "new goal requires completed idle frame; continuation={during_continuation}, generations={}",
+                    stub.generations().len()
+                )
+            },
+        );
 
         input
             .write_all(b"/goal verify the next objective\r")

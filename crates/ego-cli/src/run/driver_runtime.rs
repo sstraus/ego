@@ -2,6 +2,26 @@
 
 use super::*;
 
+fn remember_interactive_account(id: &str, diagnostics: &dyn Diagnostics) {
+    let Some(home) = config::ego_home() else {
+        diagnostics.note("The selected account could not be remembered: the user configuration directory is unavailable.");
+        return;
+    };
+    let store = OsUserConfigStore::new(Arc::new(OsIo), home.join("config.toml"));
+    match store.mutate(UserConfigMutation::RememberAccount { id: id.to_owned() }) {
+        Ok(result) => {
+            if let UserConfigPublication::PublishedDurabilityUncertain { diagnostic } =
+                result.publication
+            {
+                diagnostics.note(&diagnostic);
+            }
+        }
+        Err(error) => diagnostics.note(&format!(
+            "The selected account could not be remembered: {error}"
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn admit_saved_session_policy(
     active: &mut ActiveSession<'_>,
@@ -300,6 +320,12 @@ enum EpochTransition<'store> {
     },
     SwitchProvider(Box<ProviderSwitch>),
     Exit,
+    /// `/new` or `/clear` while the source holds session roots. The live policy
+    /// includes them, so the new session re-enters full admission without them.
+    Fresh {
+        target: SessionId,
+        cleared_source: Option<SessionId>,
+    },
     New {
         target: ActiveSession<'store>,
         replay: bool,
@@ -335,15 +361,351 @@ pub(super) struct DriverExecution<'host, 'store, S: EventSink> {
 pub(super) async fn drive_execution<S: EventSink>(
     runtime: DriverExecution<'_, '_, S>,
 ) -> Result<Ended, RunTermination> {
+    let mut runtime = runtime;
+    let materialized = &mut runtime.materialized;
+    let effective = &materialized.effective;
+    let confinement = &materialized.confinement;
+    let child_executor = Arc::new(
+        materialized
+            .child_executor
+            .with_pinned_child_authority(
+                effective,
+                confinement,
+                runtime.generation.selection.connection(),
+            )
+            .with_live_child_selection(Arc::clone(&runtime.generation.selection)),
+    );
+    let session_mcp = session_mcp_configuration(
+        &runtime.args,
+        effective,
+        &materialized.cwd,
+        &runtime.scoped.mcp_registry,
+    );
+    let gate = SharedBudgetGate::new(budget::gate(
+        &effective.ceilings,
+        effective.clamped.money,
+        materialized.currency,
+    ));
+
+    let config = TurnConfig {
+        cache: effective.configured_cache(),
+        system: materialized.system.take(),
+        identity: Some(AgentIdentity {
+            version: crate::build_info::VERSION.to_owned(),
+            sandbox: confinement.level(),
+            offline: confinement.offline(),
+            host: None,
+            background_completion_wakes: matches!(&runtime.host.driver, Driver::Interactive(_)),
+            config_notes: std::mem::take(&mut materialized.config_notes),
+        }),
+        token_ceiling: effective.ceilings.tokens,
+        retry: runtime.args.retry,
+        fallbacks: runtime.args.fallbacks.clone(),
+    };
+
+    let exec_environment = effective
+        .exec_policy()
+        .expect("admitted config has valid environment names");
+    match runtime.host.driver {
+        Driver::Once => {
+            Box::pin(drive_headless_execution(
+                runtime,
+                gate,
+                config,
+                child_executor,
+            ))
+            .await
+        }
+        Driver::Interactive(_) => {
+            Box::pin(drive_interactive_execution(
+                runtime,
+                gate,
+                config,
+                child_executor,
+                session_mcp,
+                exec_environment,
+            ))
+            .await
+        }
+    }
+}
+
+async fn drive_headless_execution<S: EventSink>(
+    runtime: DriverExecution<'_, '_, S>,
+    gate: SharedBudgetGate,
+    config: TurnConfig,
+    child_executor: Arc<CliRunExecutor>,
+) -> Result<Ended, RunTermination> {
     let DriverExecution {
-        mut provider_switch,
         args,
         cancel,
-        host,
         scoped,
         materialized,
         generation,
         activated,
+        host,
+        ..
+    } = runtime;
+    let RunHost {
+        elicitor,
+        diagnostics,
+        text_output,
+        evidence,
+        ..
+    } = host;
+    let ScopedInvocation {
+        mcp_runtime,
+        artifact_store,
+        jsonl_store,
+        clock,
+        ..
+    } = scoped;
+    let MaterializedRun {
+        registry,
+        compiled,
+        text,
+        skill_trust,
+        skill_profile_layers,
+        no_hooks,
+        run_deadline,
+        root,
+        cwd,
+        confinement,
+        effective,
+        child_root,
+        context: run_context,
+        policy_source,
+        invocation,
+        run_id,
+        ..
+    } = materialized;
+    let GenerationReady {
+        source,
+        selection,
+        judge_available,
+        ..
+    } = generation;
+    let ActivatedRun {
+        mut active,
+        opening,
+        sink,
+        admitted_tools,
+        mcp_errors,
+        resume,
+    } = activated;
+    let mcp_runtime = Arc::clone(mcp_runtime);
+    let clock = *clock;
+    let sink = &sink;
+    let turns = Turns {
+        parent_cancel: cancel.clone(),
+        schema: compiled.as_ref(),
+        retries: args.schema_retries,
+        max_turns: args.max_turns,
+        deadline: run_deadline,
+    };
+
+    let mut records =
+        (args.stdin == crate::cli::Stdin::Jsonl).then(super::headless_jsonl::Input::start);
+    let mut last = finish_headless_execution(
+        &mut active,
+        Ok((RunTermination::Done, opening, Value::String(String::new()))),
+        jsonl_store,
+        None,
+        run_id,
+        &mcp_errors,
+        diagnostics,
+    );
+    let mut resumed = resume;
+    let mut accept_authority_delta = args.accept_authority_delta;
+    loop {
+        let prompt = if let Some(records) = records.as_mut() {
+            match records.next(&cancel, run_deadline).await {
+                Ok(Some(prompt)) => prompt,
+                Ok(None) => return Ok(last),
+                Err(termination) => {
+                    last.termination = termination;
+                    return Ok(last);
+                }
+            }
+        } else {
+            RunPrompt::from(text.clone())
+        };
+        let input = headless_input(resumed.take(), &prompt);
+        // A CI bundle covers one session, so that profile keeps explicit recovery.
+        let compaction_host = artifact_store.is_none();
+        let driven = drive_headless_segments!(
+            &mut active,
+            input,
+            &turns,
+            jsonl_store.as_ref(),
+            &clock,
+            (evidence.as_ref(), &run_context),
+            sink,
+            |session| PublicEvent::SessionStarted {
+                v: PUBLIC_EVENT_VERSION,
+                session,
+                capabilities: capabilities(
+                    &registry,
+                    config.system.is_some(),
+                    compiled.is_some(),
+                    no_hooks,
+                ),
+                mcp_errors: mcp_errors.to_vec(),
+                hook_errors: Vec::new(),
+                instructions: config
+                    .system
+                    .as_ref()
+                    .map(|prompt| prompt.sources.clone())
+                    .unwrap_or_default(),
+            },
+            std::convert::identity,
+            |active, input, segment_turns| {
+                // One session is one judge: its grants die with it.
+                let residual = Some(ResidualWriteDesk::with_limits(effective.residual_limits));
+                let (ports, observation, probe_evidence) = effect_scope(
+                    &confinement,
+                    active.evidence(),
+                    &cancel,
+                    run_deadline,
+                    residual.clone(),
+                    None,
+                )
+                .await?;
+                admit_saved_session_policy(
+                    active,
+                    &observation,
+                    &effective,
+                    &root,
+                    (&clock, sink),
+                    diagnostics,
+                    None,
+                    std::mem::take(&mut accept_authority_delta),
+                    None,
+                )
+                .await?;
+                record_session_selections(
+                    active,
+                    &effective,
+                    super::composition::selected_tools(&args, &effective).cloned(),
+                    &selection,
+                    &confinement,
+                    &clock,
+                    sink,
+                )?;
+                let opening = active.state().clone();
+                // The compaction successor journals the source's session roots in
+                // its seed, so the live policy stays equal to its own journal.
+                // Opt-in: `compaction.headless` (Boss, 2026-11-02, story 853-a59c).
+                let automatic_compaction = (compaction_host && effective.compaction.headless)
+                    .then_some(effective.compaction.threshold);
+                let pause = PauseToken::default();
+                drive_headless_turn(
+                    HeadlessSession {
+                        active,
+                        opening,
+                        clock: &clock,
+                        sink,
+                        cancel: &cancel,
+                        pause: &pause,
+                        control: None,
+                    },
+                    HeadlessGeneration {
+                        source: Arc::clone(&source),
+                        model_ceiling: None,
+                        model_catalogue: None,
+                        admission: Arc::clone(&evidence),
+                        invocation,
+                        config: config.clone(),
+                        provider_recovery: args.provider_recovery,
+                        goal: args.goal.clone(),
+                        goal_turns: args.goal_turns,
+                        goal_ceilings: effective.ceilings.clone(),
+                        child_defaults: effective.task.clone(),
+                        gate: gate.clone(),
+                        hook_layers: skill_profile_layers.as_deref(),
+                        skill_review: effective.skill_safety_review && !args.no_skill_safety_check,
+                        hooks_off: no_hooks,
+                        hook_trust: skill_trust,
+                        policy_source: Arc::clone(&policy_source),
+                        judge_available,
+                    },
+                    HeadlessChild {
+                        worker: false,
+                        parent_run: run_id,
+                        root: child_root.clone(),
+                        store: Arc::clone(jsonl_store),
+                        executor: Arc::clone(&child_executor),
+                        inherited_effect_tools: None,
+                    },
+                    HeadlessEffects {
+                        mcp_runtime: Some(mcp_runtime.clone()),
+                        registry: &registry,
+                        admitted_tools: admitted_tools.clone(),
+                        root: &root,
+                        cwd: &cwd,
+                        confinement: &confinement,
+                        run_deadline,
+                        ports,
+                        observation,
+                        probe_evidence,
+                        elicitor: elicitor.clone(),
+                        root_grants: None,
+                    },
+                    HeadlessTurn {
+                        turns: segment_turns,
+                        attachment_specs: &args.attach,
+                        input,
+                        diagnostics,
+                        automatic_compaction,
+                    },
+                )
+                .await
+            },
+        );
+        last = finish_headless_execution(
+            &mut active,
+            driven,
+            jsonl_store,
+            artifact_store.as_ref(),
+            run_id,
+            &mcp_errors,
+            diagnostics,
+        );
+        if records.is_some()
+            && args.output == Output::Jsonl
+            && let Some(output) = text_output
+        {
+            super::headless_jsonl::publish(&last, output)?;
+        }
+        if records.is_none()
+            || !matches!(last.termination, RunTermination::Done)
+            || cancel.is_cancelled()
+        {
+            return Ok(last);
+        }
+    }
+}
+
+async fn drive_interactive_execution<S: EventSink>(
+    runtime: DriverExecution<'_, '_, S>,
+    gate: SharedBudgetGate,
+    mut config: TurnConfig,
+    child_executor: Arc<CliRunExecutor>,
+    (mut session_mcp, mut disabled_mcp): (
+        Vec<(McpServerName, McpServerConfig, McpConfigProvenance)>,
+        BTreeSet<McpServerName>,
+    ),
+    exec_environment: ego_core::permit::EnvPolicy,
+) -> Result<Ended, RunTermination> {
+    let DriverExecution {
+        args,
+        cancel,
+        scoped,
+        materialized,
+        generation,
+        activated,
+        host,
+        mut provider_switch,
         policy_application,
     } = runtime;
     let RunHost {
@@ -354,25 +716,29 @@ pub(super) async fn drive_execution<S: EventSink>(
         text_output,
         evidence,
     } = host;
+    let Driver::Interactive(InteractiveDriver {
+        seat,
+        between,
+        mut resume_after_root,
+        root_transition,
+        seed_opening_prompt,
+    }) = driver
+    else {
+        unreachable!("interactive execution requires an interactive driver");
+    };
     let ScopedInvocation {
-        mcp_scope: _mcp_scope,
-        mcp_task_port,
+        mcp_task_ledger,
         mcp_runtime,
         mcp_registry,
-        artifact_store,
         jsonl_store,
-        session_id: _,
         clock,
+        ..
     } = scoped;
     let MaterializedRun {
-        opened: _,
-        system,
         mut registry,
         skills,
         compiled,
         text,
-        slug: _,
-        generation: _,
         skill_trust,
         skill_profile_layers,
         no_hooks,
@@ -381,32 +747,20 @@ pub(super) async fn drive_execution<S: EventSink>(
         cwd,
         confinement,
         effective,
-        skill_resource_roots,
-        currency,
         child_root,
-        child_executor,
         context: run_context,
-        mode: _,
         policy_selection,
         policy_source,
         mut perimeter,
-        config_notes,
         invocation,
-        run_id,
-        resume_plan: _,
-        recovered_capture: _,
+        ..
     } = materialized;
     let GenerationReady {
         source,
         selection,
-        main_capabilities: _,
         judge_available,
+        ..
     } = generation;
-    let child_executor = Arc::new(
-        child_executor
-            .with_pinned_child_authority(&effective, &confinement, selection.connection())
-            .with_live_child_selection(Arc::clone(&selection)),
-    );
     let ActivatedRun {
         mut active,
         opening,
@@ -416,39 +770,11 @@ pub(super) async fn drive_execution<S: EventSink>(
         resume,
     } = activated;
     let mcp_runtime = Arc::clone(mcp_runtime);
-    let (mut session_mcp, mut disabled_mcp) =
-        session_mcp_configuration(&args, &effective, &cwd, mcp_registry);
     let clock = *clock;
     let sink = &sink;
-
     let fs = OsFs;
-    let gate = SharedBudgetGate::new(budget::gate(
-        &effective.ceilings,
-        effective.clamped.money,
-        currency,
-    ));
     let interactive_metadata_ceilings = effective.ceilings.clone();
-
-    let mut config = TurnConfig {
-        cache: effective.cache,
-        system,
-        identity: Some(AgentIdentity {
-            version: crate::build_info::VERSION.to_owned(),
-            sandbox: confinement.level(),
-            offline: confinement.offline(),
-            host: None,
-            config_notes,
-        }),
-        token_ceiling: effective.ceilings.tokens,
-        retry: args.retry,
-        fallbacks: args.fallbacks.clone(),
-    };
-
-    let exec_environment = effective
-        .exec_policy()
-        .expect("admitted config has valid environment names");
     let mut refresh_prompt = false;
-
     let turns = Turns {
         parent_cancel: cancel.clone(),
         schema: compiled.as_ref(),
@@ -457,950 +783,775 @@ pub(super) async fn drive_execution<S: EventSink>(
         deadline: run_deadline,
     };
 
-    macro_rules! open_session_hooks {
-        ($active:expr, $state:expr, $hook_ports:ident, $policy:expr) => {{
-            let hook_effects = ToolEffectPorts::new(
-                &fs,
-                $hook_ports.process(),
-                $active.evidence(),
-                $hook_ports.resolver_handle(),
-                $hook_ports.one_hop_handle(),
-                $hook_ports.duplex_handle(),
-            )
-            .with_secret_values(ego_tools::secrets::from_env());
-            let leased_journal =
-                LeasedSharedJournal::new($active.writer(), &clock, sink, Producer::Main, $state);
-            let journal = leased_journal.shared();
-            let hooks = compose_session_hooks(SessionHookInput {
-                session: $active.id(),
-                journal: journal.clone(),
-                run_evidence: $active.run_evidence(),
-                response_evidence: $active.evidence(),
-                admission: Arc::clone(&evidence),
-                invocation,
-                gate: gate.clone(),
-                layers: skill_profile_layers.as_deref(),
-                hooks_off: no_hooks,
-                trust: skill_trust,
-                source: Arc::clone(&source),
-                ports: Arc::clone(&$hook_ports),
-                policy: $policy,
-                effects: hook_effects,
-                mcp_runtime: Some(Arc::clone(&mcp_runtime) as Arc<dyn McpRuntimeBinding>),
-                cancel: cancel.clone(),
-                deadline: run_deadline,
-                instructions_loaded: config.system.is_some(),
-            })
-            .await?;
-            (leased_journal, journal, hooks)
-        }};
+    if matches!(&args.session, SessionChoice::Resume(_))
+        || provider_switch
+            .as_ref()
+            .is_some_and(|(change, _)| change.fork.is_some())
+    {
+        replay_interactive_session(&args, seat.as_ref(), &active, text_output, diagnostics);
     }
+    let interactive_metadata = SessionMetadata::new(Arc::clone(jsonl_store), Arc::new(clock));
+    let mut control = seat.take_control();
+    let mut state = opening;
+    let mut last = Ended {
+        termination: RunTermination::Done,
+        session: active.id(),
+        state: state.clone(),
+        result: Value::String(String::new()),
+        selected_session: None,
+        mcp_errors: mcp_errors.clone(),
+    };
 
-    match driver {
-        Driver::Once => {
-            let mut records =
-                (args.stdin == crate::cli::Stdin::Jsonl).then(super::headless_jsonl::Input::start);
-            let mut last = finish_headless_execution(
-                &mut active,
-                Ok((RunTermination::Done, opening, Value::String(String::new()))),
-                jsonl_store,
+    // `ego "explain this failing test"` seeds the first turn; `ego`
+    // alone starts at the prompt. Both are one session — the argument
+    // is a first thing to say, not a different mode.
+    let mut seeded = (!text.trim().is_empty()).then(|| text.clone());
+    let mut resumed = resume_after_root.map(RuntimeResume::Model).or(resume);
+    let mut pending_attachments = if seed_opening_prompt {
+        args.attach.clone()
+    } else {
+        Vec::new()
+    };
+    let mut epoch_start = EpochStart::Initial;
+    let mut remember_account = args.account.is_some() && matches!(args.session, SessionChoice::New);
+    // The owner's option covers the resume it was given for, not a later `/resume`.
+    let mut accept_authority_delta = args.accept_authority_delta;
+    register_context_tool(&args, &effective, &mut registry);
+    let mut checkpoint_pending = false;
+    let mut last_generation_request = None;
+    let mut automatic_compaction_failed = false;
+    // The prompt-cache deadline of the last idle compaction attempt.
+    let mut idle_compaction_attempt = None;
+    // Session-owned background processes a compaction hands to its
+    // successor instead of ending them with the source epoch.
+    let mut carried_session_ports: Option<Arc<RunEffectPorts>> = None;
+
+    // Borrow-scoped session authorities live in one lexical epoch.
+    // Only owned transition data crosses the boundary where the
+    // replaceable ActiveSession is mutated or replaced.
+    'sessions: loop {
+        // Judge grants never cross epochs. The executing turn restores
+        // owner grants only from this session's durable receipts.
+        let residual = Some(ResidualWriteDesk::with_limits(effective.residual_limits));
+        let sandbox_grants = SeatSandboxGrants::for_seat(
+            Arc::clone(&seat),
+            crate::config::ego_home().map(|home| {
+                (
+                    Arc::new(crate::acp_sandbox_grants::FileSandboxGrants::new(home))
+                        as Arc<dyn ego_acp_durable::sandbox::SandboxGrantStore>,
+                    confinement.workspace().as_path().to_path_buf(),
+                )
+            }),
+            effective.permissions.clone(),
+            effective.deny_prompts,
+        );
+        let (transition, source_state, session_end) = {
+            // The observation is journaled by this session, so it is
+            // always measured into this session's evidence store.
+            let (fresh_ports, observation, probe_evidence) = effect_scope(
+                &confinement,
+                active.evidence(),
+                &cancel,
+                run_deadline,
                 None,
-                run_id,
-                &mcp_errors,
+                None,
+            )
+            .await?;
+            let session_hook_ports = carried_session_ports.take().unwrap_or(fresh_ports);
+            let wake_seat = Arc::clone(&seat);
+            let background_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                wake_seat.wake_background_exec();
+            });
+            session_hook_ports.set_background_waker(Arc::clone(&background_waker));
+            // A live MCP task wakes the idle seat at its poll time;
+            // dropping the timer with this epoch stops it.
+            let _mcp_task_wake = mcp_task_ledger.as_ref().map(|port| {
+                super::mcp_task_wake::McpTaskWake::start(
+                    Arc::clone(port),
+                    Arc::clone(&background_waker),
+                )
+            });
+            let human = seat_human(&seat, effective.deny_prompts);
+            admit_saved_session_policy(
+                &mut active,
+                &observation,
+                &effective,
+                &root,
+                (&clock, sink),
                 diagnostics,
-            );
-            let mut resumed = resume;
-            let mut accept_authority_delta = args.accept_authority_delta;
-            loop {
-                let prompt = if let Some(records) = records.as_mut() {
-                    match records.next(&cancel, run_deadline).await {
-                        Ok(Some(prompt)) => prompt,
-                        Ok(None) => return Ok(last),
-                        Err(termination) => {
-                            last.termination = termination;
-                            return Ok(last);
-                        }
-                    }
-                } else {
-                    RunPrompt::from(text.clone())
-                };
-                let mut input = headless_input(resumed.take(), &prompt);
-                // A CI bundle covers one session, so that profile keeps explicit recovery.
-                let compaction_host = artifact_store.is_none();
-                let mut turns_taken: u32 = 0;
-                let driven = loop {
-                    // One session is one judge: its grants die with it.
-                    let residual = Some(ResidualWriteDesk::with_limits(effective.residual_limits));
-                    let (ports, observation, probe_evidence) = effect_scope(
-                        &confinement,
-                        active.evidence(),
-                        &cancel,
-                        run_deadline,
-                        residual.clone(),
-                        None,
-                    )
-                    .await?;
-                    admit_saved_session_policy(
-                        &mut active,
-                        &observation,
-                        &effective,
-                        &root,
-                        (&clock, sink),
-                        diagnostics,
-                        None,
-                        std::mem::take(&mut accept_authority_delta),
-                        None,
-                    )
-                    .await?;
-                    record_session_selections(
-                        &mut active,
-                        &effective,
-                        super::composition::selected_tools(&args, &effective).cloned(),
-                        &selection,
-                        &confinement,
-                        &clock,
-                        sink,
-                    )?;
-                    let opening = active.state().clone();
-                    // The compaction successor journals the source's session roots in
-                    // its seed, so the live policy stays equal to its own journal.
-                    // Opt-in: `compaction.headless` (Boss, 2026-11-02, story 853-a59c).
-                    let automatic_compaction = (compaction_host && effective.compaction.headless)
-                        .then_some(effective.compaction.threshold);
-                    let segment_turns = Turns {
-                        parent_cancel: turns.parent_cancel.clone(),
-                        schema: turns.schema,
-                        retries: turns.retries,
-                        max_turns: turns.max_turns.map(|max| max.saturating_sub(turns_taken)),
-                        deadline: turns.deadline,
-                    };
-                    let pause = PauseToken::default();
-                    let driven = drive_headless_turn(
-                        HeadlessSession {
-                            active: &mut active,
-                            opening,
-                            clock: &clock,
-                            sink,
-                            cancel: &cancel,
-                            pause: &pause,
-                            control: None,
-                        },
-                        HeadlessGeneration {
-                            source: Arc::clone(&source),
-                            model_ceiling: None,
-                            model_catalogue: None,
-                            admission: Arc::clone(&evidence),
-                            invocation,
-                            config: config.clone(),
-                            provider_recovery: args.provider_recovery,
-                            goal: args.goal.clone(),
-                            goal_turns: args.goal_turns,
-                            goal_ceilings: effective.ceilings.clone(),
-                            child_defaults: effective.task.clone(),
-                            gate: gate.clone(),
-                            hook_layers: skill_profile_layers.as_deref(),
-                            skill_review: effective.skill_safety_review
-                                && !args.no_skill_safety_check,
-                            hooks_off: no_hooks,
-                            hook_trust: skill_trust,
-                            policy_source: Arc::clone(&policy_source),
-                            judge_available,
-                        },
-                        HeadlessChild {
-                            worker: false,
-                            parent_run: run_id,
-                            root: child_root.clone(),
-                            store: Arc::clone(jsonl_store),
-                            executor: Arc::clone(&child_executor),
-                            inherited_effect_tools: None,
-                        },
-                        HeadlessEffects {
-                            mcp_runtime: Some(mcp_runtime.clone()),
-                            registry: &registry,
-                            admitted_tools: admitted_tools.clone(),
-                            cwd: &cwd,
-                            confinement: &confinement,
-                            run_deadline,
-                            ports,
-                            observation,
-                            probe_evidence,
-                            elicitor: elicitor.clone(),
-                            root_grants: None,
-                        },
-                        HeadlessTurn {
-                            turns: &segment_turns,
-                            attachment_specs: &args.attach,
-                            input,
-                            diagnostics,
-                            automatic_compaction,
-                        },
-                    )
-                    .await;
-                    let (termination, state, result, compaction) = match driven {
-                        Ok(driven) => driven,
-                        Err(termination) => break Err(termination),
-                    };
-                    let Some(compaction) = compaction else {
-                        break Ok((termination, state, result));
-                    };
-                    active.replace_state(state);
-                    activate_headless_successor(
-                        &mut active,
-                        &compaction.receipt,
-                        jsonl_store.as_ref(),
-                        &clock,
-                        (evidence.as_ref(), &run_context),
-                    )?;
-                    let started = active.state().clone();
-                    sink.publish(
-                        &PublicEvent::SessionCompacted {
-                            source: compaction.receipt.source,
-                            source_seq: compaction.receipt.source_seq,
-                            target: active.id(),
-                        },
-                        &started,
-                    );
-                    sink.publish(
-                        &PublicEvent::SessionStarted {
-                            v: PUBLIC_EVENT_VERSION,
-                            session: active.id(),
-                            capabilities: capabilities(
-                                &registry,
-                                config.system.is_some(),
-                                compiled.is_some(),
-                                no_hooks,
-                            ),
-                            mcp_errors: mcp_errors.to_vec(),
-                            hook_errors: Vec::new(),
-                            instructions: config
-                                .system
-                                .as_ref()
-                                .map(|prompt| prompt.sources.clone())
-                                .unwrap_or_default(),
-                        },
-                        &started,
-                    );
-                    turns_taken = turns_taken.saturating_add(compaction.turns_taken);
-                    input = HeadlessInput::Checkpoint {
-                        request: compaction.request,
-                    };
-                };
-                last = finish_headless_execution(
-                    &mut active,
-                    driven,
-                    jsonl_store,
-                    artifact_store.as_ref(),
-                    run_id,
-                    &mcp_errors,
-                    diagnostics,
-                );
-                if records.is_some()
-                    && args.output == Output::Jsonl
-                    && let Some(output) = text_output
-                {
-                    super::headless_jsonl::publish(&last, output)?;
-                }
-                if records.is_none()
-                    || !matches!(last.termination, RunTermination::Done)
-                    || cancel.is_cancelled()
-                {
-                    return Ok(last);
-                }
-            }
-        }
-        Driver::Interactive {
-            seat,
-            between,
-            mut resume_after_root,
-            root_transition,
-            seed_opening_prompt,
-        } => {
-            if matches!(&args.session, SessionChoice::Resume(_))
-                || provider_switch
-                    .as_ref()
-                    .is_some_and(|(change, _)| change.fork.is_some())
+                human.as_deref(),
+                std::mem::take(&mut accept_authority_delta),
+                Some((resume_after_root.take(), &root_transition, &cancel)),
+            )
+            .await?;
+            record_session_selections(
+                &mut active,
+                &effective,
+                super::composition::selected_tools(&args, &effective).cloned(),
+                &selection,
+                &confinement,
+                &clock,
+                sink,
+            )?;
+            if std::mem::take(&mut remember_account)
+                && seat.has_human()
+                && let Some(id) = selection.connection()
             {
+                remember_interactive_account(id, diagnostics);
+            }
+            perimeter = perimeter.with_execution_observation(&observation, probe_evidence.as_ref());
+            let (recovered_epoch_policy, session_policy) =
+                recover_epoch_policy(resumed.as_ref(), policy_source.as_ref())?;
+            collect_epoch_status_providers(
+                status.as_ref(),
+                &effective,
+                skill_trust,
+                (&cwd, exec_environment.clone()),
+                &session_policy,
+                (&session_hook_ports, active.evidence(), &cancel),
+                diagnostics,
+            )
+            .await;
+            let (leased_session_journal, session_journal, session_hooks) = {
+                let hook_effects = ToolEffectPorts::new(
+                    &fs,
+                    session_hook_ports.process(),
+                    active.evidence(),
+                    session_hook_ports.resolver_handle(),
+                    session_hook_ports.one_hop_handle(),
+                    session_hook_ports.duplex_handle(),
+                )
+                .with_secret_values(ego_tools::secrets::from_env());
+                let leased_journal = LeasedSharedJournal::new(
+                    active.writer(),
+                    &clock,
+                    sink,
+                    Producer::Main,
+                    active.state().clone(),
+                );
+                let journal = leased_journal.shared();
+                let hooks = compose_session_hooks(SessionHookInput {
+                    session: active.id(),
+                    cwd: &cwd,
+                    journal: journal.clone(),
+                    run_evidence: active.run_evidence(),
+                    response_evidence: active.evidence(),
+                    admission: Arc::clone(&evidence),
+                    invocation,
+                    gate: gate.clone(),
+                    layers: skill_profile_layers.as_deref(),
+                    hooks_off: no_hooks,
+                    trust: skill_trust,
+                    source: Arc::clone(&source),
+                    ports: Arc::clone(&session_hook_ports),
+                    policy: session_policy,
+                    effects: hook_effects,
+                    mcp_runtime: Some(Arc::clone(&mcp_runtime) as Arc<dyn McpRuntimeBinding>),
+                    cancel: cancel.clone(),
+                    deadline: run_deadline,
+                    instructions_loaded: config.system.is_some(),
+                })
+                .await?;
+                (leased_journal, journal, hooks)
+            };
+            if let Some((change, activated)) = provider_switch.take() {
+                if !seat.activate_session(active.id()) {
+                    return Err(RunTermination::UsageError {
+                        message: "the terminal could not activate the selected provider".into(),
+                    });
+                }
+                *activated = true;
+                complete_provider_switch(change, &session_hooks, status.as_ref(), diagnostics)
+                    .await;
+            }
+            let child_bindings = epoch_child_bindings(
+                &elicitor,
+                &gate,
+                admitted_tools.as_ref(),
+                &mcp_errors,
+                &mcp_runtime,
+            );
+            let mut family_executor = (*child_executor)
+                .clone()
+                .with_live_child_selection(Arc::clone(&selection));
+            family_executor.token_family = Some(active.id());
+            let child_service = compose_child_service(ChildComposition {
+                parent_run: RunId::new(active.id(), invocation.uuid()),
+                parent_session: active.id(),
+                root: child_root.clone(),
+                store: Arc::clone(jsonl_store),
+                executor: Arc::new(family_executor),
+                gate: gate.clone(),
+                bindings: child_bindings,
+                blobs: active.evidence().clone(),
+            });
+            let skill_owner = Arc::new(
+                CliSkillInvocationOwner::new(
+                    child_service,
+                    session_hooks.runtime.clone(),
+                    cancel.clone(),
+                    skill_trust,
+                )
+                .with_token_family(Arc::clone(jsonl_store), active.id())
+                .with_task_blobs(active.evidence().clone())
+                .with_task_waker(background_waker)
+                .with_task_surface(
+                    status
+                        .as_ref()
+                        .and_then(|status| status.seat.background_task_surface()),
+                )
+                .with_task_policy(
+                    policy_source
+                        .capture()
+                        .map_err(|message| RunTermination::Failed { message })?
+                        .snapshot()
+                        .digest(),
+                ),
+            );
+            let model_switch_owner =
+                epoch_model_switch_owner(&session_hooks, status.as_ref(), &selection);
+            let compaction_request = match epoch_start {
+                EpochStart::Compact { request, .. } => Some(request),
+                _ => None,
+            };
+            post_compact_on_adoption(&session_hooks, active.id(), compaction_request, diagnostics)
+                .await;
+            state = session_hooks.state.state();
+            last.session = active.id();
+            last.state = state.clone();
+            last.result = Value::String(String::new());
+            if matches!(epoch_start, EpochStart::New { replay: true, .. }) {
                 replay_interactive_session(&args, seat.as_ref(), &active, text_output, diagnostics);
             }
-            let interactive_metadata =
-                SessionMetadata::new(Arc::clone(jsonl_store), Arc::new(clock));
-            let mut control = seat.take_control();
-            let mut state = opening;
-            let mut last = Ended {
-                termination: RunTermination::Done,
-                session: active.id(),
-                state: state.clone(),
-                result: Value::String(String::new()),
-                selected_session: None,
-                mcp_errors: mcp_errors.clone(),
-            };
-
-            // `ego "explain this failing test"` seeds the first turn; `ego`
-            // alone starts at the prompt. Both are one session — the argument
-            // is a first thing to say, not a different mode.
-            let mut seeded = (!text.trim().is_empty()).then(|| text.clone());
-            let mut resumed = resume_after_root.map(RuntimeResume::Model).or(resume);
-            let mut pending_attachments = if seed_opening_prompt {
-                args.attach.clone()
+            let activation_failed = activate_epoch(
+                &epoch_start,
+                active.id(),
+                seat.as_ref(),
+                sink,
+                &state,
+                EpochCapabilities {
+                    registry: &registry,
+                    system: config.system.as_ref(),
+                    has_schema: compiled.is_some(),
+                    hooks_off: no_hooks,
+                    mcp_errors: &mcp_errors,
+                },
+                diagnostics,
+            );
+            refresh_epoch_status(
+                activation_failed,
+                &epoch_start,
+                status.as_ref(),
+                &selection,
+                &state,
+                diagnostics,
+            );
+            if activation_failed {
+                last.termination = RunTermination::Failed {
+                    message: format!(
+                        "session {} was published but the terminal could not activate it",
+                        active.id()
+                    ),
+                };
+            }
+            // A root saved in this epoch waits for a quiet turn boundary.
+            let mut root_grant_pending = false;
+            let mut root_resume_turn = None;
+            let mut sleeping = SleepingInput::default();
+            let transition = if activation_failed {
+                EpochTransition::Exit
             } else {
-                Vec::new()
-            };
-            let mut epoch_start = EpochStart::Initial;
-            // The owner's option covers the resume it was given for, not a later `/resume`.
-            let mut accept_authority_delta = args.accept_authority_delta;
-            register_context_tool(&args, &effective, &mut registry);
-            let mut checkpoint_pending = false;
-            let mut last_generation_request = None;
-            let mut automatic_compaction_failed = false;
-            // The prompt-cache deadline of the last idle compaction attempt.
-            let mut idle_compaction_attempt = None;
-
-            // Borrow-scoped session authorities live in one lexical epoch.
-            // Only owned transition data crosses the boundary where the
-            // replaceable ActiveSession is mutated or replaced.
-            'sessions: loop {
-                // Judge grants never cross epochs. The executing turn restores
-                // owner grants only from this session's durable receipts.
-                let residual = Some(ResidualWriteDesk::with_limits(effective.residual_limits));
-                let sandbox_grants = SeatSandboxGrants::for_seat(
-                    Arc::clone(&seat),
-                    crate::config::ego_home().map(|home| {
-                        (
-                            Arc::new(crate::acp_sandbox_grants::FileSandboxGrants::new(home))
-                                as Arc<dyn ego_acp_durable::sandbox::SandboxGrantStore>,
-                            confinement.workspace().as_path().to_path_buf(),
-                        )
-                    }),
-                    effective.permissions.clone(),
-                    effective.deny_prompts,
-                );
-                let (transition, source_state, session_end) = {
-                    let (session_hook_ports, observation, probe_evidence) = effect_scope(
-                        &confinement,
-                        active.evidence(),
-                        &cancel,
-                        run_deadline,
-                        None,
-                        None,
-                    )
-                    .await?;
-                    let wake_seat = Arc::clone(&seat);
-                    let background_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                        wake_seat.wake_background_exec();
-                    });
-                    session_hook_ports.set_background_waker(Arc::clone(&background_waker));
-                    // A live MCP task wakes the idle seat at its poll time;
-                    // dropping the timer with this epoch stops it.
-                    let _mcp_task_wake = mcp_task_port.as_ref().map(|port| {
-                        super::mcp_task_wake::McpTaskWake::start(
-                            Arc::clone(port),
-                            Arc::clone(&background_waker),
-                        )
-                    });
-                    let human = seat_human(&seat, effective.deny_prompts);
-                    admit_saved_session_policy(
-                        &mut active,
-                        &observation,
-                        &effective,
-                        &root,
-                        (&clock, sink),
-                        diagnostics,
-                        human.as_deref(),
-                        std::mem::take(&mut accept_authority_delta),
-                        Some((resume_after_root.take(), &root_transition, &cancel)),
-                    )
-                    .await?;
-                    record_session_selections(
-                        &mut active,
-                        &effective,
-                        super::composition::selected_tools(&args, &effective).cloned(),
-                        &selection,
-                        &confinement,
-                        &clock,
-                        sink,
-                    )?;
-                    perimeter =
-                        perimeter.with_execution_observation(&observation, probe_evidence.as_ref());
-                    let (recovered_epoch_policy, session_policy) =
-                        recover_epoch_policy(resumed.as_ref(), policy_source.as_ref())?;
-                    collect_epoch_status_providers(
-                        status.as_ref(),
-                        &effective,
-                        skill_trust,
-                        (&cwd, exec_environment.clone()),
-                        &session_policy,
-                        (&session_hook_ports, active.evidence(), &cancel),
-                        diagnostics,
-                    )
-                    .await;
-                    let (leased_session_journal, session_journal, session_hooks) = open_session_hooks!(
-                        active,
-                        active.state().clone(),
-                        session_hook_ports,
-                        session_policy
-                    );
-                    if let Some((change, activated)) = provider_switch.take() {
-                        if !seat.activate_session(active.id()) {
-                            return Err(RunTermination::UsageError {
-                                message: "the terminal could not activate the selected provider"
-                                    .into(),
-                            });
-                        }
-                        *activated = true;
-                        complete_provider_switch(
-                            change,
-                            &session_hooks,
-                            status.as_ref(),
-                            diagnostics,
-                        )
-                        .await;
-                    }
-                    let child_bindings = epoch_child_bindings(
-                        &elicitor,
-                        &gate,
-                        admitted_tools.as_ref(),
-                        &mcp_errors,
-                        &mcp_runtime,
-                    );
-                    let mut family_executor = (*child_executor)
-                        .clone()
-                        .with_live_child_selection(Arc::clone(&selection));
-                    family_executor.token_family = Some(active.id());
-                    let child_service = compose_child_service(ChildComposition {
-                        parent_run: RunId::new(active.id(), invocation.uuid()),
-                        parent_session: active.id(),
-                        root: child_root.clone(),
-                        store: Arc::clone(jsonl_store),
-                        executor: Arc::new(family_executor),
-                        gate: gate.clone(),
-                        bindings: child_bindings,
-                        blobs: active.evidence().clone(),
-                    });
-                    let skill_owner = Arc::new(
-                        CliSkillInvocationOwner::new(
-                            child_service,
-                            session_hooks.runtime.clone(),
-                            cancel.clone(),
-                            skill_trust,
-                        )
-                        .with_token_family(Arc::clone(jsonl_store), active.id())
-                        .with_task_blobs(active.evidence().clone())
-                        .with_task_waker(background_waker)
-                        .with_task_surface(
-                            status
-                                .as_ref()
-                                .and_then(|status| status.seat.background_task_surface()),
-                        )
-                        .with_task_policy(
-                            policy_source
-                                .capture()
-                                .map_err(|message| RunTermination::Failed { message })?
-                                .snapshot()
-                                .digest(),
-                        ),
-                    );
-                    let model_switch_owner =
-                        epoch_model_switch_owner(&session_hooks, status.as_ref(), &selection);
-                    dispatch_post_compact_hook(&epoch_start, &session_hooks, diagnostics).await;
-                    state = session_hooks.state.state();
-                    last.session = active.id();
-                    last.state = state.clone();
-                    last.result = Value::String(String::new());
-                    if matches!(epoch_start, EpochStart::New { replay: true, .. }) {
-                        replay_interactive_session(
-                            &args,
-                            seat.as_ref(),
-                            &active,
-                            text_output,
-                            diagnostics,
-                        );
-                    }
-                    let activation_failed = activate_epoch(
-                        &epoch_start,
-                        active.id(),
-                        seat.as_ref(),
-                        sink,
-                        &state,
-                        EpochCapabilities {
-                            registry: &registry,
-                            system: config.system.as_ref(),
-                            has_schema: compiled.is_some(),
-                            hooks_off: no_hooks,
-                            mcp_errors: &mcp_errors,
-                        },
-                        diagnostics,
-                    );
-                    refresh_epoch_status(
-                        activation_failed,
-                        &epoch_start,
-                        status.as_ref(),
-                        &selection,
-                        &state,
-                        diagnostics,
-                    );
-                    if activation_failed {
-                        last.termination = RunTermination::Failed {
-                            message: format!(
-                                "session {} was published but the terminal could not activate it",
-                                active.id()
-                            ),
-                        };
-                    }
-                    // A root saved in this epoch waits for a quiet turn boundary.
-                    let mut root_grant_pending = false;
-                    let mut root_resume_turn = None;
-                    let mut sleep_until = None;
-                    let mut sleeping_inputs = std::collections::VecDeque::new();
-                    let transition = if activation_failed {
-                        EpochTransition::Exit
+                'epoch: loop {
+                    let resumed_turn = if sleeping.until.is_none() {
+                        resumed.take()
                     } else {
-                        'epoch: loop {
-                            let resumed_turn = if sleep_until.is_none() {
-                                resumed.take()
-                            } else {
-                                None
-                            };
-                            let queued = sleep_until.is_none()
-                                && has_admitted_interactive_input(resumed_turn.as_ref(), &state);
-                            let asked = if queued {
-                                None
-                            } else if sleep_until.is_none()
-                                && sleeping_inputs.is_empty()
-                                && let Some(input) =
-                                    take_pending_checkpoint(&mut checkpoint_pending)
-                            {
-                                Some(input)
-                            } else {
-                                let pending_work = interactive_work_pending(&control, &state);
-                                // The snapshot reads model facts from disk; skip it
-                                // on every idle read while idle compaction is off.
-                                let idle = effective
-                                    .compaction
-                                    .idle
-                                    .then(|| selection.snapshot().ok())
-                                    .flatten()
-                                    .map(|selected| IdleCompactionWatch {
-                                        config: &effective.compaction,
-                                        state: &state,
-                                        model: selected.identity.0,
-                                        attempted: &mut idle_compaction_attempt,
-                                        clock: &clock,
-                                    });
-                                let (line, model_compaction, automatic_compaction) =
-                                    if let Some(deadline) = sleep_until {
-                                        seat.idle();
-                                        match (std::time::Instant::now() < deadline)
-                                            .then(|| seat.read_before(deadline))
-                                            .flatten()
-                                        {
-                                            None => {
-                                                sleep_until = None;
-                                                diagnostics
-                                                    .note("Sleep ended; releasing queued input.");
-                                                continue;
-                                            }
-                                            Some(line) => (line, false, None),
-                                        }
-                                    } else if let Some(line) = sleeping_inputs.pop_front() {
-                                        (line, false, None)
-                                    } else {
-                                        next_interactive_command(
-                                            (seat.as_ref(), diagnostics),
-                                            status.as_ref(),
-                                            &state,
-                                            &args,
-                                            &mut seeded,
-                                            pending_work,
-                                            (automatic_compaction_failed, &last.termination),
-                                            idle,
-                                            effective.compaction.threshold,
-                                        )
-                                    };
-                                if let repl::Line::HostCommand(repl::HostCommand::Sleep(duration)) =
-                                    line
-                                {
-                                    sleep_until = Some(std::time::Instant::now() + duration);
-                                    diagnostics.note(&format!(
-                                        "Sleeping for {} min; submissions are held until then.",
-                                        duration.as_secs() / 60
-                                    ));
-                                    continue;
-                                }
-                                if sleep_until.is_some()
-                                    && !matches!(
-                                        &line,
-                                        repl::Line::Ended
-                                            | repl::Line::Interrupted
-                                            | repl::Line::Blank
-                                            | repl::Line::Refused(_)
-                                            | repl::Line::HostCommand(repl::HostCommand::Images(_))
-                                    )
-                                {
-                                    if !matches!(
-                                        &line,
-                                        repl::Line::HostCommand(
-                                            repl::HostCommand::BackgroundExecSettled
-                                        )
-                                    ) || !sleeping_inputs.iter().any(|queued| {
-                                        matches!(
-                                            queued,
-                                            repl::Line::HostCommand(
-                                                repl::HostCommand::BackgroundExecSettled
-                                            )
-                                        )
-                                    }) {
-                                        sleeping_inputs.push_back(line);
-                                        diagnostics.note(&format!(
-                                            "Held until sleep ends ({} queued).",
-                                            sleeping_inputs.len()
-                                        ));
-                                    }
-                                    continue;
-                                }
-
-                                if let Some(residual) = &residual {
-                                    perimeter = perimeter.with_residual_grants(&residual.grants());
-                                }
-
-                                match dispatch_interactive_command(
-                                    InteractiveCommand {
-                                        args: &args,
-                                        active: &active,
-                                        pending_attachments: &mut pending_attachments,
-                                        seat: &seat,
-                                        source: &source,
-                                        confinement: &confinement,
-                                        run_deadline,
-                                        last: &mut last,
-                                        state: &mut state,
-                                        diagnostics,
-                                        interactive_metadata: &interactive_metadata,
-                                        leased_session_journal: &leased_session_journal,
-                                        session_journal: &session_journal,
-                                        interactive_metadata_ceilings:
-                                            &interactive_metadata_ceilings,
-                                        status: &status,
-                                        selection: &selection,
-                                        skills: &skills,
-                                        effective: &effective,
-                                        jsonl_store,
-                                        exec_environment: exec_environment.clone(),
-                                        registry: &mut registry,
-                                        session_hooks: &session_hooks,
-                                        model_switch_owner: model_switch_owner.clone(),
-                                        policy_application: &policy_application,
-                                        text_output,
-                                        session_hook_ports: &session_hook_ports,
-                                        mcp_task_port: mcp_task_port.as_ref(),
-                                        session_evidence: active.evidence(),
-                                        task_owner: &skill_owner,
-                                        skill_profile_layers: &skill_profile_layers,
-                                        perimeter: &perimeter,
-                                        mcp_registry,
-                                        session_mcp: &mut session_mcp,
-                                        disabled_mcp: &mut disabled_mcp,
-                                        root: &root,
-                                        cwd: &cwd,
-                                        clock: &clock,
-                                        config: &mut config,
-                                        refresh_prompt: &mut refresh_prompt,
-                                        automatic_compaction_failed:
-                                            &mut automatic_compaction_failed,
-                                        policy_source: &policy_source,
-                                        gate: &gate,
-                                        evidence: &evidence,
-                                        invocation,
-                                        admitted_tools: &admitted_tools,
-                                        mcp_runtime: &(mcp_runtime.clone()
-                                            as Arc<dyn McpRuntimeBinding>),
-                                        skill_resource_roots: &skill_resource_roots,
-                                        last_generation_request: &last_generation_request,
-                                        elicitor: &elicitor,
-                                        judge_available,
-                                        skill_trust,
-                                        control: &mut control,
-                                        checkpoint_pending: &mut checkpoint_pending,
-                                    },
-                                    line,
-                                    (pending_work, model_compaction, automatic_compaction),
+                        None
+                    };
+                    let queued = sleeping.until.is_none()
+                        && has_admitted_interactive_input(resumed_turn.as_ref(), &state);
+                    let asked = if queued {
+                        None
+                    } else if sleeping.until.is_none()
+                        && sleeping.queued.is_empty()
+                        && let Some(input) = take_pending_checkpoint(&mut checkpoint_pending)
+                    {
+                        Some(input)
+                    } else {
+                        let pending_work = interactive_work_pending(&control, &state);
+                        // The snapshot reads model facts from disk; skip it
+                        // on every idle read while idle compaction is off.
+                        let idle = effective
+                            .compaction
+                            .idle
+                            .then(|| selection.snapshot().ok())
+                            .flatten()
+                            .map(|selected| IdleCompactionWatch {
+                                config: &effective.compaction,
+                                state: &state,
+                                model: selected.identity.0,
+                                attempted: &mut idle_compaction_attempt,
+                                clock: &clock,
+                            });
+                        let Some((line, model_compaction, automatic_compaction)) =
+                            sleeping.next(seat.as_ref(), diagnostics, || {
+                                next_interactive_command(
+                                    seat.as_ref(),
+                                    status.as_ref(),
+                                    &state,
+                                    &args,
+                                    &mut seeded,
+                                    pending_work,
+                                    (automatic_compaction_failed, &last.termination),
+                                    idle,
+                                    effective.compaction.threshold,
                                 )
-                                .await?
-                                {
-                                    CommandOutcome::Continue => continue,
-                                    CommandOutcome::Input(input) => Some(input),
-                                    CommandOutcome::Transition(transition) => {
-                                        break 'epoch *transition;
-                                    }
-                                }
-                            };
+                            })
+                        else {
+                            continue;
+                        };
 
-                            // Fresh work can retry a transient failure; a successor
-                            // or root revocation re-arms recovery at its transition.
-                            if asked.as_ref().is_some_and(|input| {
-                                !matches!(
-                                    input,
-                                    InteractiveTurnInput::Checkpoint
-                                        | InteractiveTurnInput::OwnedWake
-                                )
-                            }) || !state.unacknowledged_prompts().is_empty()
-                            {
-                                automatic_compaction_failed = false;
-                            }
-                            let checkpoint_turn =
-                                matches!(asked, Some(InteractiveTurnInput::Checkpoint));
-                            let (exit, next_perimeter, readmission) = drive_interactive_turn_phase(
-                                InteractiveTurnPhase {
-                                    root_transition: &root_transition,
-                                    seat: seat.as_ref(),
-                                    status: status.as_ref(),
-                                    confinement: &confinement,
-                                    active: &active,
-                                    run_deadline,
-                                    residual: residual.clone(),
-                                    sandbox_grants: sandbox_grants.clone(),
-                                    perimeter,
-                                    session_hook_ports: &session_hook_ports,
-                                    pending_attachments: &mut pending_attachments,
-                                    source: &source,
-                                    cwd: &cwd,
-                                    diagnostics,
-                                    text_output,
-                                    state: &mut state,
-                                    args: &args,
-                                    effective: &effective,
-                                    policy_source: &policy_source,
-                                    gate: &gate,
-                                    config: &config,
-                                    evidence: &evidence,
-                                    invocation,
-                                    registry: &registry,
-                                    skills: skills.as_deref(),
-                                    mcp_registry,
-                                    session_mcp: &session_mcp,
-                                    disabled_mcp: &disabled_mcp,
-                                    admitted_tools: &admitted_tools,
-                                    mcp_runtime: mcp_runtime.as_ref(),
-                                    skill_resource_roots: &skill_resource_roots,
-                                    elicitor: &elicitor,
-                                    judge_available,
-                                    skill_trust,
-                                    session_hooks: &session_hooks,
-                                    session_journal: &session_journal,
-                                    interactive_metadata: &interactive_metadata,
-                                    leased_session_journal: &leased_session_journal,
-                                    skill_owner: skill_owner.clone(),
-                                    mcp_task_port: mcp_task_port.clone(),
-                                    refresh_prompt: &mut refresh_prompt,
-                                    control: &mut control,
-                                    turns: &turns,
-                                    last_generation_request: &mut last_generation_request,
-                                    policy_selection: &policy_selection,
-                                    selection: &selection,
-                                    model_switch_owner: model_switch_owner.as_ref(),
-                                    policy_application: policy_application.as_deref(),
-                                    between,
-                                    cancel: &cancel,
-                                    last: &mut last,
-                                    mcp_errors: &mcp_errors,
-                                    jsonl_store,
-                                    root: &root,
-                                    clock: &clock,
-                                    skill_profile_layers: skill_profile_layers.as_deref(),
-                                },
-                                resumed_turn,
-                                asked,
-                            )
-                            .await?;
-                            perimeter = next_perimeter;
-                            // As headless: a successor compacts again only when it is
-                            // cut. One that finishes above the threshold waits for input.
-                            if checkpoint_turn
-                                && !matches!(
-                                    last.termination,
-                                    RunTermination::ContextOverflow { .. }
-                                )
-                            {
-                                automatic_compaction_failed = true;
-                            }
-                            let granted = match readmission {
-                                Some(RootReadmission::Grant { resume }) => {
-                                    root_resume_turn = resume.or(root_resume_turn);
-                                    true
-                                }
-                                Some(RootReadmission::Revoke(path)) => {
-                                    break 'epoch EpochTransition::RevokeRoot { path };
-                                }
-                                None => false,
-                            };
-                            if exit {
-                                break 'epoch EpochTransition::Exit;
-                            }
-                            root_grant_pending |= granted;
-                            if root_grant_pending {
-                                // Re-admission ends this epoch's effect owners, so
-                                // it never stops background work the owner started.
-                                if state.detached_execs.values().any(Option::is_none)
-                                    || skill_owner
-                                        .has_unsettled_tasks()
-                                        .map_err(|message| RunTermination::Failed { message })?
-                                {
-                                    if granted {
-                                        diagnostics.note(
-                                            "Root saved; ego re-admits this session when background work ends",
-                                        );
-                                    }
-                                } else {
-                                    break 'epoch EpochTransition::GrantRoot {
-                                        resume: root_resume_turn,
-                                    };
-                                }
+                        // The current command was removed from the sleep queue.
+                        // A transition must not discard the commands still held there.
+                        let held_input_pending = !sleeping.queued.is_empty();
+                        let pending_work = pending_work || held_input_pending;
+                        if held_input_pending
+                            && matches!(&line, repl::Line::HostCommand(repl::HostCommand::Config(arguments)) if arguments.starts_with("roots revoke "))
+                        {
+                            diagnostics.note(
+                                "cannot revoke a root while input is held; wait for it to finish",
+                            );
+                            continue;
+                        }
+
+                        if let Some(residual) = &residual {
+                            perimeter = perimeter.with_residual_grants(&residual.grants());
+                        }
+
+                        match dispatch_interactive_command(
+                            InteractiveCommand {
+                                args: &args,
+                                active: &active,
+                                pending_attachments: &mut pending_attachments,
+                                seat: &seat,
+                                source: &source,
+                                confinement: &confinement,
+                                run_deadline,
+                                last: &mut last,
+                                state: &mut state,
+                                diagnostics,
+                                interactive_metadata: &interactive_metadata,
+                                leased_session_journal: &leased_session_journal,
+                                session_journal: &session_journal,
+                                interactive_metadata_ceilings: &interactive_metadata_ceilings,
+                                status: &status,
+                                selection: &selection,
+                                skills: &skills,
+                                effective: &effective,
+                                jsonl_store,
+                                exec_environment: exec_environment.clone(),
+                                registry: &mut registry,
+                                session_hooks: &session_hooks,
+                                model_switch_owner: model_switch_owner.clone(),
+                                policy_application: &policy_application,
+                                text_output,
+                                session_hook_ports: &session_hook_ports,
+                                mcp_task_ledger: mcp_task_ledger.as_ref(),
+                                session_evidence: active.evidence(),
+                                task_owner: &skill_owner,
+                                skill_profile_layers: &skill_profile_layers,
+                                perimeter: &perimeter,
+                                mcp_registry,
+                                session_mcp: &mut session_mcp,
+                                disabled_mcp: &mut disabled_mcp,
+                                root: &root,
+                                cwd: &cwd,
+                                clock: &clock,
+                                config: &mut config,
+                                refresh_prompt: &mut refresh_prompt,
+                                automatic_compaction_failed: &mut automatic_compaction_failed,
+                                policy_source: &policy_source,
+                                gate: &gate,
+                                evidence: &evidence,
+                                invocation,
+                                admitted_tools: &admitted_tools,
+                                mcp_runtime: &(mcp_runtime.clone() as Arc<dyn McpRuntimeBinding>),
+                                last_generation_request: &last_generation_request,
+                                elicitor: &elicitor,
+                                judge_available,
+                                skill_trust,
+                                control: &mut control,
+                                checkpoint_pending: &mut checkpoint_pending,
+                            },
+                            line,
+                            (pending_work, model_compaction, automatic_compaction),
+                        )
+                        .await?
+                        {
+                            CommandOutcome::Continue => continue,
+                            CommandOutcome::Input(input) => Some(input),
+                            CommandOutcome::Transition(transition) => {
+                                break 'epoch *transition;
                             }
                         }
                     };
 
-                    drop(model_switch_owner);
-                    let session_end = end_session_epoch(
-                        &skill_owner,
-                        &session_hooks,
-                        recovered_epoch_policy,
-                        policy_source.as_ref(),
-                        active.id(),
-                    )
-                    .await;
-                    drop(skill_owner);
-                    drop(session_hooks);
-                    drop(session_journal);
-                    let source_state = leased_session_journal
-                        .try_into_state()
-                        .map_err(hook_journal_termination)?;
-                    // MCP tasks belong to the session that started them. A root
-                    // change keeps the session; every other transition ends it.
-                    if let Some(port) = &mcp_task_port
-                        && !matches!(
-                            transition,
-                            EpochTransition::RevokeRoot { .. } | EpochTransition::GrantRoot { .. }
+                    // Fresh work can retry a transient failure; a successor
+                    // or root revocation re-arms recovery at its transition.
+                    if asked.as_ref().is_some_and(|input| {
+                        !matches!(
+                            input,
+                            InteractiveTurnInput::Checkpoint | InteractiveTurnInput::OwnedWake
                         )
+                    }) || !state.unacknowledged_prompts().is_empty()
                     {
-                        let fs = OsFs;
-                        let effects = ToolEffectPorts::new(
-                            &fs,
-                            session_hook_ports.process(),
-                            active.evidence(),
-                            session_hook_ports.resolver_handle(),
-                            session_hook_ports.one_hop_handle(),
-                            session_hook_ports.duplex_handle(),
-                        );
-                        port.cancel_all(effects).await;
-                    }
-                    drop(session_hook_ports);
-                    (transition, source_state, session_end)
-                };
-
-                match transition {
-                    EpochTransition::RevokeRoot { path } => {
-                        // The lexical epoch has dropped every old effect owner and
-                        // settled its child trees. Re-enter admission through the
-                        // existing outer same-session loop; never mutate a live guard.
-                        session_end?;
-                        active.replace_state(source_state);
-                        let meta = root_revocation::revoke(
-                            &mut active,
-                            path,
-                            &args,
-                            &clock,
-                            sink,
-                            jsonl_store,
-                        )?;
-                        last.state = active.state().clone();
-                        last.termination = RunTermination::Done;
-                        last.selected_session = Some(meta.into());
-                        seat.restore_control(control);
-                        diagnostics
-                            .note("Root revoked; children stopped; rebuilding session authority");
-                        break 'sessions Ok(last);
-                    }
-                    EpochTransition::GrantRoot { resume } => {
-                        // The same boundary as revocation: this epoch's effect
-                        // owners are gone, and the outer loop admits the session
-                        // again from its journal and config. No live guard changes.
-                        session_end?;
-                        active.replace_state(source_state);
-                        let meta = jsonl_store
-                            .readable_meta(&active.id())
-                            .map_err(|error| RunTermination::Failed {
-                                message: error.to_string(),
-                            })?
-                            .ok_or_else(|| RunTermination::Failed {
-                                message: "granted session metadata is unavailable".into(),
-                            })?;
-                        last.state = active.state().clone();
-                        last.selected_session = Some(SessionReadmission::Resume {
-                            meta: Box::new(meta),
-                            root_resume: resume,
-                        });
-                        seat.restore_control(control);
-                        diagnostics.note("Root granted; rebuilding session authority");
-                        break 'sessions Ok(last);
-                    }
-                    EpochTransition::Exit => {
-                        finish_interactive_session(
-                            &mut active,
-                            &mut last,
-                            source_state,
-                            session_end,
-                            None,
-                        );
-                        break 'sessions Ok(last);
-                    }
-                    EpochTransition::Resume { meta } => {
-                        finish_interactive_session(
-                            &mut active,
-                            &mut last,
-                            source_state,
-                            session_end,
-                            Some((meta, seat.as_ref(), control)),
-                        );
-                        break 'sessions Ok(last);
-                    }
-                    EpochTransition::SwitchProvider(change) => {
-                        if session_end.is_ok() {
-                            last.selected_session =
-                                Some(SessionReadmission::SwitchProvider(change));
-                            seat.restore_control(control);
-                        }
-                        finish_interactive_session(
-                            &mut active,
-                            &mut last,
-                            source_state,
-                            session_end,
-                            None,
-                        );
-                        break 'sessions Ok(last);
-                    }
-                    transition => {
-                        // The failure flag and the last ending belong to the
-                        // source. A successor compacts again once it measured
-                        // usage (1076-c308); /clear, /new and /fork start quiet.
                         automatic_compaction_failed = false;
-                        last.termination = RunTermination::Done;
-                        epoch_start = activate_session_transition(
-                            transition,
-                            &mut active,
-                            source_state,
-                            session_end,
-                            CompactionActivation {
-                                evidence: &evidence,
-                                run_context: &run_context,
-                                diagnostics,
-                                skills: skills.as_deref(),
-                                registry: &mut registry,
-                                config: &mut config,
-                            },
-                        )?;
+                    }
+                    let checkpoint_turn = matches!(asked, Some(InteractiveTurnInput::Checkpoint));
+                    let (exit, next_perimeter, readmission) = drive_interactive_turn_phase(
+                        InteractiveTurnPhase {
+                            root_transition: &root_transition,
+                            seat: seat.as_ref(),
+                            status: status.as_ref(),
+                            confinement: &confinement,
+                            active: &active,
+                            run_deadline,
+                            residual: residual.clone(),
+                            sandbox_grants: sandbox_grants.clone(),
+                            perimeter,
+                            session_hook_ports: &session_hook_ports,
+                            pending_attachments: &mut pending_attachments,
+                            source: &source,
+                            cwd: &cwd,
+                            diagnostics,
+                            text_output,
+                            state: &mut state,
+                            args: &args,
+                            effective: &effective,
+                            policy_source: &policy_source,
+                            gate: &gate,
+                            config: &config,
+                            evidence: &evidence,
+                            invocation,
+                            registry: &registry,
+                            skills: skills.as_deref(),
+                            mcp_registry,
+                            session_mcp: &session_mcp,
+                            disabled_mcp: &disabled_mcp,
+                            admitted_tools: &admitted_tools,
+                            mcp_runtime: mcp_runtime.as_ref(),
+                            elicitor: &elicitor,
+                            judge_available,
+                            skill_trust,
+                            session_hooks: &session_hooks,
+                            session_journal: &session_journal,
+                            interactive_metadata: &interactive_metadata,
+                            leased_session_journal: &leased_session_journal,
+                            skill_owner: skill_owner.clone(),
+                            mcp_task_ledger: mcp_task_ledger.clone(),
+                            refresh_prompt: &mut refresh_prompt,
+                            control: &mut control,
+                            turns: &turns,
+                            last_generation_request: &mut last_generation_request,
+                            policy_selection: &policy_selection,
+                            selection: &selection,
+                            model_switch_owner: model_switch_owner.as_ref(),
+                            policy_application: policy_application.as_deref(),
+                            between,
+                            cancel: &cancel,
+                            last: &mut last,
+                            mcp_errors: &mcp_errors,
+                            jsonl_store,
+                            root: &root,
+                            clock: &clock,
+                            skill_profile_layers: skill_profile_layers.as_deref(),
+                        },
+                        resumed_turn,
+                        asked,
+                    )
+                    .await?;
+                    perimeter = next_perimeter;
+                    // As headless: a successor compacts again only when it is
+                    // cut. One that finishes above the threshold waits for input.
+                    if checkpoint_turn
+                        && !matches!(last.termination, RunTermination::ContextOverflow { .. })
+                    {
+                        automatic_compaction_failed = true;
+                    }
+                    let granted = match readmission {
+                        Some(RootReadmission::Grant { resume }) => {
+                            root_resume_turn = resume.or(root_resume_turn);
+                            true
+                        }
+                        Some(RootReadmission::Revoke(path)) => {
+                            break 'epoch EpochTransition::RevokeRoot { path };
+                        }
+                        None => false,
+                    };
+                    if exit {
+                        break 'epoch EpochTransition::Exit;
+                    }
+                    root_grant_pending |= granted;
+                    if root_grant_pending {
+                        // Re-admission ends this epoch's effect owners, so
+                        // it never stops background work the owner started.
+                        if state.detached_execs.values().any(Option::is_none)
+                            || skill_owner
+                                .has_unsettled_tasks()
+                                .map_err(|message| RunTermination::Failed { message })?
+                        {
+                            if granted {
+                                diagnostics.note(
+                                    "Root saved; ego re-admits this session when background work ends",
+                                );
+                            }
+                        } else {
+                            break 'epoch EpochTransition::GrantRoot {
+                                resume: root_resume_turn,
+                            };
+                        }
                     }
                 }
+            };
+
+            drop(model_switch_owner);
+            let session_end = end_session_epoch(
+                &skill_owner,
+                &session_hooks,
+                recovered_epoch_policy,
+                policy_source.as_ref(),
+                active.id(),
+            )
+            .await;
+            drop(skill_owner);
+            drop(session_hooks);
+            drop(session_journal);
+            let source_state = leased_session_journal
+                .try_into_state()
+                .map_err(hook_journal_termination)?;
+            carried_session_ports = Box::pin(settle_epoch_effects(
+                &transition,
+                &source_state,
+                active.evidence(),
+                mcp_task_ledger.as_deref(),
+                session_hook_ports,
+            ))
+            .await;
+            (transition, source_state, session_end)
+        };
+
+        match transition {
+            EpochTransition::RevokeRoot { path } => {
+                // The lexical epoch has dropped every old effect owner and
+                // settled its child trees. Re-enter admission through the
+                // existing outer same-session loop; never mutate a live guard.
+                session_end?;
+                active.replace_state(source_state);
+                let meta =
+                    root_revocation::revoke(&mut active, path, &args, &clock, sink, jsonl_store)?;
+                last.state = active.state().clone();
+                last.termination = RunTermination::Done;
+                last.selected_session = Some(meta.into());
+                seat.restore_control(control);
+                diagnostics.note("Root revoked; children stopped; rebuilding session authority");
+                break 'sessions Ok(last);
+            }
+            EpochTransition::GrantRoot { resume } => {
+                // The same boundary as revocation: this epoch's effect
+                // owners are gone, and the outer loop admits the session
+                // again from its journal and config. No live guard changes.
+                session_end?;
+                active.replace_state(source_state);
+                let meta = jsonl_store
+                    .readable_meta(&active.id())
+                    .map_err(|error| RunTermination::Failed {
+                        message: error.to_string(),
+                    })?
+                    .ok_or_else(|| RunTermination::Failed {
+                        message: "granted session metadata is unavailable".into(),
+                    })?;
+                last.state = active.state().clone();
+                last.selected_session = Some(SessionReadmission::Resume {
+                    meta: Box::new(meta),
+                    root_resume: resume,
+                });
+                seat.restore_control(control);
+                diagnostics.note("Root granted; rebuilding session authority");
+                break 'sessions Ok(last);
+            }
+            EpochTransition::Exit => {
+                finish_interactive_session(&mut active, &mut last, source_state, session_end, None);
+                break 'sessions Ok(last);
+            }
+            EpochTransition::Resume { meta } => {
+                finish_interactive_session(
+                    &mut active,
+                    &mut last,
+                    source_state,
+                    session_end,
+                    Some((meta.into(), seat.as_ref(), control)),
+                );
+                break 'sessions Ok(last);
+            }
+            EpochTransition::Fresh {
+                target,
+                cleared_source,
+            } => {
+                finish_interactive_session(
+                    &mut active,
+                    &mut last,
+                    source_state,
+                    session_end,
+                    Some((
+                        SessionReadmission::New {
+                            target,
+                            cleared_source,
+                        },
+                        seat.as_ref(),
+                        control,
+                    )),
+                );
+                break 'sessions Ok(last);
+            }
+            EpochTransition::SwitchProvider(change) => {
+                if session_end.is_ok() {
+                    last.selected_session = Some(SessionReadmission::SwitchProvider(change));
+                    seat.restore_control(control);
+                }
+                finish_interactive_session(&mut active, &mut last, source_state, session_end, None);
+                break 'sessions Ok(last);
+            }
+            transition => {
+                // The failure flag and the last ending belong to the
+                // source. A successor compacts again once it measured
+                // usage (1076-c308); /clear, /new and /fork start quiet.
+                automatic_compaction_failed = false;
+                last.termination = RunTermination::Done;
+                epoch_start = activate_session_transition(
+                    transition,
+                    &mut active,
+                    source_state,
+                    session_end,
+                    CompactionActivation {
+                        evidence: &evidence,
+                        run_context: &run_context,
+                        diagnostics,
+                        skills: skills.as_deref(),
+                        registry: &mut registry,
+                        config: &mut config,
+                    },
+                )?;
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct SleepingInput {
+    until: Option<Instant>,
+    queued: std::collections::VecDeque<repl::Line>,
+}
+
+impl SleepingInput {
+    fn next(
+        &mut self,
+        seat: &dyn InteractiveSeat,
+        diagnostics: &dyn Diagnostics,
+        read: impl FnOnce() -> (repl::Line, bool, Option<AutomaticCompaction>),
+    ) -> Option<(repl::Line, bool, Option<AutomaticCompaction>)> {
+        let (line, model_compaction, automatic_compaction) = if let Some(deadline) = self.until {
+            seat.idle();
+            match (std::time::Instant::now() < deadline)
+                .then(|| seat.read_before(deadline))
+                .flatten()
+            {
+                None => {
+                    self.until = None;
+                    diagnostics.note("Sleep ended; releasing queued input.");
+                    return None;
+                }
+                Some(line) => (line, false, None),
+            }
+        } else if let Some(line) = self.queued.pop_front() {
+            (line, false, None)
+        } else {
+            read()
+        };
+        if let repl::Line::HostCommand(repl::HostCommand::Sleep(duration)) = line {
+            self.until = Some(std::time::Instant::now() + duration);
+            diagnostics.note(&format!(
+                "Sleeping for {} min; submissions are held until then.",
+                duration.as_secs() / 60
+            ));
+            return None;
+        }
+        if self.until.is_some()
+            && !matches!(
+                &line,
+                repl::Line::Ended
+                    | repl::Line::Interrupted
+                    | repl::Line::Blank
+                    | repl::Line::Refused(_)
+                    | repl::Line::HostCommand(repl::HostCommand::Images(_))
+            )
+        {
+            if !matches!(
+                &line,
+                repl::Line::HostCommand(repl::HostCommand::BackgroundExecSettled)
+            ) || !self.queued.iter().any(|queued| {
+                matches!(
+                    queued,
+                    repl::Line::HostCommand(repl::HostCommand::BackgroundExecSettled)
+                )
+            }) {
+                self.queued.push_back(line);
+                diagnostics.note(&format!(
+                    "Held until sleep ends ({} queued).",
+                    self.queued.len()
+                ));
+            }
+            return None;
+        }
+        Some((line, model_compaction, automatic_compaction))
+    }
+}
+
+async fn settle_epoch_effects(
+    transition: &EpochTransition<'_>,
+    source_state: &SessionState,
+    evidence: &SessionEvidenceStore,
+    mcp_task_ledger: Option<&ego_core::mcp::McpTaskLedger>,
+    session_hook_ports: Arc<RunEffectPorts>,
+) -> Option<Arc<RunEffectPorts>> {
+    // MCP tasks belong to the session that started them. A root
+    // change keeps the session; every other transition ends it.
+    if let Some(port) = mcp_task_ledger
+        && !matches!(
+            transition,
+            EpochTransition::RevokeRoot { .. } | EpochTransition::GrantRoot { .. }
+        )
+    {
+        let fs = OsFs;
+        let effects = ToolEffectPorts::new(
+            &fs,
+            session_hook_ports.process(),
+            evidence,
+            session_hook_ports.resolver_handle(),
+            session_hook_ports.one_hop_handle(),
+            session_hook_ports.duplex_handle(),
+        );
+        port.cancel_all(effects).await;
+    }
+    // A compaction seeds the successor with the source's
+    // unsettled execs; their live processes stay with it.
+    if matches!(transition, EpochTransition::Compact { .. })
+        && source_state
+            .unsettled_detached_execs()
+            .iter()
+            .any(|id| !source_state.stopped_background_execs.contains(id))
+    {
+        Some(session_hook_ports)
+    } else {
+        None
     }
 }
 
@@ -1479,6 +1630,7 @@ fn activate_session_transition<'store>(
         ),
         EpochTransition::Exit
         | EpochTransition::Resume { .. }
+        | EpochTransition::Fresh { .. }
         | EpochTransition::SwitchProvider(_)
         | EpochTransition::RevokeRoot { .. }
         | EpochTransition::GrantRoot { .. } => {
@@ -1701,9 +1853,20 @@ impl IdleCompactionWatch<'_> {
     }
 }
 
+/// A busy usage report must not stop polling the admitted turn.
+pub(super) async fn poll_turn_during_usage<T, U>(
+    driving: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    usage: std::pin::Pin<&mut impl std::future::Future<Output = U>>,
+) -> Result<T, U> {
+    match futures::future::select(driving, usage).await {
+        futures::future::Either::Left((result, _)) => Ok(result),
+        futures::future::Either::Right((note, _)) => Err(note),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn next_interactive_command(
-    terminal: (&dyn InteractiveSeat, &dyn Diagnostics),
+    seat: &dyn InteractiveSeat,
     status: Option<&InteractiveStatus>,
     state: &SessionState,
     args: &Args,
@@ -1713,15 +1876,13 @@ fn next_interactive_command(
     idle: Option<IdleCompactionWatch<'_>>,
     threshold: ego_core::compact::ContextPercent,
 ) -> (repl::Line, bool, Option<AutomaticCompaction>) {
-    let (seat, diagnostics) = terminal;
     let (automatic_compaction_failed, termination) = recovery;
     // Reopened attempts are journaled interruptions, not live terminal work.
     seat.set_compaction_availability(compaction_availability(pending_work));
-    // Automatic recovery must not end the epoch owning an unconsumed result.
-    // Explicit session transitions keep their existing operator admission.
-    let background_running = state.detached_execs.values().any(Option::is_none);
-    let compaction_pending = compaction_availability(pending_work || background_running)
-        != repl::actions::Availability::Enabled;
+    // Background execs do not hold recovery: the compaction hands them to
+    // the successor session.
+    let compaction_pending =
+        compaction_availability(pending_work) != repl::actions::Availability::Enabled;
     let model_compaction = state.context_request.is_some() && !args.no_context_tool;
     let overflowed = matches!(termination, RunTermination::ContextOverflow { .. });
     // As in a headless run: a successor that overflows before it measured any
@@ -1750,14 +1911,17 @@ fn next_interactive_command(
     // Recovery of a turn cut at the context limit failed, or its successor was
     // cut before it measured usage: the task cannot continue without input.
     // Say so to the host instead of waiting idle (1076-c308).
-    if overflowed {
-        if background_running && recoverable {
-            diagnostics.note(
-                "The context needs recovery; automatic compaction is waiting for background commands to finish.",
-            );
-        } else if !compaction_pending {
-            seat.hold_error("context_overflow");
-        }
+    if overflowed && !compaction_pending {
+        seat.hold_error("context_overflow");
+    }
+    // Ordinary input drains on the source first, even if accepted after /compact.
+    // During checkpoint generation, closed admission keeps new input for the successor.
+    if !compaction_pending
+        && state
+            .queued_host_command(ego_core::event::domain::QueuedHostCommand::Compact)
+            .is_some()
+    {
+        return (compact(), model_compaction, None);
     }
     if let Some(first) = seeded.take() {
         // Its receipt was shown when setup admitted the run.
@@ -1869,7 +2033,14 @@ async fn stage_clipboard_image(
                 &limits,
             )?;
         }
-        PasteboardKind::Text => seat.insert_paste_text(seat.pasteboard_text()?),
+        PasteboardKind::Text => {
+            let text = seat.pasteboard_text()?;
+            if repl::pasted_image(&text) {
+                stage_image_path(text, source, effects, draft).await?;
+            } else {
+                seat.insert_paste_text(text);
+            }
+        }
         PasteboardKind::Empty => return Err("pasteboard has no image or text".to_owned()),
     }
     Ok(())
@@ -1947,8 +2118,9 @@ const SIDE_QUESTION_IDLE: &str =
 async fn answer_side_question(
     port: &ego_core::turn::SideQuestionPort<'_, '_>,
     question: &str,
+    cancel: &CancelToken,
 ) -> String {
-    match port.ask(question, &CancelToken::new()).await {
+    match port.ask(question, cancel).await {
         Ok(answer) => {
             let usage = answer.usage().map_or_else(
                 || "usage not reported".to_owned(),
@@ -2294,6 +2466,7 @@ async fn new_session_transition<'store>(
     store: &'store Arc<JsonlStore>,
     clock: &SystemClock,
     diagnostics: &dyn Diagnostics,
+    checkpoints: bool,
 ) -> Option<EpochTransition<'store>> {
     if pending_work {
         diagnostics.note("cannot start a new session while work is pending; wait for it to finish");
@@ -2313,13 +2486,14 @@ async fn new_session_transition<'store>(
     fresh_state.context.used_tokens = Some(0);
     fresh_state.context.provenance =
         Some(ego_core::event::domain::OccupancyProvenance::LocalEstimate);
-    let target_owner = match ActiveSession::durable(target_opened, fresh_state, EVIDENCE_CAP) {
-        Ok(owner) => owner,
-        Err(error) => {
-            diagnostics.note(&format!("the new session log could not be opened: {error}"));
-            return None;
-        }
-    };
+    let target_owner =
+        match ActiveSession::durable(target_opened, fresh_state, EVIDENCE_CAP, checkpoints) {
+            Ok(owner) => owner,
+            Err(error) => {
+                diagnostics.note(&format!("the new session log could not be opened: {error}"));
+                return None;
+            }
+        };
     if !seat.activate_session(target) {
         diagnostics.note("the terminal could not activate the new session");
         return None;
@@ -2331,11 +2505,37 @@ async fn new_session_transition<'store>(
     })
 }
 
+/// Session roots belong to the source conversation, and the live policy was
+/// admitted with them. A new session therefore re-enters full admission, which
+/// rebuilds the policy from its own empty journal: it starts without them.
+fn fresh_session_readmission<'store>(
+    seat: &dyn InteractiveSeat,
+    pending_work: bool,
+    cleared_source: Option<SessionId>,
+    diagnostics: &dyn Diagnostics,
+) -> Option<EpochTransition<'store>> {
+    if pending_work {
+        diagnostics.note("cannot start a new session while work is pending; wait for it to finish");
+        return None;
+    }
+    let target = SessionId::new();
+    // As for a picker selection: the terminal accepts the target before the
+    // source releases its PID binding and writer lease.
+    if !seat.activate_session(target) {
+        diagnostics.note("the terminal could not activate the new session");
+        return None;
+    }
+    Some(EpochTransition::Fresh {
+        target,
+        cleared_source,
+    })
+}
+
 async fn fork_session_transition<'store>(
     command: repl::HostCommand,
     pending_work: bool,
     store: &'store Arc<JsonlStore>,
-    session_id: SessionId,
+    (session_id, checkpoints): (SessionId, bool),
     state: &SessionState,
     clock: &SystemClock,
     diagnostics: &dyn Diagnostics,
@@ -2385,15 +2585,16 @@ async fn fork_session_transition<'store>(
     if !fork_at_message {
         target_state.context = state.context;
     }
-    let target_owner = match ActiveSession::durable(target_opened, target_state, EVIDENCE_CAP) {
-        Ok(owner) => owner,
-        Err(error) => {
-            diagnostics.note(&format!(
+    let target_owner =
+        match ActiveSession::durable(target_opened, target_state, EVIDENCE_CAP, checkpoints) {
+            Ok(owner) => owner,
+            Err(error) => {
+                diagnostics.note(&format!(
                 "the forked session {target} was saved but its history could not be loaded: {error}"
             ));
-            return None;
-        }
-    };
+                return None;
+            }
+        };
     let diagnostic = publication.diagnostic().map(str::to_string);
     Some(EpochTransition::Fork {
         target: target_owner,
@@ -2474,40 +2675,11 @@ async fn drive_interactive_input<'session: 'turn, 'turn>(
                     .await;
                 Some((termination, result))
             }
-            None => drive_queued_interactive_input(loop_).await,
+            None if !loop_.state().unacknowledged_prompts().is_empty() => {
+                Some(turns.drive_queued(loop_, turn_cancel, diagnostics).await)
+            }
+            None => None,
         },
-    }
-}
-
-async fn drive_queued_interactive_input<'session: 'turn, 'turn>(
-    loop_: &mut TurnLoop<'session, 'turn>,
-) -> Option<(RunTermination, Value)> {
-    match loop_.run_queued_turn().await {
-        Ok(Some(outcome)) => {
-            let termination = loop_
-                .state()
-                .pending_question()
-                .map(|pending| RunTermination::QuestionRequired {
-                    question: Box::new(QuestionReport::from_request(
-                        pending.item_id(),
-                        pending.target(),
-                        pending.request(),
-                    )),
-                })
-                .or_else(|| RunTermination::after_outcome(&outcome))
-                .unwrap_or(RunTermination::Done);
-            Some((
-                termination,
-                Value::String(last_assistant_message(&loop_.state())),
-            ))
-        }
-        Ok(None) => None,
-        Err(abandoned) => Some((
-            RunTermination::Failed {
-                message: format!("the session log could not be written: {}", abandoned.cause),
-            },
-            Value::String(last_assistant_message(&loop_.state())),
-        )),
     }
 }
 
@@ -2782,29 +2954,6 @@ fn render_session_hooks(
     }
 }
 
-async fn switch_session_model(
-    request: ModelSwitchRequest,
-    effective: &Effective,
-    model_switch_owner: Option<RunModelSwitchOwner<'_>>,
-    seat: &dyn InteractiveSeat,
-    status: Option<&InteractiveStatus>,
-    state: &SessionState,
-    diagnostics: &dyn Diagnostics,
-) {
-    if model_switch_owner.is_some() {
-        seat.busy();
-    }
-    apply_model_switch(
-        request,
-        effective,
-        model_switch_owner.as_ref(),
-        status,
-        || state.clone(),
-        diagnostics,
-    )
-    .await;
-}
-
 /// The one model-switch lifecycle for idle and busy ingress: the owner orders
 /// account checks, PreModelSwitch, saved defaults, durable install and
 /// PostModelSwitch. `state` is read after the await, so a busy switch never
@@ -2856,27 +3005,22 @@ async fn apply_model_switch(
     }
 }
 
-async fn report_session_usage(
+async fn session_usage_note(
     store: &JsonlStore,
     root: &Path,
     session_id: SessionId,
     clock: &SystemClock,
     context: ego_core::state::ContextWindow,
     width: usize,
-    diagnostics: &dyn Diagnostics,
-) {
+) -> String {
     let metadata = match store.readable_meta(&session_id) {
         Ok(metadata) => metadata.filter(|meta| meta.workspace_root == root),
         Err(error) => {
-            diagnostics.note(&format!(
-                "the saved session list could not be read: {error}"
-            ));
-            return;
+            return format!("the saved session list could not be read: {error}");
         }
     };
     let Some(meta) = metadata else {
-        diagnostics.note("the current session is missing from the saved session list");
-        return;
+        return "the current session is missing from the saved session list".to_owned();
     };
     match UsageReportService::new(store, clock)
         .report(std::slice::from_ref(&meta), UsagePeriod::All)
@@ -2885,10 +3029,11 @@ async fn report_session_usage(
         Ok(report) => {
             // `/usage` has no flags, so it
             // gets the compact default.
-            let rendered = crate::usage::render_interactive(&report, context, width);
-            diagnostics.note(rendered.trim_end());
+            crate::usage::render_interactive(&report, context, width)
+                .trim_end()
+                .to_owned()
         }
-        Err(error) => diagnostics.note(&format!("the usage report could not be built: {error}")),
+        Err(error) => format!("the usage report could not be built: {error}"),
     }
 }
 
@@ -2904,9 +3049,9 @@ struct InteractiveTurnBuild<'a, 'session> {
     run_deadline: Option<std::time::Instant>,
     registry: &'a [RegisteredTool],
     admitted_tools: &'a Option<Arc<dyn AdmittedToolSource>>,
+    root: &'a Path,
     cwd: &'a Path,
     mcp_runtime: &'a dyn McpRuntimeBinding,
-    skill_resource_roots: &'a Option<ego_core::skill::SkillResourceRoots>,
     elicitor: &'a Option<Arc<dyn Elicitor>>,
     root_grants: Option<Arc<dyn ego_core::turn::RootGrantPort>>,
     judge_available: bool,
@@ -2916,7 +3061,7 @@ struct InteractiveTurnBuild<'a, 'session> {
     hooks: &'a SessionHookComposition<'session>,
     journal: &'a SharedJournal<'session>,
     skill_owner: Arc<CliSkillInvocationOwner<'session>>,
-    mcp_task_port: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+    mcp_task_ledger: Option<Arc<ego_core::mcp::McpTaskLedger>>,
 }
 
 fn build_interactive_turn<'session: 'turn, 'turn>(
@@ -2940,9 +3085,9 @@ fn build_interactive_turn<'session: 'turn, 'turn>(
         run_deadline,
         registry,
         admitted_tools,
+        root,
         cwd,
         mcp_runtime,
-        skill_resource_roots,
         elicitor,
         root_grants,
         judge_available,
@@ -2952,121 +3097,63 @@ fn build_interactive_turn<'session: 'turn, 'turn>(
         hooks,
         journal,
         skill_owner,
-        mcp_task_port,
+        mcp_task_ledger,
     } = input;
     let (ports, cancel, observation, probe_evidence) = effects;
-    let http = source.provider_http(Arc::clone(ports));
-    let runtime = GenerationRuntime {
-        source: source.bind(http, cancel.clone(), run_deadline),
-        policy_source: Arc::clone(policy_source),
-        gate: gate.clone(),
-        config: config.clone(),
-        admission: Arc::clone(evidence),
-        invocation,
-        retry_pause: Arc::new(TokioRetryPause),
-    };
-    let effect_ports = ToolEffectPorts::new(
-        &active.checkpoint_fs,
-        ports.process(),
-        active.evidence(),
-        ports.resolver_handle(),
-        ports.one_hop_handle(),
-        ports.duplex_handle(),
-    )
-    .with_secret_values(ego_tools::secrets::from_env())
-    .with_cancel(cancel.clone());
-    let tools = match admitted_tools.as_ref() {
-        Some(source) => Tools::from_registry_with_source(
+    let runtime = generation_runtime(
+        source,
+        ports,
+        cancel,
+        run_deadline,
+        GenerationSetup {
+            policy_source: Arc::clone(policy_source),
+            gate: gate.clone(),
+            config: config.clone(),
+            admission: Arc::clone(evidence),
+            invocation,
+        },
+    );
+    build_turn_loop(
+        active,
+        TurnLoopBuild {
+            journal: journal.clone(),
+            cancel,
+            runtime,
+            effects: tool_effect_ports(active, ports, cancel, run_deadline),
             registry,
-            Arc::clone(source),
-            effect_ports,
-            CanonPath::new(cwd),
-        )
-        .map_err(|error| RunTermination::Failed {
-            message: format!("the admitted MCP tool catalogue is invalid: {error}"),
-        })?,
-        None => Tools::from_registry(registry, effect_ports, CanonPath::new(cwd)),
-    };
-    let tools = tools
-        .with_named_agents(
-            crate::named_agents::discover(cwd, skill_trust)
-                .map_err(|error| RunTermination::UsageError { message: error.0 })?,
-        )
-        .with_child_defaults(effective.task.clone());
-    let tools = match McpRuntimeBinding::resume_sealer(mcp_runtime) {
-        Some(resume) => tools.with_resume(resume).with_mcp_batch(true),
-        None => tools,
-    };
-    let tools = match skill_resource_roots.as_ref() {
-        Some(roots) => tools.with_skill_resource_roots(roots.clone()),
-        None => tools,
-    };
-    let loop_ = TurnLoop::from_shared_journal(
-        active.id(),
-        journal.clone(),
-        active.run_evidence(),
-        cancel.clone(),
-        runtime,
-        tools,
+            admitted_tools: admitted_tools.clone(),
+            cwd,
+            judge: judge_available.then_some(confinement),
+            observation,
+            probe_evidence,
+        },
+        TurnHost {
+            purpose: TurnPurpose::Live(LiveTurn {
+                child_defaults: effective.task.clone(),
+                skill_review: effective.skill_safety_review && !args.no_skill_safety_check,
+                skill_owner,
+                goal: args.goal.clone(),
+                goal_turns: args.goal_turns,
+                goal_ceilings: effective.ceilings.clone(),
+                worker: false,
+                root_grants,
+                mcp_task_ledger,
+                pause: None,
+                automatic_compaction: None,
+                recovered_policy: None,
+                inherited_effect_tools: None,
+            }),
+            interactive: Some(InteractiveTurnPolicy::from(args)),
+            hooks: Some(hooks),
+            skill_workspace: Some(root),
+            mcp_runtime: Some(mcp_runtime),
+            offer_mcp_batch: true,
+            provider_recovery: args.provider_recovery,
+            elicitor: elicitor.clone(),
+            trust: skill_trust,
+        },
     )
-    .map_err(|error| RunTermination::Failed {
-        message: error.to_string(),
-    })?
-    .with_skill_review(effective.skill_safety_review && !args.no_skill_safety_check)
-    .with_skill_review_cache(crate::skill_review_cache::for_process(
-        effective.skill_safety_review && !args.no_skill_safety_check,
-    ))
-    .with_remote_skill_consent(crate::remote_skill_consent::FileRemoteSkillConsent::for_process())
-    .with_context_policy(args.context_clear, args.context_interval)
-    .with_goal(args.goal.clone(), args.goal_turns)
-    .with_goal_policy(effective.ceilings.clone())
-    .with_external_reprompt(super::managed_by_tuic())
-    .with_hook_binding(
-        hooks.state.clone(),
-        Arc::clone(&hooks.binding),
-        hooks.mcp.as_ref().map(Arc::clone),
-    )
-    .map_err(|error| RunTermination::Failed {
-        message: error.to_string(),
-    })?;
-
-    let loop_ = loop_
-        .with_provider_recovery(
-            args.provider_recovery
-                .then_some(ego_core::turn::PROVIDER_RECOVERY_HORIZON),
-        )
-        .with_skill_invocation_port(skill_owner.clone())
-        .with_background_task_port(skill_owner)
-        .with_task_guidance()
-        .with_orchestration_guidance();
-    let loop_ = match mcp_task_port {
-        Some(port) => loop_.with_mcp_task_port(port),
-        None => loop_,
-    };
-    let loop_ = match active.replayed() {
-        Some(replayed) => loop_.with_replayed_context(replayed),
-        None => loop_,
-    };
-    let loop_ = match elicitor.as_ref() {
-        Some(elicitor) => loop_.with_elicitor(Arc::clone(elicitor)),
-        None => loop_,
-    };
-    let loop_ = match root_grants {
-        Some(grants) => loop_.with_root_grants(grants),
-        None => loop_,
-    };
-    let loop_ = if judge_available {
-        loop_.with_judge(JudgeContext {
-            confinement: confinement.clone(),
-            exec_caps: observation.capabilities(),
-        })
-    } else {
-        loop_
-    };
-    Ok(
-        super::composition::with_permission_analysis(loop_, skill_trust)
-            .with_execution_observation(observation, probe_evidence),
-    )
+    .map_err(Into::into)
 }
 
 struct InteractiveCompaction<'a, 'session> {
@@ -3089,7 +3176,6 @@ struct InteractiveCompaction<'a, 'session> {
     invocation: RunInvocationId,
     admitted_tools: &'a Option<Arc<dyn AdmittedToolSource>>,
     mcp_runtime: &'a dyn McpRuntimeBinding,
-    skill_resource_roots: &'a Option<ego_core::skill::SkillResourceRoots>,
     session_journal: &'a SharedJournal<'session>,
     session_hooks: &'a SessionHookComposition<'session>,
     last_generation_request: Option<GenRequest>,
@@ -3099,7 +3185,6 @@ struct InteractiveCompaction<'a, 'session> {
     control: &'a mut InteractiveControl,
     state: &'a mut SessionState,
     seat: &'a dyn InteractiveSeat,
-    model_compaction: bool,
     prepared_runtime: &'a Mutex<Option<CompactionRuntime>>,
 }
 
@@ -3126,7 +3211,6 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
         invocation,
         admitted_tools,
         mcp_runtime,
-        skill_resource_roots,
         session_journal,
         session_hooks,
         last_generation_request,
@@ -3136,11 +3220,8 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
         control,
         state,
         seat,
-        model_compaction,
         prepared_runtime,
     } = input;
-    let fs = &active.checkpoint_fs;
-
     let target_system = instructions(effective, args, root, cwd, diagnostics)
         .map_err(|error| CompactionError::Internal(error.to_string()))?;
     let prepared_skills = skills
@@ -3177,90 +3258,71 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
         .iter()
         .map(RegisteredTool::descriptor)
         .collect();
-    let (ports, observation, probe_evidence) = effect_scope(
+    let setup = effect_scope(
         confinement,
         active.evidence(),
         compaction_cancel,
         run_deadline,
         None,
         None,
-    )
-    .await
-    .map_err(compaction_termination)?;
-    let http = source.provider_http(Arc::clone(&ports));
-    let runtime = GenerationRuntime {
-        source: source.bind(http, compaction_cancel.clone(), run_deadline),
-        policy_source: Arc::clone(policy_source),
-        gate: gate.clone(),
-        config: config.clone(),
-        admission: Arc::clone(evidence),
-        invocation,
-        retry_pause: Arc::new(TokioRetryPause),
-    };
-    let effect_ports = ToolEffectPorts::new(
-        fs,
-        ports.process(),
-        active.evidence(),
-        ports.resolver_handle(),
-        ports.one_hop_handle(),
-        ports.duplex_handle(),
-    )
-    .with_secret_values(ego_tools::secrets::from_env())
-    .with_cancel(compaction_cancel.clone());
-    let compaction_tools = match admitted_tools.as_ref() {
-        Some(source) => Tools::from_registry_with_source(
-            &target_registry,
-            Arc::clone(source),
-            effect_ports,
-            CanonPath::new(cwd),
+    );
+    let (ports, observation, probe_evidence) = control
+        .during_setup(
+            session_journal,
+            compaction_cancel,
+            session_hooks.turn,
+            setup,
         )
-        .map_err(|error| CompactionError::Internal(error.to_string()))?,
-        None => Tools::from_registry(&target_registry, effect_ports, CanonPath::new(cwd)),
-    };
-    let compaction_tools = match McpRuntimeBinding::resume_sealer(mcp_runtime) {
-        Some(resume) => compaction_tools.with_resume(resume),
-        None => compaction_tools,
-    };
-    let compaction_tools = match skill_resource_roots.as_ref() {
-        Some(roots) => compaction_tools.with_skill_resource_roots(roots.clone()),
-        None => compaction_tools,
-    };
-    let mut compaction = TurnLoop::from_shared_journal(
-        active.id(),
-        session_journal.clone(),
-        active.run_evidence(),
-        compaction_cancel.clone(),
-        runtime,
-        compaction_tools,
-    )
-    .map_err(|error| CompactionError::Internal(error.to_string()))?
-    .with_context_policy(args.context_clear, args.context_interval)
-    .with_provider_recovery(
-        args.provider_recovery
-            .then_some(ego_core::turn::PROVIDER_RECOVERY_HORIZON),
-    )
-    .with_last_generation_request(last_generation_request.clone())
-    .with_hook_binding(
-        session_hooks.state.clone(),
-        Arc::clone(&session_hooks.binding),
-        session_hooks.mcp.as_ref().map(Arc::clone),
-    )
-    .map_err(|error| CompactionError::Internal(error.to_string()))?;
-    if let Some(replayed) = active.replayed() {
-        compaction = compaction.with_replayed_context(replayed);
-    }
-    if let Some(elicitor) = elicitor.as_ref() {
-        compaction = compaction.with_elicitor(Arc::clone(elicitor));
-    }
-    if judge_available {
-        compaction = compaction.with_judge(JudgeContext {
-            confinement: confinement.clone(),
-            exec_caps: observation.capabilities(),
-        });
-    }
-    let mut compaction = super::composition::with_permission_analysis(compaction, skill_trust)
-        .with_execution_observation(observation, probe_evidence)
-        .with_interactive_control(control);
+        .await
+        .map_err(CompactionError::Store)?
+        .ok_or_else(|| {
+            CompactionError::Cancelled(compaction_cancel.cause().unwrap_or(CancelCause::User))
+        })?
+        .map_err(compaction_termination)?;
+    let runtime = generation_runtime(
+        source,
+        &ports,
+        compaction_cancel,
+        run_deadline,
+        GenerationSetup {
+            policy_source: Arc::clone(policy_source),
+            gate: gate.clone(),
+            config: config.clone(),
+            admission: Arc::clone(evidence),
+            invocation,
+        },
+    );
+    let mut compaction = build_turn_loop(
+        active,
+        TurnLoopBuild {
+            journal: session_journal.clone(),
+            cancel: compaction_cancel,
+            runtime,
+            effects: tool_effect_ports(active, &ports, compaction_cancel, run_deadline),
+            registry: &target_registry,
+            admitted_tools: admitted_tools.clone(),
+            cwd,
+            judge: judge_available.then_some(confinement),
+            observation,
+            probe_evidence,
+        },
+        TurnHost {
+            purpose: TurnPurpose::Compaction {
+                last_request: last_generation_request,
+                source_tools: None,
+            },
+            interactive: Some(InteractiveTurnPolicy::from(args)),
+            hooks: Some(session_hooks),
+            skill_workspace: Some(root),
+            mcp_runtime: Some(mcp_runtime),
+            // The checkpoint uses the captured generation request and runs no tool batch.
+            offer_mcp_batch: false,
+            provider_recovery: args.provider_recovery,
+            elicitor: elicitor.clone(),
+            trust: skill_trust,
+        },
+    )?
+    .with_interactive_control(control);
     let prepared = compaction
         .prepare_compaction(target_system.clone(), target_tools)
         .await;
@@ -3270,7 +3332,6 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
     if !state.unacknowledged_prompts().is_empty()
         || state.pending_question().is_some()
         || !state.live_attempts.is_empty()
-        || (model_compaction && state.detached_execs.values().any(Option::is_none))
     {
         return Err(CompactionError::Internal(
             "compaction stopped before creating a new session because more work arrived".to_owned(),
@@ -3506,7 +3567,7 @@ struct InteractiveCommand<'a, 'session, 'store> {
     text_output: Option<&'a dyn TextOutput>,
     session_hook_ports: &'a Arc<RunEffectPorts>,
     /// The session's live MCP tasks, when `mcp_tasks` is on.
-    mcp_task_port: Option<&'a Arc<dyn ego_core::mcp::McpTaskPort>>,
+    mcp_task_ledger: Option<&'a Arc<ego_core::mcp::McpTaskLedger>>,
     session_evidence: &'a ego_tools::store::SessionEvidenceStore,
     task_owner: &'a CliSkillInvocationOwner<'session>,
     skill_profile_layers: &'a Option<Vec<Sourced<ConfigLayer>>>,
@@ -3526,7 +3587,6 @@ struct InteractiveCommand<'a, 'session, 'store> {
     invocation: RunInvocationId,
     admitted_tools: &'a Option<Arc<dyn AdmittedToolSource>>,
     mcp_runtime: &'a Arc<dyn McpRuntimeBinding>,
-    skill_resource_roots: &'a Option<ego_core::skill::SkillResourceRoots>,
     last_generation_request: &'a Option<GenRequest>,
     elicitor: &'a Option<Arc<dyn Elicitor>>,
     judge_available: bool,
@@ -3643,6 +3703,7 @@ async fn prepare_model_fork<'store>(
     } else {
         let selected = ego_core::config::select_connection(
             &effective.connections,
+            &effective.account_numbers,
             None,
             Some(crate::auth::connection_vendor(route)),
         )?;
@@ -3733,7 +3794,7 @@ fn refuse_pending_provider_switch(
             .map_err(|_| "background skill state unavailable")?
             .is_empty()
         || input
-            .mcp_task_port
+            .mcp_task_ledger
             .is_some_and(|port| port.has_pending_work())
     {
         return Err("wait for queued prompts or pending work before switching providers".into());
@@ -3880,13 +3941,15 @@ async fn dispatch_policy_command<'session: 'a, 'a, 'store: 'session>(
     } = input;
     match line {
         repl::Line::HostCommand(repl::HostCommand::ModelSwitch(request)) => {
-            switch_session_model(
+            if model_switch_owner.is_some() {
+                seat.busy();
+            }
+            apply_model_switch(
                 request,
                 effective,
-                model_switch_owner.clone(),
-                seat.as_ref(),
+                model_switch_owner.as_ref(),
                 status.as_ref(),
-                state,
+                || state.clone(),
                 diagnostics,
             )
             .await;
@@ -4033,7 +4096,7 @@ async fn dispatch_session_input<'session: 'a, 'a, 'store: 'session>(
         diagnostics,
         session_hook_ports,
         task_owner,
-        mcp_task_port,
+        mcp_task_ledger,
         session_evidence,
         elicitor,
         ..
@@ -4071,7 +4134,7 @@ async fn dispatch_session_input<'session: 'a, 'a, 'store: 'session>(
                 .map_err(|message| RunTermination::Failed { message })?;
             // A wake of the MCP task timer: poll the due tasks here, so a task
             // that is still working costs no generation.
-            let mcp_ready = match mcp_task_port {
+            let mcp_ready = match mcp_task_ledger {
                 Some(port) => {
                     let fs = OsFs;
                     let effects = ToolEffectPorts::new(
@@ -4526,16 +4589,17 @@ async fn dispatch_session_inspection<'session: 'a, 'a, 'store: 'session>(
             Ok(CommandOutcome::Continue)
         }
         repl::Line::HostCommand(repl::HostCommand::Action(repl::actions::ActionId::Usage)) => {
-            report_session_usage(
-                jsonl_store.as_ref(),
-                root,
-                active.id(),
-                clock,
-                state.context,
-                seat.width(),
-                diagnostics,
-            )
-            .await;
+            diagnostics.note(
+                &session_usage_note(
+                    jsonl_store.as_ref(),
+                    root,
+                    active.id(),
+                    clock,
+                    state.context,
+                    seat.width(),
+                )
+                .await,
+            );
             Ok(CommandOutcome::Continue)
         }
         repl::Line::HostCommand(repl::HostCommand::Action(repl::actions::ActionId::Refresh)) => {
@@ -4578,21 +4642,6 @@ async fn dispatch_session_navigation<'session: 'a, 'a, 'store: 'session>(
         ..
     } = input;
     let (pending_work, _, _) = posture;
-    // /fork carries the session roots in its seed; every other session change here
-    // would start or select a session whose own journal lacks them.
-    let carries_roots = matches!(
-        line,
-        repl::Line::HostCommand(
-            repl::HostCommand::Action(repl::actions::ActionId::Fork) | repl::HostCommand::Fork(_)
-        )
-    );
-    if !state.session_roots.is_empty()
-        && !carries_roots
-        && matches!(line, repl::Line::HostCommand(_))
-    {
-        diagnostics.note(&session_root_recovery(active.id()));
-        return Ok(CommandOutcome::Continue);
-    }
     match line {
         repl::Line::HostCommand(
             command @ (repl::HostCommand::Action(repl::actions::ActionId::Sessions)
@@ -4618,16 +4667,21 @@ async fn dispatch_session_navigation<'session: 'a, 'a, 'store: 'session>(
             action @ (repl::actions::ActionId::New | repl::actions::ActionId::Clear),
         )) => {
             let cleared_source = (action == repl::actions::ActionId::Clear).then(|| active.id());
-            if let Some(transition) = new_session_transition(
-                seat.as_ref(),
-                pending_work,
-                cleared_source,
-                jsonl_store,
-                clock,
-                diagnostics,
-            )
-            .await
-            {
+            let transition = if state.session_roots.is_empty() {
+                new_session_transition(
+                    seat.as_ref(),
+                    pending_work,
+                    cleared_source,
+                    jsonl_store,
+                    clock,
+                    diagnostics,
+                    active.checkpoints(),
+                )
+                .await
+            } else {
+                fresh_session_readmission(seat.as_ref(), pending_work, cleared_source, diagnostics)
+            };
+            if let Some(transition) = transition {
                 return Ok(CommandOutcome::Transition(Box::new(transition)));
             }
             Ok(CommandOutcome::Continue)
@@ -4640,7 +4694,7 @@ async fn dispatch_session_navigation<'session: 'a, 'a, 'store: 'session>(
                 command,
                 pending_work,
                 jsonl_store,
-                active.id(),
+                (active.id(), active.checkpoints()),
                 state,
                 clock,
                 diagnostics,
@@ -4775,13 +4829,13 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
         invocation,
         admitted_tools,
         mcp_runtime,
-        skill_resource_roots,
         last_generation_request,
         elicitor,
         judge_available,
         skill_trust,
         control,
         checkpoint_pending,
+        text_output,
         ..
     } = input;
     let (pending_work, model_compaction, automatic_compaction) = posture;
@@ -4789,12 +4843,34 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
     if compaction_availability(pending_work) != repl::actions::Availability::Enabled {
         return Ok(CommandOutcome::Continue);
     }
-    if automatic_compaction.is_none() && !seat.confirm_compaction(active.id()) {
-        return Ok(CommandOutcome::Continue);
+    if automatic_compaction.is_none() {
+        if let Some(id) =
+            state.queued_host_command(ego_core::event::domain::QueuedHostCommand::Compact)
+        {
+            session_journal
+                .append(
+                    TurnId::new(),
+                    None,
+                    None,
+                    EventKind::QueuedHostCommandRemoved { id },
+                )
+                .map_err(|error| RunTermination::Failed {
+                    message: error.to_string(),
+                })?;
+            *state = session_hooks.state.state();
+        }
+        if !seat.confirm_compaction(active.id()) {
+            return Ok(CommandOutcome::Continue);
+        }
     }
     // Failed or cancelled pressure recovery stays idle until fresh work or an
     // explicit /compact retry. The core owns backoff within each preparation.
     *automatic_compaction_failed = true;
+    let _native_compaction = interactive_driver::NativeCompaction::start(
+        text_output,
+        diagnostics.terminal_capabilities(),
+        active.id(),
+    );
     seat.compacting();
     seat.set_compaction_availability(repl::actions::Availability::BusyWithReason {
         reason: "ego is busy; compaction already running",
@@ -4804,82 +4880,75 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
     let prepared_runtime = Arc::clone(&target_runtime);
     let source_id = active.id();
     let request_id = RequestId::from_uuid(uuid::Uuid::now_v7());
-    if let Err(error) = dispatch_request_hook(
-        &session_hooks.runtime,
-        request_id,
-        session_hooks.turn,
-        None,
-        HookLifecycle::PreCompact,
-    )
-    .await
-    {
-        return Ok(compaction_failure_outcome(
-            diagnostics,
-            format!(
-                "compaction was blocked before preparation: {}",
-                error.exit_reason()
-            ),
-        ));
-    }
     let compaction_cancel = CancelToken::new();
-    let future: CompactionFuture<'_, Result<PreparedCompaction, CompactionError>> =
-        Box::pin(prepare_interactive_compaction(InteractiveCompaction {
-            args,
-            effective,
-            root,
-            cwd,
-            diagnostics,
-            skills,
-            jsonl_store,
-            confinement,
-            active,
-            cancel: &compaction_cancel,
-            run_deadline,
-            source,
-            policy_source,
-            gate,
-            config,
-            evidence,
-            invocation,
-            admitted_tools,
-            mcp_runtime: mcp_runtime.as_ref(),
-            skill_resource_roots,
-            session_journal,
+    control.begin_turn();
+    let receipt = {
+        let prepare = prepare_with_pre_compact(
             session_hooks,
-            last_generation_request: last_generation_request.clone(),
-            elicitor,
-            judge_available,
-            skill_trust,
-            control,
-            state,
-            seat: seat.as_ref(),
-            model_compaction,
-            prepared_runtime: prepared_runtime.as_ref(),
-        }));
-    let mut preparation = DeferredCompactionPreparation {
-        source: source_id,
-        future: Some(future),
+            request_id,
+            prepare_interactive_compaction(InteractiveCompaction {
+                args,
+                effective,
+                root,
+                cwd,
+                diagnostics,
+                skills,
+                jsonl_store,
+                confinement,
+                active,
+                cancel: &compaction_cancel,
+                run_deadline,
+                source,
+                policy_source,
+                gate,
+                config,
+                evidence,
+                invocation,
+                admitted_tools,
+                mcp_runtime: mcp_runtime.as_ref(),
+                session_journal,
+                session_hooks,
+                last_generation_request: last_generation_request.clone(),
+                elicitor,
+                judge_available,
+                skill_trust,
+                control,
+                state,
+                seat: seat.as_ref(),
+                prepared_runtime: prepared_runtime.as_ref(),
+            }),
+        );
+        let publication = publish_compaction(
+            *clock,
+            jsonl_store.as_ref(),
+            CompactionTransitionRequest {
+                request_id,
+                source: source_id,
+            },
+            prepare,
+        );
+        tokio::pin!(publication);
+        tokio::select! {
+            biased;
+            cause = stop_signal(run_deadline) => {
+                compaction_cancel.cancel(cause);
+                publication.await
+            }
+            result = &mut publication => result,
+        }
     };
-    let request = CompactionTransitionRequest {
-        request_id,
-        source: source_id,
-    };
-    let receipt = CompactionTransitionService::new(*clock)
-        .compact(request, &mut preparation, jsonl_store.as_ref())
-        .await;
-    drop(preparation);
 
+    if model_compaction {
+        session_journal
+            .append(TurnId::new(), None, None, EventKind::ContextRequestConsumed)
+            .map_err(|error| RunTermination::Failed {
+                message: error.to_string(),
+            })?;
+        *state = session_hooks.state.state();
+    }
     let receipt = match receipt {
         Ok(receipt) => receipt,
         Err(error) => {
-            if model_compaction {
-                session_journal
-                    .append(TurnId::new(), None, None, EventKind::ContextRequestConsumed)
-                    .map_err(|error| RunTermination::Failed {
-                        message: error.to_string(),
-                    })?;
-                *state = session_hooks.state.state();
-            }
             if let Some(status) = status.as_ref()
                 && status.human
                 && let Ok(selected) = selection.snapshot()
@@ -4892,17 +4961,9 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             ));
         }
     };
-    if model_compaction {
-        session_journal
-            .append(TurnId::new(), None, None, EventKind::ContextRequestConsumed)
-            .map_err(|error| RunTermination::Failed {
-                message: error.to_string(),
-            })?;
-        *state = session_hooks.state.state();
-    }
     let target = receipt.target;
     let target_opened = match session::open_candidate(jsonl_store.as_ref(), &target, clock) {
-        Ok(opened) => Opened::Durable(Box::new(opened)),
+        Ok(opened) => Opened(Box::new(opened)),
         Err(error) => {
             return Ok(compaction_failure_outcome(
                 diagnostics,
@@ -4911,7 +4972,12 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
         }
     };
     let target_state = target_opened.state();
-    let target_owner = match ActiveSession::durable(target_opened, target_state, EVIDENCE_CAP) {
+    let target_owner = match ActiveSession::durable(
+        target_opened,
+        target_state,
+        EVIDENCE_CAP,
+        active.checkpoints(),
+    ) {
         Ok(owner) => owner,
         Err(error) => {
             return Ok(compaction_failure_outcome(
@@ -4930,6 +4996,22 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             "compaction target was not published".to_owned(),
         ));
     }
+    // Successful publication satisfies a queued manual compact as well. If
+    // pressure preparation or publication failed, the source still owns it.
+    if let Some(id) = state.queued_host_command(ego_core::event::domain::QueuedHostCommand::Compact)
+    {
+        session_journal
+            .append(
+                TurnId::new(),
+                None,
+                None,
+                EventKind::QueuedHostCommandRemoved { id },
+            )
+            .map_err(|error| RunTermination::Failed {
+                message: error.to_string(),
+            })?;
+        *state = session_hooks.state.state();
+    }
     let runtime = target_runtime
         .lock()
         .expect("interactive compaction runtime")
@@ -4945,15 +5027,6 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             request: request_id,
         },
     )))
-}
-
-fn session_root_recovery(source: SessionId) -> String {
-    format!(
-        "Session change paused: this session has session roots, and only /compact and /fork carry them to the new session (with a durable receipt). \
-         A new or selected session would not have them. The source session is still open: {source}. \
-         Next safe action: use /compact or /fork to keep these grants; or start a fresh session with ego (not ego resume), which needs its own approvals; \
-         or inspect /config roots and revoke a root with /config roots revoke EXACT_PATH. No grants or background work have been changed by this refusal."
-    )
 }
 
 fn compaction_failure_outcome<'store>(
@@ -5158,31 +5231,6 @@ fn refresh_epoch_status(
     }
 }
 
-async fn dispatch_post_compact_hook(
-    epoch_start: &EpochStart,
-    session_hooks: &SessionHookComposition<'_>,
-    diagnostics: &dyn Diagnostics,
-) {
-    if let EpochStart::Compact { request, .. } = epoch_start
-        && let Err(error) = dispatch_request_hook(
-            &session_hooks.runtime,
-            *request,
-            session_hooks.turn,
-            // Compaction starts a clean event stream. The source PreCompact
-            // closure is not a parent in this session; lineage retains the
-            // source boundary and the request identifies this lifecycle.
-            None,
-            HookLifecycle::PostCompact,
-        )
-        .await
-    {
-        diagnostics.note(&format!(
-            "the compaction post hook failed: {}",
-            error.exit_reason()
-        ));
-    }
-}
-
 fn report_settled_execs(
     state: &SessionState,
     settled_before: &std::collections::HashSet<ego_core::event::id::DetachedExecId>,
@@ -5208,14 +5256,7 @@ mod background_exec_notice_tests {
     use ego_core::event::id::DetachedExecId;
     use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot, ToolResult};
 
-    #[derive(Default)]
-    struct Notes(std::sync::Mutex<Vec<String>>);
-
-    impl Diagnostics for Notes {
-        fn note(&self, message: &str) {
-            self.0.lock().unwrap().push(message.to_owned());
-        }
-    }
+    use crate::diagnostics::RecordedNotes as Notes;
 
     fn snapshot(outcome: DetachedExecOutcome, output: &[u8]) -> DetachedExecSnapshot {
         DetachedExecSnapshot {
@@ -5407,9 +5448,10 @@ pub(super) fn activate_headless_successor<'store>(
     };
     let opened = session::open_candidate(store, &receipt.target, clock)
         .map_err(|error| failed(error.to_string()))?;
-    let opened = Opened::Durable(Box::new(opened));
+    let opened = Opened(Box::new(opened));
     let state = opened.state();
-    let target = ActiveSession::durable(opened, state, EVIDENCE_CAP).map_err(failed)?;
+    let target = ActiveSession::durable(opened, state, EVIDENCE_CAP, active.checkpoints())
+        .map_err(failed)?;
     if !active.apply_publication(target, &receipt.publication) {
         return Err(failed("the target was not published".to_owned()));
     }
@@ -5490,7 +5532,6 @@ struct InteractiveTurnPhase<'a, 'session, 'store> {
     disabled_mcp: &'a BTreeSet<McpServerName>,
     admitted_tools: &'a Option<Arc<dyn AdmittedToolSource>>,
     mcp_runtime: &'a dyn McpRuntimeBinding,
-    skill_resource_roots: &'a Option<ego_core::skill::SkillResourceRoots>,
     elicitor: &'a Option<Arc<dyn Elicitor>>,
     judge_available: bool,
     skill_trust: Trust,
@@ -5500,7 +5541,7 @@ struct InteractiveTurnPhase<'a, 'session, 'store> {
     leased_session_journal:
         &'a LeasedSharedJournal<'session, ego_tools::store::SessionWriter<'store>>,
     skill_owner: Arc<CliSkillInvocationOwner<'session>>,
-    mcp_task_port: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+    mcp_task_ledger: Option<Arc<ego_core::mcp::McpTaskLedger>>,
     refresh_prompt: &'a mut bool,
     control: &'a mut InteractiveControl,
     turns: &'a Turns<'a>,
@@ -5513,7 +5554,7 @@ struct InteractiveTurnPhase<'a, 'session, 'store> {
     cancel: &'a CancelToken,
     last: &'a mut Ended,
     mcp_errors: &'a [String],
-    jsonl_store: &'a JsonlStore,
+    jsonl_store: &'a Arc<JsonlStore>,
     root: &'a Path,
     clock: &'a SystemClock,
     skill_profile_layers: Option<&'a [Sourced<ConfigLayer>]>,
@@ -5600,7 +5641,6 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
         disabled_mcp,
         admitted_tools,
         mcp_runtime,
-        skill_resource_roots,
         elicitor,
         judge_available,
         skill_trust,
@@ -5609,7 +5649,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
         interactive_metadata,
         leased_session_journal,
         skill_owner,
-        mcp_task_port,
+        mcp_task_ledger,
         refresh_prompt,
         control,
         turns,
@@ -5639,31 +5679,51 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
     }
     let turn_started = std::time::Instant::now();
     let turn_cancel = CancelToken::new();
-    let (ports, observation, probe_evidence) = effect_scope(
-        confinement,
-        active.evidence(),
-        &turn_cancel,
-        run_deadline,
-        residual.clone(),
-        sandbox_grants,
-    )
-    .await?;
+    let setup = async {
+        let (ports, observation, probe_evidence) = effect_scope(
+            confinement,
+            active.evidence(),
+            &turn_cancel,
+            run_deadline,
+            residual.clone(),
+            sandbox_grants,
+        )
+        .await?;
+        let ports = Arc::new(ports.with_session_processes(session_hook_ports));
+        let images = acquire_interactive_images(InteractiveImages {
+            asked: asked.as_ref(),
+            pending_attachments,
+            source,
+            ports: &ports,
+            cancel: &turn_cancel,
+            run_deadline,
+            cwd,
+            blobs: active.evidence().blob_store(),
+            seat,
+            diagnostics,
+        })
+        .await?;
+        Ok::<_, RunTermination>((ports, observation, probe_evidence, images))
+    };
+    let setup = control.during_setup(session_journal, &turn_cancel, session_hooks.turn, setup);
+    let setup = tokio::select! {
+        biased;
+        cause = cancel.cancelled() => { turn_cancel.cancel(cause); None }
+        cause = stop_signal(run_deadline) => { turn_cancel.cancel(cause); None }
+        result = setup => result.map_err(hook_journal_termination)?,
+    };
+    let Some((ports, observation, probe_evidence, images)) = setup.transpose()? else {
+        let termination = cancelled_termination(&turn_cancel);
+        report_interactive_turn_end(&termination, cancel, seat, turn_started, false, diagnostics);
+        last.termination = termination;
+        return Ok((
+            cancel.is_cancelled() || turn_cancel.cause() != Some(CancelCause::User),
+            perimeter,
+            None,
+        ));
+    };
     perimeter = perimeter.with_execution_observation(&observation, probe_evidence.as_ref());
-    let ports = Arc::new(ports.with_session_processes(session_hook_ports));
-    let Some(images) = acquire_interactive_images(InteractiveImages {
-        asked: asked.as_ref(),
-        pending_attachments,
-        source,
-        ports: &ports,
-        cancel: &turn_cancel,
-        run_deadline,
-        cwd,
-        blobs: active.evidence().blob_store(),
-        seat,
-        diagnostics,
-    })
-    .await?
-    else {
+    let Some(images) = images else {
         return Ok((false, perimeter, None));
     };
     let settled_before = state
@@ -5684,9 +5744,9 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
             run_deadline,
             registry,
             admitted_tools,
+            root,
             cwd,
             mcp_runtime,
-            skill_resource_roots,
             elicitor,
             root_grants: (seat.has_human() && !effective.deny_prompts)
                 .then(|| {
@@ -5750,7 +5810,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
             hooks: session_hooks,
             journal: session_journal,
             skill_owner: skill_owner.clone(),
-            mcp_task_port: mcp_task_port.clone(),
+            mcp_task_ledger: mcp_task_ledger.clone(),
         },
         (&ports, &turn_cancel, observation, probe_evidence),
     )?;
@@ -5776,6 +5836,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
     let mut loop_ = loop_
         .with_compaction_threshold(effective.compaction.threshold)
         .with_interactive_control(control);
+    loop_.set_owned_work_wakes(true);
     let mut revoked_root = None;
     let roots_before = (
         state.session_roots.clone(),
@@ -5843,12 +5904,12 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                         }
                     }
                     if let repl::HostCommand::SideQuestion(question) = command {
-                        let answer = answer_side_question(&side_port, &question);
+                        let side_cancel = CancelToken::new();
+                        let answer = answer_side_question(&side_port, &question, &side_cancel);
                         futures::pin_mut!(answer);
                         match futures::future::select(driving.as_mut(), answer).await {
                             futures::future::Either::Left((result, answer)) => {
-                                // The question was accepted: settle its attempt
-                                // and show the answer even if the turn ended first.
+                                side_cancel.cancel(CancelCause::User);
                                 diagnostics.note(&answer.await);
                                 break result;
                             }
@@ -6026,12 +6087,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                             };
                             futures::pin_mut!(export);
                             match futures::future::select(driving.as_mut(), export).await {
-                                futures::future::Either::Left((result, export)) => {
-                                    for note in export.await {
-                                        diagnostics.note(&note);
-                                    }
-                                    break result;
-                                }
+                                futures::future::Either::Left((result, _)) => break result,
                                 futures::future::Either::Right((notes, _)) => {
                                     for note in notes {
                                         diagnostics.note(&note);
@@ -6087,15 +6143,19 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                             }
                         }
                         repl::HostCommand::Tasks(arguments) => {
-                            diagnostics.note(
-                                &task_listing(
-                                    &arguments,
-                                    &current,
-                                    session_hook_ports.process(),
-                                    skill_owner.as_ref(),
-                                )
-                                .await,
+                            let tasks = task_listing(
+                                &arguments,
+                                &current,
+                                session_hook_ports.process(),
+                                skill_owner.as_ref(),
                             );
+                            futures::pin_mut!(tasks);
+                            match futures::future::select(driving.as_mut(), tasks).await {
+                                futures::future::Either::Left((result, _)) => break result,
+                                futures::future::Either::Right((note, _)) => {
+                                    diagnostics.note(&note)
+                                }
+                            }
                         }
                         repl::HostCommand::Action(repl::actions::ActionId::Config) => {
                             diagnostics.note(&crate::config::repl_text(
@@ -6111,16 +6171,28 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                             diagnostics.note(&root_revocation::listing(&current))
                         }
                         repl::HostCommand::Action(repl::actions::ActionId::Usage) => {
-                            report_session_usage(
-                                jsonl_store,
-                                root,
-                                active.id(),
-                                clock,
-                                current.context,
-                                seat.width(),
-                                diagnostics,
-                            )
-                            .await;
+                            let store = Arc::clone(jsonl_store);
+                            let root = root.to_path_buf();
+                            let id = active.id();
+                            let clock = *clock;
+                            let context = current.context;
+                            let width = seat.width();
+                            let usage = async move {
+                                tokio::task::spawn_blocking(move || {
+                                    futures::executor::block_on(session_usage_note(
+                                        &store, &root, id, &clock, context, width,
+                                    ))
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    format!("the usage report could not be built: {error}")
+                                })
+                            };
+                            futures::pin_mut!(usage);
+                            match poll_turn_during_usage(driving.as_mut(), usage).await {
+                                Ok(result) => break result,
+                                Err(note) => diagnostics.note(&note),
+                            }
                         }
                         _ => unreachable!("native inbox commands have explicit handlers"),
                     }
@@ -6157,7 +6229,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
         return Ok((false, perimeter, granted));
     };
     if matches!(termination, RunTermination::Signalled(Signal::Int))
-        && let Some(port) = mcp_task_port
+        && let Some(port) = mcp_task_ledger
     {
         port.stop_automatic_wakes(turn_started);
     }
@@ -6202,18 +6274,14 @@ fn finish_interactive_session(
     last: &mut Ended,
     source_state: SessionState,
     session_end: Result<(), RunTermination>,
-    resume: Option<(
-        ego_core::store::session_store::SessionMeta,
-        &dyn InteractiveSeat,
-        InteractiveControl,
-    )>,
+    readmission: Option<(SessionReadmission, &dyn InteractiveSeat, InteractiveControl)>,
 ) {
     active.replace_state(source_state.clone());
     last.state = source_state;
     if let Err(termination) = session_end {
         last.termination = termination;
-    } else if let Some((meta, seat, control)) = resume {
-        last.selected_session = Some(meta.into());
+    } else if let Some((selected, seat, control)) = readmission {
+        last.selected_session = Some(selected);
         seat.restore_control(control);
     }
 }
@@ -6225,11 +6293,7 @@ fn read_interactive_command(
     status: Option<&InteractiveStatus>,
     idle: Option<IdleCompactionWatch<'_>>,
 ) -> Option<repl::Line> {
-    #[cfg(all(test, unix))]
-    let modal_idle_gate = super::interactive_driver::modal_finish::before_idle();
     seat.idle();
-    #[cfg(all(test, unix))]
-    super::interactive_driver::modal_finish::after_idle(modal_idle_gate);
     if let Some(status) = status
         && status.human
     {
@@ -6301,13 +6365,7 @@ mod pid_index_tests {
 
     async fn rejected_resume_preserves_active_pid_binding(unfinished: bool, activate: bool) {
         // Catches a rejected candidate replacing and then deleting the active PID binding.
-        #[derive(Default)]
-        struct Notes(Mutex<Vec<String>>);
-        impl crate::output::Diagnostics for Notes {
-            fn note(&self, message: &str) {
-                self.0.lock().unwrap().push(message.to_owned());
-            }
-        }
+        use crate::diagnostics::RecordedNotes as Notes;
         let home = tempdir().unwrap();
         let root = std::fs::canonicalize(home.path()).unwrap();
         let store = Arc::new(
@@ -6338,6 +6396,7 @@ mod pid_index_tests {
                                 id: ego_core::event::id::QueuedPromptId::new(),
                                 text: "unfinished prompt".into(),
                                 images: Vec::new(),
+                                skill: None,
                             }
                         } else {
                             EventKind::TurnCompleted {
@@ -6417,7 +6476,8 @@ mod selection_tests {
         let id = SessionId::new();
         let clock = SystemClock;
         let opened = session::open(&store, &id, &clock).unwrap();
-        let mut active = ActiveSession::durable(opened, SessionState::default(), 1024).unwrap();
+        let mut active =
+            ActiveSession::durable(opened, SessionState::default(), 1024, true).unwrap();
         let mut effective = ego_core::config::resolve(&[], Trust::Trusted, None).unwrap();
         effective.model = Some(ModelRef("ollama/launch".to_owned()));
         effective.thinking = Some(ThinkingLevel::Low);
@@ -6539,23 +6599,5 @@ mod session_root_transition_tests {
     fn a_successor_with_an_extra_root_is_refused() {
         let result = ensure_successor_carries_roots(&[], &successor(&[root("/outside/extra")]));
         assert!(matches!(result, Err(RunTermination::Failed { .. })));
-    }
-
-    // Catches: the remaining refusal (/new, /clear, session selection) names no
-    // working alternative, or still claims /compact and /fork cannot carry roots.
-    #[test]
-    fn the_remaining_refusal_names_compact_and_fork_as_the_way_to_keep_grants() {
-        let id = SessionId::new();
-        let message = session_root_recovery(id);
-        assert!(message.contains(&id.to_string()), "{message}");
-        assert!(
-            message.contains("/compact") && message.contains("/fork"),
-            "{message}"
-        );
-        assert!(
-            message.contains("session is still open") || message.contains("still open"),
-            "{message}"
-        );
-        assert!(!message.contains("cannot cross"), "{message}");
     }
 }

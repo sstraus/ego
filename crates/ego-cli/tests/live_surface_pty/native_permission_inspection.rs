@@ -53,9 +53,9 @@ fn permission_rule_edits_publish_before_the_parent_is_released() {
         input.write_all(format!("{choice}\r").as_bytes()).unwrap();
         input.flush().unwrap();
         let prompt = if choice == 4 {
-            "Canonical permission rule ID: "
+            "Canonical permission rule ID:"
         } else {
-            "Canonical permission rule: "
+            "Canonical permission rule:"
         };
         until_normalized(&reader, &mut output, menu_mark, prompt);
         let mark = output.len();
@@ -315,11 +315,11 @@ fn permission_explain_reports_admitted_deny_before_the_parent_is_released() {
         .unwrap();
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, tools_mark, "pattern: ");
+    until_normalized(&reader, &mut output, tools_mark, "pattern:");
     let pattern_mark = output.len();
     input.write_all(b"*.rs\r").unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, pattern_mark, "path: ");
+    until_normalized(&reader, &mut output, pattern_mark, "path:");
     let mark = output.len();
     input.write_all(b".\r").unwrap();
     input.flush().unwrap();

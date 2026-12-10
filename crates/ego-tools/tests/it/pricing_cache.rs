@@ -1,7 +1,7 @@
 //! The pricing cache: immutable blobs, one mutable pointer, and a clock.
 //!
-//! `docs/internals/decisions/2026-08-21-a-run-with-no-ceiling.md` §6.1 is the contract
-//! these tests hold. §6 as originally written said two things that do not
+//! `ARCHITECTURE.md` is the contract
+//! these tests hold.  as originally written said two things that do not
 //! compose — the artefacts are immutable and named by their content hash, and
 //! a table older than a stated age is refused — and a content hash is not a
 //! clock. §6.1 resolves it: `pricing/<sha256>.json` holds the bytes and never
@@ -12,12 +12,13 @@
 //! guarantee the operator explicitly asked for, so "I could not establish
 //! which table this is" must never resolve to "use one anyway".
 
-use std::path::{Path, PathBuf};
+use crate::store_io::{Fault, FaultIo, Operation};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ego_core::event::time::Timestamp;
 use ego_tools::pricing::{CacheError, MAX_AGE, POINTER, PricingCache};
-use ego_tools::store::{OsIo, StoreIo};
+use ego_tools::store::OsIo;
 
 /// The lease inputs a test uses: this process, and nothing else alive.
 ///
@@ -434,51 +435,13 @@ fn the_directory_is_created_on_first_publication() {
 #[test]
 fn every_byte_goes_through_the_store_seam() {
     let home = Home::new();
-    let counted = Counting {
-        inner: OsIo,
-        writes: std::sync::atomic::AtomicUsize::new(0),
-    };
+    let counted = FaultIo::new(|_, _| Fault::Pass);
     let cache = PricingCache::new(&counted, home.dir.path());
     publish(&cache, TABLE, "etag-1", DAY).expect("publishes");
     assert!(
-        counted.writes.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+        counted.calls(Operation::Replace) >= 2,
         "a blob and a pointer"
     );
-}
-
-/// A `StoreIo` that counts what was written through it.
-struct Counting {
-    inner: OsIo,
-    writes: std::sync::atomic::AtomicUsize,
-}
-
-impl StoreIo for Counting {
-    fn append_line(&self, path: &Path, line: &[u8]) -> std::io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> std::io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> std::io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        self.writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> std::io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
 }
 
 /// The default age is seven days, and it is `ego-tools`' published constant

@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::caps::{Capabilities, Depth};
-use super::diff::{self, Unhighlighted};
+use super::diff;
 use super::line::{Line, Span};
 use super::style::{Palette, Style};
 use similar::{ChangeTag, TextDiff};
@@ -317,11 +317,7 @@ fn render(lines: &[Line], depth: Depth) -> String {
 
 fn cap(mut text: String) -> String {
     if text.len() > DETAIL_LIMIT {
-        let mut end = DETAIL_LIMIT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        text.truncate(text.floor_char_boundary(DETAIL_LIMIT));
         text.push_str("\n… output cut at 256 KiB");
     }
     text
@@ -958,7 +954,7 @@ fn tail(call: &Finished<'_>, width: usize) -> Vec<Line> {
 
 /// The line diff of a successful file change that the row can draw, or `None`
 /// when only the receipt is known. A unique `edit` diffs its two fragments;
-/// a `write` and a repeated `edit` diff the before image the result carries.
+/// a `write` diffs the before image the result carries.
 fn diff_body(call: &Finished<'_>, args: &Value, width: usize) -> Option<Vec<Line>> {
     use ego_core::permit::BeforeImage;
     if !call.ok {
@@ -977,16 +973,7 @@ fn diff_body(call: &Finished<'_>, args: &Value, width: usize) -> Option<Vec<Line
             string_arg(args, "old_string")?.to_owned(),
             string_arg(args, "new_string")?.to_owned(),
         ),
-        "edit" => {
-            let (BeforeImage::Text(before), Some(old), Some(new)) = (
-                call.before_image?,
-                string_arg(args, "old_string"),
-                string_arg(args, "new_string"),
-            ) else {
-                return None;
-            };
-            (before.clone(), before.replace(old, new))
-        }
+        "edit" => return None,
         "write" => {
             let new = string_arg(args, "contents")?.to_owned();
             match call.before_image? {
@@ -1001,7 +988,6 @@ fn diff_body(call: &Finished<'_>, args: &Value, width: usize) -> Option<Vec<Line
         &printable_block(&old),
         &printable_block(&new),
         width,
-        &Unhighlighted,
     ))
 }
 
@@ -1895,16 +1881,6 @@ mod tests {
         assert!(created.rows.contains("+2 -0"), "{}", created.rows);
         assert!(created.rows.contains(" 1 +a"), "{}", created.rows);
         assert!(!created.rows.contains("-a"), "a new file removes nothing");
-
-        let image = BeforeImage::Text("x1\nmid\nx2\n".into());
-        let all = with(
-            "edit",
-            r#"{"path":"a.txt","old_string":"x","new_string":"y","replace_all":true}"#,
-            "replaced 2 occurrences in /w/a.txt (+2 -2 lines)",
-            &image,
-        );
-        assert!(all.rows.contains(" 1 -x1"), "{}", all.rows);
-        assert!(all.rows.contains(" 3 +y2"), "{}", all.rows);
 
         let long_args = serde_json::json!({"path":"l","contents":"n\n".repeat(30)}).to_string();
         let long = with(

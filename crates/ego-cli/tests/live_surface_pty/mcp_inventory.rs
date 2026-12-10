@@ -17,7 +17,8 @@ fn busy_mcp_inventory_is_user_facing_and_bounded() {
     ego.home_file(
         "config.toml",
         &format!(
-            "[mcp.servers.auto]\ntransport='stdio'\ncommand='/usr/bin/python3'\nargs=[{:?}]\n",
+            "[mcp.servers.auto]\ntransport='stdio'\ncommand={:?}\nargs=[{:?}]\n",
+            mcp_python(),
             server.display().to_string()
         ),
     );
@@ -40,7 +41,6 @@ fn busy_mcp_inventory_is_user_facing_and_bounded() {
         start,
         "/mcp login NAME · /mcp toggle NAME · /mcp add NAME …",
     );
-    record_slash_capture(&output, 24, 80);
     let listing = normalized(&output[start..]);
     gate.release();
     until_prompt_from(&reader, &mut output, start);
@@ -79,7 +79,8 @@ fn tools_details_lists_admitted_mcp_tools() {
     ego.home_file(
         "config.toml",
         &format!(
-            "[mcp.servers.auto]\ntransport='stdio'\ncommand='/usr/bin/python3'\nargs=[{:?}]\n",
+            "[mcp.servers.auto]\ntransport='stdio'\ncommand={:?}\nargs=[{:?}]\n",
+            mcp_python(),
             server.display().to_string()
         ),
     );
@@ -105,7 +106,7 @@ fn tools_details_lists_admitted_mcp_tools() {
     input.write_all(b"/tools details\r").expect("tools");
     input.flush().expect("flush");
     until_local_action_completed(&reader, &mut output, start, "tools", SLASH_ACTION_DEADLINE);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let visible = normalized(&output[start..]);
     input.write_all(b"/quit\r").expect("quit");
     input.flush().expect("flush");

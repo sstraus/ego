@@ -10,9 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use crate::project::{
-    AcpNotice, project_notice_v1, project_objective_v1, project_replay_v1, stop_reason_v1,
-};
+use crate::project::{project_objective_v1, project_replay_v1, stop_reason_v1};
 use crate::question::{AcpQuestionAdapter, CapabilityCapture};
 use agent_client_protocol::{
     ByteStreams, Client, ConnectTo, ConnectionTo, Error, ErrorCode, Responder,
@@ -25,8 +23,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use ego_acp::gate::AcpRouter;
 use ego_core::compact::{CompactionCommand, CompactionReceipt, CompactionTransitionRequest};
 use ego_core::config::Trust;
 use ego_core::control::{ControlError, SessionControlChange, SessionControlState, SessionControls};
@@ -63,7 +59,6 @@ use hyper_util::service::TowerToHyperService;
 use serde::Serialize;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
-use ego_acp::backend::{AcpBackend, BackendFuture};
 use ego_acp::errors::{
     EFFECT_UNCERTAIN, KIND_EFFECT_UNCERTAIN, KIND_SESSION_BUSY, KIND_SESSION_HELD, SESSION_BUSY,
     SESSION_HELD, TURN_FAILED, custom, refused_params, session_not_open,
@@ -79,14 +74,15 @@ mod configuration;
 mod confinement;
 mod errors;
 mod extensions;
+mod gate;
 mod handlers;
 mod lifecycle;
 mod mcp;
 mod notices;
 mod ports;
 mod prompt_content;
+mod prompt_reply;
 mod prompt_turn;
-mod resume;
 mod run;
 mod session_info;
 mod session_inputs;
@@ -102,13 +98,14 @@ pub use capabilities::*;
 pub(crate) use confinement::*;
 pub(crate) use errors::*;
 pub(crate) use extensions::*;
-use handlers::DurableBackend;
+pub use gate::AcpRouter;
+use handlers::{DurableBackend, routes};
 pub(crate) use lifecycle::*;
 pub(crate) use mcp::*;
 pub use notices::*;
 pub use ports::*;
 pub(crate) use prompt_content::*;
-use resume::{PromptHandler, PromptReply, ResumeQueue};
+use prompt_reply::{PromptHandler, PromptReply};
 pub(crate) use run::*;
 pub(crate) use session_info::*;
 pub use session_inputs::*;
@@ -119,176 +116,90 @@ pub(crate) use unadmitted::*;
 pub(crate) use v2_sessions::*;
 use v2_turn::V2Turns;
 
-/// Build the ACP router over one concrete core controller.
-pub fn agent<S, E, C, I>(
+// A handler may defer its response by spawning work on the SDK connection.
+type BackendFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'static>>;
+
+/// Optional services and notices for one ACP connection.
+pub struct AcpOptions<S> {
+    pub lifecycle: Option<Arc<SessionLifecycle<S>>>,
+    pub compaction: Option<Arc<dyn CompactionCommand>>,
+    pub controls: Option<Arc<dyn SessionControls>>,
+    pub confinement: Option<Arc<dyn SessionConfinementAdmission>>,
+    pub trust: Option<Arc<dyn SessionTrustAdmission>>,
+    pub notices: AcpNotices,
+    pub auth: Option<Arc<dyn crate::auth::AuthPort>>,
+}
+
+impl<S> AcpOptions<S> {
+    /// A production connection supplies all service ports. Test routers can
+    /// omit individual services to exercise unavailable capabilities.
+    pub fn production(
+        lifecycle: Arc<SessionLifecycle<S>>,
+        compaction: Arc<dyn CompactionCommand>,
+        controls: Arc<dyn SessionControls>,
+        confinement: Arc<dyn SessionConfinementAdmission>,
+        trust: Arc<dyn SessionTrustAdmission>,
+        auth: Arc<dyn crate::auth::AuthPort>,
+        notices: AcpNotices,
+    ) -> Self {
+        Self {
+            lifecycle: Some(lifecycle),
+            compaction: Some(compaction),
+            controls: Some(controls),
+            confinement: Some(confinement),
+            trust: Some(trust),
+            auth: Some(auth),
+            notices,
+        }
+    }
+}
+
+impl<S> Default for AcpOptions<S> {
+    fn default() -> Self {
+        Self {
+            lifecycle: None,
+            compaction: None,
+            controls: None,
+            confinement: None,
+            trust: None,
+            notices: AcpNotices::default(),
+            auth: None,
+        }
+    }
+}
+
+/// Build one ACP connection router over the shared durable run controller.
+pub fn router<S, E, C, I, L>(
     controller: Arc<RunController<S, E, C, I>>,
     roots: Arc<dyn RootResolver>,
     spawner: Arc<dyn ExecutionSpawner>,
     ids: Arc<dyn IdSource>,
     bindings_builder: Arc<dyn RunBindingsBuilder>,
     mcp_admitter: Arc<dyn McpSessionAdmitter>,
+    options: AcpOptions<L>,
 ) -> AcpRouter
 where
     S: SessionStore + 'static,
     E: RunExecutor + 'static,
     C: Clock + 'static,
     I: IdSource + 'static,
+    L: SessionLifecycleStore + 'static,
 {
-    durable_router(
-        controller,
-        roots,
-        spawner,
-        ids,
-        bindings_builder,
-        mcp_admitter,
-        None,
-        None,
-        None,
-        None,
-        None,
-        AcpNotices::default(),
-    )
-}
-
-/// Build the ACP router composed with the shared durable session lifecycle.
-pub fn durable_agent<S, E, C, I>(
-    controller: Arc<RunController<S, E, C, I>>,
-    lifecycle: Arc<SessionLifecycle<S>>,
-    roots: Arc<dyn RootResolver>,
-    spawner: Arc<dyn ExecutionSpawner>,
-    ids: Arc<dyn IdSource>,
-    bindings_builder: Arc<dyn RunBindingsBuilder>,
-    mcp_admitter: Arc<dyn McpSessionAdmitter>,
-) -> AcpRouter
-where
-    S: SessionLifecycleStore + 'static,
-    E: RunExecutor + 'static,
-    C: Clock + 'static,
-    I: IdSource + 'static,
-{
-    durable_router(
-        controller,
-        roots,
-        spawner,
-        ids,
-        bindings_builder,
-        mcp_admitter,
-        None,
-        Some(lifecycle),
-        None,
-        None,
-        None,
-        AcpNotices::default(),
-    )
-}
-
-/// Build the production ACP router with the versioned compaction extension.
-#[allow(clippy::too_many_arguments)]
-pub fn agent_with_compaction<S, E, C, I>(
-    controller: Arc<RunController<S, E, C, I>>,
-    roots: Arc<dyn RootResolver>,
-    spawner: Arc<dyn ExecutionSpawner>,
-    ids: Arc<dyn IdSource>,
-    bindings_builder: Arc<dyn RunBindingsBuilder>,
-    mcp_admitter: Arc<dyn McpSessionAdmitter>,
-    compaction: Arc<dyn CompactionCommand>,
-    controls: Option<Arc<dyn SessionControls>>,
-    confinement: Option<Arc<dyn SessionConfinementAdmission>>,
-    trust: Option<Arc<dyn SessionTrustAdmission>>,
-) -> AcpRouter
-where
-    S: SessionStore + 'static,
-    E: RunExecutor + 'static,
-    C: Clock + 'static,
-    I: IdSource + 'static,
-{
-    durable_router(
-        controller,
-        roots,
-        spawner,
-        ids,
-        bindings_builder,
-        mcp_admitter,
-        Some(compaction),
-        None,
-        controls,
-        confinement,
-        trust,
-        AcpNotices::default(),
-    )
-}
-
-/// Build the durable ACP router with the versioned compaction extension.
-#[allow(clippy::too_many_arguments)]
-pub fn durable_agent_with_compaction<S, E, C, I>(
-    controller: Arc<RunController<S, E, C, I>>,
-    lifecycle: Arc<SessionLifecycle<S>>,
-    roots: Arc<dyn RootResolver>,
-    spawner: Arc<dyn ExecutionSpawner>,
-    ids: Arc<dyn IdSource>,
-    bindings_builder: Arc<dyn RunBindingsBuilder>,
-    mcp_admitter: Arc<dyn McpSessionAdmitter>,
-    compaction: Arc<dyn CompactionCommand>,
-    controls: Option<Arc<dyn SessionControls>>,
-    confinement: Option<Arc<dyn SessionConfinementAdmission>>,
-    trust: Option<Arc<dyn SessionTrustAdmission>>,
-    notices: AcpNotices,
-) -> AcpRouter
-where
-    S: SessionLifecycleStore + 'static,
-    E: RunExecutor + 'static,
-    C: Clock + 'static,
-    I: IdSource + 'static,
-{
-    durable_router(
-        controller,
-        roots,
-        spawner,
-        ids,
-        bindings_builder,
-        mcp_admitter,
-        Some(compaction),
-        Some(lifecycle),
-        controls,
-        confinement,
-        trust,
-        notices,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn durable_router<S, E, C, I>(
-    controller: Arc<RunController<S, E, C, I>>,
-    roots: Arc<dyn RootResolver>,
-    spawner: Arc<dyn ExecutionSpawner>,
-    ids: Arc<dyn IdSource>,
-    bindings_builder: Arc<dyn RunBindingsBuilder>,
-    mcp_admitter: Arc<dyn McpSessionAdmitter>,
-    compaction: Option<Arc<dyn CompactionCommand>>,
-    lifecycle: Option<Arc<dyn LifecycleOperations>>,
-    controls: Option<Arc<dyn SessionControls>>,
-    confinement: Option<Arc<dyn SessionConfinementAdmission>>,
-    trust: Option<Arc<dyn SessionTrustAdmission>>,
-    notices: AcpNotices,
-) -> AcpRouter
-where
-    S: SessionStore + 'static,
-    E: RunExecutor + 'static,
-    C: Clock + 'static,
-    I: IdSource + 'static,
-{
-    ego_acp::router::router(Arc::new(DurableBackend::new(
+    routes(Arc::new(DurableBackend::new(
         controller,
         Arc::new(AbsoluteRoots(roots)),
         spawner,
         ids,
         bindings_builder,
         mcp_admitter,
-        compaction,
-        lifecycle,
-        controls,
-        confinement,
-        trust,
-        notices,
+        options.compaction,
+        options
+            .lifecycle
+            .map(|lifecycle| lifecycle as Arc<dyn LifecycleOperations>),
+        options.controls,
+        options.confinement,
+        options.trust,
+        options.notices.for_connection(),
+        options.auth,
     )))
 }

@@ -1,11 +1,10 @@
 //! Opening a session for writing: lease, repair, resume — in that order.
 //!
-//! See `docs/internals/decisions/2026-08-21-opening-a-session-for-writing.md`. The five
+//! See `docs/guides/sessions.md`. The five
 //! durable-store pieces (`recover`, `resume`, the lease, and the two snapshot
 //! APIs) were each correct and each uncalled; this is the composition of the
-//! three that belong to opening. Snapshot writing is deliberately not here —
-//! a snapshot is a checkpoint taken after events are applied, not something
-//! an open does.
+//! three that belong to opening. The append path checkpoints the state it
+//! maintains under the lease.
 //!
 //! ## Why repair is not opt-in
 //!
@@ -69,7 +68,7 @@ pub struct LeaseInputs<'a> {
 
 /// Why opening for writing failed, and what it had already changed.
 ///
-/// Three variants rather than one error type, because "nothing happened",
+/// Separate variants because "nothing happened",
 /// "the log may have been partly rewritten" and "the log was rewritten, here
 /// is exactly how" are three different things to tell a human, and collapsing
 /// them into `StoreError` would drop the `Repair` on the floor precisely when
@@ -84,6 +83,8 @@ pub enum OpenError {
     /// Recovery succeeded and rebuilding the state then failed. `repair` is
     /// the only record that the log on disk was rewritten.
     Resume { source: StoreError, repair: Repair },
+    /// The session was rebuilt, but its open time could not be recorded.
+    RecordOpen { source: StoreError, repair: Repair },
 }
 
 impl std::fmt::Display for OpenError {
@@ -97,6 +98,9 @@ impl std::fmt::Display for OpenError {
                  and rebuilding the state then failed: {source}",
                 repair.truncated_bytes, repair.dropped_lines
             ),
+            OpenError::RecordOpen { source, .. } => {
+                write!(f, "cannot record session open time: {source}")
+            }
         }
     }
 }
@@ -148,8 +152,6 @@ pub struct SessionWriter<'a> {
     reachable_blobs: Vec<BlobRef>,
     /// Rebuilt once from log truth and discarded with this lease.
     evidence_index: Mutex<EvidenceIndex>,
-    snapshot_revision: Option<super::FileRevision>,
-    snapshot: Option<SnapshotRejection>,
 }
 
 impl Drop for SessionWriter<'_> {
@@ -157,8 +159,6 @@ impl Drop for SessionWriter<'_> {
         self.store.cache_writer(
             self.id,
             &self._appender,
-            self.snapshot_revision.take(),
-            self.snapshot.take(),
             std::mem::take(&mut self.reachable_blobs),
         );
     }
@@ -319,12 +319,12 @@ impl SessionBlobSource for SessionWriter<'_> {
 
 impl JsonlStore {
     /// The per-session writer lease, alongside `events.jsonl`,
-    /// `manifest.json` and `snapshot.json` (`ARCHITECTURE.md` §5).
+    /// `manifest.json` and `snapshot.json` (`ARCHITECTURE.md` ).
     pub(super) fn lease_path(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("lease")
     }
 
-    /// Take the queued-turn lease of `id` (`CLI.md` §2, `resume --queue`).
+    /// Take the queued-turn lease of `id` (`CLI.md` , `resume --queue`).
     ///
     /// A second lock file beside the writer lease, and not the writer lease
     /// itself: a queued invocation must hold its place while the turn's own
@@ -369,10 +369,8 @@ impl JsonlStore {
     /// **The order is load-bearing.** The lease is taken *first* so that
     /// nothing else can append between the repair and the caller's first
     /// write — an append landing in that window splices onto the log the
-    /// repair just made whole, and silently un-repairs it. Recovery then runs
-    /// before `resume`, because `resume` reads through `read_events`, which
-    /// skips lines that do not decode: resuming an unrepaired log yields a
-    /// state that is quietly missing its tail.
+    /// repair just made whole, and silently un-repairs it. Repair establishes
+    /// the valid log prefix before the checkpoint can be verified.
     pub fn open_writer(
         &self,
         id: &SessionId,
@@ -380,11 +378,16 @@ impl JsonlStore {
     ) -> Result<OpenSession<'_>, OpenError> {
         let now = lease.now;
         let opened = self.open_candidate(id, lease)?;
+        ego_core::session_lifecycle::SessionLifecycleStore::note_opened(self, *id, now).map_err(
+            |source| OpenError::RecordOpen {
+                source,
+                repair: opened.repair,
+            },
+        )?;
         opened
             .writer
             .publish_pid_index()
             .map_err(|error| OpenError::Lease(LeaseError::Io(error)))?;
-        ego_core::session_lifecycle::SessionLifecycleStore::note_opened(self, *id, now);
         Ok(opened)
     }
 
@@ -406,69 +409,22 @@ impl JsonlStore {
         // A cold session goes back to plain files before any replay or append.
         self.restore_plain_session(id).map_err(OpenError::Recover)?;
 
-        let snapshot_revision = self
-            .io
-            .file_revision(&self.snapshot_path(id))
-            .ok()
-            .flatten();
-        if let Some(indexed) = self.open_indexed_writer(id).map_err(OpenError::Recover)? {
-            return Ok(OpenSession {
-                state: indexed.state,
-                repair: indexed.repair,
-                snapshot: indexed.snapshot.clone(),
-                writer: SessionWriter {
-                    store: self,
-                    id: *id,
-                    pid: lease.pid,
-                    _lease: Arc::new(held),
-                    _appender: indexed.appender,
-                    reachable_blobs: indexed.reachable_blobs,
-                    evidence_index: Mutex::new(indexed.evidence_index),
-                    snapshot_revision,
-                    snapshot: indexed.snapshot,
-                },
-            });
-        }
-
-        let repair = self.recover(id).map_err(OpenError::Recover)?;
-
-        let (state, snapshot) = match self.resume(id) {
-            Ok(resumed) => resumed,
-            Err(StoreError::NotFound) => (SessionState::default(), None),
-            Err(source) => return Err(OpenError::Resume { source, repair }),
+        let indexed = match self.open_indexed_writer(id).map_err(OpenError::Recover)? {
+            Some(indexed) => indexed,
+            None => self.rebuild_writer(id)?,
         };
-
-        let mut reachable_blobs = match self.read_events(id) {
-            Ok(events) => events
-                .iter()
-                .flat_map(|event| event.kind.blob_references())
-                .collect(),
-            Err(StoreError::NotFound) => Vec::new(),
-            Err(source) => return Err(OpenError::Resume { source, repair }),
-        };
-        reachable_blobs.extend(state.blob_references());
-        let evidence_index = self
-            .evidence_index(id)
-            .map_err(|source| OpenError::Resume { source, repair })?;
-
-        let appender = self
-            .retain_appender(id, &state)
-            .map_err(|source| OpenError::Resume { source, repair })?;
-
         Ok(OpenSession {
-            state,
-            repair,
-            snapshot: snapshot.clone(),
+            state: indexed.state,
+            repair: indexed.repair,
+            snapshot: indexed.snapshot,
             writer: SessionWriter {
                 store: self,
                 id: *id,
                 pid: lease.pid,
                 _lease: Arc::new(held),
-                _appender: appender,
-                reachable_blobs,
-                evidence_index: Mutex::new(evidence_index),
-                snapshot_revision,
-                snapshot,
+                _appender: indexed.appender,
+                reachable_blobs: indexed.reachable_blobs,
+                evidence_index: Mutex::new(indexed.evidence_index),
             },
         })
     }

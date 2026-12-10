@@ -1,9 +1,12 @@
 //! `SessionState` and the pure, sync reducer.
 //!
-//! See `ARCHITECTURE.md` §1: state is a reduction over an append-only event
+//! See `ARCHITECTURE.md` : state is a reduction over an append-only event
 //! log, and compaction and forking are events *in* the log rather than
 //! operations *on* it.
 
+mod wake_scope;
+
+use self::wake_scope::{WakeScope, wake_scope};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -63,8 +66,8 @@ pub struct Usage {
     /// is left after the two cache categories are taken out; a mapping that
     /// receives an already-exclusive figure passes it through, and one that
     /// receives an inclusive figure subtracts. Asserted per profile by check
-    /// 4 of `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-    /// §9, which is where it can actually fail.
+    /// 4 of `ARCHITECTURE.md`
+    /// , which is where it can actually fail.
     pub uncached_input_tokens: u64,
     /// Input tokens served from the provider's prompt cache.
     pub cache_read_tokens: u64,
@@ -120,10 +123,7 @@ pub struct Usage {
     /// them. Gemini states thoughts as a separate summand; its mapping folds
     /// them into `output_tokens` *and* reports them here.
     ///
-    /// Skipped when unknown rather than written as `null`, on the rule
-    /// `EventKind::ToolCallStarted::call_id` already set and its codec test
-    /// pins: "nobody told us" gets one spelling on disk, and it is the same
-    /// spelling a log written before this field existed already has.
+    /// Omitted when the provider did not report a reasoning breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
 }
@@ -235,7 +235,7 @@ impl Usage {
 /// Whether a session is running, holding, or held.
 ///
 /// Three states and not a `bool`, because the middle one is the whole point.
-/// `docs/internals/decisions/2026-09-03-acp-host-control-is-negotiated-per-session.md`
+/// `docs/integrations/acp.md`
 /// requires that `_ego/pause` report `paused` **only** once the durable
 /// boundary exists and report `pending` before then: an indivisible provider,
 /// permission or tool effect that is already in flight settles truthfully
@@ -390,7 +390,7 @@ pub struct TurnState {
 ///
 /// Not [`crate::public::ItemKind`], which answers a different question for a
 /// different audience: that one collapses user and assistant into a single
-/// `Message` (`CLI.md` §4.2) and adds kinds that never become items here.
+/// `Message` (`CLI.md` ) and adds kinds that never become items here.
 /// Rebuilding a conversation needs exactly the distinction the public one
 /// throws away.
 ///
@@ -427,6 +427,8 @@ pub struct ItemState {
     pub kind: ItemKind,
     #[serde(default)]
     pub context_command: bool,
+    /// A local preprocessing effect whose receipt is omitted from provider history.
+    pub command_capture: bool,
     /// A member of an `mcp_batch` call: a real effect call that no provider
     /// ever issued, so replay never sends it.
     #[serde(default)]
@@ -494,10 +496,7 @@ pub struct ItemState {
     /// deliberately share a generation, so grouping by generation would merge
     /// a retried call with the attempt it replaced.
     ///
-    /// `None` on every record written before the parent edge existed, and on
-    /// any item whose producer names no parent. It means "this log does not
-    /// say", which is not the same as "on its own" — readers must not infer
-    /// grouping from its absence.
+    /// Absent when the causal parent does not establish a generation.
     #[serde(default)]
     pub generation: Option<AttemptRef>,
 }
@@ -517,6 +516,7 @@ impl ItemState {
             seq,
             kind,
             context_command: false,
+            command_capture: false,
             batch_member: None,
             tool_call_started: None,
             call_id: None,
@@ -956,11 +956,10 @@ impl QuestionContinuation {
 /// is just the fold, with no second addition rule for `CostDelta` to disagree
 /// with [`CumulativeCost::add_delta`]. A correction collapses all of one
 /// attempt's entries into a single revised one. See
-/// `docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`.
+/// `ARCHITECTURE.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Charge {
-    /// Which durable generation fact owns this spend, or whether it predates
-    /// generation attribution entirely.
+    /// Which durable generation fact owns this spend.
     pub attribution: ChargeAttribution,
     /// The tokens observed.
     pub usage: Usage,
@@ -972,8 +971,6 @@ pub struct Charge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChargeAttribution {
-    /// Spend written before attempts carried durable role and start time.
-    LegacyUnattributed,
     /// Spend joined to the generation that originally opened its attempt.
     Generation {
         attempt: AttemptRef,
@@ -1021,9 +1018,6 @@ pub enum RefusalReason {
     /// A correction for an attempt that is still live. Corrections replace a
     /// finalised figure; a live one is still accumulating.
     NotSettled,
-    /// Usage with no attempt, after attribution had already begun. A producer
-    /// does not get to opt out by omitting the field.
-    UnattributedUsage,
     /// The settlement's own usage report disagrees with what was booked for
     /// that attempt.
     ///
@@ -1106,6 +1100,10 @@ pub struct QueuedPrompt {
     images: Vec<ImageRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio: Vec<crate::generator::audio::AudioRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill: Option<crate::event::domain::QueuedSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<crate::event::domain::QueuedHostCommand>,
     turn: TurnId,
     seq: Seq,
 }
@@ -1133,6 +1131,15 @@ impl QueuedPrompt {
 
     pub fn images(&self) -> &[ImageRef] {
         &self.images
+    }
+
+    /// The user skill command this entry runs as its own turn, if any.
+    pub fn skill(&self) -> Option<&crate::event::domain::QueuedSkill> {
+        self.skill.as_ref()
+    }
+
+    pub fn command(&self) -> Option<crate::event::domain::QueuedHostCommand> {
+        self.command
     }
 
     pub fn turn(&self) -> TurnId {
@@ -1299,9 +1306,6 @@ pub struct SessionState {
     /// Attempts started and not yet settled. Cleared at settlement, so this
     /// is bounded by concurrent generations.
     pub live_attempts: HashMap<AttemptId, LiveAttempt>,
-    /// Whether any `GenerationStarted` has been observed. Once it has,
-    /// unattributed usage is refused.
-    pub attribution_began: bool,
     /// Events whose effect was declined, in application order.
     pub refusals: Vec<Refusal>,
     /// The last reported context-window occupancy.
@@ -1363,6 +1367,9 @@ pub struct SessionState {
     /// and to distinguish duplicate resume from an identity never observed.
     #[serde(default)]
     settled_questions: HashMap<ItemId, SettledQuestion>,
+    /// Foreign settlements by the event that can parent a resumed outcome.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    foreign_question_settlements: HashMap<EventId, ItemId>,
     /// Answers whose resumed outcome is present in this session journal.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     foreign_question_publications: HashMap<String, ItemId>,
@@ -1423,7 +1430,6 @@ impl Default for SessionState {
             cost_anomaly_models: HashSet::default(),
             settled_attempts: HashMap::default(),
             live_attempts: HashMap::default(),
-            attribution_began: false,
             refusals: Vec::default(),
             context: ContextWindow::default(),
             context_measured_seq: Seq::default(),
@@ -1450,6 +1456,7 @@ impl Default for SessionState {
             expedited_prompt_through: None,
             pending_question: None,
             settled_questions: HashMap::default(),
+            foreign_question_settlements: HashMap::default(),
             foreign_question_publications: HashMap::default(),
             question_sibling_closures: HashMap::default(),
         }
@@ -1457,6 +1464,43 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    /// Complete money total, excluding sessions charged in policy-defined units.
+    pub fn monetary_cost(&self) -> Option<&crate::cost::Money> {
+        self.cost.known().filter(|_| {
+            !self.charges.iter().any(|charge| {
+                matches!(
+                    &charge.cost,
+                    CostDelta::Known {
+                        attribution: crate::cost::CostAttribution::MeteringPolicy { .. },
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    /// What a replay frame needs from the state after one event: the plan,
+    /// usage and cost, and only the item and turn that event names. A frame
+    /// that kept the whole state made a replay hold every intermediate state
+    /// at once, which grows with the square of the session.
+    pub fn replay_slice(&self, item: Option<ItemId>, turn: Option<TurnId>) -> Self {
+        Self {
+            plan: self.plan.clone(),
+            context: self.context,
+            cost: self.cost.clone(),
+            charges: self.charges.clone(),
+            items: item
+                .and_then(|id| self.items.get(&id).map(|state| (id, state.clone())))
+                .into_iter()
+                .collect(),
+            turns: turn
+                .and_then(|id| self.turns.get(&id).map(|state| (id, state.clone())))
+                .into_iter()
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// Verbatim user text, newest first, up to and including the latest checkpoint.
     pub(crate) fn recent_user_requests(&self) -> Vec<&str> {
         let mut items: Vec<_> = self
@@ -1580,24 +1624,29 @@ impl SessionState {
     }
 
     fn publish_foreign_question_outcome(&mut self, ev: &DomainEvent, tool_call: ItemId) {
-        let Some(parent) = ev.env.parent else {
+        let Some((question, settled)) = ev
+            .env
+            .parent
+            .and_then(|parent| self.foreign_question_settlement(parent))
+        else {
             return;
         };
-        for (question, settled) in &self.settled_questions {
-            if settled.settlement_event == parent
-                && settled.pending.turn == ev.env.turn
-                && matches!(settled.outcome, QuestionOutcome::Answered(_))
-                && let QuestionTarget::ForeignContinuation {
-                    tool_call: target,
-                    continuation_id,
-                } = &settled.pending.target
-                && *target == tool_call
-            {
-                self.foreign_question_publications
-                    .insert(continuation_id.clone(), *question);
-                break;
-            }
+        if settled.pending.turn == ev.env.turn
+            && matches!(settled.outcome, QuestionOutcome::Answered(_))
+            && let QuestionTarget::ForeignContinuation {
+                tool_call: target,
+                continuation_id,
+            } = &settled.pending.target
+            && *target == tool_call
+        {
+            self.foreign_question_publications
+                .insert(continuation_id.clone(), question);
         }
+    }
+
+    fn foreign_question_settlement(&self, event: EventId) -> Option<(ItemId, &SettledQuestion)> {
+        let question = *self.foreign_question_settlements.get(&event)?;
+        Some((question, self.settled_questions.get(&question)?))
     }
 
     /// Whether one durable answer settlement owns this exact foreign
@@ -1609,18 +1658,17 @@ impl SessionState {
         tool_call: ItemId,
         settlement: EventId,
     ) -> bool {
-        self.settled_questions.values().any(|settled| {
-            settled.pending.turn == turn
-                && settled.pending.target.tool_call() == tool_call
-                && settled.settlement_event == settlement
-                && matches!(
-                    &settled.pending.target,
-                    QuestionTarget::ForeignContinuation {
-                        continuation_id: candidate,
-                        ..
-                    } if candidate == continuation_id
-                )
-        })
+        self.foreign_question_settlement(settlement)
+            .is_some_and(|(_, settled)| {
+                settled.pending.turn == turn
+                    && matches!(
+                        &settled.pending.target,
+                        QuestionTarget::ForeignContinuation {
+                            tool_call: call,
+                            continuation_id: candidate,
+                        } if *call == tool_call && candidate == continuation_id
+                    )
+            })
     }
 
     /// Whether a foreign continuation question was ever settled for this
@@ -1808,10 +1856,24 @@ impl SessionState {
 
     /// Accepted prompts without a correlated consumption, in FIFO order.
     pub fn unacknowledged_prompts(&self) -> Vec<&QueuedPrompt> {
+        self.pending_input()
+            .filter(|entry| entry.command.is_none())
+            .collect()
+    }
+
+    pub(crate) fn pending_input(&self) -> impl DoubleEndedIterator<Item = &QueuedPrompt> {
         self.queued_prompt_ledger
             .iter()
             .filter(|prompt| !self.consumed_prompts.contains(&prompt.id))
-            .collect()
+    }
+
+    pub fn queued_host_command(
+        &self,
+        command: crate::event::domain::QueuedHostCommand,
+    ) -> Option<QueuedPromptId> {
+        self.pending_input()
+            .find(|entry| entry.command == Some(command))
+            .map(QueuedPrompt::id)
     }
 
     /// Unacknowledged input accepted while its regular turn was active.
@@ -1863,6 +1925,9 @@ impl SessionState {
     }
 
     fn is_pending_steer(&self, prompt: &QueuedPrompt) -> bool {
+        if prompt.skill.is_some() {
+            return false;
+        }
         let has_user_prompt = self
             .items
             .values()
@@ -1881,6 +1946,7 @@ impl SessionState {
         text: &str,
         images: &[ImageRef],
         audio: &[crate::generator::audio::AudioRef],
+        skill: Option<&crate::event::domain::QueuedSkill>,
     ) {
         if self
             .queued_prompt_ledger
@@ -1894,6 +1960,8 @@ impl SessionState {
             text: text.to_string(),
             images: images.to_vec(),
             audio: audio.to_vec(),
+            skill: skill.cloned(),
+            command: None,
             turn: ev.env.turn,
             seq: ev.env.seq,
         });
@@ -1907,10 +1975,9 @@ impl SessionState {
         else {
             return false;
         };
-        let latest_unacknowledged = self
-            .queued_prompt_ledger
-            .iter()
-            .rposition(|prompt| !self.consumed_prompts.contains(&prompt.id));
+        let latest_unacknowledged = self.queued_prompt_ledger.iter().rposition(|prompt| {
+            prompt.command.is_none() && !self.consumed_prompts.contains(&prompt.id)
+        });
         if latest_unacknowledged != Some(candidate) {
             return false;
         }
@@ -2207,9 +2274,8 @@ impl SessionState {
                     .unwrap_or_default();
                 if namespace.len() == 64
                     && namespace.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && current.revision == *expected_revision
                     && current
-                        .proposed(&state.values)
+                        .apply(*expected_revision, &state.values)
                         .is_ok_and(|next| next == *state)
                 {
                     self.protocol_filter_variables.insert(key, state.clone());
@@ -2296,15 +2362,35 @@ impl SessionState {
                 id,
                 text,
                 images,
-            } => self.accept_prompt(ev, *id, text, images, audio),
-            EventKind::PromptDeliveryExpedited { through } => self.expedite_prompt(*through),
-            EventKind::PromptRetracted { id } => {
-                if self
-                    .unacknowledged_prompts()
-                    .last()
-                    .map(|prompt| prompt.id())
-                    == Some(*id)
+                skill,
+            } => self.accept_prompt(ev, *id, text, images, audio, skill.as_ref()),
+            EventKind::HostCommandQueued { id, command } => {
+                if self.queued_host_command(*command).is_none()
+                    && !self
+                        .queued_prompt_ledger
+                        .iter()
+                        .any(|entry| entry.id == *id)
                 {
+                    self.queued_prompt_ledger.push(QueuedPrompt {
+                        id: *id,
+                        text: String::new(),
+                        images: Vec::new(),
+                        audio: Vec::new(),
+                        skill: None,
+                        command: Some(*command),
+                        turn: ev.env.turn,
+                        seq: ev.env.seq,
+                    });
+                }
+            }
+            EventKind::QueuedHostCommandRemoved { id } => {
+                self.queued_prompt_ledger
+                    .retain(|entry| entry.id != *id || entry.command.is_none());
+            }
+            EventKind::PromptDeliveryExpedited { through } => self.expedite_prompt(*through),
+            EventKind::QueuedSkillStarted { id } => self.consume_prompt(*id),
+            EventKind::PromptRetracted { id } => {
+                if self.pending_input().next_back().map(QueuedPrompt::id) == Some(*id) {
                     self.queued_prompt_ledger.retain(|prompt| prompt.id != *id);
                 }
             }
@@ -2326,12 +2412,6 @@ impl SessionState {
                     item.text = text.clone();
                     item.images = images.clone();
                     item.audio = audio.clone();
-                }
-            }
-            // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-            EventKind::AssistantDelta { text } => {
-                if let Some(item) = self.item_mut(ev, ItemKind::Assistant) {
-                    item.text.push_str(text);
                 }
             }
             // Opens the item, so its `seq` is the place the message began.
@@ -2372,6 +2452,14 @@ impl SessionState {
                 if let Some(item) = self.item_mut(ev, ItemKind::ToolCall) {
                     item.tool_call_started.get_or_insert(ev.env.id);
                     item.context_command = true;
+                    item.tool_name = Some(name.clone());
+                    item.args = args.clone();
+                }
+            }
+            EventKind::CommandCaptureStarted { name, args } => {
+                if let Some(item) = self.item_mut(ev, ItemKind::ToolCall) {
+                    item.tool_call_started.get_or_insert(ev.env.id);
+                    item.command_capture = true;
                     item.tool_name = Some(name.clone());
                     item.args = args.clone();
                 }
@@ -2697,22 +2785,18 @@ impl SessionState {
                 };
             }
             EventKind::TurnCompleted { ok, exit_reason } => {
-                if matches!(
-                    exit_reason,
-                    ExitReason::Cancelled(crate::event::domain::CancelCause::User)
-                ) && let Some(turn) = self.turns.get(&ev.env.turn)
-                {
-                    // An automatic wake turn starts no work of its own: the
-                    // stop targets the earlier work that woke it (1070-56ed).
-                    if turn.checkpoint_continued {
+                match wake_scope(self.turns.get(&ev.env.turn), *exit_reason) {
+                    WakeScope::AllOwned => {
                         self.stopped_background_execs
                             .extend(self.detached_execs.keys());
                         self.stopped_background_tasks
                             .extend(self.background_tasks.keys());
-                    } else {
+                    }
+                    WakeScope::Turn(turn) => {
                         self.stopped_background_execs.extend(&turn.background_execs);
                         self.stopped_background_tasks.extend(&turn.background_tasks);
                     }
+                    WakeScope::None => {}
                 }
                 self.last_turn_completed_at = Some(ev.env.ts);
                 self.complete_turn(ev.env.turn, *ok, *exit_reason);
@@ -2906,6 +2990,9 @@ impl SessionState {
             if let Some(question) = self.items.get_mut(&item) {
                 question.completed = true;
                 question.ok = Some(matches!(outcome, QuestionOutcome::Answered(_)));
+            }
+            if matches!(pending.target, QuestionTarget::ForeignContinuation { .. }) {
+                self.foreign_question_settlements.insert(ev.env.id, item);
             }
             self.settled_questions.insert(
                 item,
@@ -3298,9 +3385,6 @@ impl SessionState {
     /// is a replayed or forged record, and reopening a settled attempt would
     /// let its finalised contribution start accumulating again.
     fn start(&mut self, ev: &DomainEvent, attempt: &AttemptRef, role: GenerationRole) {
-        // Set before any refusal: attribution has begun the moment a producer
-        // shows it knows how to attribute, whether or not this record stands.
-        self.attribution_began = true;
         if self.settled_attempts.contains_key(&attempt.attempt()) {
             return self.refuse(ev, RefusalReason::AlreadySettled);
         }
@@ -3321,22 +3405,7 @@ impl SessionState {
     }
 
     /// Book one usage observation against the ledger.
-    fn book(
-        &mut self,
-        ev: &DomainEvent,
-        attempt: Option<AttemptRef>,
-        usage: &Usage,
-        cost: &CostDelta,
-    ) {
-        let Some(attempt) = attempt else {
-            // A legacy record, from before attribution existed. Accepted only
-            // while nothing has shown it knows better.
-            if self.attribution_began {
-                return self.refuse(ev, RefusalReason::UnattributedUsage);
-            }
-            return self.push_charge(ChargeAttribution::LegacyUnattributed, *usage, cost.clone());
-        };
-
+    fn book(&mut self, ev: &DomainEvent, attempt: AttemptRef, usage: &Usage, cost: &CostDelta) {
         let id = attempt.attempt();
         if self.settled_attempts.contains_key(&id) {
             // Past settlement the figures are final. A later revision is a

@@ -7,7 +7,7 @@
 //! is reported `not_checked` with the reason and the command that would get it
 //! — which is the whole difference between a diagnosis and a guess.
 //!
-//! See `docs/internals/decisions/2026-09-03-doctor-observes-one-redacted-health-snapshot.md`.
+//! See `ARCHITECTURE.md`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,17 +36,11 @@ mod network;
 ///
 /// The workspace is the caller's, not the process working directory: a session
 /// opened with `ego --directory X` must be diagnosed against X.
+#[cfg(feature = "test-support")]
 pub fn observed(workspace: PathBuf) -> String {
     let home = config::ego_home();
     let roots = visible_roots(&workspace, home.as_ref());
     text(&snapshot(workspace, home, &roots))
-}
-
-/// The same health snapshot rendered for a bounded interactive terminal.
-pub fn observed_with_width(workspace: PathBuf, width: usize) -> String {
-    let home = config::ego_home();
-    let roots = visible_roots(&workspace, home.as_ref());
-    text_with_width(&snapshot(workspace, home, &roots), width)
 }
 
 /// Ask every probe once.
@@ -55,11 +49,13 @@ pub fn observed_with_width(workspace: PathBuf, width: usize) -> String {
 /// hold *one* snapshot taken over explicit roots. A test that had to change
 /// the process working directory to reach this would be a test that cannot run
 /// beside another one.
+#[cfg(feature = "test-support")]
 pub fn snapshot(workspace: PathBuf, home: Option<PathBuf>, roots: &VisibleRoots) -> HealthSnapshot {
     snapshot_with_perimeter(workspace, home, roots, None, network::Probe::Configured)
 }
 
 /// [`snapshot`] with the offline posture forced on, as `ego doctor --offline` does.
+#[cfg(feature = "test-support")]
 pub fn snapshot_offline(
     workspace: PathBuf,
     home: Option<PathBuf>,
@@ -69,6 +65,7 @@ pub fn snapshot_offline(
 }
 
 /// Inspect an existing session without re-resolving its admitted perimeter.
+#[cfg(feature = "test-support")]
 pub fn observed_session(
     workspace: PathBuf,
     width: usize,
@@ -465,11 +462,8 @@ impl HealthProbe for Credentials {
                 ]);
             }
         };
-        let entries = entries
-            .into_iter()
-            .filter(|(key, _)| crate::auth::connection_id_from_storage_key(key).is_some())
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
+        let mut entries = crate::auth::named_stored_entries(&entries).peekable();
+        if entries.peek().is_none() {
             return Ok(vec![
                 HealthItem::new(
                     HealthItemId::probe("credentials.store"),
@@ -487,8 +481,7 @@ impl HealthProbe for Credentials {
             .map(|since| since.as_secs())
             .unwrap_or_default();
         entries
-            .into_iter()
-            .map(|(id, entry)| {
+            .map(|(key, _, entry)| {
                 // An expired credential is a warning and not an error: the
                 // refresh that would fix it is a thing the next run does by
                 // itself, and doctor refuses to perform it here.
@@ -507,7 +500,7 @@ impl HealthProbe for Credentials {
                     ),
                 };
                 fact(
-                    HealthItemId::about("credentials.entry", &id),
+                    HealthItemId::about("credentials.entry", key),
                     status,
                     "credentials.entry",
                     detail,

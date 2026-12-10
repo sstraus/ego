@@ -1,7 +1,7 @@
 //! What a workspace offers to be trusted with, and which executable changes
 //! require another answer.
 //!
-//! See `docs/internals/decisions/2026-09-28-one-workspace-trust-answer-across-seats.md`.
+//! See `docs/guides/permissions.md`.
 //! Split the way everything else in this crate is split: the *decisions* —
 //! what an inventory is, when two of them are the same, and whether a stored
 //! answer still applies — are pure and live here. Which paths get probed,
@@ -262,8 +262,6 @@ pub struct TrustRecord {
     #[serde(default)]
     pub development_programs: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_surface: Option<ExecutableSurface>,
 }
 
@@ -289,7 +287,6 @@ impl Default for TrustLedger {
 impl TrustLedger {
     /// The answer already given about `root`, if it answered this surface.
     ///
-    /// Old digest-only records retain their decision until first migration.
     /// A refusal is `Some(Untrusted)` and is honored like an approval.
     pub fn remembered(&self, root: &str, surface: &ExecutableSurface) -> Option<Trust> {
         self.workspaces
@@ -301,19 +298,13 @@ impl TrustLedger {
                             && record.development_programs
                             && surface.development_edit_of(stored))
                 }
-                None => record.digest.is_some() && surface.external_instructions.is_empty(),
+                None => false,
             })
             .map(|record| record.decision)
     }
 
     pub fn prior_surface(&self, root: &str) -> Option<&ExecutableSurface> {
         self.workspaces.get(root)?.executable_surface.as_ref()
-    }
-
-    pub fn is_legacy(&self, root: &str) -> bool {
-        self.workspaces
-            .get(root)
-            .is_some_and(|record| record.executable_surface.is_none())
     }
 
     /// Replace whatever was remembered about `root`.
@@ -329,7 +320,6 @@ impl TrustLedger {
             TrustRecord {
                 decision,
                 development_programs: false,
-                digest: None,
                 executable_surface: Some(surface),
             },
         );

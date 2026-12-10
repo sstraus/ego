@@ -2,12 +2,13 @@
 //! filesystem a policy grant is exercised against.
 //!
 //! Kept as three stages rather than one `run(name, args)` future, for the
-//! reason `docs/internals/decisions/2026-08-21-the-turn-loop.md` gives for rejecting a
+//! reason `ARCHITECTURE.md` gives for rejecting a
 //! `ToolRunner` port: M1 has to append a permission request *between*
 //! authorising and executing, and a single future has no such between.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -51,7 +52,7 @@ impl AdmittedToolSource for EmptyAdmittedToolSource {
     }
 }
 
-const SKILL_DESCRIPTION: &str = "Invoke one admitted skill or read one resource from a live invocation. Choose a skill when its description matches the task. Available skills: ";
+const SKILL_DESCRIPTION: &str = "Invoke one admitted skill or read one resource from a live invocation. A skill call must be the only call in its response. Choose a skill when its description matches the task's actual runtime or application, not merely the serving model's provider. This runtime is Ego. Another application's help skill applies to a request about that application, not Ego self-help; host-independent skills remain applicable to matching tasks. Available skills: ";
 
 /// The model-visible entries of the `skill` tool description.
 pub(crate) fn skill_announcement(catalogue: &crate::skill::SkillCatalogue) -> Vec<Value> {
@@ -355,6 +356,7 @@ pub struct ToolEffectPorts<'a> {
     one_hop: std::sync::Arc<dyn OneHop>,
     duplex: std::sync::Arc<dyn DuplexSpawner>,
     cancel: Option<super::CancelToken>,
+    deadline: Option<Instant>,
     secrets: crate::secrets::SecretValues,
 }
 
@@ -399,6 +401,7 @@ impl<'a> ToolEffectPorts<'a> {
             one_hop,
             duplex,
             cancel: None,
+            deadline: None,
             secrets: crate::secrets::SecretValues::default(),
             egress: None,
         }
@@ -420,6 +423,11 @@ impl<'a> ToolEffectPorts<'a> {
 
     pub fn with_cancel(mut self, cancel: super::CancelToken) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
         self
     }
 
@@ -499,6 +507,7 @@ pub struct Tools<'a> {
     /// A forked child keeps the parent's `task` descriptor for an identical
     /// tool prefix; the loop refuses any call to it.
     fork_child: bool,
+    pub(super) intervention: bool,
 
     task_tool_ceiling: Option<std::collections::BTreeSet<String>>,
     /// Whether the host offers batching for this turn.
@@ -535,6 +544,7 @@ impl<'a> Tools<'a> {
             named_agents: Vec::new(),
             child_defaults: super::ChildDefaults::default(),
             fork_child: false,
+            intervention: false,
             task_tool_ceiling: None,
             mcp_batch: false,
         }
@@ -559,6 +569,7 @@ impl<'a> Tools<'a> {
             named_agents: Vec::new(),
             child_defaults: super::ChildDefaults::default(),
             fork_child: false,
+            intervention: false,
             task_tool_ceiling: None,
             mcp_batch: false,
         }
@@ -584,6 +595,7 @@ impl<'a> Tools<'a> {
             named_agents: Vec::new(),
             child_defaults: super::ChildDefaults::default(),
             fork_child: false,
+            intervention: false,
             task_tool_ceiling: None,
             mcp_batch: false,
         })
@@ -608,7 +620,10 @@ impl<'a> Tools<'a> {
     }
 
     fn describe(&self, tool: &RegisteredTool) -> GenToolDescriptor {
-        let mut descriptor = tool.descriptor();
+        let mut descriptor = match tool {
+            RegisteredTool::HumanInput(tool) => tool.descriptor_for_host(self.intervention),
+            _ => tool.descriptor(),
+        };
         if matches!(tool, RegisteredTool::Task) {
             descriptor
                 .description
@@ -791,6 +806,7 @@ impl<'a> Tools<'a> {
                 Vec::new()
             },
             fork_child: fork,
+            intervention: self.intervention,
             child_defaults: super::ChildDefaults::default(),
             task_tool_ceiling: ceiling,
             mcp_batch: false,
@@ -1052,7 +1068,7 @@ impl<'a> Tools<'a> {
         Ok((tool, call))
     }
 
-    pub(crate) fn prepare_selected(
+    pub(crate) async fn prepare_selected(
         &self,
         registered: RegisteredTool,
         args: &str,
@@ -1065,11 +1081,13 @@ impl<'a> Tools<'a> {
         match &registered {
             RegisteredTool::Effect(tool) => {
                 self.prepare_effect(std::sync::Arc::clone(tool), params, descriptor.parameters)
+                    .await
             }
             RegisteredTool::Mcp(catalogue) => match catalogue.resolve(params)? {
                 McpResolution::Read(value) => Ok(PreparedToolCall::McpCatalogue(value)),
                 McpResolution::Call(tool, definition, arguments) => {
                     self.prepare_effect(tool, arguments, definition.parameters)
+                        .await
                 }
             },
             RegisteredTool::Context => {
@@ -1138,7 +1156,7 @@ impl<'a> Tools<'a> {
     }
 
     /// Validate one provider batch before any call can cross an effect seam.
-    pub fn prepare_batch<I, N, A>(&self, calls: I) -> Result<(), ToolBatchError>
+    pub async fn prepare_batch<I, N, A>(&self, calls: I) -> Result<(), ToolBatchError>
     where
         I: IntoIterator<Item = (N, A)>,
         N: AsRef<str>,
@@ -1154,6 +1172,7 @@ impl<'a> Tools<'a> {
                 .ok_or_else(|| ToolBatchError::Unknown(name.as_ref().to_owned()))?;
             prepared.push(
                 self.prepare_selected(registered, args.as_ref())
+                    .await
                     .map_err(ToolBatchError::Invalid)?,
             );
         }
@@ -1172,13 +1191,16 @@ impl<'a> Tools<'a> {
         Ok(())
     }
 
-    fn prepare_effect(
+    async fn prepare_effect(
         &self,
         tool: std::sync::Arc<dyn Tool>,
         params: Value,
         parameters: Value,
     ) -> Result<PreparedToolCall, String> {
-        let call = Box::new(self.prepare_params(tool.as_ref(), params.clone())?);
+        let call = Box::new(
+            self.prepare_params_for_run(tool.as_ref(), params.clone())
+                .await?,
+        );
         let presentation = PermissionPresentationInput::new(params, parameters);
         Ok(PreparedToolCall::Effect {
             tool,
@@ -1192,14 +1214,14 @@ impl<'a> Tools<'a> {
     /// The tool is fixed to the one that raised the question. Only its
     /// parameters may change, and they cross the same typed preparation and
     /// canonicalisation boundary as model-supplied parameters.
-    pub(crate) fn prepare_amendment(
+    pub(crate) async fn prepare_amendment(
         &self,
         tool: &dyn Tool,
         params: Value,
     ) -> Result<(PreparedCall, PermissionPresentationInput), String> {
         let schema = serde_json::to_value(tool.descriptor().schema)
             .map_err(|error| format!("tool schema could not be rendered: {error}"))?;
-        let call = self.prepare_params(tool, params.clone())?;
+        let call = self.prepare_params_for_run(tool, params.clone()).await?;
         Ok((call, PermissionPresentationInput::new(params, schema)))
     }
 
@@ -1208,8 +1230,33 @@ impl<'a> Tools<'a> {
             cwd: self.cwd.clone(),
             resolver: self.effects.fs,
         };
-        tool.prepare(params, &ctx)
-            .map_err(|err: ToolError| err.to_string())
+        self.observe_preparation(tool.prepare(params, &ctx))
+    }
+
+    async fn prepare_params_for_run(
+        &self,
+        tool: &dyn Tool,
+        params: Value,
+    ) -> Result<PreparedCall, String> {
+        let Some(cancel) = &self.effects.cancel else {
+            return self.prepare_params(tool, params);
+        };
+        let ctx = PrepareCtx {
+            cwd: self.cwd.clone(),
+            resolver: self.effects.fs,
+        };
+        let prepared = tool
+            .prepare_for_run(params, &ctx, cancel, self.effects.deadline)
+            .await;
+        self.observe_preparation(prepared)
+    }
+
+    fn observe_preparation(
+        &self,
+        prepared: Result<PreparedCall, ToolError>,
+    ) -> Result<PreparedCall, String> {
+        prepared
+            .map_err(|error| error.to_string())
             .and_then(|call| {
                 self.effects
                     .observe_processes(call)
@@ -1246,8 +1293,8 @@ impl<'a> Tools<'a> {
     /// a `String`, which is the same defect as an `HttpError` flattened one
     /// layer down: the value already names what it refused, and discarding the
     /// type at the seam left the loop unable to tell "policy said no" from
-    /// "the tool broke". Those are different outcomes now — see `CLI.md` §4.4
-    /// and `docs/internals/decisions/2026-08-21-two-levels-of-ending.md`.
+    /// "the tool broke". Those are different outcomes now — see `CLI.md`
+    /// and `ARCHITECTURE.md`.
     ///
     /// Three outcomes rather than two, and the third is the one the loop must
     /// not collapse: a call nobody in this run can answer is not a call that
@@ -1392,5 +1439,32 @@ impl<'a> Tools<'a> {
         .with_tool_call_correlation_id(correlation_id)
         .with_tool_call_item_id(item_id);
         tool.execute(call, &guarded).await
+    }
+}
+
+#[cfg(test)]
+mod skill_description_tests {
+    use super::skill_description;
+
+    /// catches: 1465-e72d, a skill descriptor that never names the actual
+    /// runtime, so the model took another host's help skill as Ego self-help
+    /// because of the serving model's provider.
+    #[test]
+    fn skill_descriptor_names_the_runtime_not_the_model_provider() {
+        let empty = skill_description(&[]);
+        let prefix = empty
+            .strip_suffix("[]")
+            .expect("entries follow the fixed text");
+        let listed = skill_description(&[serde_json::json!({"name": "x", "description": "y"})]);
+        assert!(
+            listed.starts_with(prefix),
+            "the guidance is a stable prefix"
+        );
+        assert!(prefix.contains("This runtime is Ego."));
+        assert!(prefix.contains("not merely the serving model's provider"));
+        assert!(prefix.contains(
+            "Another application's help skill applies to a request about that application"
+        ));
+        assert!(prefix.contains("host-independent skills remain applicable to matching tasks"));
     }
 }

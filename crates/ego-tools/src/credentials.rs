@@ -88,6 +88,12 @@ pub enum SelectedCredentialBackend {
 impl SelectedCredentialBackend {
     /// Explicit native opt-in. Never fall back to a different backend on error.
     pub fn from_environment(root: impl AsRef<Path>) -> Result<Self, &'static str> {
+        Self::from_environment_in(Some(root.as_ref()))
+    }
+
+    /// As `from_environment`, for a caller whose root may be unresolved. The
+    /// file backend refuses a missing root instead of using a cwd-relative one.
+    pub fn from_environment_in(root: Option<&Path>) -> Result<Self, &'static str> {
         let setting = std::env::var("EGO_CREDENTIAL_BACKEND");
         match setting {
             Ok(ref value) => Self::from_setting(root, Some(value)),
@@ -96,10 +102,12 @@ impl SelectedCredentialBackend {
         }
     }
 
-    fn from_setting(root: impl AsRef<Path>, setting: Option<&str>) -> Result<Self, &'static str> {
+    fn from_setting(root: Option<&Path>, setting: Option<&str>) -> Result<Self, &'static str> {
         match setting {
             Some("native") => Ok(Self::Native(NativeKeyringBackend)),
-            None | Some("file") => Ok(Self::File(file::FileCredentialBackend::new(root))),
+            None | Some("file") => root
+                .map(|root| Self::File(file::FileCredentialBackend::new(root)))
+                .ok_or("the file credential backend needs EGO_HOME or HOME"),
             _ => Err("EGO_CREDENTIAL_BACKEND must be `file` or `native`"),
         }
     }
@@ -139,14 +147,20 @@ mod backend_selection_tests {
     #[test]
     fn file_is_default_and_native_requires_explicit_selection() {
         assert!(matches!(
-            SelectedCredentialBackend::from_setting("unused", None),
+            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), None),
             Ok(SelectedCredentialBackend::File(_))
         ));
         assert!(matches!(
-            SelectedCredentialBackend::from_setting("unused", Some("native")),
+            SelectedCredentialBackend::from_setting(None, Some("native")),
             Ok(SelectedCredentialBackend::Native(_))
         ));
-        assert!(SelectedCredentialBackend::from_setting("unused", Some("other")).is_err());
+        assert!(
+            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), Some("other"))
+                .is_err()
+        );
+        // Catches a no-HOME process falling back to a cwd-relative `secrets` directory.
+        assert!(SelectedCredentialBackend::from_setting(None, None).is_err());
+        assert!(SelectedCredentialBackend::from_setting(None, Some("file")).is_err());
         assert_eq!(
             SelectedCredentialBackend::InvalidSelection.get("ego", "user"),
             Err(CredentialBackendError::Invalid)

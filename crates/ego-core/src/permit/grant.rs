@@ -1,7 +1,7 @@
 //! `Permit`: an unforgeable, scoped grant, minted only by [`PolicyEngine`].
 //!
-//! See `ARCHITECTURE.md` §3.2 (R1: effects enforced, not declared) and
-//! §3.4. A tool never constructs or widens its own `Permit`: both of
+//! See `ARCHITECTURE.md`  (R1: effects enforced, not declared) and
+//! . A tool never constructs or widens its own `Permit`: both of
 //! `Permit`'s fields are private to this module, and its only public
 //! constructor lives behind [`Sealed`], whose own constructor is private to
 //! this module too. No code outside `grant.rs` — not `tool.rs`, not
@@ -24,6 +24,7 @@ use super::foreign::{
     ForeignToolId, ForeignTransportTarget, InvocationDigest, NetworkTarget, PreparedConnect,
     Subject, TransportError, TransportFailure,
 };
+use super::outside_path::{Decision as OutsideDecision, PathClass as OutsidePathClass};
 use super::path::CanonPath;
 use super::prepared_call::{Change, Op, OpName, PreparedCall, SessionProcessAction};
 use super::roots::{ProfileRoot, RootAccess};
@@ -74,7 +75,7 @@ pub struct Permit {
     _sealed: Sealed,
 }
 
-/// Names the operation a [`Permit`] refused. `ARCHITECTURE.md` §3.2: a
+/// Names the operation a [`Permit`] refused. `ARCHITECTURE.md` : a
 /// denial must name what was denied, not just that something was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermitDenied {
@@ -469,7 +470,7 @@ impl Authorized {
 }
 
 /// Why policy refused to authorise a call. Names the operation, never just
-/// the fact of a refusal — `ARCHITECTURE.md` §3.2.
+/// the fact of a refusal — `ARCHITECTURE.md` .
 ///
 /// Every arm is a **settled** answer: the question was asked and the answer is
 /// no. A call nobody in this run can answer is not here — it is
@@ -490,7 +491,7 @@ pub enum PolicyDenied {
     /// construction — its own doc says the origin "is metadata that `rules ls`
     /// shows" — and a run that ends at exit 3 has no second invocation in
     /// which to show it. See
-    /// `docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md`.
+    /// `docs/guides/permissions.md`.
     Denied {
         tool: String,
         op: OpName,
@@ -583,7 +584,7 @@ impl PolicyDenied {
     /// A read, list or search the workspace boundary refused.
     ///
     /// The one refusal the model can act on and nobody can lift mid-run: no
-    /// mode, rule or answer moves the boundary (`CLI.md` §4.4), and the call
+    /// mode, rule or answer moves the boundary (`CLI.md` ), and the call
     /// changed nothing, so the turn has nothing to stop for. The caller
     /// returns it to the model as a failed tool result and the turn goes on.
     pub fn is_unreachable_read(&self) -> bool {
@@ -830,7 +831,7 @@ impl std::error::Error for PolicyDenied {}
 
 /// Why a call could not be settled without asking somebody.
 ///
-/// A value and not a `bool` because `ARCHITECTURE.md` §3.4 requires the
+/// A value and not a `bool` because `ARCHITECTURE.md`  requires the
 /// *reason* to reach both the human and the audit event: they produce
 /// different prompts and different headless behaviours.
 ///
@@ -1361,7 +1362,7 @@ pub enum Resolution {
     },
 }
 
-/// The sole minter of [`Permit`]s (`ARCHITECTURE.md` §3.2, §3.4).
+/// The sole minter of [`Permit`]s (`ARCHITECTURE.md` ).
 ///
 /// # Invariant W
 ///
@@ -1536,7 +1537,9 @@ impl PolicyEngine {
 
     /// Nested read-only restrictions veto writes throughout their subtree.
     /// Otherwise the most specific root wins. Parent traversal is not canonical.
-    fn reach(&self, path: &CanonPath) -> Option<RootAccess> {
+    /// A skills root does not reach the instruction or Git control files it
+    /// holds for a write; their exact owner question stays.
+    fn reach(&self, path: &CanonPath, write: bool) -> Option<RootAccess> {
         if path
             .as_path()
             .components()
@@ -1555,6 +1558,7 @@ impl PolicyEngine {
         self.roots
             .iter()
             .filter(|root| !root.terminal_write() || root.owner_write_target_is_current())
+            .filter(|root| !write || !super::write_floor::skills_root_withholds(root.path(), path))
             .map(|root| (root.path(), root.access()))
             .chain(std::iter::once((&self.workspace, RootAccess::ReadWrite)))
             .filter(|(base, _)| path.is_or_under(base))
@@ -1566,32 +1570,61 @@ impl PolicyEngine {
     /// refusal. Never lifted by an allow rule: the owner answers it.
     fn outside_write_path<'a>(&self, op: &'a Op) -> Option<&'a CanonPath> {
         match op {
-            Op::Write { path, .. } if self.reach(path).is_none() => Some(path),
+            Op::Write { path, .. } if self.reach(path, true).is_none() => Some(path),
             _ => None,
         }
     }
 
-    /// An outside write is a question unless a floor, the `ro` sandbox or a
-    /// yolo run that the sandbox keeps from writing there says no. Credentials
-    /// stay refused; exact control-file maintenance requires the owner's answer.
-    /// A read that only prepares such a write (`edit`) asks with it.
-    fn outside_write_may_ask(&self, op: &Op, call: &PreparedCall) -> bool {
-        let target = match op {
-            Op::Read { path } => call.ops().iter().find_map(|other| match other {
-                Op::Write { path: written, .. } if written == path => Some(written),
-                _ => None,
-            }),
-            other => self.outside_write_path(other),
+    fn outside_write_class(&self, path: &CanonPath) -> OutsidePathClass {
+        if Ruleset::is_credential_path(path)
+            || self.read_perimeter.refuses(path)
+            || self.read_perimeter.read_only()
+        {
+            return OutsidePathClass::ProtectedWrite;
+        }
+        let control = super::write_floor::is_control_path(path);
+        if control && !super::write_floor::is_maintenance_file(path) {
+            return OutsidePathClass::ProtectedWrite;
+        }
+        self.outside_write_reach(control)
+    }
+
+    fn outside_write_reach(&self, control: bool) -> OutsidePathClass {
+        if !self.read_perimeter.broad() {
+            OutsidePathClass::ConfinedWrite
+        } else if control {
+            OutsidePathClass::BroadMaintenance
+        } else if self.read_perimeter.unrestricted() {
+            OutsidePathClass::UnrestrictedWrite
+        } else {
+            OutsidePathClass::AdaptiveWrite
+        }
+    }
+
+    fn outside_path_decision(
+        &self,
+        call: &PreparedCall,
+        op: &Op,
+        path: &CanonPath,
+    ) -> OutsideDecision {
+        let class = match op {
+            Op::Read { .. } | Op::List { .. } | Op::Search { .. }
+                if self.read_perimeter.broad() =>
+            {
+                OutsidePathClass::BroadRead
+            }
+            // An edit's supporting read can reach the same boundary as its write.
+            Op::Read { .. }
+                if call.ops().iter().any(
+                    |other| matches!(other, Op::Write { path: written, .. } if written == path),
+                ) =>
+            {
+                self.outside_write_class(path)
+            }
+            Op::Write { .. } => self.outside_write_class(path),
+            _ => OutsidePathClass::ClosedPath,
         };
-        target.is_some_and(|path| {
-            self.reach(path).is_none()
-                && !Ruleset::is_credential_path(path)
-                && !self.read_perimeter.refuses(path)
-                && !self.read_perimeter.read_only()
-                && (!super::write_floor::is_control_path(path)
-                    || super::write_floor::is_maintenance_file(path))
-                && (self.mode != Mode::Yolo || self.read_perimeter.broad())
-        })
+        class.decision(self.mode)
     }
 
     /// A root question cannot lift mode, sandbox, credential or non-file floors.
@@ -1622,7 +1655,10 @@ impl PolicyEngine {
     }
 
     /// A terminal may offer an exact write grant only when no independent
-    /// denial or immutable confinement prevents the operation.
+    /// denial or immutable confinement prevents the operation. Re-admission marks
+    /// the exact write with terminal_write; reach() admits that receipt even
+    /// beneath a nested configured read-only ancestor. Root provenance and
+    /// immutable ceilings remain separate checks in the root-offer path.
     pub(crate) fn readonly_write_may_ask(&self, call: &PreparedCall) -> bool {
         self.mode != Mode::Plan
             && !self.read_perimeter.read_only()
@@ -1645,11 +1681,26 @@ impl PolicyEngine {
             .iter()
             .filter_map(|op| self.outside_write_path(op))
             .find(|path| {
-                self.mode != Mode::Yolo
-                    || !self.read_perimeter.unrestricted()
-                    || super::write_floor::is_control_path(path)
+                let control = self.mode == Mode::Yolo
+                    && self.read_perimeter.unrestricted()
+                    && super::write_floor::is_control_path(path);
+                self.outside_write_reach(control).decision(self.mode) != OutsideDecision::Allow
             })
             .map(|path| (call.tool().to_owned(), path.clone()))
+    }
+
+    /// The root an owner question offers for an outside write: the canonical
+    /// skills directory of `home` for a skill maintenance file when that
+    /// directory is wholly outside every current root and inside the ceilings,
+    /// otherwise the exact path.
+    pub(crate) fn write_root_offer(&self, path: &CanonPath, home: Option<&CanonPath>) -> CanonPath {
+        home.and_then(|home| super::write_floor::skills_scope(path, home))
+            .filter(|dir| {
+                self.reach(dir, true).is_none()
+                    && self.root_offer_floor(OpName::Write, dir).is_none()
+                    && self.root_offer_floor(OpName::Write, path).is_none()
+            })
+            .unwrap_or_else(|| path.clone())
     }
 
     /// No mode or judge may answer an outside control-file maintenance question.
@@ -1789,7 +1840,7 @@ impl PolicyEngine {
     }
 
     /// Decide what a prepared call may do, and hand back the grant that says
-    /// so (`docs/internals/decisions/2026-08-21-the-turn-loop.md` §1).
+    /// so (`ARCHITECTURE.md`).
     ///
     /// This is the method that makes this an engine rather than a stamp. The
     /// scope is derived *from the call*, so a permit can never allow more
@@ -1804,7 +1855,7 @@ impl PolicyEngine {
     /// else's problem: nothing here awaits, opens anything or reads a clock.
     ///
     /// The order is fixed
-    /// (`docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6), first
+    /// (`docs/guides/permissions.md`), first
     /// match wins, and it is evaluated **per operation**. The sole exception
     /// is a structurally supporting foreign transport after every opaque
     /// identity is allowed; its authority is the same delegation, not a
@@ -2194,7 +2245,7 @@ impl PolicyEngine {
         // 0. The workspace boundary. Evaluated before the rules because it is
         //    not one of them: no operator wrote it, `--allow` cannot widen it,
         //    and `yolo` does not lift it. `yolo` bypasses *asking*; the
-        //    sandbox (`ARCHITECTURE.md` §3.4 axis 4) is the axis that widens
+        //    sandbox (`ARCHITECTURE.md`  axis 4) is the axis that widens
         //    or narrows where ego may reach, and it is a separate control.
         if let Some(path) = path
             && !matches!(op, Op::Spawn { .. })
@@ -2220,17 +2271,17 @@ impl PolicyEngine {
                     path: path.clone(),
                 }));
             }
-            match self
-                .reach(path)
-                .or_else(|| (is_read && self.read_perimeter.broad()).then_some(RootAccess::Read))
-            {
-                None if self.outside_write_may_ask(op, call) => {}
+            match self.reach(path, matches!(op, Op::Write { .. })) {
                 None => {
-                    return Err(Box::new(PolicyDenied::OutsideWorkspace {
-                        tool: call.tool().to_owned(),
-                        op: op.name(),
-                        path: path.clone(),
-                    }));
+                    // A mode refusal still reaches the deny rules first.
+                    if self.outside_path_decision(call, op, path) == OutsideDecision::RefuseBoundary
+                    {
+                        return Err(Box::new(PolicyDenied::OutsideWorkspace {
+                            tool: call.tool().to_owned(),
+                            op: op.name(),
+                            path: path.clone(),
+                        }));
+                    }
                 }
                 Some(RootAccess::Read) if op.mutates() => {
                     return Err(Box::new(PolicyDenied::ReadOnlyRoot {
@@ -2331,8 +2382,8 @@ impl PolicyEngine {
     ///
     /// **Private to `grant.rs`, and that is the load-bearing half of
     /// Invariant W.** It used to be `pub`, reserved for "a later bypass mode
-    /// (`--yolo`) minting a deliberately wide grant". §1 of
-    /// `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` removed that
+    /// (`--yolo`) minting a deliberately wide grant".  of
+    /// `docs/guides/permissions.md` removed that
     /// use: bypass is a decision *whether to ask*, and a bypassed call is
     /// still scoped from the call, so nothing anywhere needs a wide grant.
     /// What was left was a public widening primitive kept for its own sake —
@@ -2617,12 +2668,16 @@ fn names_address_literal(call: &PreparedCall) -> bool {
 ///
 /// These tests live inside `grant.rs` rather than under `tests/` because
 /// they need [`PolicyEngine::mint`], and `mint` is private to this module —
-/// that privacy is half of §2 of
-/// `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md`, and a test
+/// that privacy is half of  of
+/// `docs/guides/permissions.md`, and a test
 /// binary that could reach it would be proof it is not private at all. What
 /// they check is what a `Scope` *means* once minted: the four path lists do
 /// not imply one another, `is_or_under` is component-wise and not a string
 /// prefix, and the guarded seam rechecks at use time.
+#[cfg(test)]
+#[path = "outside_path_tests.rs"]
+mod outside_path_tests;
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -2735,6 +2790,113 @@ mod tests {
             std::os::unix::fs::symlink(&target, path.as_path()).unwrap();
             assert!(!super::super::write_floor::is_maintenance_file(&path));
             assert_eq!(std::fs::read(target).unwrap(), b"original");
+        }
+    }
+
+    // Story 1365-30d1: one owner approval covers the canonical skills directory.
+    #[test]
+    fn skill_maintenance_offers_and_covers_only_the_canonical_skills_directory() {
+        struct Tree(std::path::PathBuf);
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tree = Tree(
+            std::env::temp_dir().join(format!("ego-skills-{}", crate::event::id::SessionId::new())),
+        );
+        std::fs::create_dir(&tree.0).unwrap();
+        let root = std::fs::canonicalize(&tree.0).unwrap();
+        let workspace = CanonPath::new(root.join("workspace"));
+        let home = CanonPath::new(root.join("home"));
+        let skills = CanonPath::new(home.as_path().join(".codex/skills"));
+        let file = |relative: &str| {
+            let path = home.as_path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "original").unwrap();
+            CanonPath::new(path)
+        };
+        std::fs::create_dir(workspace.as_path()).unwrap();
+        let why = file(".codex/skills/why/SKILL.md");
+        let other = file(".codex/skills/other/SKILL.md");
+        let agents = file(".codex/skills/why/AGENTS.md");
+        let git = file(".codex/skills/.git/config");
+        let orchestration = file(".codex/ORCHESTRATION.md");
+        let confinement = super::super::RunConfinement::new(
+            super::super::Confinement::Off,
+            false,
+            workspace.clone(),
+        )
+        .unwrap();
+        let engine = |roots: Vec<super::super::ProfileRoot>| {
+            PolicyEngine::new(workspace.clone(), Mode::Yolo, Ruleset::default())
+                .with_profile_roots(roots)
+                .with_read_perimeter(super::super::ReadPerimeter::from_confinement(&confinement))
+        };
+        let write = |path: &CanonPath| {
+            PreparedCall::new(
+                "write",
+                Op::Write {
+                    path: path.clone(),
+                    change: Change::Whole(b"changed".to_vec()),
+                },
+            )
+        };
+        let asks_owner = |engine: &PolicyEngine, path: &CanonPath| {
+            matches!(engine.classify(write(path)),
+                Classification::Ask(pending) if pending.request().requires_explicit_answer())
+        };
+
+        // Catches: the offer stays the exact file, or widens past the skills
+        // directory, or offers a directory for files it must not cover.
+        let before = engine(Vec::new());
+        assert!(asks_owner(&before, &why));
+        assert_eq!(before.write_root_offer(&why, Some(&home)), skills);
+        let creatable = CanonPath::new(why.as_path().with_file_name("notes.md"));
+        assert_eq!(before.write_root_offer(&creatable, Some(&home)), skills);
+        assert_eq!(before.write_root_offer(&why, None), why);
+        for exact in [&agents, &git, &orchestration] {
+            assert_eq!(before.write_root_offer(exact, Some(&home)), *exact);
+        }
+        // Catches: a skills directory that is a symlink (here to the home
+        // directory itself) widens the offer beyond the canonical directory.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.as_path(), home.as_path().join(".claude")).unwrap();
+            let aliased = CanonPath::new(home.as_path().join(".claude/.codex/skills/why/SKILL.md"));
+            assert_eq!(before.write_root_offer(&aliased, Some(&home)), aliased);
+            let looped = CanonPath::new(home.as_path().join(".claude/skills"));
+            std::fs::remove_file(home.as_path().join(".claude")).unwrap();
+            std::fs::create_dir(home.as_path().join(".claude")).unwrap();
+            std::os::unix::fs::symlink(home.as_path(), looped.as_path()).unwrap();
+            let inside = CanonPath::new(looped.as_path().join(".codex/ORCHESTRATION.md"));
+            assert_eq!(before.write_root_offer(&inside, Some(&home)), inside);
+        }
+
+        // Catches: the directory grant still asks for every other skill file.
+        let granted = engine(vec![
+            super::super::ProfileRoot::new(skills.clone(), super::super::RootAccess::ReadWrite)
+                .with_terminal_write(),
+        ]);
+        let admitted = match granted.classify(write(&other)) {
+            Classification::Settled(result) => result.is_ok(),
+            Classification::Ask(pending) => {
+                !pending.request().requires_explicit_answer()
+                    && matches!(
+                        block_on(granted.settle(pending)),
+                        Resolution::Settled(Ok(_))
+                    )
+            }
+        };
+        assert!(admitted, "the skills root must admit another skill file");
+        // Catches: the skills root silently covers instruction files, Git
+        // controls or operator files outside the skills directory.
+        for exact in [&agents, &git, &orchestration] {
+            assert!(
+                asks_owner(&granted, exact),
+                "{exact} must keep its owner question"
+            );
+            assert_eq!(granted.write_root_offer(exact, Some(&home)), *exact);
         }
     }
 

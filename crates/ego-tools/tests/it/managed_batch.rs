@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use ego_core::config::{
-    ManagedConfigKey, ManagedConfigValue, UserConfigMutation, UserConfigStore, UserConfigTarget,
+    ManagedConfigKey, ManagedConfigValue, UserConfigMutation, UserConfigTarget,
 };
 use ego_tools::config::OsUserConfigStore;
 use ego_tools::store::OsIo;

@@ -1,5 +1,28 @@
 //! Fresh per-operation MCP lifecycles bound to guarded transport authority.
 
+/// The answer owner must distinguish cancellation before its durable claim.
+#[derive(Debug)]
+pub enum McpAnswerError {
+    CancelledBeforeClaim(McpError),
+    Failed(McpError),
+}
+
+impl From<McpError> for McpAnswerError {
+    fn from(error: McpError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl std::fmt::Display for McpAnswerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CancelledBeforeClaim(error) | Self::Failed(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for McpAnswerError {}
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
@@ -321,10 +344,10 @@ impl McpContinuationOwner {
         causality: HookCausality,
         floor: ResumeFloor,
         effects: ToolEffectPorts<'turn>,
-    ) -> Result<ToolExecution, McpError> {
+    ) -> Result<ToolExecution, McpAnswerError> {
         let pending = self.journal.load(id).map_err(continuation)?;
         if pending.state() == ContinuationState::Claimed {
-            return Err(unpublished_claim());
+            return Err(unpublished_claim().into());
         }
         validate_recorded_answer(&pending, raw_answer)?;
         let policy_digest = pending.generation_policy_digest().clone();
@@ -332,7 +355,8 @@ impl McpContinuationOwner {
         if pinned.policy_snapshot.digest() != policy_digest {
             return Err(authority(
                 "MCP continuation generation policy does not match its durable record",
-            ));
+            )
+            .into());
         }
         let capture = &pinned.capture;
         let now = self.clock.now();
@@ -343,7 +367,7 @@ impl McpContinuationOwner {
                 .map_err(continuation)?,
             ContinuationState::Accepted
                 if pending.round().is_some() && pending.accepted_answer() == Some(raw_answer) => {}
-            _ => return Err(continuation(ContinuationError::InvalidTransition)),
+            _ => return Err(continuation(ContinuationError::InvalidTransition).into()),
         }
         let accepted = self
             .journal
@@ -377,9 +401,9 @@ impl McpContinuationOwner {
         .await
         .map_err(|error| {
             if error.failure() == McpFailure::Cancelled {
-                error.mark_cancelled_before_claim()
+                McpAnswerError::CancelledBeforeClaim(error)
             } else {
-                error
+                McpAnswerError::Failed(error)
             }
         })?;
         let original_causality = original_tool_causality(&runtime, &causality)?;
@@ -415,11 +439,7 @@ impl McpContinuationOwner {
                     .settle(claimed, state)
                     .map_err(|_| settlement_failure(delivery))?;
                 self.cleanup_terminal(id, &policy_digest);
-                Err(McpError::with_delivery(
-                    McpFailure::Transport,
-                    message,
-                    delivery,
-                ))
+                Err(McpError::with_delivery(McpFailure::Transport, message, delivery).into())
             }
         }
     }
@@ -695,10 +715,11 @@ impl ForeignQuestionPort for McpForeignQuestionPort<'_, '_> {
                     effects,
                 )
                 .await
-                .map_err(|error| {
-                    if error.cancelled_before_claim() {
+                .map_err(|error| match error {
+                    McpAnswerError::CancelledBeforeClaim(_) => {
                         ego_core::mcp::ForeignQuestionError::CancelledBeforeClaim
-                    } else {
+                    }
+                    McpAnswerError::Failed(error) => {
                         ego_core::mcp::ForeignQuestionError::Failed(error.to_string())
                     }
                 })
@@ -1920,15 +1941,12 @@ pub(super) fn search_inline_definitions(
             if !names.insert(name.to_owned()) {
                 return Err(protocol("duplicate inline schema name"));
             }
-            // Use the exact strict lookup parser and policy before creating a command.
-            crate::McpCollapsedCatalogue::reconcile_structured_content(
-                None,
-                name,
-                definition.clone(),
-            )?;
             if total_bytes + bytes > INLINE_SEARCH_SCHEMAS_MAX_BYTES {
                 return Err(protocol("inline schemas exceed 32768-byte total cap"));
             }
+            // Use the exact strict lookup parser and policy before creating a command.
+            crate::McpCollapsedCatalogue::bootstrap()
+                .insert_structured_content(name, definition.clone())?;
             total_bytes += bytes;
             Ok(name.to_owned())
         })();
@@ -2473,7 +2491,10 @@ impl McpHttpEffects for SplitMcpHttpEffects {
             }
         }
         let deadline = parts.deadline;
-        let oauth = self.oauth.clone();
+        let oauth = self
+            .oauth
+            .clone()
+            .map(|session| (session, Arc::clone(&self.headers)));
         let exchange = self.claim.exchange(parts.request, deadline);
         let state = Arc::clone(&self.state);
         Box::pin(async move {
@@ -2502,9 +2523,9 @@ impl McpHttpEffects for SplitMcpHttpEffects {
             }
             let response = one_hop_response(response.map_err(McpError::from)?)?;
             if response.status() == 401
-                && let Some(oauth) = oauth
+                && let Some((oauth, headers)) = oauth
             {
-                return Err(oauth.unauthorized(deadline).await);
+                return Err(oauth.unauthorized(&headers, deadline).await);
             }
             Ok(response)
         })
@@ -2792,6 +2813,30 @@ mod stdio_fingerprint_tests {
     fn collapsed_search_inline_schema_rejects_excess_bytes() {
         let top = serde_json::json!({"name":"weather","description":"x".repeat(INLINE_SEARCH_SCHEMA_MAX_BYTES),"inputSchema":{"type":"object"}});
         assert!(search_inline_definitions(&inline_search_result(serde_json::json!({"results":[{"name":"weather","summary":"Weather"}],"top_schema":top}))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn collapsed_search_does_not_compile_schemas_over_the_total_budget() {
+        let exact_cap = |name| {
+            let mut definition =
+                serde_json::json!({"name":name,"description":"","inputSchema":{"type":"object"}});
+            let padding = 16_384 - serde_json::to_vec(&definition).unwrap().len();
+            definition["description"] = Value::String("x".repeat(padding));
+            definition
+        };
+        let result = inline_search_result(serde_json::json!({
+            "schemas": [exact_cap("first"), exact_cap("second"), exact_cap("overflow")]
+        }));
+        let before = crate::dynamic::SCHEMA_COMPILES.get();
+        let definitions = search_inline_definitions(&result).unwrap();
+        assert_eq!(crate::dynamic::SCHEMA_COMPILES.get() - before, 2);
+        assert_eq!(
+            definitions
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
     }
 
     /// Catches: a summary or a non-top schema grants dispatcher authority.

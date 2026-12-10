@@ -487,7 +487,8 @@ fn provider_account_numbers_do_not_follow_row_order_or_reuse_deleted_slots() {
         "local-key-two",
         "gemini account 2",
     );
-    assert!(cli(discovery, false).contains("--account N"));
+    // Several numbered accounts list through account 1 instead of refusing.
+    assert!(cli(discovery, true).contains("gemini/"));
     let selected = &["models", "--provider", "gemini", "--account", "2"];
     assert!(cli(selected, true).contains("gemini/"));
     assert!(

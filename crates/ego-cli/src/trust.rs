@@ -2,7 +2,7 @@
 //! themselves. Executable authority invalidates a decision, except edits to
 //! named programs covered by an explicit development grant.
 //!
-//! See `docs/internals/decisions/2026-09-28-one-workspace-trust-answer-across-seats.md`.
+//! See `docs/guides/permissions.md`.
 //! `ego-core` owns what each fact means and whether a stored answer still
 //! applies. This module owns trust inventory reads and the separate locked
 //! documents under `$EGO_HOME`. Records live outside the workspace on purpose:
@@ -150,13 +150,6 @@ pub(crate) fn resolve_selected(
                     if let Some(changes) = ledger.development_changes(&key, &surface) {
                         diagnostics.note(&format!(
                             "workspace development grant covers changed programs:\n{changes}"
-                        ));
-                    }
-                    if ledger.is_legacy(&key)
-                        && let Err(error) = store.migrate_legacy(&key, surface.clone(), remembered)
-                    {
-                        diagnostics.note(&format!(
-                            "the saved workspace trust record could not be updated ({error})"
                         ));
                     }
                     return remembered;
@@ -482,10 +475,7 @@ pub(crate) fn executable_surface_selected(
         let digest = executable_digest(&mut file, &path);
         let Some(digest) = digest else { continue };
         #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
-        };
+        let executable = ego_tools::exec::has_execute_permission(&metadata);
         #[cfg(not(unix))]
         let executable = false;
         surface.programs.insert(
@@ -502,36 +492,35 @@ pub(crate) fn executable_surface_selected(
             },
         );
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        if let Ok((discovery_root, limits)) = user_instruction_discovery_root(root) {
-            let mut selections = vec![ego_core::config::Selection::Ambient];
-            if let Some(selected) = selected {
-                selections.push(ego_core::config::Selection::Explicit(
-                    selected.to_path_buf(),
-                ));
-            }
-            for selection in selections {
-                let scope = match &selection {
-                    ego_core::config::Selection::Explicit(path) => {
-                        path.parent().unwrap_or(&discovery_root)
-                    }
-                    _ => &discovery_root,
-                };
-                if let Ok(set) = ego_core::config::load_with_home(
-                    &OsInstructionIo,
-                    &discovery_root,
-                    root,
-                    &selection,
-                    limits,
-                    Some(&home),
-                ) {
-                    for file in set.loaded {
-                        if !file.path.starts_with(scope) {
-                            surface
-                                .external_instructions
-                                .insert(file.path.display().to_string(), file.digest);
-                        }
+    if let Ok(home) = ego_tools::paths::user_home()
+        && let Ok((discovery_root, limits)) = user_instruction_discovery_root(root)
+    {
+        let mut selections = vec![ego_core::config::Selection::Ambient];
+        if let Some(selected) = selected {
+            selections.push(ego_core::config::Selection::Explicit(
+                selected.to_path_buf(),
+            ));
+        }
+        for selection in selections {
+            let scope = match &selection {
+                ego_core::config::Selection::Explicit(path) => {
+                    path.parent().unwrap_or(&discovery_root)
+                }
+                _ => &discovery_root,
+            };
+            if let Ok(set) = ego_core::config::load_with_home(
+                &OsInstructionIo,
+                &discovery_root,
+                root,
+                &selection,
+                limits,
+                Some(&home),
+            ) {
+                for file in set.loaded {
+                    if !file.path.starts_with(scope) {
+                        surface
+                            .external_instructions
+                            .insert(file.path.display().to_string(), file.digest);
                     }
                 }
             }
@@ -559,11 +548,6 @@ pub(crate) fn remembered_decision(
     if let Some(changes) = ledger.development_changes(&key, surface) {
         tracing::warn!("workspace development grant covers changed programs:\n{changes}");
     }
-    if ledger.is_legacy(&key)
-        && let Err(error) = store.migrate_legacy(&key, surface.clone(), decision)
-    {
-        tracing::warn!(%error, "the legacy workspace trust record could not be migrated");
-    }
     Some(decision)
 }
 
@@ -581,7 +565,7 @@ fn remembered_or_linked(
     }
     // A prior answer for this exact checkout, including an obsolete refusal,
     // must be resolved by its own trust question, not a different checkout.
-    if ledger.prior_surface(&key).is_some() || ledger.is_legacy(&key) {
+    if ledger.prior_surface(&key).is_some() {
         return None;
     }
     let source = linked_main_checkout(root)?;
@@ -1292,19 +1276,6 @@ impl TrustStore {
         self.0
             .update(|ledger| ledger.remember(root, surface, decision))
     }
-
-    fn migrate_legacy(
-        &self,
-        root: &str,
-        surface: ExecutableSurface,
-        decision: Trust,
-    ) -> Result<(), String> {
-        self.0.update(|ledger| {
-            if ledger.is_legacy(root) && ledger.remembered(root, &surface) == Some(decision) {
-                ledger.remember(root, surface, decision);
-            }
-        })
-    }
 }
 
 /// The user's Windows unconfined-execution acknowledgement under one ego home.
@@ -1405,14 +1376,7 @@ mod tests {
         fn note(&self, _message: &str) {}
     }
 
-    #[derive(Default)]
-    struct Notes(std::sync::Mutex<Vec<String>>);
-
-    impl Diagnostics for Notes {
-        fn note(&self, message: &str) {
-            self.0.lock().unwrap().push(message.to_owned());
-        }
-    }
+    use crate::diagnostics::RecordedNotes as Notes;
 
     // Catches: the owner must acknowledge the same platform limitation in each workspace.
     #[test]
@@ -2301,62 +2265,27 @@ mod tests {
         assert_eq!(fixture.asked.get(), 2);
     }
 
+    // Catches: obsolete trust approval grants authority or is rewritten on read.
     #[test]
-    fn legacy_digest_only_approval_is_migrated_without_a_question() {
+    fn digest_only_approval_is_ignored_without_rewriting_the_ledger() {
         let fixture = Fixture::new();
-        fixture.write("AGENTS.md", "changed since approval\n");
-        let root = fs::canonicalize(fixture.workspace.path())
-            .expect("canonical workspace")
-            .display()
-            .to_string();
-        fs::write(
-            fixture.home.path().join("trust.json"),
-            serde_json::json!({
-                "v": 1,
-                "workspaces": {root.clone(): {"decision": "trusted", "digest": "old-content-digest"}}
-            })
-            .to_string(),
-        )
-        .expect("legacy ledger");
-        assert_eq!(fixture.resolve(Trust::Untrusted), Trust::Trusted);
-        assert_eq!(fixture.asked.get(), 0);
-        let stored: serde_json::Value = serde_json::from_slice(
-            &fs::read(fixture.home.path().join("trust.json")).expect("ledger"),
-        )
-        .expect("json");
-        assert!(
-            stored["workspaces"][root]
-                .get("executable_surface")
-                .is_some()
-        );
-        assert_eq!(stored["v"], 2);
-    }
+        let root = fixture.workspace.path();
+        let key = fs::canonicalize(root).expect("canonical workspace");
+        let path = fixture.home.path().join("trust.json");
+        let bytes = serde_json::json!({
+            "v": 1,
+            "workspaces": {
+                key.display().to_string(): {"decision": "trusted", "digest": "old"}
+            }
+        })
+        .to_string();
+        fs::write(&path, &bytes).expect("legacy ledger");
 
-    #[test]
-    fn stale_legacy_migration_cannot_replace_a_newer_refusal() {
-        let fixture = Fixture::new();
-        let root = fixture.workspace.path().display().to_string();
-        fs::write(
-            fixture.home.path().join("trust.json"),
-            serde_json::json!({
-                "v": 1,
-                "workspaces": {root.clone(): {"decision": "trusted", "digest": "old"}}
-            })
-            .to_string(),
-        )
-        .expect("legacy ledger");
-        let store = TrustStore::new(fixture.home.path());
-        let surface = ExecutableSurface::default();
-        store
-            .remember(&root, surface.clone(), Trust::Untrusted)
-            .expect("new refusal");
-        store
-            .migrate_legacy(&root, surface.clone(), Trust::Trusted)
-            .expect("stale migration");
         assert_eq!(
-            store.read().expect("ledger").remembered(&root, &surface),
-            Some(Trust::Untrusted)
+            super::remembered_decision(root, Some(fixture.home.path()), &executable_surface(root),),
+            None
         );
+        assert_eq!(fs::read_to_string(path).expect("ledger"), bytes);
     }
 
     #[test]

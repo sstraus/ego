@@ -734,8 +734,8 @@ pub(crate) async fn fetch(
 /// `ego::body` is off in every filter `ego-cli` builds unless an operator names
 /// the target, so `EGO_LOG=info` — the level someone sets to watch something
 /// else entirely — does not print this.
-/// `docs/internals/decisions/2026-09-07-diagnostics-get-a-destination-before-a-switch.md`
-/// §3a.
+/// `CLI.md`
+/// .
 pub(crate) fn refusal(answer: &Exchange) -> String {
     tracing::warn!(
         target: "ego::body",

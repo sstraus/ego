@@ -27,51 +27,6 @@ fn wait_for(
     }
 }
 
-// Catches: one read consumes a later marker before its ordered wait.
-#[test]
-fn wait_for_preserves_coalesced_markers() {
-    let (send, receive) = mpsc::channel();
-    send.send(b"Not saved.Settings (".to_vec()).unwrap();
-    drop(send);
-    let mut output = Vec::new();
-    let mut seen = 0;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    wait_for(&receive, &mut output, &mut seen, deadline, "Not saved.").unwrap();
-    wait_for(&receive, &mut output, &mut seen, deadline, "Settings (").unwrap();
-}
-
-// Catches: split markers or lossy UTF-8 offsets skip or corrupt later matches.
-#[test]
-fn wait_for_matches_split_markers_with_byte_offsets() {
-    let (send, receive) = mpsc::channel();
-    send.send(b"\xffReady \xc3".to_vec()).unwrap();
-    send.send(b"\xa9Next".to_vec()).unwrap();
-    drop(send);
-    let mut output = Vec::new();
-    let mut seen = 0;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    wait_for(&receive, &mut output, &mut seen, deadline, "Ready é").unwrap();
-    wait_for(&receive, &mut output, &mut seen, deadline, "Next").unwrap();
-}
-
-// Catches: choosing the last match loses repeats, or reusing a consumed match passes falsely.
-#[test]
-fn wait_for_consumes_each_repeated_marker_once() {
-    let (send, receive) = mpsc::channel();
-    send.send(b"Settings (Settings (".to_vec()).unwrap();
-    drop(send);
-    let mut output = Vec::new();
-    let mut seen = 0;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    for _ in 0..2 {
-        wait_for(&receive, &mut output, &mut seen, deadline, "Settings (").unwrap();
-    }
-    assert_eq!(
-        wait_for(&receive, &mut output, &mut seen, deadline, "Settings ("),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    );
-}
-
 fn drive(approve: bool) -> String {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

@@ -10,6 +10,7 @@ enum ReadMode {
     Error,
 }
 
+// Supplies controlled read bytes/errors and exercises the trait default line-read implementation, not OS I/O.
 struct Adapter {
     mode: ReadMode,
 }

@@ -47,6 +47,35 @@ fn config_set_persists_yolo_mode() {
     );
 }
 
+// Catches: reading the fallback config when EGO_HOME is set to native bytes.
+#[cfg(unix)]
+#[test]
+fn non_utf8_ego_home_does_not_read_fallback_config() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let fallback = root.path().join(".ego");
+    std::fs::create_dir(&fallback).unwrap();
+    std::fs::write(
+        fallback.join("config.toml"),
+        "model = \"ollama/fallback\"\n",
+    )
+    .unwrap();
+    // The explicit location may be absent or rejected by the filesystem.
+    // Neither case permits reading the fallback.
+    let output = Command::new(env!("CARGO_BIN_EXE_ego"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("EGO_HOME", root.path().join(OsStr::from_bytes(b"ego-\xff")))
+        .current_dir(root.path())
+        .args(["config", "get", "model"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
 #[test]
 fn managed_config_rejects_permission_rule_mutation() {
     let invalid = ego(&["config", "set", "permissions.allow=['read(src/**)']"]);

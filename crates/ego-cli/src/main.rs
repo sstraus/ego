@@ -72,11 +72,15 @@ async fn ordinary_main() -> (std::process::ExitCode, bool) {
             if args.no_color
     );
     let out = Stdout::with_no_color(cancel.clone(), no_color);
-    if let Ok(Invocation::Run(args) | Invocation::Resume(args) | Invocation::Interactive(args)) =
-        &mut invocation
+    let ci_profile = if let Ok(
+        Invocation::Run(args) | Invocation::Resume(args) | Invocation::Interactive(args),
+    ) = &mut invocation
     {
         ego_cli::config::capture_profile(args);
-    }
+        ego_core::config::is_ci(args.profile.as_deref())
+    } else {
+        false
+    };
     invocation = invocation.map(|invocation| {
         invocation.with_terminal(
             std::io::stdin().is_terminal(),
@@ -86,10 +90,7 @@ async fn ordinary_main() -> (std::process::ExitCode, bool) {
     if let Ok(Invocation::SessionMetadata(args)) = &mut invocation {
         ego_cli::config::capture_metadata_profile(args);
     }
-    if matches!(
-        &invocation,
-        Ok(Invocation::Interactive(args)) if args.profile.as_deref() == Some("ci")
-    ) {
+    if ci_profile && matches!(&invocation, Ok(Invocation::Interactive(_))) {
         invocation = Err(cli::UsageError(
             "profile 'ci' is available only through 'ego run' or 'ego resume'".to_owned(),
         ));
@@ -156,9 +157,7 @@ async fn ordinary_main() -> (std::process::ExitCode, bool) {
     };
     let mut ci_preflight = match &invocation {
         Ok(Invocation::Run(args) | Invocation::Resume(args))
-            if args.profile.as_deref() == Some("ci")
-                && queue_refusal.is_none()
-                && fork_refusal.is_none() =>
+            if ci_profile && queue_refusal.is_none() && fork_refusal.is_none() =>
         {
             Some(run::preflight_ci(args, &cancel).await)
         }

@@ -4,7 +4,7 @@
 //! speaks over stdio to a parent that already had the right to run it, so
 //! "who may connect" was never a question ego had to answer. An inbound
 //! endpoint makes it one, and
-//! `docs/internals/decisions/2026-09-07-one-inbound-endpoint-serves-every-host-protocol.md`
+//! `docs/integrations/acp.md`
 //! puts the answer here, above every host protocol, rather than once inside
 //! each of them.
 //!
@@ -20,11 +20,9 @@ use std::net::SocketAddr;
 
 use crate::credentials::SecretMaterial;
 
-/// One already-loaded bearer secret, compared without interpreting HTTP.
-///
-/// Protocol adapters own where their secret comes from and how an
-/// `Authorization` value is parsed. This type owns only the policy common to
-/// every bearer-authenticated endpoint: secret lifetime and byte equality.
+pub const BEARER_SCHEME: &str = "bearer";
+
+/// One configured bearer secret, shared by inbound protocol adapters.
 pub struct BearerCredential {
     secret: SecretMaterial,
 }
@@ -42,6 +40,61 @@ impl BearerCredential {
     pub fn matches(&self, presented: &[u8]) -> bool {
         let expected = self.secret.expose_secret_bytes();
         !expected.is_empty() && constant_time_eq(presented, expected)
+    }
+}
+
+/// Why the listener could not load its required credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerCredentialError {
+    Unset(&'static str),
+    Empty(&'static str),
+}
+
+impl std::fmt::Display for BearerCredentialError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unset(variable) => write!(
+                formatter,
+                "Bearer credential is not configured; set {variable} to a secret shared only with trusted callers"
+            ),
+            Self::Empty(variable) => write!(
+                formatter,
+                "{variable} is empty; set it to a non-empty secret shared only with trusted callers"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BearerCredentialError {}
+
+impl BearerCredential {
+    /// Load a nonempty secret from the listener's named environment variable.
+    pub fn from_env(
+        variable: &'static str,
+        read: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<Self, BearerCredentialError> {
+        let token = read(variable).ok_or(BearerCredentialError::Unset(variable))?;
+        if token.is_empty() {
+            return Err(BearerCredentialError::Empty(variable));
+        }
+        Ok(Self::new(SecretMaterial::new(token.into_bytes())))
+    }
+
+    /// Match a complete HTTP `Authorization` value.
+    pub fn admits(&self, authorization: &[u8]) -> bool {
+        let Some(separator) = authorization.iter().position(|&byte| byte == b' ') else {
+            return false;
+        };
+        if !authorization[..separator].eq_ignore_ascii_case(BEARER_SCHEME.as_bytes()) {
+            return false;
+        }
+        // HTTP allows a run of spaces after the scheme. Match the rest byte for byte.
+        let remainder = &authorization[separator + 1..];
+        let token_start = remainder
+            .iter()
+            .position(|&byte| byte != b' ')
+            .unwrap_or(remainder.len());
+        self.matches(&remainder[token_start..])
     }
 }
 

@@ -166,9 +166,11 @@ fn native_export_renders_committed_prefix_in_every_format_before_held_reply_rele
     );
     assert_eq!(tree_names(&workspace), tree_before, "export wrote a file");
     assert_eq!(stub.generations().len(), 1, "export reached the model");
-    let start = output.len();
     gate.release();
-    until_prompt_from(&reader, &mut output, start);
+    // An export's queued redraw can arrive after release but before the tail.
+    // Only the completed reply's successor composer authorizes the idle export.
+    let reply_end = until_reply_end(&reader, &mut output, FINAL_TAIL.as_bytes());
+    until_prompt_after(&reader, &mut output, reply_end, (40, 120));
     assert!(normalized(&output).contains(FINAL_TAIL));
     let start = output.len();
     input.write_all(b"/export local jsonl\r").unwrap();

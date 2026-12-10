@@ -90,6 +90,9 @@ pub fn id_for(
         SessionChoice::Resume(Some(ResumeTarget::Title(title))) => {
             crate::catalogue::resolve_title(store, workspace, title)
         }
+        SessionChoice::Resume(Some(ResumeTarget::Rank(rank))) => {
+            crate::catalogue::resolve_rank(store, workspace, *rank)
+        }
     }
 }
 
@@ -227,33 +230,23 @@ pub(crate) fn start_cold_storage(
     }
 }
 
-/// Whether sessions of this process save file checkpoints; the owner's `checkpoints` key,
-/// set once when the run's settings resolve.
-static CHECKPOINTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub(crate) fn set_checkpoints(enabled: bool) {
-    CHECKPOINTS.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// The state a durable run starts from, and the writer it owns.
-pub enum Opened<'a> {
-    Durable(Box<OpenSession<'a>>),
-}
+pub struct Opened<'a>(pub Box<OpenSession<'a>>);
 
 impl<'a> From<OpenSession<'a>> for Opened<'a> {
     fn from(opened: OpenSession<'a>) -> Self {
-        Self::Durable(Box::new(opened))
+        Self(Box::new(opened))
     }
 }
 
 impl Opened<'_> {
     pub fn store(&self) -> &dyn SessionStore {
-        let Opened::Durable(open) = self;
+        let Opened(open) = self;
         &open.writer
     }
 
     pub fn state(&self) -> SessionState {
-        let Opened::Durable(open) = self;
+        let Opened(open) = self;
         open.state.clone()
     }
 
@@ -261,16 +254,12 @@ impl Opened<'_> {
     /// swallowed: a caller decides whether dropping N events is routine or
     /// alarming, and it cannot decide what it was never told.
     pub fn repair_note(&self) -> Option<String> {
-        let Opened::Durable(open) = self;
+        let Opened(open) = self;
         if open.repair.is_clean() {
             return None;
         }
 
         let mut notes = Vec::new();
-        if open.repair.migrated {
-            notes
-                .push("the session log was migrated to the current codec on the way in".to_owned());
-        }
         if open.repair.truncated_bytes != 0 || open.repair.dropped_lines != 0 {
             notes.push(format!(
                 "the session log was repaired on the way in: {} bytes and {} \
@@ -297,6 +286,7 @@ impl Opened<'_> {
 pub struct ActiveSession<'a> {
     pub(crate) checkpoint_fs: ego_tools::checkpoint::CheckpointFs,
     id: SessionId,
+    checkpoints: bool,
     state: SessionState,
     opened: Opened<'a>,
     evidence: SessionEvidenceStore,
@@ -308,9 +298,10 @@ impl<'a> ActiveSession<'a> {
         opened: impl Into<Opened<'a>>,
         state: SessionState,
         evidence_cap: u64,
+        checkpoints: bool,
     ) -> Result<Self, String> {
         let opened = opened.into();
-        let Opened::Durable(open) = &opened;
+        let Opened(open) = &opened;
         let id = open.writer.id();
         let evidence = open
             .writer
@@ -320,9 +311,9 @@ impl<'a> ActiveSession<'a> {
             .replay(&id)
             .map_err(|error| error.to_string())?;
         Ok(Self {
-            checkpoint_fs: ego_tools::checkpoint::CheckpointFs::new(id)
-                .with_enabled(CHECKPOINTS.load(std::sync::atomic::Ordering::Relaxed)),
+            checkpoint_fs: ego_tools::checkpoint::CheckpointFs::new(id).with_enabled(checkpoints),
             id,
+            checkpoints,
             state,
             opened,
             evidence,
@@ -332,6 +323,10 @@ impl<'a> ActiveSession<'a> {
 
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    pub(crate) fn checkpoints(&self) -> bool {
+        self.checkpoints
     }
 
     pub fn state(&self) -> &SessionState {
@@ -347,12 +342,12 @@ impl<'a> ActiveSession<'a> {
     }
 
     pub(crate) fn writer(&self) -> &ego_tools::store::SessionWriter<'a> {
-        let Opened::Durable(open) = &self.opened;
+        let Opened(open) = &self.opened;
         &open.writer
     }
 
     pub fn run_evidence(&self) -> &dyn EvidenceStore {
-        let Opened::Durable(open) = &self.opened;
+        let Opened(open) = &self.opened;
         &open.writer
     }
 
@@ -430,6 +425,7 @@ mod compaction_contract {
         id: SessionId,
         uncached_input_tokens: u64,
         evidence_cap: u64,
+        checkpoints: bool,
     ) -> ActiveSession<'static> {
         let root: &'static TempDir = Box::leak(Box::new(tempdir().unwrap()));
         let store = Box::leak(Box::new(jsonl(
@@ -439,7 +435,44 @@ mod compaction_contract {
         let opened = open(store, &id, &FixedClock).unwrap();
         let mut state = SessionState::default();
         state.usage.uncached_input_tokens = uncached_input_tokens;
-        ActiveSession::durable(opened, state, evidence_cap).unwrap()
+        ActiveSession::durable(opened, state, evidence_cap, checkpoints).unwrap()
+    }
+
+    #[test]
+    fn independent_sessions_checkpoint_only_the_writes_they_admitted() {
+        use ego_core::permit::{CanonPath, Fs};
+        use std::{fs, process::Command};
+
+        let workspace = tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(workspace.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let disabled = durable(SessionId::new(), 0, 1024, false);
+        let enabled = durable(SessionId::new(), 0, 1024, true);
+        let root = workspace.path().canonicalize().unwrap();
+        for (active, name) in [(&disabled, "disabled"), (&enabled, "enabled")] {
+            active
+                .checkpoint_fs
+                .write(&CanonPath::new(root.join(name)), b"written")
+                .unwrap();
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"written");
+        }
+        assert!(
+            ego_tools::checkpoint::CheckpointFs::preview(&root, disabled.id())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ego_tools::checkpoint::CheckpointFs::preview(&root, enabled.id())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn assert_source_owner(active: &ActiveSession<'_>, source: SessionId, tokens: u64, cap: u64) {
@@ -452,8 +485,8 @@ mod compaction_contract {
     fn declined_compaction_keeps_the_source_owner_intact() {
         let source = SessionId::new();
         let target = SessionId::new();
-        let mut active = durable(source, 11, 101);
-        let target_owner = durable(target, 22, 202);
+        let mut active = durable(source, 11, 101, true);
+        let target_owner = durable(target, 22, 202, true);
 
         assert!(!active.apply_publication(
             target_owner,
@@ -472,8 +505,8 @@ mod compaction_contract {
     fn not_published_drops_the_target_and_preserves_all_source_fields() {
         let source = SessionId::new();
         let target = SessionId::new();
-        let mut active = durable(source, 31, 301);
-        let target_owner = durable(target, 32, 302);
+        let mut active = durable(source, 31, 301, true);
+        let target_owner = durable(target, 32, 302, true);
 
         assert!(!active.apply_publication(
             target_owner,
@@ -494,8 +527,8 @@ mod compaction_contract {
         ] {
             let source = SessionId::new();
             let target = SessionId::new();
-            let mut active = durable(source, 41, 401);
-            let target_owner = durable(target, 42, 402);
+            let mut active = durable(source, 41, 401, true);
+            let target_owner = durable(target, 42, 402, true);
 
             assert!(active.apply_publication(target_owner, &publication));
             assert_eq!(active.id(), target);
@@ -512,8 +545,8 @@ mod compaction_contract {
     fn an_activation_failure_after_publication_never_reverts_the_owner() {
         let source = SessionId::new();
         let target = SessionId::new();
-        let mut active = durable(source, 51, 501);
-        let target_owner = durable(target, 52, 502);
+        let mut active = durable(source, 51, 501, true);
+        let target_owner = durable(target, 52, 502, true);
 
         assert!(active.apply_publication(
             target_owner,

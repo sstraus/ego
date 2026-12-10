@@ -19,8 +19,7 @@ fn startup_notices_word_wrap_at_80_columns_without_splitting_words() {
     let (session, mut input, reader) = PtySession::start(&ego, 40, 80, Some((40, 80)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
-    drain_until_quiet(&reader, &mut output);
-    let trust_end = output.len();
+    settle_for_absence(&reader, &mut output);
     let mut errors = Vec::new();
     let mut trust = vt100::Parser::new(40, 80, 0);
     trust.process(&output);
@@ -49,8 +48,7 @@ fn startup_notices_word_wrap_at_80_columns_without_splitting_words() {
     input.write_all(b"yes\r").unwrap();
     input.flush().unwrap();
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
-    let startup_end = output.len();
+    settle_for_absence(&reader, &mut output);
     let mut startup = vt100::Parser::new(40, 80, 0);
     startup.process(&output);
     let rows: Vec<_> = startup.screen().rows(0, 80).collect();
@@ -68,13 +66,5 @@ fn startup_notices_word_wrap_at_80_columns_without_splitting_words() {
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
-    if let Some(directory) = std::env::var_os("EGO_536_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("startup-80.ansi"), &output).unwrap();
-        std::fs::write(directory.join("startup-80.json"), serde_json::to_vec_pretty(
-            &serde_json::json!({"rows": 40, "cols": 80, "trust_end": trust_end, "startup_end": startup_end})
-        ).unwrap()).unwrap();
-    }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

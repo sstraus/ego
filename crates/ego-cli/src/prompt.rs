@@ -1,8 +1,8 @@
-//! The input-precedence algorithm of `CLI.md` §4.5, and the `@file`
+//! The input-precedence algorithm of `CLI.md` , and the `@file`
 //! convention `--system` and `--schema` share.
 //!
-//! Ratified in `docs/internals/decisions/2026-08-21-where-a-prompt-comes-from.md`, whose
-//! §3.4 is the table [`assemble`] must grow into when `-f` lands: an agent
+//! Ratified in `ARCHITECTURE.md`, whose
+//!  is the table [`assemble`] must grow into when `-f` lands: an agent
 //! file's body is the argv prompt's peer and the two together are *refused*
 //! rather than concatenated, while `--attach` never enters this algorithm at
 //! all because an attachment is a content block and not prompt text.
@@ -202,7 +202,7 @@ fn non_empty(text: &str, why: &str) -> Result<String, UsageError> {
     }
 }
 
-/// Resolve a value that may be `@file`, the convention `CLI.md` §3 gives
+/// Resolve a value that may be `@file`, the convention `CLI.md`  gives
 /// `--system`, `--append-system` and `--schema`.
 ///
 /// A missing file is a usage error and not a warning: a run whose system

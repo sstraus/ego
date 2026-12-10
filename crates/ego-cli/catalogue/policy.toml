@@ -81,7 +81,7 @@ max_images = 100
 # `none`; the authenticated Codex models cache (2026-09-26) lists low..max for
 # gpt-6-sol, so `off` is dropped. The context is the
 # authenticated Codex cache value, 272,000
-# (docs/internals/decisions/2026-09-12-openai-codex-subscription-bootstrap-ceiling.md),
+# (docs/guides/providers.md),
 # not the API's 1,050,000. Default efforts from the authenticated Codex models
 # cache: gpt-6-sol medium (2026-09-26), gpt-6.1-sol low (2026-09-29).
 [provider.openai-codex]
@@ -104,7 +104,7 @@ context_override = 272000
 # and the authenticated models cache (fetched 2026-11-06, client 0.166.0) marks
 # gpt-6-sol, gpt-6.1-sol and every other listed model `use_responses_lite = true`.
 # Recorded vendor-client sessions agree: 10,747 gpt-6.1-sol responses, none with
-# more than one call. Report: docs/internals/932-codex-parallel-tool-calls.md.
+# more than one call. Provider overview: docs/guides/providers.md.
 [provider.openai-codex.wire]
 supports_parallel_tool_calls = false
 reasoning_carryover = "same_provider_only"
@@ -241,7 +241,7 @@ max_height = 8000
 # (2026-09-02) plus the newest Pro and Flash-Lite, which the 3.8 generation has not
 # refreshed. Wire facts read 2026-09-08 from the Gemini 3.8 Flash, function-calling,
 # thinking and Interactions documentation
-# (docs/internals/23-first-run-model-default-sources.md): parallel function calls,
+# (docs/guides/providers.md): parallel function calls,
 # signed thought blocks replayed within the provider, short caching, cooperative
 # cancel. Exact image admission limits stay unknown. Preview and live ids are not
 # verified against the `/v1` Interactions surface.

@@ -1,14 +1,6 @@
-use std::sync::Mutex;
-
 use super::*;
 
-#[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
-impl Diagnostics for Notes {
-    fn note(&self, message: &str) {
-        self.0.lock().unwrap().push(message.to_owned());
-    }
-}
+use crate::diagnostics::RecordedNotes as Notes;
 
 struct Workspace {
     root: tempfile::TempDir,

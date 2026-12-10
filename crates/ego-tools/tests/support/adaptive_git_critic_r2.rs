@@ -57,9 +57,7 @@ fn separate(root: &Path) -> (PathBuf, PathBuf) {
 // and another worktree's selector under a separate-git-dir stays writable.
 #[test]
 fn adaptive_child_cannot_rewrite_other_worktree_selector_under_separate_git_dir() {
-    let Some(root) = isolated(
-        "r2::adaptive_child_cannot_rewrite_other_worktree_selector_under_separate_git_dir",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let (workspace, meta) = separate(&root);
@@ -89,9 +87,7 @@ fn adaptive_child_cannot_rewrite_other_worktree_selector_under_separate_git_dir(
 // workspace cannot remove .git/modules/<name>/rebase-merge.
 #[test]
 fn adaptive_confined_rebase_in_submodule_workspace_leaves_no_rebase_state() {
-    let Some(root) =
-        isolated("r2::adaptive_confined_rebase_in_submodule_workspace_leaves_no_rebase_state")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = repository(&root);
@@ -103,7 +99,7 @@ fn adaptive_confined_rebase_in_submodule_workspace_leaves_no_rebase_state() {
     commit(&sub, "upstream");
     git(&sub, &["switch", "-q", "topic"]);
 
-    let result = confined(&sub, &root, "git rebase --merge main");
+    let result = confined(&sub, &root, r#""$1" rebase --merge main"#);
 
     assert!(
         !workspace.join(".git/modules/sub/rebase-merge").exists(),
@@ -121,9 +117,7 @@ fn adaptive_confined_rebase_in_submodule_workspace_leaves_no_rebase_state() {
 // directories inside .git/modules/<name> or <separate metadata>/modules/<name>.
 #[test]
 fn adaptive_confined_git_can_remove_transient_submodule_metadata_directories() {
-    let Some(root) =
-        isolated("r2::adaptive_confined_git_can_remove_transient_submodule_metadata_directories")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let (separate, meta) = separate(&root);
@@ -172,9 +166,7 @@ fn adaptive_confined_git_can_remove_transient_submodule_metadata_directories() {
 // separate-git-dir together with its protected config and hooks.
 #[test]
 fn adaptive_child_cannot_relocate_submodule_metadata_under_separate_git_dir() {
-    let Some(root) =
-        isolated("r2::adaptive_child_cannot_relocate_submodule_metadata_under_separate_git_dir")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let (workspace, meta) = separate(&root);

@@ -128,7 +128,11 @@ recorded checkpoint is missing from the repository. Commands run through
 
 The source session is not changed. If a restore fails part-way, the earlier
 restores stay applied and no session is created; running the same rewind again
-is safe. Use `-C` for the repository the session wrote to.
+is safe. If the interrupted rewind recorded an erase and the file is already
+absent, the retry accepts that state without claiming who removed the file.
+Use `-C` for the repository the session wrote to. Older Windows checkpoints
+that recorded only a creation time cannot verify ownership of a file that
+still needs to be restored.
 
 ## Fork
 
@@ -162,10 +166,16 @@ points. These are explicit operator actions, not model-generated prompts.
 
 ## Compact
 
-`ego compact SOURCE` and idle-only `/compact` ask a tool-less generation for a
+`ego compact SOURCE` and `/compact` ask a tool-less generation for a
 continuation checkpoint and create a new durable successor. Old conversation
 items are not copied into the successor's active context; the checkpoint is a
 separate context block. The source remains independently resumable.
+
+During a turn, `/compact` joins the input queue. Press Up to withdraw the
+newest entry, or interrupt to drop the pending compaction without dropping
+prompts. All prompts and skills already accepted by the source run before
+compaction, even if accepted after `/compact`. Input typed during checkpoint
+generation waits for the successor.
 
 The receipt identifies source/target and publication state. `--request-id UUID`
 is an advanced idempotency override: reuse it only to recover the same transition

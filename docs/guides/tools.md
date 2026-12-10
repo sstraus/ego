@@ -33,13 +33,12 @@ glob patterns, permissions and execution paths are not rewritten.
 
 ## Image-generation account boundary
 
-The current subscription `image_gen` implementation reads a provider-wide
-credential slot, not a named connection. It is offered only when the captured
-run configuration has no named connections and selects none. Named-account runs
-never borrow that unrelated identity. An explicitly configured `OPENAI_API_KEY` can
-still provide the independent API image backend, which requires per-image paid
-consent; without it, `image_gen` is absent in a named-account run. Named subscription
-image access is not implemented. See [the current limitation](../design-limits.md#subscription-image-access-is-not-bound-to-named-accounts).
+A run with a selected OpenAI subscription connection uses that named login
+for `image_gen`. The prompt goes to the standalone image endpoint at
+`chatgpt.com` and uses the selected account's subscription allowance. Other
+runs can use `OPENAI_API_KEY` for the separately billed Images API. That backend
+requires consent for each image through `allow_paid=true`. A subscription
+error ends the call without retrying on the paid backend.
 
 ## Built-in effect tools
 
@@ -204,9 +203,10 @@ Text output is then compacted:
 - Each run of build progress lines (lines that start with `Compiling`,
   `Checking`, `Downloading`, `Building [` and similar words) becomes its last
   line plus `[N earlier progress lines folded; the full output is recoverable]`.
-- If the result is still longer than 4 KiB, the model receives only its last
-  4 KiB, headed `[bounded output excerpt; earlier output omitted]`. Earlier
-  warnings and errors can fall outside this excerpt.
+- If the result is still longer than 4 KiB, the model receives its first
+  1.5 KiB and its last 2.5 KiB, joined by
+  `[bounded output excerpt; N bytes omitted between the first and last part shown]`. Warnings and
+  errors in the omitted middle are recoverable with `read_tool_result`.
 - A compacted stream ends with `[complete output: read_tool_result REF]`.
 
 A failed command is compacted the same way, and its exit status stays visible.

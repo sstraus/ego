@@ -1,7 +1,9 @@
 //! behavioral contract for the lease-bound shared lifecycle journal.
+use crate::support::fixed_clock::FixedClock;
+
 use ego_core::event::domain::{DomainEvent, EventKind};
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::public::PublicEvent;
 use ego_core::session_lifecycle::{
     LeasedLifecycleAppend, LifecycleAppendError, LifecyclePublication,
@@ -119,12 +121,7 @@ impl EventSink for RecordingSink {
         self.events.lock().unwrap().push(e.clone())
     }
 }
-struct FixedClock;
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(1)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(1);
 fn event(seq: Seq, kind: EventKind) -> DomainEvent {
     DomainEvent {
         env: ego_core::event::domain::Envelope {
@@ -161,7 +158,7 @@ fn journal_orders_ordinary_lifecycle_ordinary_and_replays_exactly() {
     let s = RecordingSink::new();
     let j = ego_core::session_lifecycle::LeasedSharedJournal::new(
         &f,
-        &FixedClock,
+        &CLOCK,
         &s,
         Producer::Main,
         SessionState::default(),
@@ -208,7 +205,7 @@ fn stale_expected_conflicts_before_delegation_and_mutation() {
     let s = RecordingSink::new();
     let j = ego_core::session_lifecycle::LeasedSharedJournal::new(
         &f,
-        &FixedClock,
+        &CLOCK,
         &s,
         Producer::Main,
         SessionState::default(),
@@ -227,7 +224,7 @@ fn frozen_ordinary_append_prevents_lifecycle_delegation() {
     let s = RecordingSink::new();
     let j = ego_core::session_lifecycle::LeasedSharedJournal::new(
         &f,
-        &FixedClock,
+        &CLOCK,
         &s,
         Producer::Main,
         SessionState::default(),
@@ -262,7 +259,7 @@ fn unpublished_lifecycle_does_not_fold_or_consume_sequence() {
     let s = RecordingSink::new();
     let j = ego_core::session_lifecycle::LeasedSharedJournal::new(
         &f,
-        &FixedClock,
+        &CLOCK,
         &s,
         Producer::Main,
         SessionState::default(),
@@ -300,7 +297,7 @@ fn uncertain_publication_folds_once_and_next_append_follows() {
     let s = RecordingSink::new();
     let j = ego_core::session_lifecycle::LeasedSharedJournal::new(
         &f,
-        &FixedClock,
+        &CLOCK,
         &s,
         Producer::Main,
         SessionState::default(),

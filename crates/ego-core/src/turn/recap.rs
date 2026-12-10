@@ -5,7 +5,7 @@
 //! budget gate and journal and books its usage on the main line, but it writes
 //! no item and no evidence blob: the recap stays out of the history.
 
-use super::{CancelToken, GenerationModelRequest, InteractiveControl, TurnLoop};
+use super::{CancelToken, GenerationModelRequest, TurnLoop};
 use crate::event::domain::GenerationRole;
 use crate::event::id::TurnId;
 use crate::generator::types::{Conversation, Message, Role};
@@ -67,7 +67,25 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         if let Some(model) = self.main_model_identity.as_ref() {
             selection = selection.with_model(model.clone());
         }
-        let profile = self.source.resolve(selection).await.map_err(failed)?;
+        let turn = TurnId::new();
+        let source = self.source.clone();
+        let mut control = self.control.take();
+        let profile = super::await_controlled(
+            &self.journal,
+            cancel,
+            &mut control,
+            turn,
+            source.resolve(selection),
+            super::InterruptDisposition::Return,
+            None,
+        )
+        .await;
+        self.control = control;
+        let profile = match profile {
+            super::Controlled::Completed(result) => result.map_err(failed)?,
+            super::Controlled::Interrupted => return Err(failed("interrupted")),
+            super::Controlled::Failed(error) => return Err(failed(error)),
+        };
         // The interactive driver builds a fresh loop per turn. Capture the
         // permitted tools for cold history, without default hosted search.
         // instruction_request removes the search descriptor on both paths;
@@ -100,18 +118,21 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             tools,
         );
         // Booked as the main model's spend, like a side question.
-        let (raw, _delivery, usage) = self
-            .toolless_generation_owner()
+        let owner = self.toolless_generation_owner();
+        let mut control = self.control.take();
+        let result = owner
             .generate_prepared(
                 profile,
                 request,
                 GenerationRole::Main,
-                TurnId::new(),
+                turn,
                 cancel,
-                &mut None::<&mut InteractiveControl>,
+                &mut control,
+                super::FilterStateScope::Session(GenerationRole::Main),
             )
-            .await
-            .map_err(failed)?;
+            .await;
+        self.control = control;
+        let (raw, _delivery, usage) = result.map_err(failed)?;
         let text = String::from_utf8_lossy(&raw).trim().to_owned();
         if text.is_empty() {
             return Err(failed("the model returned no text"));

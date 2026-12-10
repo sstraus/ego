@@ -446,11 +446,9 @@ impl McpProcessScope {
         })
     }
 
-    /// The delivery port for this run's MCP tasks, when the user opted in.
-    pub(crate) fn task_port(&self) -> Option<Arc<dyn ego_core::mcp::McpTaskPort>> {
-        self.tasks
-            .as_ref()
-            .map(|ledger| Arc::clone(ledger) as Arc<dyn ego_core::mcp::McpTaskPort>)
+    /// The ledger for this run's MCP tasks, when the user opted in.
+    pub(crate) fn task_ledger(&self) -> Option<Arc<ego_core::mcp::McpTaskLedger>> {
+        self.tasks.clone()
     }
 
     /// Reap every retained stdio child before the run's effect scope goes away.

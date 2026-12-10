@@ -33,12 +33,16 @@ fn a_judge_escalated_foreign_tool_prompt_shows_the_judge_reason() {
     let ego = Ego::against(&stub).conversing();
     ego.home_file("config.toml", "[permissions]\njudge = \"ollama/qwen3\"\n");
     let server = ego.file("mcp-server.sh", SERVER);
+    #[cfg(windows)]
+    let shell = mcp_windows_interpreter("sh.exe");
+    #[cfg(not(windows))]
+    let shell = "/bin/sh";
     let selector = ego.file(
         "mcp.json",
         &serde_json::json!({
             "name": "fixture",
             "transport": "stdio",
-            "command": "/bin/sh",
+            "command": shell,
             "args": [server.to_string_lossy()],
             "inherit_env": []
         })

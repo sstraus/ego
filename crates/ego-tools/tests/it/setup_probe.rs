@@ -291,44 +291,6 @@ fn setup_inventory_names_default_cargo_cache_derivation_without_creating_it() {
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
-// Catches: derived writable reach reopens Adaptive instruction/read-only floors.
-#[test]
-fn setup_adaptive_write_reach_subtracts_captured_floors() {
-    use ego_core::permit::{
-        AdaptivePerimeter, Confinement, ProfileRoot, RootAccess, RunConfinement,
-    };
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let cache = root.path().join("cache");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::create_dir(&cache).unwrap();
-    let policy = RunConfinement::new(Confinement::Adaptive, false, CanonPath::new(&workspace))
-        .unwrap()
-        .with_adaptive_perimeter(AdaptivePerimeter {
-            home: CanonPath::new(root.path()),
-            writable: vec![CanonPath::new(&cache)],
-            credentials: vec![],
-            controls: vec![],
-        });
-    assert!(
-        ego_tools::exec::setup_write_reachable(&policy, &CanonPath::new(cache.join("output")))
-            .unwrap()
-    );
-    assert!(
-        !ego_tools::exec::setup_write_reachable(&policy, &CanonPath::new(cache.join("AGENTS.md")))
-            .unwrap()
-    );
-    let readonly = policy.with_roots(vec![ProfileRoot::new(
-        CanonPath::new(&cache),
-        RootAccess::Read,
-    )]);
-    assert!(
-        !ego_tools::exec::setup_write_reachable(&readonly, &CanonPath::new(cache.join("output")))
-            .unwrap()
-    );
-    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
-}
-
 // Catches: setup omits the native developer selector or executes its probes.
 #[cfg(target_os = "macos")]
 #[test]
@@ -460,24 +422,14 @@ fn setup_does_not_read_build_tool_configuration() {
         std::fs::create_dir(home.path().join("tmp")).unwrap();
         for content in ["cache_dir = '~/external-cache'", "not = [valid toml"] {
             std::fs::write(&config, content).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "setup_probe::setup_does_not_read_build_tool_configuration",
-                ])
-                .env_clear()
-                .env("EGO_SETUP_CATALOGUE_FIXTURE", "1")
-                .env("HOME", home.path())
-                .env("TMPDIR", home.path().join("tmp"))
-                .env("EGO_SETUP_CATALOGUE_WORKSPACE", workspace.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::reexec::run_child(crate::reexec::child_test!(), |command| {
+                command
+                    .env_clear()
+                    .env("EGO_SETUP_CATALOGUE_FIXTURE", "1")
+                    .env("HOME", home.path())
+                    .env("TMPDIR", home.path().join("tmp"))
+                    .env("EGO_SETUP_CATALOGUE_WORKSPACE", workspace.path());
+            });
         }
         assert!(!home.path().join("external-cache").exists());
         assert!(!home.path().join(".cargo").exists());

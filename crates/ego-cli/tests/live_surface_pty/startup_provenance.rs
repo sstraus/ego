@@ -9,9 +9,11 @@ const ROWS: u16 = 40;
 #[test]
 fn startup_displays_effective_mode_and_sandbox_sources() {
     let platform = if cfg!(target_os = "macos") {
-        "adaptive"
+        "adaptive (default)"
+    } else if cfg!(windows) {
+        "off (unconfined acknowledgement)"
     } else {
-        "workspace"
+        "workspace (default)"
     };
     let profile = "user profile strict selected by env";
     let cases = [
@@ -41,7 +43,7 @@ fn startup_displays_effective_mode_and_sandbox_sources() {
             "",
             None,
             &[][..],
-            format!("mode auto (trusted interactive default) sandbox {platform} (default)"),
+            format!("mode auto (trusted interactive default) sandbox {platform}"),
         ),
     ];
     for (name, config, env_profile, flags, expected) in cases {
@@ -64,7 +66,7 @@ fn startup_displays_effective_mode_and_sandbox_sources() {
         for flag in flags {
             ego = ego.arg(flag);
         }
-        let shown = normalized(&launch(ego))
+        let shown = normalized(&launch(ego, cfg!(windows) && name == "implicit"))
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -72,44 +74,52 @@ fn startup_displays_effective_mode_and_sandbox_sources() {
             shown.contains(&expected),
             "{name}: startup does not show {expected:?}:\n{shown}"
         );
+        assert!(
+            stub.generations().is_empty(),
+            "startup must not dispatch a prompt"
+        );
     }
 }
 
 /// Answer trust, wait for the idle composer, end with Ctrl+D and return the
 /// raw terminal output.
-fn launch(ego: Ego) -> Vec<u8> {
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: ROWS,
-            cols: COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(ego.pty_command()).expect("spawn");
-    drop(pair.slave);
-    let (mut input, dsr, writer_join) = writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream_with_screen(
-        pair.master.try_clone_reader().expect("reader"),
-        dsr,
-        Some((ROWS, COLS)),
-    );
+fn launch(ego: Ego, acknowledge_unconfined: bool) -> Vec<u8> {
+    let (session, mut input, reader) = PtySession::start(&ego, ROWS, COLS, Some((ROWS, COLS)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     let start = output.len();
     input.write_all(b"yes\r").expect("trust answer");
     input.flush().expect("trust answer flush");
+    if acknowledge_unconfined {
+        until_normalized(
+            &reader,
+            &mut output,
+            start,
+            "Windows execution is unconfined",
+        );
+        until_observed(
+            &reader,
+            &mut output,
+            start,
+            PROGRESS_DEADLINE,
+            |bytes| {
+                normalized(bytes)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("Remember this answer for this user and continue? [y/N]")
+            },
+            || "explicit Windows unconfined acknowledgement question".to_owned(),
+        );
+        input
+            .write_all(b"yes\r")
+            .expect("explicit unconfined acknowledgement");
+        input.flush().expect("acknowledgement flush");
+    }
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
     input.write_all(b"\x04").expect("interactive EOF");
     input.flush().expect("interactive EOF flush");
-    let status = support::wait_pty_child(child, PROGRESS_DEADLINE, &output)
-        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
-    drain_until_quiet(&reader, &mut output);
-    drop(input);
-    drop(pair.master);
-    reader_join.join().expect("PTY reader");
-    writer_join.join().expect("PTY writer");
+    let status = session.finish(input, PROGRESS_DEADLINE, &output);
     while let Ok(chunk) = reader.try_recv() {
         output.extend(chunk);
     }

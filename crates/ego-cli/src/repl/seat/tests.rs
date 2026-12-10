@@ -7,23 +7,7 @@ use std::io::{self, BufReader, Cursor, Read};
 #[cfg(unix)]
 mod idle_metadata;
 
-struct TestPermissionRules;
-
-impl PermissionRuleApplication for TestPermissionRules {
-    fn remember_allow(
-        &self,
-        _plan: ego_core::config::rule_management::RememberPlan,
-    ) -> Result<String, crate::repl::policy_controls::PolicyControlError> {
-        Ok("remembered".into())
-    }
-
-    fn remember_deny(
-        &self,
-        _plan: ego_core::config::rule_management::RememberPlan,
-    ) -> Result<String, crate::repl::policy_controls::PolicyControlError> {
-        Ok("kept blocked".into())
-    }
-}
+mod git_worker;
 
 // The sequential adapter consumes BufRead input without constructing
 // Reedline or probing terminal cursor state.
@@ -280,6 +264,7 @@ fn settled_interrupt_hides_only_interrupt_until_queued_input_is_consumed() {
             id: queued,
             text: "next".into(),
             images: Vec::new(),
+            skill: None,
         }),
         "steer 1 · next 0"
     );
@@ -527,13 +512,7 @@ fn help_routes_to_scrollback_instead_of_becoming_a_multiline_prompt() {
         ActionRegistry::final_surface(),
     ))));
 
-    let line = apply_surface_effect(
-        &mut editor,
-        &phase,
-        &status,
-        SurfaceActionEffect::Help,
-        false,
-    );
+    let line = apply_surface_effect(&mut editor, &phase, &status, ActionId::Help, false);
 
     assert_eq!(
         line,
@@ -558,13 +537,7 @@ fn expand_writes_scrollback_without_waiting_for_the_host() {
         current.details.remember("full output".to_owned());
     }
 
-    let line = apply_surface_effect(
-        &mut editor,
-        &phase,
-        &status,
-        SurfaceActionEffect::Expand,
-        false,
-    );
+    let line = apply_surface_effect(&mut editor, &phase, &status, ActionId::Expand, false);
 
     assert_eq!(line, None);
     assert!(
@@ -862,6 +835,7 @@ fn reading_a_prebuffered_submission_settles_busy_after_idle() {
         terminal: true,
         registry,
         coordinator: Mutex::new(Some(coordinator)),
+        idle_wrap: std::sync::OnceLock::new(),
     };
 
     assert_eq!(seat.read(), Line::Submitted("initial".to_string()));
@@ -955,6 +929,7 @@ fn pending_inspections_are_answered_before_a_queued_session_switch() {
         terminal: true,
         registry,
         coordinator: Mutex::new(Some(coordinator)),
+        idle_wrap: std::sync::OnceLock::new(),
     };
     // The active driver can finish with an inspection still waiting. A subsequent
     // /new must not move that already-admitted request to the next session.
@@ -994,7 +969,33 @@ fn enabling_policy_controls_without_catalogue_leaves_permissions_disabled() {
             Availability::Disabled { .. }
         ));
     }
-    seat.enable_policy_controls(Arc::new(TestPermissionRules));
+    let home = tempfile::tempdir().unwrap();
+    use crate::repl::policy_controls::{
+        GenerationPolicySelection, PolicyControlError, PreflightPort,
+    };
+    struct UnusedPreflight;
+    impl PreflightPort for UnusedPreflight {
+        fn validate_auto(&self) -> Result<(), PolicyControlError> {
+            panic!("enabling the controls does not run preflight")
+        }
+    }
+    let selection =
+        GenerationPolicySelection::new(Mode::Default, ego_core::config::Ruleset::default());
+    let owner = PolicyApplicationOwner::new(
+        selection.clone(),
+        Arc::new(ego_tools::config::OsUserConfigStore::new(
+            Arc::new(ego_tools::store::OsIo),
+            home.path().join("config.toml"),
+        )),
+        Arc::new(UnusedPreflight),
+        Arc::new(crate::run::FrozenRuleResolver::new(
+            Vec::new(),
+            Trust::Trusted,
+            None,
+            selection,
+        )),
+    );
+    seat.enable_policy_controls(Arc::new(owner));
     for action in [ActionId::Mode, ActionId::Plan, ActionId::Yolo] {
         assert_eq!(registry.availability(action), Availability::Enabled);
     }
@@ -1034,51 +1035,37 @@ fn enter_and_leave_modal_restore_composer_cursor_origin_and_phase() {
 #[test]
 fn surface_action_sink_routes_all_four_policy_controls() {
     let pending = Arc::new(Mutex::new(None));
-    let mut sink = SurfaceActionSink {
-        pending: Arc::clone(&pending),
+    let mut sink = SeatActionSink {
+        picker: None,
+        pending: Some(Arc::clone(&pending)),
     };
-    for (action, effect) in [
-        (ActionId::Mode, SurfaceActionEffect::Mode),
-        (ActionId::Plan, SurfaceActionEffect::Plan),
-        (ActionId::Yolo, SurfaceActionEffect::Yolo),
-        (ActionId::Permissions, SurfaceActionEffect::Permissions),
+    for id in [
+        ActionId::Mode,
+        ActionId::Plan,
+        ActionId::Yolo,
+        ActionId::Permissions,
     ] {
         assert_eq!(
-            sink.invoke(LocalAction {
-                id: action,
-                busy: false
-            }),
+            sink.invoke(LocalAction { id, busy: false }),
             LocalActionOutcome::Completed
         );
-        let observed = pending.lock().unwrap();
-        assert_eq!(
-            observed.as_ref().map(std::mem::discriminant),
-            Some(std::mem::discriminant(&effect))
-        );
-        drop(observed);
-        pending.lock().unwrap().take();
+        assert_eq!(pending.lock().unwrap().take(), Some(id));
     }
 }
 
 #[test]
 fn interactive_metadata_085_surface_sink_routes_name_and_goal() {
     let pending = Arc::new(Mutex::new(None));
-    let mut sink = SurfaceActionSink {
-        pending: Arc::clone(&pending),
+    let mut sink = SeatActionSink {
+        picker: None,
+        pending: Some(Arc::clone(&pending)),
     };
-    for (id, effect) in [
-        (ActionId::Name, SurfaceActionEffect::Name),
-        (ActionId::Goal, SurfaceActionEffect::Goal),
-    ] {
+    for id in [ActionId::Name, ActionId::Goal] {
         assert_eq!(
             sink.invoke(LocalAction { id, busy: false }),
             LocalActionOutcome::Completed
         );
-        assert_eq!(
-            pending.lock().unwrap().as_ref().map(std::mem::discriminant),
-            Some(std::mem::discriminant(&effect))
-        );
-        pending.lock().unwrap().take();
+        assert_eq!(pending.lock().unwrap().take(), Some(id));
     }
 }
 
@@ -1088,30 +1075,18 @@ fn interactive_metadata_surface_inspects_busy_without_admitting_mutations() {
     let phase = SurfacePhase::new(EditPhase::Idle);
     let status = Arc::new(Mutex::new(SurfaceStatus::default()));
     assert!(matches!(
-        apply_surface_effect(
-            &mut editor,
-            &phase,
-            &status,
-            SurfaceActionEffect::Name,
-            false
-        ),
+        apply_surface_effect(&mut editor, &phase, &status, ActionId::Name, false),
         Some(Line::HostCommand(HostCommand::SessionMetadata(
             crate::cli::SessionMetadataOperation::Name(crate::cli::NameOperation::Show)
         )))
     ));
     assert!(matches!(
-        apply_surface_effect(
-            &mut editor,
-            &phase,
-            &status,
-            SurfaceActionEffect::Goal,
-            false
-        ),
+        apply_surface_effect(&mut editor, &phase, &status, ActionId::Goal, false),
         Some(Line::HostCommand(HostCommand::SessionMetadata(
             crate::cli::SessionMetadataOperation::Goal(crate::cli::GoalOperation::Show)
         )))
     ));
-    for effect in [SurfaceActionEffect::Name, SurfaceActionEffect::Goal] {
+    for effect in [ActionId::Name, ActionId::Goal] {
         status.lock().unwrap().notice = None;
         assert!(matches!(
             apply_surface_effect(&mut editor, &phase, &status, effect, true),
@@ -1166,14 +1141,8 @@ fn plan_surface_effect_emits_typed_policy_command_without_prompt() {
     let mut editor = Reedline::create();
     let phase = SurfacePhase::new(EditPhase::Idle);
     let status = Arc::new(Mutex::new(SurfaceStatus::default()));
-    let line = apply_surface_effect(
-        &mut editor,
-        &phase,
-        &status,
-        SurfaceActionEffect::Plan,
-        false,
-    )
-    .expect("plan action emits a host command");
+    let line = apply_surface_effect(&mut editor, &phase, &status, ActionId::Plan, false)
+        .expect("plan action emits a host command");
     assert_eq!(
         line,
         Line::HostCommand(HostCommand::Policy(PolicyControlRequest::SetMode(
@@ -1537,24 +1506,21 @@ fn retry_row_is_bounded_and_expired_countdown_saturates() {
 fn persistent_instruction_actions_487_route_menus_and_refuse_busy_ingress() {
     // Catches: menu actions lack an owner or busy slash input mutates persistent state.
     let pending = Arc::new(Mutex::new(None));
-    let mut sink = SurfaceActionSink {
-        pending: Arc::clone(&pending),
+    let mut sink = SeatActionSink {
+        picker: None,
+        pending: Some(Arc::clone(&pending)),
     };
     let mut editor = Reedline::create();
     let phase = SurfacePhase::new(EditPhase::Idle);
     let status = Arc::new(Mutex::new(SurfaceStatus::default()));
-    for (id, effect, busy_effect, dispatch, expected) in [
+    for (id, dispatch, expected) in [
         (
             ActionId::Init,
-            SurfaceActionEffect::Init,
-            SurfaceActionEffect::Init,
             Dispatch::Init(String::new()),
             HostCommand::Init(String::new()),
         ),
         (
             ActionId::Setup,
-            SurfaceActionEffect::Setup,
-            SurfaceActionEffect::Setup,
             Dispatch::Setup(String::new()),
             HostCommand::Setup(String::new()),
         ),
@@ -1563,21 +1529,14 @@ fn persistent_instruction_actions_487_route_menus_and_refuse_busy_ingress() {
             sink.invoke(LocalAction { id, busy: false }),
             LocalActionOutcome::Completed
         );
-        assert_eq!(
-            pending
-                .lock()
-                .unwrap()
-                .take()
-                .map(|value| std::mem::discriminant(&value)),
-            Some(std::mem::discriminant(&effect))
-        );
+        let effect = pending.lock().unwrap().take().expect("queued local action");
         let refusal = super::action_execution::busy_dispatch_refusal(&dispatch).unwrap();
         assert!(
             matches!(apply_surface_effect(&mut editor, &phase, &status, effect, false),
             Some(Line::HostCommand(command)) if command == expected)
         );
         status.lock().unwrap().notice = None;
-        assert!(apply_surface_effect(&mut editor, &phase, &status, busy_effect, true).is_none());
+        assert!(apply_surface_effect(&mut editor, &phase, &status, effect, true).is_none());
         assert_eq!(
             status.lock().unwrap().notice.as_deref(),
             Some(refusal),
@@ -2315,6 +2274,7 @@ fn queue_previews_reconcile_consumed_input_without_losing_pending_or_staged_inpu
             id,
             text: "repeated pending".into(),
             images: Vec::new(),
+            skill: None,
         });
     }
     let state = apply(EventKind::UserPrompt {

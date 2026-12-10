@@ -30,13 +30,6 @@ pub enum McpRegistryEvent {
         prior: String,
         current: String,
     },
-    AuthorizationRequired {
-        server: String,
-        issuer: String,
-        protected_resource: String,
-        scopes: Vec<String>,
-        request_correlation: String,
-    },
 }
 
 /// Journal operation that failed.

@@ -125,6 +125,104 @@ fn session_perimeter_retains_offline_confinement_and_canonical_roots() {
     );
 }
 
+// Catches: a journal read error is reported as an absent approval and suggests
+// deleting a valid grant; either failure must still leave the root unadmitted.
+#[test]
+fn receipt_journal_errors_are_not_reported_as_missing_approvals() {
+    let scratch = tempfile::tempdir().unwrap();
+    let workspace = scratch.path().join("workspace");
+    let home = scratch.path().join("ego-home");
+    let extra = scratch.path().join("external");
+    let store = home.join("sessions");
+    let session = "00000000-0000-4000-8000-000000000001";
+    let journal = store.join(session);
+    let temp = scratch.path().join("tmp");
+    for path in [&workspace, &home, &extra, &journal, &temp] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let config = format!(
+        "sandbox = 'ro'\nroots = [{{path = '{}', access = 'read-write', consent = {{revision = '00000000-0000-4000-8000-000000000002', session = '{session}', store = '{}'}}}}]\n",
+        extra.display(),
+        store.display(),
+    );
+    std::fs::write(home.join("config.toml"), &config).unwrap();
+    let log = journal.join("events.jsonl");
+    for (codec, verification_failed) in [
+        (Some(serde_json::json!(999)), true),
+        (None, true),
+        (Some(serde_json::json!(12)), false),
+        (
+            Some(serde_json::json!(
+                "PRIVATE_JOURNAL_SENTINEL\u{1b}[31m\u{202e}"
+            )),
+            true,
+        ),
+    ] {
+        if let Some(codec) = &codec {
+            // A header needs no checksum. No approval has been committed in this journal.
+            let header = serde_json::json!({
+                "v": codec,
+                "session": session,
+                "created": 0,
+                "workspace_root": workspace,
+            });
+            std::fs::write(&log, format!("{header}\n")).unwrap();
+        } else {
+            std::fs::remove_file(&log).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_ego"))
+            .args(["config", "ls", "--effective", "--json"])
+            .current_dir(&workspace)
+            .env("EGO_HOME", &home)
+            .env("TMPDIR", &temp)
+            .env_remove("EGO_PROFILE")
+            .env_remove("EGO_MODEL")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "codec {codec:?}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains("PRIVATE_JOURNAL_SENTINEL"),
+                "receipt diagnostics exposed a journal value",
+            );
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            value["roots"].as_array().unwrap().is_empty(),
+            "an unverified root was admitted for codec {codec:?}: {value}",
+        );
+        let warnings = value["warnings"].as_array().unwrap();
+        let note = warnings
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|note| note.contains("configured root"))
+            .expect("a skipped receipt root must be reported");
+        assert!(note.contains("no access granted"), "{note}");
+        if verification_failed {
+            assert!(
+                note.contains("receipt journal could not be verified"),
+                "{note}"
+            );
+            assert!(!note.contains("no matching committed receipt"), "{note}");
+            assert!(!note.contains("ego roots rm"), "{note}");
+            if codec.as_ref().and_then(serde_json::Value::as_u64) == Some(999) {
+                assert!(note.contains("999"), "the codec error was lost: {note}");
+            }
+        } else {
+            assert!(note.contains("no matching committed receipt"), "{note}");
+            assert!(note.contains("ego roots rm"), "{note}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml")).unwrap(),
+            config
+        );
+    }
+}
+
 // Story 966-97ad. Catches: a configured root that no longer exists aborts the
 // perimeter views, so the user cannot even run `ego doctor` to see what is wrong.
 #[test]
@@ -374,4 +472,51 @@ fn destination_profile_is_shared_by_effective_cli_and_doctor_in_isolated_home() 
     assert!(block.contains("net rules do not filter child sockets"));
     let doctor = String::from_utf8(run(&["doctor"])).unwrap();
     assert!(doctor.contains(block.trim_end()), "{doctor}");
+}
+
+#[cfg(target_os = "macos")]
+// Catches: filesystem sandbox off incorrectly hides the Seatbelt backend required by --offline.
+#[test]
+fn offline_with_filesystem_sandbox_off_reports_seatbelt() {
+    use ego_core::config::{Trust, resolve};
+    use ego_core::permit::{CanonPath, Confinement, RunConfinement};
+
+    let effective = resolve(&[], Trust::Untrusted, None).expect("default configuration");
+    let confinement = RunConfinement::new(
+        Confinement::Off,
+        true,
+        CanonPath::new("/Users/operator/workspace"),
+    )
+    .expect("supported invocation policy");
+    let rendered = ego_cli::perimeter::Perimeter::session(&confinement, &effective, &[]).text();
+
+    assert!(rendered.contains("  sandbox\toff\tdefault"), "{rendered}");
+    assert!(
+        rendered.contains("  network\toffline\tinvocation"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("  backend\tseatbelt"), "{rendered}");
+}
+
+// Catches: a judge grant is applied but missing from perimeter inspection,
+// shown under another source, or listed once per repeated publication.
+#[test]
+fn judge_grants_are_listed_once_as_judge_roots() {
+    use ego_core::config::{Trust, resolve};
+    use ego_core::permit::{CanonPath, Confinement, RunConfinement};
+
+    let effective = resolve(&[], Trust::Untrusted, None).expect("default configuration");
+    let confinement = RunConfinement::new(
+        Confinement::Workspace,
+        false,
+        CanonPath::new(std::env::temp_dir()),
+    )
+    .expect("supported invocation policy");
+    let granted = CanonPath::new("/Users/operator/Exports/report.json");
+    let rendered = ego_cli::perimeter::Perimeter::session(&confinement, &effective, &[])
+        .with_residual_grants(&[granted.clone(), granted])
+        .text();
+
+    let line = "  root\t/Users/operator/Exports/report.json\tread-write\tjudge";
+    assert_eq!(rendered.matches(line).count(), 1, "{rendered}");
 }

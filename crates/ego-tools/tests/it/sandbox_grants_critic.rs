@@ -160,9 +160,9 @@ fn open(level: Confinement, seat: Arc<Seat>) -> Option<Fixture> {
     }
 }
 
-/// Gate widening cases on the selected backend's actual behavior, not its
-/// platform/name or a failed filesystem measurement. The production denial
-/// note comes from Backend::can_widen; a launch/parser failure cannot skip.
+/// A confined macOS run uses Seatbelt, which must support path grants.
+/// Keep the non-widening control on other platforms while their backends
+/// cannot apply a per-path grant.
 fn open_widening(level: Confinement, seat: Arc<Seat>) -> Option<Fixture> {
     let fixture = open(level, seat)?;
     let prior_grants = fixture.seat.granted();
@@ -172,7 +172,9 @@ fn open_widening(level: Confinement, seat: Arc<Seat>) -> Option<Fixture> {
         matches!(outcome, Err(ProcessError::Exit { code: Some(1), .. })),
         "the capability control did not reach its target: {outcome:?}"
     );
-    if note_of(&outcome).contains("this platform's sandbox cannot open") {
+    if !cfg!(target_os = "macos")
+        && note_of(&outcome).contains("this platform's sandbox cannot open")
+    {
         assert!(
             fixture.seat.asked().is_empty(),
             "a non-widening backend asked anyway"

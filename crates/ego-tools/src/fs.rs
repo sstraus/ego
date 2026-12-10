@@ -2,7 +2,7 @@
 //!
 //! The only *model-controlled* filesystem adapter in the workspace — the
 //! session store touches `std::fs` too, but behind a seam no tool can reach
-//! (`docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` §7).
+//! (`docs/guides/sessions.md`).
 //! Nothing here consults a `Permit`: this is the raw seam, held by the turn
 //! loop and wrapped in `GuardedFs` before a tool ever sees it.
 
@@ -22,12 +22,12 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(path)?
             .sync_all()
     }
@@ -141,8 +141,8 @@ impl PreparedReplacement {
         })
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
-        self.temp.as_file().metadata()
+    pub(crate) fn file(&self) -> &fs::File {
+        self.temp.as_file()
     }
 
     pub(crate) fn commit(self) -> io::Result<()> {
@@ -492,8 +492,8 @@ impl Walk<'_> {
     /// A symlink: resolved, reported if it lands on a file, and never
     /// descended into.
     ///
-    /// This is the no-follow rule (`docs/internals/decisions/2026-08-21-reading-without-reading-everything.md`
-    /// §4). A walk resolves many paths where a read resolves one, so a
+    /// This is the no-follow rule (`docs/guides/sessions.md`
+    /// ). A walk resolves many paths where a read resolves one, so a
     /// symlinked directory inside an in-scope root is an escape the root check
     /// cannot see; refusing to enter one closes it and makes cycles impossible
     /// rather than merely detectable. A symlinked *file* is still reported —

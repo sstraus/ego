@@ -699,8 +699,16 @@ impl CliCompactionCommand {
 
     async fn prepare_source(
         &self,
-        source_id: SessionId,
+        request: CompactionTransitionRequest,
     ) -> Result<PreparedCompaction, CompactionError> {
+        let source_id = request.source;
+        let clock = SystemClock;
+        // Project the account, sandbox, model and catalogue from the same
+        // source revision whose transcript the writer opens.
+        let opened = Opened::from(
+            session::open_candidate(self.store.as_ref(), &source_id, &clock)
+                .map_err(|error| CompactionError::Internal(error.to_string()))?,
+        );
         // Cold compaction has no live selection. Recover the last admitted
         // source model rather than silently using the user's current default.
         use ego_core::evidence::EvidenceLogSource;
@@ -735,13 +743,9 @@ impl CliCompactionCommand {
             cwd,
             confinement,
             effective,
-            ..
+            trust,
+            profile_layers,
         } = settings;
-        let clock = SystemClock;
-        let opened = Opened::Durable(Box::new(
-            session::open(self.store.as_ref(), &source_id, &clock)
-                .map_err(|error| CompactionError::Internal(error.to_string()))?,
-        ));
         let invocation = RunInvocationId::new();
         let context = complete_run_context(
             &self.args,
@@ -756,7 +760,7 @@ impl CliCompactionCommand {
                 .unwrap_or_default(),
         )
         .map_err(|error| CompactionError::Internal(error.to_string()))?;
-        let Opened::Durable(opened_session) = &opened;
+        let Opened(opened_session) = &opened;
         self.admission
             .admit_run_context(&opened_session.writer, context)
             .map_err(|error| CompactionError::Internal(error.to_string()))?;
@@ -790,8 +794,9 @@ impl CliCompactionCommand {
         let opening = opened.state();
         drop(proof_directory);
         drop(proof_evidence);
-        let mut active = ActiveSession::durable(opened, opening.clone(), EVIDENCE_CAP)
-            .map_err(CompactionError::Internal)?;
+        let active =
+            ActiveSession::durable(opened, opening.clone(), EVIDENCE_CAP, effective.checkpoints)
+                .map_err(CompactionError::Internal)?;
         let mode = effective.mode.unwrap_or(Mode::Default);
         let policy_selection = GenerationPolicySelection::new(mode, effective.permissions.clone());
         let policy_source: Arc<dyn GenerationPolicySource> = Arc::new(
@@ -805,7 +810,7 @@ impl CliCompactionCommand {
             currency,
         ));
         let config = TurnConfig {
-            cache: effective.cache,
+            cache: effective.configured_cache(),
             system: system.clone(),
             identity: None,
             token_ceiling: effective.ceilings.tokens,
@@ -822,60 +827,90 @@ impl CliCompactionCommand {
         )
         .await
         .map_err(compaction_termination)?;
-        let fs = &active.checkpoint_fs;
         let sink = NullSink;
-        let session = Session {
-            id: active.id(),
-            state: opening,
-            store: active.store(),
-            evidence: active.run_evidence(),
-            clock: &clock,
-            sink: &sink,
-            cancel: cancel.clone(),
-        };
-        let http = source.provider_http(Arc::clone(&ports));
-        let runtime = GenerationRuntime {
-            source: source.bind(http, cancel.clone(), run_deadline),
-            policy_source,
-            gate,
-            config,
+        let journal = SharedJournal::new(Journal::new(
+            active.id(),
+            active.store(),
+            &clock,
+            &sink,
+            Producer::Main,
+            opening,
+        ));
+        let policy = policy_source.current().map_err(CompactionError::Internal)?;
+        let runtime = generation_runtime(
+            &source,
+            &ports,
+            &cancel,
+            run_deadline,
+            GenerationSetup {
+                policy_source,
+                gate: gate.clone(),
+                config,
+                admission: Arc::clone(&self.admission),
+                invocation,
+            },
+        );
+        let effect_ports = tool_effect_ports(&active, &ports, &cancel, run_deadline);
+        let hooks = bind_session_hooks(SessionHookInput {
+            session: active.id(),
+            cwd: &cwd,
+            journal: journal.clone(),
+            run_evidence: active.run_evidence(),
+            response_evidence: active.evidence(),
             admission: Arc::clone(&self.admission),
             invocation,
-            retry_pause: Arc::new(TokioRetryPause),
-        };
-        let effect_ports = ToolEffectPorts::new(
-            fs,
-            ports.process(),
-            active.evidence(),
-            ports.resolver_handle(),
-            ports.one_hop_handle(),
-            ports.duplex_handle(),
-        )
-        .with_secret_values(ego_tools::secrets::from_env());
-        let tools = Tools::from_registry(&registry, effect_ports, CanonPath::new(&cwd));
-        let mut loop_ = TurnLoop::new(session, runtime, tools)
-            .map_err(|error| CompactionError::Internal(error.to_string()))?;
-        if let Some(tools) = source_catalogue {
-            loop_ = loop_.with_compaction_source_tools(tools);
-        }
-        if let Some(replayed) = active.replayed() {
-            loop_ = loop_.with_replayed_context(replayed);
-        }
-        if judge_available {
-            loop_ = loop_.with_judge(JudgeContext {
-                confinement: confinement.clone(),
-                exec_caps: observation.capabilities(),
-            });
-        }
-        loop_ = super::composition::with_permission_analysis(loop_, Trust::Untrusted)
-            .with_execution_observation(observation, probe_evidence);
+            gate,
+            layers: profile_layers.as_deref(),
+            hooks_off: args.no_hooks,
+            trust,
+            source,
+            ports: Arc::clone(&ports),
+            policy,
+            effects: effect_ports.clone(),
+            mcp_runtime: None,
+            cancel: cancel.clone(),
+            deadline: run_deadline,
+            instructions_loaded: false,
+        })
+        .map_err(compaction_termination)?;
+        let mut loop_ = build_turn_loop(
+            &active,
+            TurnLoopBuild {
+                journal,
+                cancel: &cancel,
+                runtime,
+                effects: effect_ports,
+                registry: &registry,
+                admitted_tools: None,
+                cwd: &cwd,
+                judge: judge_available.then_some(&confinement),
+                observation,
+                probe_evidence,
+            },
+            TurnHost {
+                purpose: TurnPurpose::Compaction {
+                    last_request: None,
+                    source_tools: source_catalogue,
+                },
+                interactive: None,
+                // The request owner runs PreCompact without starting a source session lifecycle.
+                hooks: None,
+                // Cold compaction replays rendered skill instructions from the source.
+                skill_workspace: None,
+                mcp_runtime: None,
+                offer_mcp_batch: false,
+                provider_recovery: false,
+                elicitor: None,
+                trust: Trust::Untrusted,
+            },
+        )?;
         let target_tools = registry.iter().map(RegisteredTool::descriptor).collect();
-        let prepared = loop_.prepare_compaction(system, target_tools).await?;
-        let state = loop_
-            .into_state()
-            .map_err(|error| CompactionError::Internal(error.to_string()))?;
-        active.replace_state(state);
-        Ok(prepared)
+        prepare_with_pre_compact(
+            &hooks,
+            request.request_id,
+            loop_.prepare_compaction(system, target_tools),
+        )
+        .await
     }
 }
 
@@ -946,6 +981,7 @@ fn would_select_named_account(effective: &Effective) -> Result<bool, String> {
     });
     ego_core::config::select_connection(
         &effective.connections,
+        &effective.account_numbers,
         effective.connection.as_deref(),
         vendor,
     )
@@ -964,58 +1000,17 @@ fn admit_compaction_connection(args: &Args, effective: &Effective) -> Result<(),
     Ok(())
 }
 
-struct CliCompactionPreparation<'a> {
-    command: &'a CliCompactionCommand,
-    source: SessionId,
-}
-
-pub(super) struct DeferredCompactionPreparation<'a> {
-    pub(super) source: SessionId,
-    pub(super) future: Option<CompactionFuture<'a, Result<PreparedCompaction, CompactionError>>>,
-}
-
-impl CompactionPreparation for DeferredCompactionPreparation<'_> {
-    fn source(&self) -> SessionId {
-        self.source
-    }
-
-    fn prepare<'a>(
-        &'a mut self,
-    ) -> CompactionFuture<'a, Result<PreparedCompaction, CompactionError>> {
-        self.future.take().unwrap_or_else(|| {
-            Box::pin(std::future::ready(Err(CompactionError::Internal(
-                "compaction preparation was requested more than once".to_owned(),
-            ))))
-        })
-    }
-}
-
-impl CompactionPreparation for CliCompactionPreparation<'_> {
-    fn source(&self) -> SessionId {
-        self.source
-    }
-
-    fn prepare<'a>(
-        &'a mut self,
-    ) -> CompactionFuture<'a, Result<PreparedCompaction, CompactionError>> {
-        Box::pin(async move { self.command.prepare_source(self.source).await })
-    }
-}
-
 impl CompactionCommand for CliCompactionCommand {
     fn compact<'a>(
         &'a self,
         request: CompactionTransitionRequest,
     ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>> {
-        Box::pin(async move {
-            let mut preparation = CliCompactionPreparation {
-                command: self,
-                source: request.source,
-            };
-            CompactionTransitionService::new(SystemClock)
-                .compact(request, &mut preparation, self.store.as_ref())
-                .await
-        })
+        Box::pin(publish_compaction(
+            SystemClock,
+            self.store.as_ref(),
+            request,
+            self.prepare_source(request),
+        ))
     }
 }
 
@@ -1415,6 +1410,7 @@ impl RunExecutor for CliRunExecutor {
             let capture = match &executor.acp_controls {
                 Some(controls) => controls
                     .execution_config(request)
+                    .await
                     .map_err(|error| RunExecutorError::new(error.to_string()))?,
                 None => None,
             }
@@ -1706,11 +1702,15 @@ access = "oauth"
         .unwrap();
         let effective = ego_core::config::resolve(&[layer], Trust::Untrusted, None).unwrap();
         assert_eq!(effective.connection, None);
-        let pinned =
-            ego_core::config::select_connection(&effective.connections, None, Some("anthropic"))
-                .unwrap()
-                .unwrap()
-                .0;
+        let pinned = ego_core::config::select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            None,
+            Some("anthropic"),
+        )
+        .unwrap()
+        .unwrap()
+        .0;
         let tree = tempfile::tempdir().unwrap();
         let root = tree.path().canonicalize().unwrap();
         let store = Arc::new(JsonlStore::new(
@@ -1790,6 +1790,37 @@ access = "oauth"
         assert!(admit_compaction_connection(&unbound, &effective).is_ok());
         effective.connections.clear();
         assert!(admit_compaction_connection(&unbound, &effective).is_ok());
+    }
+
+    // Catches: cold compaction projects a source while its writer is still settling.
+    #[tokio::test]
+    async fn cold_compaction_acquires_the_lease_before_projecting_the_source() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonlStore::new(
+            home.path().join("sessions"),
+            home.path(),
+            Box::new(OsIo),
+        ));
+        let source = SessionId::new();
+        // A newly opened writer owns the id before its first durable event.
+        let writer = session::open_candidate(&store, &source, &SystemClock).unwrap();
+        let command = CliCompactionCommand::for_protocol(
+            home.path().to_path_buf(),
+            None,
+            Arc::clone(&store),
+            Arc::new(EvidenceAdmissionService::new()),
+        );
+        let error = command
+            .compact(CompactionTransitionRequest {
+                source,
+                request_id: RequestId::from_uuid(uuid::Uuid::now_v7()),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        drop(writer);
+        assert!(error.contains("lease"), "{error}");
+        assert!(!error.contains("session not found"), "{error}");
     }
 
     // Catches: cold compaction drops the source's admitted `off` sandbox and

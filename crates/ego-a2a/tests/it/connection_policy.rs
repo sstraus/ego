@@ -1,20 +1,21 @@
 //! Contracts for A2A endpoint policy and shared bearer authentication.
 
-use ego_a2a::auth::{Credential, CredentialRefusal, TOKEN_VAR};
+use ego_a2a::auth::TOKEN_VAR;
 use ego_core::credentials::SecretMaterial;
-use ego_core::endpoint::BearerCredential;
+use ego_core::endpoint::BearerCredential as Secret;
+use ego_listen::{BearerCredential, BearerCredentialError};
 
 #[test]
 fn empty_a2a_secret_is_refused_and_debug_never_exposes_secret_bytes() {
     assert_eq!(
-        Credential::from_env(|_| None).unwrap_err(),
-        CredentialRefusal::Unset
+        BearerCredential::from_env(TOKEN_VAR, |_| None).unwrap_err(),
+        BearerCredentialError::Unset(TOKEN_VAR)
     );
     assert_eq!(
-        Credential::from_env(|_| Some(String::new())).unwrap_err(),
-        CredentialRefusal::Empty
+        BearerCredential::from_env(TOKEN_VAR, |_| Some(String::new())).unwrap_err(),
+        BearerCredentialError::Empty(TOKEN_VAR)
     );
-    let credential = Credential::from_env(|name| {
+    let credential = BearerCredential::from_env(TOKEN_VAR, |name| {
         assert_eq!(name, TOKEN_VAR);
         Some("a2a-secret-never-debugged".to_owned())
     })
@@ -25,7 +26,7 @@ fn empty_a2a_secret_is_refused_and_debug_never_exposes_secret_bytes() {
 
 #[test]
 fn shared_bearer_matcher_owns_secret_bytes_without_parsing_http() {
-    let credential = BearerCredential::new(SecretMaterial::new(b"shared-secret".to_vec()));
+    let credential = Secret::new(SecretMaterial::new(b"shared-secret".to_vec()));
     assert!(credential.matches(b"shared-secret"));
     assert!(!credential.matches(b"Bearer shared-secret"));
     assert!(!credential.matches(b""));

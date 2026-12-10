@@ -3,17 +3,6 @@ use crate::support;
 
 use support::{AcpHost, Ego, Places, Plan, Stub};
 
-fn host(places: &Places, stub: &Stub) -> AcpHost {
-    let mut host = AcpHost::adopt(
-        Ego::at(places.home_path(), places.workspace_path(), Some(stub))
-            .subcommand("acp")
-            .args(["--profile", "chat"])
-            .spawn_conversing(),
-    );
-    host.initialize();
-    host
-}
-
 fn setup() -> (Places, Stub) {
     let places = Places::new();
     std::fs::write(
@@ -69,13 +58,13 @@ fn load(host: &mut AcpHost, places: &Places, session: &str) -> serde_json::Value
 #[test]
 fn resumed_session_sends_and_meters_the_selected_model() {
     let (places, stub) = setup();
-    let mut first = host(&places, &stub);
+    let mut first = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     let session = new_session(&mut first, &places);
     select(&mut first, &session, "ollama/qwen3");
     prompt(&mut first, &session);
     first.finish();
 
-    let mut second = host(&places, &stub);
+    let mut second = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     let loaded = load(&mut second, &places, &session);
     prompt(&mut second, &session);
     second.finish();
@@ -120,9 +109,7 @@ fn resumed_session_sends_and_meters_the_selected_model() {
     assert_eq!(admissions[1].target().canonical_model().0, "ollama/qwen3");
 }
 
-#[path = "acp_model_load/instance_fixture.rs"]
-mod instance_fixture;
-use instance_fixture::save_instance;
+use ego_test_support::catalogue_instance::save_instance;
 
 fn save_local_instance(
     places: &Places,
@@ -262,11 +249,11 @@ fn configured_instance_reload_uses_consistent_fresh_host_admission() {
 #[test]
 fn selected_model_survives_load_before_the_first_prompt() {
     let (places, stub) = setup();
-    let mut first = host(&places, &stub);
+    let mut first = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     let session = new_session(&mut first, &places);
     select(&mut first, &session, "ollama/qwen3");
     first.finish();
-    let mut second = host(&places, &stub);
+    let mut second = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     load(&mut second, &places, &session);
     prompt(&mut second, &session);
     second.finish();
@@ -277,10 +264,10 @@ fn selected_model_survives_load_before_the_first_prompt() {
 #[test]
 fn an_unselected_session_uses_the_profile_default_after_load() {
     let (places, stub) = setup();
-    let mut first = host(&places, &stub);
+    let mut first = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     let session = new_session(&mut first, &places);
     first.finish();
-    let mut second = host(&places, &stub);
+    let mut second = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     load(&mut second, &places, &session);
     prompt(&mut second, &session);
     second.finish();
@@ -291,13 +278,13 @@ fn an_unselected_session_uses_the_profile_default_after_load() {
 #[test]
 fn the_latest_model_choice_wins_after_a_completed_turn() {
     let (places, stub) = setup();
-    let mut first = host(&places, &stub);
+    let mut first = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     let session = new_session(&mut first, &places);
     select(&mut first, &session, "ollama/gemma4:e4b-mlx");
     prompt(&mut first, &session);
     select(&mut first, &session, "ollama/qwen3");
     first.finish();
-    let mut second = host(&places, &stub);
+    let mut second = AcpHost::spawn_initialized(&places, Some(&stub), ["--profile", "chat"]);
     load(&mut second, &places, &session);
     prompt(&mut second, &session);
     second.finish();

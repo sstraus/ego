@@ -1,11 +1,11 @@
 //! Discovering the instructions a workspace hands a model.
 //!
-//! `AGENTS.md`, from the supplied discovery root down to the current directory,
+//! One instruction file per directory, from the supplied discovery root to cwd,
 //! including bounded relative imports, only in a workspace the trust gate let
 //! through. The CLI uses the repository root unless the user configures a shared root. See
-//! `docs/internals/decisions/2026-08-21-instructions-a-workspace-may-hand-a-model.md`
-//! and `docs/internals/decisions/2026-09-26-shared-instruction-parity.md`
-//! and `docs/internals/08-codex-critique.md` I2.
+//! `docs/guides/providers.md`
+//! and `docs/reference/configuration.md`
+//! and `internals/08-codex-critique.md` I2.
 //!
 //! Split the way everything in this crate is split: the *decision* is a pure
 //! function here, and the reading happens behind [`InstructionIo`], whose
@@ -21,14 +21,14 @@
 //! them. Instructions are **declarative** — they may shape what a model is
 //! told, and they can never grant a permission or run a hook.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use super::resolve::Posture;
 use crate::public::{InstructionDescriptor, InstructionSource};
 
 /// The canonical file every ancestor directory is checked for.
-pub const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+pub use crate::instruction_files::PRIMARY as INSTRUCTIONS_FILE;
 
 /// How a run's instructions were chosen.
 ///
@@ -42,7 +42,7 @@ pub const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 pub enum Selection {
     /// Nothing is loaded, and [`load`] touches no file at all.
     Disabled,
-    /// [`INSTRUCTIONS_FILE`], discovery root down to cwd.
+    /// [`crate::instruction_files::NAMES`] in priority order, discovery root down to cwd.
     Ambient,
     /// One named file, whatever it is called.
     Explicit(PathBuf),
@@ -56,7 +56,7 @@ impl Selection {
     /// is a flag conflict, and it is not caught here**: from a `Posture`
     /// alone, "the user demanded bare" and "the workspace is untrusted" are
     /// the same value, and only one of them should refuse an explicit file.
-    /// `CLI.md` §4.5 puts two-flag contradictions in the applicability matrix,
+    /// `CLI.md`  puts two-flag contradictions in the applicability matrix,
     /// which is where that belongs.
     pub fn of(posture: Posture, explicit: Option<PathBuf>) -> Self {
         match (explicit, posture) {
@@ -293,10 +293,18 @@ pub fn plan(
                 cwd: cwd.to_path_buf(),
             })?;
             let mut dir = root.to_path_buf();
-            let mut paths = vec![dir.join(INSTRUCTIONS_FILE)];
+            let mut paths = Vec::new();
+            let mut append = |dir: &Path| {
+                paths.extend(
+                    crate::instruction_files::NAMES
+                        .iter()
+                        .map(|name| dir.join(name)),
+                )
+            };
+            append(&dir);
             for component in relative.components() {
                 dir.push(component);
-                paths.push(dir.join(INSTRUCTIONS_FILE));
+                append(&dir);
             }
             Ok(paths)
         }
@@ -331,17 +339,22 @@ pub fn load_with_home(
     let paths = plan(root, cwd, selection)?;
     let mut set = InstructionSet::default();
     let mut total: u64 = 0;
-    let mut visited = HashSet::new();
+    let mut visited = HashMap::new();
     let mut active = Vec::new();
     let mut import_attempts = 0;
     let scope = match selection {
         Selection::Explicit(path) => path.parent().unwrap_or(root),
         Selection::Ambient | Selection::Disabled => root,
     };
-    for path in paths {
-        load_one(
+    let mut matched_directory = None;
+    for path in &paths {
+        if matched_directory.is_some() && path.parent() == matched_directory {
+            continue;
+        }
+        // A present file, including a refused or previously imported primary, wins.
+        if load_one(
             io,
-            &path,
+            path,
             false,
             scope,
             home,
@@ -351,7 +364,9 @@ pub fn load_with_home(
             &mut visited,
             &mut active,
             &mut import_attempts,
-        );
+        ) {
+            matched_directory = path.parent();
+        }
     }
 
     Ok(set)
@@ -367,19 +382,19 @@ fn load_one(
     limits: Limits,
     set: &mut InstructionSet,
     total: &mut u64,
-    visited: &mut HashSet<PathBuf>,
+    visited: &mut HashMap<PathBuf, bool>,
     active: &mut Vec<PathBuf>,
     import_attempts: &mut usize,
-) {
+) -> bool {
     if active.iter().any(|ancestor| ancestor == path) {
         set.skipped.push(Skipped {
             path: path.to_path_buf(),
             reason: Refusal::ImportCycle,
         });
-        return;
+        return true;
     }
-    if visited.contains(path) {
-        return;
+    if let Some(&present) = visited.get(path) {
+        return present;
     }
     if set.loaded.len() >= limits.max_files {
         set.skipped.push(Skipped {
@@ -388,9 +403,9 @@ fn load_one(
                 limit: limits.max_files,
             },
         });
-        return;
+        return true;
     }
-    visited.insert(path.to_path_buf());
+    visited.insert(path.to_path_buf(), true);
     let found = if path.starts_with(scope) {
         io.load(path, limits.max_file_bytes)
     } else {
@@ -411,22 +426,24 @@ fn load_one(
                 active,
                 import_attempts,
             );
-            return;
+            return true;
         }
-        Found::Absent if imported => {
-            set.skipped.push(Skipped {
-                path: path.to_path_buf(),
-                reason: Refusal::MissingImport,
-            });
-            return;
+        Found::Absent => {
+            visited.insert(path.to_path_buf(), false);
+            if imported {
+                set.skipped.push(Skipped {
+                    path: path.to_path_buf(),
+                    reason: Refusal::MissingImport,
+                });
+            }
+            return false;
         }
-        Found::Absent => return,
         Found::Refused(reason) => {
             set.skipped.push(Skipped {
                 path: path.to_path_buf(),
                 reason,
             });
-            return;
+            return true;
         }
         Found::Read { bytes } => bytes,
     };
@@ -438,14 +455,14 @@ fn load_one(
                 limit: limits.max_total_bytes,
             },
         });
-        return;
+        return true;
     }
     let Ok(text) = String::from_utf8(bytes) else {
         set.skipped.push(Skipped {
             path: path.to_path_buf(),
             reason: Refusal::NotText,
         });
-        return;
+        return true;
     };
     *total += len;
     set.loaded.push(Instruction {
@@ -470,7 +487,7 @@ fn load_one(
             });
             continue;
         };
-        if !visited.contains(&target) && !active.contains(&target) {
+        if !visited.contains_key(&target) && !active.contains(&target) {
             if *import_attempts >= limits.max_files {
                 set.skipped.push(Skipped {
                     path: target,
@@ -497,6 +514,7 @@ fn load_one(
         );
     }
     active.pop();
+    true
 }
 
 /// Return only standalone references outside fenced and indented code.

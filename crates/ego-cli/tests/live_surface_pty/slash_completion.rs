@@ -38,12 +38,11 @@ fn selected_completion(accept: &[u8], tab_first: bool) {
         input.flush().expect("flush");
         // With no TERM, Reedline marks the selected plain menu row in uppercase.
         until_normalized(&reader, &mut output, start, "/MCP");
-        drain_until_quiet(&reader, &mut output);
         if tab_first {
             let before = output.len();
             input.write_all(b"\t").expect("insert selection");
             input.flush().expect("flush");
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
             assert!(!normalized(&output[before..]).contains("Choose MCP server or action"));
             assert!(stub.generations().is_empty());
         }
@@ -62,10 +61,9 @@ fn selected_completion(accept: &[u8], tab_first: bool) {
             input.flush().expect("flush");
             until_normalized_without_new_generation(&reader, &mut output, start, "mcp:", &stub, 0);
             until_prompt_from(&reader, &mut output, start);
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
             assert_eq!(normalized(&output[start..]).matches("mcp:").count(), 1);
         }));
-        record_slash_capture(&output, rows, cols);
         input.write_all(b"\x15/quit\r").expect("exit");
         input.flush().expect("flush");
         session.quit(input);
@@ -169,7 +167,6 @@ fn backspace_in_partial_slash_command_refilters_the_completion() {
     input.write_all(b"/hoo").expect("prefix");
     input.flush().expect("flush");
     until_normalized(&reader, &mut output, start, "/HOOKS");
-    drain_until_quiet(&reader, &mut output);
     let before = output.len();
     input.write_all(b"\x7f\x7f").expect("erase to /h");
     input.flush().expect("flush");
@@ -203,13 +200,12 @@ fn backspace_after_an_exact_slash_command_reopens_the_completion() {
     // With no TERM, Reedline marks the selected plain menu row in uppercase.
     input.write_all(b"/hooks").expect("prefix");
     input.flush().expect("flush");
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (24, 80), "> /hooks");
     let before = output.len();
     input.write_all(b"\x7f").expect("erase to /hook");
     input.flush().expect("flush");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         until_normalized(&reader, &mut output, before, "/HOOKS");
-        drain_until_quiet(&reader, &mut output);
         let before = output.len();
         input.write_all(b"\x7f\x7f\x7f").expect("erase to /h");
         input.flush().expect("flush");
@@ -218,7 +214,7 @@ fn backspace_after_an_exact_slash_command_reopens_the_completion() {
         // Backspaces in the same terminal input burst.
         input.write_all(b"\x15/hooks").expect("exact command again");
         input.flush().expect("flush");
-        drain_until_quiet(&reader, &mut output);
+        until_screen_has(&reader, &mut output, (24, 80), "> /hooks");
         let before = output.len();
         input
             .write_all(b"\x7f\x7f\x7f\x7fe")
@@ -257,7 +253,6 @@ fn backspace_over_the_leading_slash_closes_the_completion() {
     input.write_all(b"/h").expect("prefix");
     input.flush().expect("flush");
     until_normalized(&reader, &mut output, start, "/HELP");
-    drain_until_quiet(&reader, &mut output);
     input
         .write_all(b"\x7f\x7fhi\r")
         .expect("erase /h, type prompt");
@@ -297,7 +292,6 @@ fn delete_and_horizontal_arrows_keep_the_open_menu_acceptable() {
     input.write_all(b"/mc").expect("prefix");
     input.flush().expect("flush");
     until_normalized(&reader, &mut output, start, "/MCP");
-    drain_until_quiet(&reader, &mut output);
     input
         .write_all(b"\x1b[3~\x1b[D\x1b[C\r")
         .expect("delete, left, right, accept");
@@ -315,7 +309,7 @@ fn delete_and_horizontal_arrows_keep_the_open_menu_acceptable() {
         input.flush().expect("flush");
         until_normalized_without_new_generation(&reader, &mut output, start, "mcp:", &stub, 0);
         until_prompt_from(&reader, &mut output, start);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let text = normalized(&output[start..]);
         assert_eq!(text.matches("mcp:").count(), 1, "{text}");
         assert!(!text.contains("Unknown slash command"), "{text}");

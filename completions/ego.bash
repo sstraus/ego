@@ -1004,7 +1004,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__continue)
-            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
+            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1015,6 +1015,10 @@ _ego() {
                     return 0
                     ;;
                 --title)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rank)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -1582,7 +1586,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__resume)
-            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
+            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1593,6 +1597,10 @@ _ego() {
                     return 0
                     ;;
                 --title)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rank)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

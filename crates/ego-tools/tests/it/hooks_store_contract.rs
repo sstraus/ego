@@ -3,7 +3,8 @@
 //! These tests drive the real `JsonlStore` through `StoreIo` spies and inspect
 //! the raw on-disk manifest. An array of operation names is not evidence.
 
-use std::io::{self, Write};
+use crate::store_io::{Fault, FaultIo, Operation};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +18,7 @@ use ego_core::event::hook::{
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
 use ego_core::event::time::Timestamp;
 use ego_core::store::session_store::SessionStore;
-use ego_tools::store::{JsonlStore, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, OsIo};
 use tempfile::tempdir;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -66,85 +67,23 @@ fn event(
     }
 }
 
-#[derive(Clone)]
-struct SpyIo {
-    inner: OsIo,
-    calls: Arc<Mutex<Vec<String>>>,
-    fail_append: Arc<Mutex<bool>>,
-}
-
-impl SpyIo {
-    fn new(calls: Arc<Mutex<Vec<String>>>) -> Self {
-        Self {
-            inner: OsIo,
-            calls,
-            fail_append: Arc::new(Mutex::new(false)),
+fn recording_io(calls: Arc<Mutex<Vec<String>>>, fail_append: Arc<Mutex<bool>>) -> FaultIo {
+    FaultIo::new(move |operation, _| {
+        let name = match operation {
+            Operation::CreateNew => "create_new",
+            Operation::AppendBytes => "append_bytes",
+            Operation::Append => "append_line",
+            Operation::Fsync => "fsync",
+            Operation::Replace => "replace_atomic",
+            _ => return Fault::Pass,
+        };
+        calls.lock().unwrap().push(name.to_owned());
+        if operation == Operation::Append && *fail_append.lock().unwrap() {
+            Fault::Fail("injected append failure")
+        } else {
+            Fault::Pass
         }
-    }
-    fn with_fail(calls: Arc<Mutex<Vec<String>>>, fail_append: Arc<Mutex<bool>>) -> Self {
-        Self {
-            inner: OsIo,
-            calls,
-            fail_append,
-        }
-    }
-    fn mark(&self, name: &str) {
-        self.calls.lock().unwrap().push(name.to_owned());
-    }
-}
-
-impl StoreIo for SpyIo {
-    fn create_new(&self, path: &Path) -> io::Result<()> {
-        self.mark("create_new");
-        self.inner.create_new(path)
-    }
-    fn append_bytes(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.mark("append_bytes");
-        self.inner.append_bytes(path, bytes)
-    }
-    fn visit_file(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.inner.visit_file(path, visitor)
-    }
-    fn publish_new(&self, staging: &Path, target: &Path) -> io::Result<bool> {
-        self.inner.publish_new(staging, target)
-    }
-    fn list_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_files(path)
-    }
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.mark("append_line");
-        if *self.fail_append.lock().unwrap() {
-            return Err(io::Error::other("injected append failure"));
-        }
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.mark("fsync");
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.mark("replace_atomic");
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
+    })
 }
 
 fn hook_events() -> (DomainEvent, DomainEvent, DomainEvent, DomainEvent) {
@@ -217,7 +156,7 @@ fn hook_events() -> (DomainEvent, DomainEvent, DomainEvent, DomainEvent) {
 fn admission_fsyncs_log_before_atomic_manifest_replace_and_manifest_contains_typed_descriptor() {
     let dir = tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let io = SpyIo::new(Arc::clone(&calls));
+    let io = recording_io(Arc::clone(&calls), Arc::default());
     let store = JsonlStore::new(dir.path(), "/ws", Box::new(io));
     let id = SessionId::new();
     let (admission, _, _, _) = hook_events();
@@ -242,7 +181,7 @@ fn admission_fsyncs_log_before_atomic_manifest_replace_and_manifest_contains_typ
 fn start_and_settlement_each_force_log_fsync_and_use_hook_producer_on_settlement() {
     let dir = tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let io = SpyIo::new(Arc::clone(&calls));
+    let io = recording_io(Arc::clone(&calls), Arc::default());
     let store = JsonlStore::new(dir.path(), "/ws", Box::new(io));
     let id = SessionId::new();
     let (admission, reached, start, settle) = hook_events();
@@ -323,7 +262,7 @@ fn failed_append_and_torn_tail_cannot_advance_manifest_beyond_valid_log_prefix()
     let dir = tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let fail_append = Arc::new(Mutex::new(false));
-    let io = SpyIo::with_fail(Arc::clone(&calls), Arc::clone(&fail_append));
+    let io = recording_io(Arc::clone(&calls), Arc::clone(&fail_append));
     let store = JsonlStore::new(dir.path(), "/ws", Box::new(io));
     let id = SessionId::new();
     let turn = TurnId::new();

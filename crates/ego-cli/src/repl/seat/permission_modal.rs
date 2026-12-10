@@ -47,7 +47,7 @@ pub(super) fn compact_prompt(request: &PermissionRequest, width: usize) -> Strin
         operations = safe(request.tool());
     }
     rows.push(format!("{prefix}Allow {operations}?"));
-    rows.extend(headline_rows(request).into_iter().skip(1));
+    rows.extend(headline_rows(request, false).into_iter().skip(1));
     rows.extend(disclosure_notice(request));
     rows.push(if let Some(rules) = remembered_rules(request) {
         format!(
@@ -80,18 +80,18 @@ pub(super) fn compact_prompt(request: &PermissionRequest, width: usize) -> Strin
 
 /// Keep the operation target's suffix, measured in display cells, not bytes.
 fn keep_target(text: &str, width: usize) -> String {
+    use crate::render::line::cells as width_of;
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-    if text.width() <= width {
+    if width_of(text) <= width {
         return text.to_owned();
     }
     let mut kept = Vec::new();
     let mut cells = 1;
     for grapheme in text.graphemes(true).rev() {
-        if cells + grapheme.width() > width {
+        if cells + width_of(grapheme) > width {
             break;
         }
-        cells += grapheme.width();
+        cells += width_of(grapheme);
         kept.push(grapheme);
     }
     kept.reverse();
@@ -105,15 +105,7 @@ pub(super) fn details_prompt(
     request: &PermissionRequest,
     capabilities: crate::render::Capabilities,
 ) -> String {
-    let mut rows = headline_rows(request);
-    // The headline rows cut a long judge reason; the details show it whole.
-    if let Some(reason) = request
-        .presentation()
-        .and_then(|presentation| presentation.judge_reason())
-        .filter(|reason| reason.chars().count() > COMMAND_CAP)
-    {
-        rows.push(format!("Judge reason: {}", safe(reason)));
-    }
+    let mut rows = headline_rows(request, true);
     rows.push(format!("Tool: {}", safe(request.tool())));
     rows.push(format!("Reason: {}", safe(&request.why().to_string())));
     let operations = request
@@ -226,7 +218,7 @@ pub(super) fn settled_receipt(
     row
 }
 
-fn headline_rows(request: &PermissionRequest) -> Vec<String> {
+fn headline_rows(request: &PermissionRequest, details: bool) -> Vec<String> {
     let mut rows = vec![format!(
         "Allow {}?",
         truncate(&describe_operations(request.ops()), COMMAND_CAP)
@@ -242,10 +234,19 @@ fn headline_rows(request: &PermissionRequest) -> Vec<String> {
         }
         rows.push(risk);
         if let Some(reason) = presentation.judge_reason() {
-            rows.push(format!("Judge: {}", truncate(&safe(reason), COMMAND_CAP)));
+            push_judge_reason(&mut rows, reason, details);
         }
     }
     rows
+}
+
+fn push_judge_reason(rows: &mut Vec<String>, reason: &str, details: bool) {
+    let full = safe(reason);
+    let summary = truncate(&full, COMMAND_CAP);
+    rows.push(format!("Judge: {summary}"));
+    if details && summary != full {
+        rows.push(format!("Judge reason: {full}"));
+    }
 }
 
 /// Why the shell read-only proof refuses a program this call runs, in plain
@@ -439,16 +440,22 @@ fn risk_words(risk: &RiskAssessment) -> String {
 }
 
 fn truncate(text: &str, cap: usize) -> String {
-    if text.chars().count() <= cap {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(cap.saturating_sub(1)).collect();
-    format!("{kept}…")
+    crate::render::Line::plain(text)
+        .truncate_with_ellipsis(cap)
+        .text()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: a target made of zero-width clusters passes the modal's width
+    // check while the renderer draws one cell for each of them.
+    #[test]
+    fn keep_target_agrees_with_the_renderer_on_dangling_joiners() {
+        let target = format!("{}x", "\u{200d}".repeat(40));
+        assert!(crate::render::line::cells(&keep_target(&target, 8)) <= 8);
+    }
 
     // Catches: rendered parameters disclose nested whole-file contents when the
     // details renderer forgets to redact them after policy presentation.
@@ -674,7 +681,7 @@ mod tests {
                     CurrencyCode::new("USD").unwrap(),
                 )),
                 config: TurnConfig {
-                    cache: CacheRetention::Short,
+                    cache: Some(CacheRetention::Short),
                     system: None,
                     identity: None,
                     token_ceiling: None,
@@ -841,6 +848,36 @@ mod tests {
         );
     }
 
+    // Catches: the settled receipt clips a Unicode path by scalar count instead of display cells.
+    #[test]
+    fn permission_receipt_bounds_paths_in_display_cells() {
+        use ego_core::permit::{CanonPath, Change, Escalation, OpName};
+
+        let accented = "e\u{301}".repeat(55);
+        for (name, shown) in [
+            ("a".repeat(84), format!("{}…", "a".repeat(82))),
+            ("界".repeat(50), format!("{}…", "界".repeat(41))),
+            (accented.clone(), accented),
+        ] {
+            let path = CanonPath::new(format!("/workspace/{name}"));
+            let request = PermissionRequest::new(
+                "write",
+                vec![Op::Write {
+                    path: path.clone(),
+                    change: Change::Whole(b"hello".to_vec()),
+                }],
+                Escalation::NoRuleCovers {
+                    op: OpName::Write,
+                    path,
+                },
+            );
+            assert_eq!(
+                settled_receipt(&request, &PermissionDecision::Allow, None),
+                format!("Allowed write /workspace/{shown}")
+            );
+        }
+    }
+
     fn risk(class: RiskClass, reasons: Vec<RiskReason>) -> RiskAssessment {
         RiskAssessment { class, reasons }
     }
@@ -993,6 +1030,28 @@ mod permission_modal_diff_tests {
                 path,
             },
         )
+    }
+
+    #[test]
+    fn clipped_judge_reason_is_shown_in_full_in_details() {
+        // Both would fit by raw character count, but not once rendered.
+        for (reason, shown) in [
+            ("界".repeat(51), "界".repeat(51)),
+            ("\n".repeat(51), "\\n".repeat(51)),
+        ] {
+            let mut rows = Vec::new();
+            push_judge_reason(&mut rows, &reason, false);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].ends_with('…'));
+
+            rows.clear();
+            push_judge_reason(&mut rows, &reason, true);
+            assert_eq!(rows.last().unwrap(), &format!("Judge reason: {shown}"));
+        }
+
+        let mut rows = Vec::new();
+        push_judge_reason(&mut rows, &"界".repeat(50), true);
+        assert_eq!(rows, [format!("Judge: {}", "界".repeat(50))]);
     }
 
     // Catches: renamed paid POST tools promise host-wide GET session consent.

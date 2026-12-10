@@ -1,21 +1,24 @@
 //! `write`: whole-file replacements through the guarded seam.
 
-use super::edit::{diff_lines, diff_summary};
+use std::sync::LazyLock;
+
+use super::batch_write::{
+    ADMISSION, BatchWriteResult, MAX_FILES, WriteCount, diff_summary, prepare_batch, write_evidence,
+};
 use super::{resolve_target, wrong_op};
 use ego_core::permit::{
-    BEFORE_IMAGE_LIMIT, BeforeImage, Change, FileWriteEvidence, GuardedIo, Op, PrepareCtx,
-    PreparedCall, ToolError, ToolResult, TypedTool,
+    BEFORE_IMAGE_LIMIT, BeforeImage, Change, GuardedIo, Op, PrepareCtx, PreparedCall, ToolError,
+    ToolResult, TypedTool,
 };
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteParams {
     /// One to sixteen complete file replacements.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_FILES))]
     pub files: Vec<WriteFile>,
 }
 
@@ -32,44 +35,23 @@ pub struct WriteTool;
 impl TypedTool for WriteTool {
     type Params = WriteParams;
     fn name(&self) -> &str {
-        "write"
+        ego_core::tool_catalogue::WRITE.name
     }
     fn description(&self) -> &str {
-        "Replace 1 to 16 complete files in order. All operations require admission before writing; execution stops on the first error."
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!("Replace 1 to {MAX_FILES} complete files in order. {ADMISSION}")
+        });
+        &DESCRIPTION
     }
     fn prepare_typed(
         &self,
         params: WriteParams,
         ctx: &PrepareCtx<'_>,
     ) -> Result<PreparedCall, ToolError> {
-        if !(1..=16).contains(&params.files.len()) {
-            return Err(ToolError::InvalidParams(
-                "files must contain 1 to 16 entries".into(),
-            ));
-        }
-        let mut ops = Vec::new();
-        let mut paths = Vec::new();
-        let mut names = Vec::new();
-        for file in params.files {
+        prepare_batch(self.name(), params.files, false, |file| {
             let path = resolve_target(ctx, &file.path)?;
-            if paths.contains(&path) {
-                return Err(ToolError::InvalidParams(
-                    "duplicate resolved write target".into(),
-                ));
-            }
-            paths.push(path.clone());
-            names.push(file.path);
-            ops.push(Op::Write {
-                path,
-                change: Change::Whole(file.contents.into_bytes()),
-            });
-        }
-        let mut ops = ops.into_iter();
-        let mut call = PreparedCall::new(self.name(), ops.next().expect("nonempty"));
-        for op in ops {
-            call = call.with_op(op);
-        }
-        Ok(call.with_write_items(names))
+            Ok((file.path, path, Change::Whole(file.contents.into_bytes())))
+        })
     }
     fn execute<'a, 'io>(
         &'a self,
@@ -85,10 +67,8 @@ impl TypedTool for WriteTool {
             if ops.is_empty() || ops.len() != names.len() {
                 return Err(wrong_op(self.name()));
             }
-            let mut items = Vec::new();
-            let mut evidence = Vec::new();
-            let mut failed = false;
-            for (index, op) in ops.into_iter().enumerate() {
+            let mut result = BatchWriteResult::default();
+            for (op, name) in ops.into_iter().zip(names) {
                 let Op::Write {
                     path,
                     change: Change::Whole(contents),
@@ -96,63 +76,28 @@ impl TypedTool for WriteTool {
                 else {
                     return Err(wrong_op(self.name()));
                 };
-                let name = &names[index];
-                if failed {
-                    items.push(json!({"index": index, "path": name, "status": "unattempted"}));
+                if result.skip_if_failed(&name) {
                     continue;
                 }
                 let attempt = io.write_attempt(&path, &contents);
                 let summary = match &attempt.before_image {
-                    Some(BeforeImage::New) => {
-                        diff_summary(&diff_lines("", &String::from_utf8_lossy(&contents)))
-                    }
+                    Some(BeforeImage::New) => diff_summary("", &String::from_utf8_lossy(&contents)),
                     Some(BeforeImage::Text(before)) => {
-                        diff_summary(&diff_lines(before, &String::from_utf8_lossy(&contents)))
+                        diff_summary(before, &String::from_utf8_lossy(&contents))
                     }
                     Some(BeforeImage::Omitted) => {
-                        " (diff omitted: the replaced file is over 64 KiB, not text, or protected)"
-                            .into()
+                        format!(
+                            " (diff omitted: the replaced file is over {} KiB, not text, or protected)",
+                            BEFORE_IMAGE_LIMIT / 1024
+                        )
                     }
                     None => String::new(),
                 };
-                let notice = if attempt.result.is_ok() || attempt.checkpoint.is_some() {
-                    io.write_notice(&path)
-                } else {
-                    None
-                };
-                match &attempt.result {
-                    Ok(()) => items.push(json!({"index": index, "path": name, "status": "completed", "bytes": contents.len(), "summary": summary, "notice": notice})),
-                    Err(error) => { failed = true; items.push(json!({"index": index, "path": name, "status": "failed", "error": error.to_string(), "possibly_modified": attempt.possibly_modified, "summary": summary, "notice": notice})); }
-                }
-                let after_image = if attempt.result.is_ok()
-                    && matches!(
-                        attempt.before_image,
-                        Some(BeforeImage::New | BeforeImage::Text(_))
-                    )
-                    && contents.len() <= BEFORE_IMAGE_LIMIT
-                {
-                    String::from_utf8(contents).ok()
-                } else {
-                    None
-                };
-                evidence.push(FileWriteEvidence {
-                    path: path.to_string(),
-                    completed: attempt.result.is_ok(),
-                    before_image: attempt.before_image,
-                    after_image,
-                    checkpoint: attempt.checkpoint,
-                    possibly_modified: attempt.possibly_modified,
-                    summary,
-                    notice,
-                });
+                let count = WriteCount::Bytes(contents.len());
+                let receipt = write_evidence(io, &path, attempt, Some(contents), summary);
+                result.record_attempt(&name, receipt, count);
             }
-            let result =
-                ToolResult::builtin(json!({"files":items}).to_string()).with_file_writes(evidence);
-            if failed {
-                Err(ToolError::WriteFailed(Box::new(result)))
-            } else {
-                Ok(result)
-            }
+            result.finish()
         })
     }
 }

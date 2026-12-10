@@ -71,7 +71,7 @@ fn builtins_and_arbitrary_configured_segments_render_in_user_order() {
             StatusSegmentName::Queue,
         ],
         &[(custom, SegmentValue::text("17ms"))],
-        120,
+        Some(120),
     );
     assert!(custom_line.text().starts_with("latency=17ms · "));
 }
@@ -165,14 +165,14 @@ fn unicode_display_cells_are_counted_and_segments_are_never_truncated() {
 fn unknown_zero_width_and_resize_are_safe_and_recompute_from_one_snapshot() {
     let surface = snapshot();
     let configured = [StatusSegmentName::Model, StatusSegmentName::Context];
-    let unknown = StatusLine::render(&surface, &configured, None);
+    let unknown = StatusLine::render_with_values(&surface, &configured, &[], None);
     assert!(unknown.text().is_empty());
     assert_eq!(unknown.diagnostics().len(), 1);
-    let zero = StatusLine::render(&surface, &configured, Some(0));
+    let zero = StatusLine::render_with_values(&surface, &configured, &[], Some(0));
     assert!(zero.text().is_empty());
     assert_eq!(zero.diagnostics().len(), 1);
-    let wide = StatusLine::render(&surface, &configured, Some(120));
-    let narrow = StatusLine::render(&surface, &configured, Some(20));
+    let wide = StatusLine::render_with_values(&surface, &configured, &[], Some(120));
+    let narrow = StatusLine::render_with_values(&surface, &configured, &[], Some(20));
     assert_eq!(wide.snapshot_revision(), narrow.snapshot_revision());
     assert_eq!(surface.model(), "openai/gpt-5.6");
 }
@@ -236,22 +236,6 @@ fn selection_and_interruption_facts_share_the_same_surface_snapshot() {
     assert!(surface.interrupt_pending());
     assert!(surface.action_snapshot().can_dispatch("model"));
     assert!(!surface.action_snapshot().can_dispatch("quit"));
-}
-
-#[test]
-fn interactive_painter_is_the_sole_writer_and_preserves_transcript_interleaving() {
-    let painter = ego_cli::repl::surface::InteractivePainter::new();
-    painter.paint_transcript("assistant row\n");
-    painter.paint_status(StatusLine::render(
-        &snapshot(),
-        &[StatusSegmentName::Model],
-        120,
-    ));
-    assert_eq!(painter.writer_count(), 1);
-    assert_eq!(painter.transcript(), "assistant row\n");
-    assert!(painter.status_is_ephemeral());
-    assert!(!painter.uses_alternate_screen());
-    assert!(!painter.captures_mouse());
 }
 
 #[test]

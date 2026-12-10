@@ -24,6 +24,7 @@ where
     pub(super) fn compaction(
         &self,
         request: AcpCompactRequest,
+        preserve_identity: bool,
     ) -> impl Future<Output = Result<CompactionReceipt, Error>> + Send + 'static {
         let compaction = self.compaction.clone();
         let controller = Arc::clone(&self.controller);
@@ -36,19 +37,30 @@ where
                 return Err(Error::method_not_found());
             };
             if request.v != 1 {
-                return Err(
-                    Error::invalid_params().data("unsupported _it.straus.ego/compact version")
-                );
+                return Err(Error::invalid_params()
+                    .data(format!("unsupported {} version", ego_acp::ns::COMPACT)));
             }
-            let source = match request.session_id.parse::<SessionId>() {
-                Ok(source) if !source.uuid().is_nil() => {
-                    sessions.durable(&v1::SessionId::new(request.session_id.clone()), source)
-                }
+            let named = match request.session_id.parse::<SessionId>() {
+                Ok(source) if !source.uuid().is_nil() => source,
                 _ => return Err(Error::invalid_params().data("invalid compaction sessionId")),
             };
             let request_id = match request.request_id.parse::<RequestId>() {
                 Ok(request_id) if !request_id.uuid().is_nil() => request_id,
                 _ => return Err(Error::invalid_params().data("invalid compaction requestId")),
+            };
+            let wire = v1::SessionId::new(request.session_id.clone());
+            let source = if preserve_identity {
+                match lifecycle.as_ref() {
+                    Some(lifecycle) => compact_retry_source(
+                        lifecycle.as_ref(),
+                        named,
+                        RequestId::session_id(request_id),
+                    )
+                    .unwrap_or_else(|| sessions.durable(&wire, named)),
+                    None => sessions.durable(&wire, named),
+                }
+            } else {
+                sessions.durable(&wire, named)
             };
             unadmitted.refuse(source)?;
             let profile_root = match &lifecycle {
@@ -96,7 +108,7 @@ where
     /// session the id drives on this connection (and, through the durable
     /// lineage, after a reconnect), and the compaction is announced as the
     /// standard `compaction_update` whose `compactionId` the answer repeats.
-    pub(super) fn compact_v2_durable(
+    pub(super) fn compact_v2(
         &self,
         request: AcpCompactRequest,
         responder: Responder<serde_json::Value>,
@@ -104,7 +116,7 @@ where
     ) -> BackendFuture {
         let wire = v1::SessionId::new(request.session_id.clone());
         let sessions = self.sessions.clone();
-        let compaction = self.compaction(request);
+        let compaction = self.compaction(request, true);
         Box::pin(async move {
             let receipt = match compaction.await {
                 Ok(receipt) => receipt,
@@ -113,7 +125,8 @@ where
             let compaction_id = receipt.target.to_string();
             let update = v2::CompactionUpdate::new(compaction_id.clone());
             let update = if receipt.publication.switch_target() {
-                sessions.rebind(&wire, receipt.target);
+                let named = wire.0.parse().expect("compaction validated the wire id");
+                sessions.rebind(&wire, named, receipt.source, receipt.target);
                 update.status(v2::CompactionStatus::Completed)
             } else {
                 update.status(v2::CompactionStatus::Failed).error(

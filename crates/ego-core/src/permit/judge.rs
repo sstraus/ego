@@ -82,14 +82,6 @@ impl JudgeInput {
         }
     }
 
-    /// Replace the instructions for an offline evaluation of a prompt revision.
-    /// Production never calls this: `new` always reads the shipped constant.
-    #[must_use]
-    pub fn with_instructions(mut self, instructions: &'static str) -> Self {
-        self.instructions = instructions;
-        self
-    }
-
     pub(crate) const fn instructions(&self) -> &'static str {
         self.instructions
     }
@@ -338,8 +330,8 @@ fn bounded_task(text: &str) -> String {
         return text.to_owned();
     }
     let head = (MAXIMUM - OMITTED.len()) / 2;
-    let head = text.floor_char_boundary(head);
-    let tail = text.ceil_char_boundary(text.len() - (MAXIMUM - OMITTED.len() - head));
+    let head = crate::text_bound::prefix(text, head);
+    let (head, tail) = crate::text_bound::head_tail(text, head, MAXIMUM - OMITTED.len() - head);
     format!("{}{OMITTED}{}", &text[..head], &text[tail..])
 }
 
@@ -347,10 +339,7 @@ fn bounded_text(text: &str, maximum: usize) -> String {
     if text.len() <= maximum {
         return text.to_owned();
     }
-    let mut end = maximum - TRUNCATION_MARKER.len();
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(text, maximum - TRUNCATION_MARKER.len());
     format!("{}{}", &text[..end], TRUNCATION_MARKER)
 }
 
@@ -390,10 +379,7 @@ impl JudgeDecoder {
                 }
                 if !self.truncated {
                     let remaining = JUDGE_RESPONSE_MAX_BYTES - self.response.len();
-                    let mut end = text.len().min(remaining);
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let end = crate::text_bound::prefix(text, text.len().min(remaining));
                     self.response.push_str(&text[..end]);
                     if end < text.len() {
                         self.truncated = true;
@@ -492,10 +478,7 @@ fn bounded_reason(reason: String) -> String {
         return reason;
     }
     let target = JUDGE_REASON_MAX_BYTES - TRUNCATION_MARKER.len();
-    let mut end = target;
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(&reason, target);
     let mut bounded = reason[..end].to_owned();
     bounded.push_str(TRUNCATION_MARKER);
     bounded

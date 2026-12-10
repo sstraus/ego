@@ -28,11 +28,13 @@ type DiscoveryConnection = (String, ego_core::config::ConnectionConfig);
 /// Resolve stable identity before any row, credential or account cache is used.
 fn discovery_connection(
     connections: &BTreeMap<String, ego_core::config::ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
     selected: Option<&str>,
     provider: Option<&str>,
 ) -> Result<Option<DiscoveryConnection>, String> {
     let connection = ego_core::config::select_connection(
         connections,
+        numbers,
         selected,
         provider.map(crate::auth::connection_vendor),
     )?;
@@ -73,6 +75,7 @@ pub(crate) fn selected_instance_provider(effective: &ego_core::config::Effective
 pub(crate) fn instance_discovery_connection(
     providers: &ego_core::config::ResolvedProviders,
     connections: &BTreeMap<String, ego_core::config::ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
     selected: Option<&str>,
     provider: Option<&str>,
 ) -> Result<Option<DiscoveryConnection>, String> {
@@ -93,7 +96,7 @@ pub(crate) fn instance_discovery_connection(
     if selected.is_none() && provider.is_none() && !providers.instances.is_empty() {
         return Ok(None);
     }
-    discovery_connection(connections, selected, provider)
+    discovery_connection(connections, numbers, selected, provider)
 }
 
 /// Instance authority is per row, not the ambient selected account. Rows and
@@ -136,6 +139,50 @@ pub(crate) fn configured_catalogue_rows(
         );
     }
     Ok((catalogue, rows))
+}
+
+/// Shared attachment and metadata for supplied facts, independent of discovery.
+struct SuppliedFacts {
+    catalogue: ego_ai::catalogue::Catalogue,
+    defaults: BTreeMap<String, ego_ai::catalogue::ModelSlug>,
+    purposes: facts::ModelPurposes,
+    priority_enabled: bool,
+    unsupported: Vec<ModelCatalogueSourceStatus>,
+    providers: BTreeSet<String>,
+}
+
+fn attach_supplied_facts(
+    mut catalogue: ego_ai::catalogue::Catalogue,
+    ceilings: &Ceilings,
+    availability_scope: Option<(&BTreeSet<String>, Option<&str>)>,
+) -> Result<SuppliedFacts, crate::cli::UsageError> {
+    let facts::SuppliedCatalogue {
+        models,
+        defaults,
+        purposes,
+        priority_enabled,
+    } = facts::supplied_catalogue(ceilings)?;
+    let unsupported = availability_scope.map_or_else(Vec::new, |(admitted, provider)| {
+        unsupported_supplied_sources(&models, admitted, provider)
+    });
+    let providers = models
+        .iter()
+        .filter_map(|(slug, _)| {
+            slug.split_once('/')
+                .map(|(provider, _)| provider.to_owned())
+        })
+        .collect();
+    for (slug, facts) in models {
+        catalogue = catalogue.with_hosted(&slug, facts);
+    }
+    Ok(SuppliedFacts {
+        catalogue,
+        defaults,
+        purposes,
+        priority_enabled,
+        unsupported,
+        providers,
+    })
 }
 
 fn connection_cache<'a>(
@@ -270,6 +317,7 @@ pub(crate) async fn build_captured_catalogue_snapshot(
     let connection = instance_discovery_connection(
         &effective.providers,
         &effective.connections,
+        &effective.account_numbers,
         args.connection
             .as_deref()
             .or(effective.connection.as_deref()),
@@ -277,7 +325,7 @@ pub(crate) async fn build_captured_catalogue_snapshot(
     )
     .map_err(usage_message)?;
     let auth = &effective.auth;
-    let (mut catalogue, rows) =
+    let (catalogue, rows) =
         configured_catalogue_rows(auth, &effective.providers, &effective.connections)
             .map_err(usage_message)?;
     let admitted = rows
@@ -291,17 +339,14 @@ pub(crate) async fn build_captured_catalogue_snapshot(
     let selected = select_rows(rows, provider)?;
 
     // Filtering is settled before credentials, cache, or model facts.
-    let facts::SuppliedCatalogue {
-        models: hosted,
+    let SuppliedFacts {
+        catalogue,
         purposes,
         priority_enabled,
+        unsupported: unsupported_sources,
         ..
-    } = facts::supplied_catalogue(&Ceilings::default()).map_err(usage)?;
-    let unsupported_sources = unsupported_supplied_sources(&hosted, &admitted, provider);
-    for (slug, facts) in hosted {
-        catalogue = catalogue.with_hosted(&slug, facts);
-    }
-
+    } = attach_supplied_facts(catalogue, &Ceilings::default(), Some((&admitted, provider)))
+        .map_err(usage)?;
     let home = config::ego_home().ok_or_else(|| RunTermination::Failed {
         message: "the model catalogue needs EGO_HOME or HOME for its durable cache".to_string(),
     })?;
@@ -417,10 +462,13 @@ pub(crate) async fn build_captured_catalogue_snapshot(
 
             match report.source().clone() {
                 ModelDiscoverySource::Supplied => {
+                    // A row waiting on live mapping evidence cannot run with any key.
+                    let availability = mapping_unavailability(row)
+                        .unwrap_or_else(|| credential_for(row, connection.as_ref()));
                     project_supplied(
                         row,
-                        connection.as_ref(),
                         report.models(),
+                        availability,
                         &mut supplied_entries,
                         &mut supplied_sources,
                     );
@@ -542,40 +590,18 @@ fn snapshot_with_purposes(
             .collect::<Vec<_>>();
         models.extend(variants);
     }
-    for entry in &mut models {
+    attach_purposes(&mut models, purposes);
+    ModelCatalogueSnapshot::from_entries_and_sources(models, sources)
+}
+
+fn attach_purposes(models: &mut [ModelCatalogueEntry], purposes: &facts::ModelPurposes) {
+    for entry in models {
         entry.purpose = purposes.get(&entry.slug.to_string()).cloned();
     }
-    ModelCatalogueSnapshot::from_entries_and_sources(models, sources)
 }
 
 /// Project existing facts without resolving secrets or publishing a cache.
 /// Only Ollama may perform discovery during first-run observation.
-pub(crate) async fn build_startup_catalogue_snapshot(
-    http: &std::sync::Arc<dyn ego_ai::http::Http>,
-    environment: &dyn EnvironmentPresence,
-    observed: &BTreeSet<String>,
-    selected_connection: Option<&str>,
-    selected_provider: Option<&str>,
-    effective: &ego_core::config::Effective,
-) -> Result<
-    (
-        ModelCatalogueSnapshot,
-        BTreeMap<String, ego_ai::catalogue::ModelSlug>,
-    ),
-    RunTermination,
-> {
-    build_interactive_catalogue_snapshot(
-        http,
-        environment,
-        observed,
-        selected_connection,
-        selected_provider,
-        effective,
-        false,
-    )
-    .await
-}
-
 pub(crate) async fn build_interactive_catalogue_snapshot(
     http: &std::sync::Arc<dyn ego_ai::http::Http>,
     environment: &dyn EnvironmentPresence,
@@ -594,14 +620,17 @@ pub(crate) async fn build_interactive_catalogue_snapshot(
     let connection = instance_discovery_connection(
         &effective.providers,
         &effective.connections,
+        &effective.account_numbers,
         selected_connection.or(effective.connection.as_deref()),
         selected_provider,
     )
     .map_err(usage_message)?;
-    let auth = effective.auth.clone();
-    let (mut catalogue, rows) =
-        configured_catalogue_rows(&auth, &effective.providers, &effective.connections)
-            .map_err(usage_message)?;
+    let (catalogue, rows) = configured_catalogue_rows(
+        &effective.auth,
+        &effective.providers,
+        &effective.connections,
+    )
+    .map_err(usage_message)?;
     let route = connection
         .as_ref()
         .map(|(_, connection)| crate::auth::connection_route(connection));
@@ -620,19 +649,19 @@ pub(crate) async fn build_interactive_catalogue_snapshot(
         .filter(|row| selected.is_none_or(|id| row.id() == id))
         .map(|row| row.id().to_owned())
         .collect::<BTreeSet<_>>();
-    let facts::SuppliedCatalogue {
-        models: hosted,
+    let SuppliedFacts {
+        catalogue,
         defaults,
         purposes,
         priority_enabled,
-    } = facts::supplied_catalogue(&Ceilings::default()).map_err(usage)?;
-    let mut supplied_providers = hosted
-        .iter()
-        .filter_map(|(slug, _)| {
-            slug.split_once('/')
-                .map(|(provider, _)| provider.to_owned())
-        })
-        .collect::<BTreeSet<_>>();
+        unsupported: mut sources,
+        providers: mut supplied_providers,
+    } = attach_supplied_facts(
+        catalogue,
+        &Ceilings::default(),
+        Some((&admitted, route.as_deref())),
+    )
+    .map_err(usage)?;
     supplied_providers.extend(
         effective
             .providers
@@ -640,10 +669,6 @@ pub(crate) async fn build_interactive_catalogue_snapshot(
             .keys()
             .map(|id| id.as_str().to_owned()),
     );
-    let mut sources = unsupported_supplied_sources(&hosted, &admitted, route.as_deref());
-    for (slug, facts) in hosted {
-        catalogue = catalogue.with_hosted(&slug, facts);
-    }
     let unavailable = |row: &ProviderRow| {
         let connection = row_connection(
             row,
@@ -705,7 +730,7 @@ pub(crate) async fn build_interactive_catalogue_snapshot(
             .await
             .map_err(|message| RunTermination::Failed { message })?;
         if report.source() == &ModelDiscoverySource::Supplied {
-            project_supplied_with_availability(
+            project_supplied(
                 row,
                 report.models(),
                 unavailable(row).unwrap_or(ModelAvailability::Available),
@@ -714,17 +739,7 @@ pub(crate) async fn build_interactive_catalogue_snapshot(
             );
         }
     }
-    let mut cache = match config::ego_home() {
-        Some(home) => {
-            read_cache(&connection_cache(
-                &OsIo,
-                &home,
-                connection.as_ref().map(|(id, _)| id.as_str()),
-            ))?
-            .0
-        }
-        None => DiscoveryCacheV2::default(),
-    };
+    let mut cache = read_saved_cache(connection.as_ref())?;
     let mut current = BTreeSet::new();
     let mut current_sources = BTreeSet::new();
     let mut source_failures = BTreeMap::new();
@@ -842,7 +857,7 @@ fn project_other_routes(
     }) {
         let report = catalogue.enumerate_hosted(row.id(), None)?;
         let availability = if selectable {
-            match route_account(&effective.connections, row.id()) {
+            match route_account(&effective.connections, &effective.account_numbers, row.id()) {
                 Ok(Some((id, account))) => named_availability(&id, &account, environment),
                 Ok(None) if credential_present(&row.credential, environment, observed) => {
                     ModelAvailability::Available
@@ -859,7 +874,7 @@ fn project_other_routes(
                 ),
             }
         };
-        project_supplied_with_availability(
+        project_supplied(
             row,
             report.models(),
             mapping_unavailability(row).unwrap_or(availability),
@@ -874,9 +889,10 @@ fn project_other_routes(
 /// the one account of its vendor, which must serve exactly that route.
 pub(crate) fn route_account(
     connections: &BTreeMap<String, ego_core::config::ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
     route: &str,
 ) -> Result<Option<DiscoveryConnection>, String> {
-    discovery_connection(connections, None, Some(route))
+    discovery_connection(connections, numbers, None, Some(route))
 }
 
 /// Saved facts for one ACP seat from its captured instance and account authority.
@@ -891,47 +907,29 @@ pub(crate) fn saved_catalogue_snapshot(
     let connection = instance_discovery_connection(
         &effective.providers,
         &effective.connections,
+        &effective.account_numbers,
         selected.or(effective.connection.as_deref()),
         provider,
     )?;
     let route = connection
         .as_ref()
         .map(|(_, connection)| crate::auth::connection_route(connection));
-    let (mut catalogue, rows) = configured_catalogue_rows(
+    let (catalogue, rows) = configured_catalogue_rows(
         &effective.auth,
         &effective.providers,
         &effective.connections,
     )?;
     let all_rows = rows.clone();
     let rows = select_rows(rows, route.as_deref()).map_err(|error| format!("{error:?}"))?;
-    let facts::SuppliedCatalogue {
-        models: hosted,
+    let SuppliedFacts {
+        catalogue,
         purposes,
         priority_enabled,
+        providers: supplied_providers,
         ..
-    } = facts::supplied_catalogue(&Ceilings::default()).map_err(|error| error.to_string())?;
-    let supplied_providers = hosted
-        .iter()
-        .filter_map(|(slug, _)| {
-            slug.split_once('/')
-                .map(|(provider, _)| provider.to_owned())
-        })
-        .collect::<BTreeSet<_>>();
-    for (slug, facts) in hosted {
-        catalogue = catalogue.with_hosted(&slug, facts);
-    }
-    let cache = match config::ego_home() {
-        Some(home) => {
-            read_cache(&connection_cache(
-                &OsIo,
-                &home,
-                connection.as_ref().map(|(id, _)| id.as_str()),
-            ))
-            .map_err(|error| format!("{error:?}"))?
-            .0
-        }
-        None => DiscoveryCacheV2::default(),
-    };
+    } = attach_supplied_facts(catalogue, &Ceilings::default(), None)
+        .map_err(|error| error.to_string())?;
+    let cache = read_saved_cache(connection.as_ref()).map_err(|error| format!("{error:?}"))?;
     let observed = config::ego_home()
         .map(|home| {
             crate::auth::AuthStore::new(home)
@@ -1065,6 +1063,20 @@ fn select_rows(
         .ok_or_else(|| usage_message(format!("no admitted model provider `{provider}`")))
 }
 
+fn read_saved_cache(
+    connection: Option<&DiscoveryConnection>,
+) -> Result<DiscoveryCacheV2, RunTermination> {
+    let Some(home) = config::ego_home() else {
+        return Ok(DiscoveryCacheV2::default());
+    };
+    read_cache(&connection_cache(
+        &OsIo,
+        &home,
+        connection.map(|(id, _)| id.as_str()),
+    ))
+    .map(|(cache, _)| cache)
+}
+
 fn read_cache(cache: &ModelCatalogueCache<'_>) -> Result<(DiscoveryCacheV2, bool), RunTermination> {
     match cache.read_bytes().map_err(internal)? {
         Some(bytes) => match DiscoveryCacheV2::decode(&bytes) {
@@ -1091,23 +1103,23 @@ fn mapping_unavailability(row: &ProviderRow) -> Option<ModelAvailability> {
     })
 }
 
-fn project_supplied(
-    row: &ProviderRow,
-    connection: Option<&(String, ego_core::config::ConnectionConfig)>,
-    entries: &[ego_ai::catalogue::ModelDiscoveryEntry],
-    models: &mut Vec<ModelCatalogueEntry>,
-    sources: &mut Vec<ModelCatalogueSourceStatus>,
-) {
-    // Promotion first, credential second. A row waiting on live evidence
-    // cannot be run with any key, so reporting `missing_credential` for it
-    // would name a fix that does not work — and reading the credential to
-    // find that out would run an operator's `credential_command` for a row
-    // nothing may select.
-    let credential = mapping_unavailability(row).unwrap_or_else(|| credential_for(row, connection));
-    project_supplied_with_availability(row, entries, credential, models, sources);
+fn catalogue_entry(
+    fact: &ego_ai::catalogue::ModelDiscoveryEntry,
+    freshness: FactFreshness,
+    availability: ModelAvailability,
+) -> ModelCatalogueEntry {
+    ModelCatalogueEntry {
+        purpose: None,
+        slug: fact.slug.clone(),
+        capabilities: fact.capabilities.clone(),
+        metering: fact.metering,
+        provenance: fact.provenance.clone(),
+        freshness,
+        availability,
+    }
 }
 
-fn project_supplied_with_availability(
+fn project_supplied(
     row: &ProviderRow,
     entries: &[ego_ai::catalogue::ModelDiscoveryEntry],
     credential: ModelAvailability,
@@ -1115,15 +1127,11 @@ fn project_supplied_with_availability(
     sources: &mut Vec<ModelCatalogueSourceStatus>,
 ) {
     for entry in entries {
-        models.push(ModelCatalogueEntry {
-            purpose: None,
-            slug: entry.slug.clone(),
-            capabilities: entry.capabilities.clone(),
-            metering: entry.metering,
-            provenance: entry.provenance.clone(),
-            freshness: FactFreshness::Current,
-            availability: credential.clone(),
-        });
+        models.push(catalogue_entry(
+            entry,
+            FactFreshness::Current,
+            credential.clone(),
+        ));
     }
     if let Some(provenance) = entries.first().map(|entry| entry.provenance.clone()) {
         sources.push(ModelCatalogueSourceStatus {
@@ -1174,24 +1182,18 @@ fn project_cached(
     sources: &mut Vec<ModelCatalogueSourceStatus>,
 ) {
     for cached in &slice.models {
-        models.push(ModelCatalogueEntry {
-            purpose: None,
-            slug: cached.entry.slug.clone(),
-            capabilities: cached.entry.capabilities.clone(),
-            metering: cached.entry.metering,
-            provenance: cached.entry.provenance.clone(),
-            freshness: if current.contains(&cached.entry.slug) {
-                FactFreshness::Current
-            } else {
-                FactFreshness::Cached
-            },
-            availability: credential_unavailability.cloned().unwrap_or_else(|| {
-                cached
-                    .failure
-                    .as_ref()
-                    .map_or(ModelAvailability::Available, discovery_unavailable)
-            }),
+        let freshness = if current.contains(&cached.entry.slug) {
+            FactFreshness::Current
+        } else {
+            FactFreshness::Cached
+        };
+        let availability = credential_unavailability.cloned().unwrap_or_else(|| {
+            cached
+                .failure
+                .as_ref()
+                .map_or(ModelAvailability::Available, discovery_unavailable)
         });
+        models.push(catalogue_entry(&cached.entry, freshness, availability));
     }
     let failure = current_source_failure.or(slice.source_failure.as_ref());
     sources.push(ModelCatalogueSourceStatus {
@@ -1216,17 +1218,13 @@ fn overlay_supplied(
     models: &mut Vec<ModelCatalogueEntry>,
 ) {
     for entry in supplied {
-        let overlaid = ModelCatalogueEntry {
-            purpose: None,
-            slug: entry.slug.clone(),
-            capabilities: entry.capabilities.clone(),
-            metering: entry.metering,
-            provenance: entry.provenance.clone(),
-            freshness: FactFreshness::Current,
-            availability: credential_unavailability
+        let overlaid = catalogue_entry(
+            entry,
+            FactFreshness::Current,
+            credential_unavailability
                 .cloned()
                 .unwrap_or(ModelAvailability::Available),
-        };
+        );
         match models.iter_mut().find(|listed| listed.slug == entry.slug) {
             Some(listed) => *listed = overlaid,
             None => models.push(overlaid),
@@ -1413,6 +1411,7 @@ pub(crate) fn read_only_catalogue(
         ceilings,
         effective.connection.as_deref(),
         &effective.connections,
+        &effective.account_numbers,
         None,
         &effective.providers,
     )
@@ -1423,41 +1422,113 @@ pub(crate) fn read_only_provider_catalogue(
     ceilings: &Ceilings,
     selected: Option<&str>,
     connections: &BTreeMap<String, ego_core::config::ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
     provider: Option<&str>,
     providers: &ego_core::config::ResolvedProviders,
 ) -> Result<ego_core::model_catalogue::ModelCatalogue, String> {
-    use ego_core::model_catalogue::{CatalogueModel, CatalogueProvider, ModelCatalogue};
-    let connection = instance_discovery_connection(providers, connections, selected, provider)?;
+    let mut result = read_only_account_catalogue(
+        auth,
+        ceilings,
+        selected,
+        connections,
+        numbers,
+        provider,
+        providers,
+    )?;
+    for (id, connection) in connections {
+        let Some(number) = numbers
+            .get(&connection.vendor)
+            .and_then(|assignments| assignments.get(id))
+        else {
+            continue;
+        };
+        let route = crate::auth::connection_route(connection);
+        let credential_present = named_credential_present(
+            id,
+            connection,
+            config::ego_home().map(crate::auth::AuthStore::new).as_ref(),
+            &crate::onboarding::ProcessEnvironment,
+        );
+        let captured = read_only_account_catalogue(
+            auth,
+            ceilings,
+            Some(id),
+            connections,
+            numbers,
+            Some(&route),
+            providers,
+        )
+        .ok();
+        let (snapshot, models) = captured.map_or((None, Vec::new()), |captured| {
+            let mut models = captured.models;
+            for model in &mut models {
+                // Account introspection grants no model-selection or account-switch authority.
+                model.selection_allowed = false;
+                if !credential_present {
+                    model.availability = "credential_not_observed".into();
+                } else if model.availability.starts_with("missing_credential") {
+                    // A generic supplied row is not evidence against this named credential.
+                    model.availability = "unknown".into();
+                }
+            }
+            let snapshot = ego_core::digest::sha256_hex(
+                &serde_json::to_vec(&models).expect("catalogue serializes"),
+            );
+            (Some(snapshot), models)
+        });
+        result
+            .accounts
+            .push(ego_core::model_catalogue::CatalogueAccount {
+                provider: route,
+                account: *number,
+                access: connection.access,
+                credential: if credential_present {
+                    "present"
+                } else {
+                    "not_observed"
+                }
+                .into(),
+                snapshot,
+                models,
+            });
+    }
+    result
+        .accounts
+        .sort_by(|a, b| (&a.provider, a.account).cmp(&(&b.provider, b.account)));
+    result.snapshot = ego_core::digest::sha256_hex(
+        &serde_json::to_vec(&result).map_err(|error| error.to_string())?,
+    );
+    Ok(result)
+}
+
+fn read_only_account_catalogue(
+    auth: &std::collections::HashMap<String, ego_core::config::AuthProviderLayer>,
+    ceilings: &Ceilings,
+    selected: Option<&str>,
+    connections: &BTreeMap<String, ego_core::config::ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
+    provider: Option<&str>,
+    providers: &ego_core::config::ResolvedProviders,
+) -> Result<ego_core::model_catalogue::ModelCatalogue, String> {
+    use ego_core::model_catalogue::{CatalogueProvider, ModelCatalogue};
+    let connection =
+        instance_discovery_connection(providers, connections, numbers, selected, provider)?;
     let route = connection
         .as_ref()
         .map(|(_, connection)| crate::auth::connection_route(connection));
-    let (mut catalogue, rows) = configured_catalogue_rows(auth, providers, connections)?;
+    let (catalogue, rows) = configured_catalogue_rows(auth, providers, connections)?;
     let rows = select_rows(rows, route.as_deref()).map_err(|error| format!("{error:?}"))?;
-    let facts::SuppliedCatalogue {
-        models: hosted,
+    let SuppliedFacts {
+        catalogue,
         purposes,
         ..
-    } = facts::supplied_catalogue(ceilings).map_err(|error| error.to_string())?;
-    for (slug, facts) in hosted {
-        catalogue = catalogue.with_hosted(&slug, facts);
-    }
-    let cache = match config::ego_home() {
-        Some(home) => {
-            read_cache(&connection_cache(
-                &OsIo,
-                &home,
-                connection.as_ref().map(|(id, _)| id.as_str()),
-            ))
-            .map_err(|_| {
-                "saved model catalogue is unavailable; use ego models --refresh".to_owned()
-            })?
-            .0
-        }
-        None => DiscoveryCacheV2::default(),
-    };
+    } = attach_supplied_facts(catalogue, ceilings, None).map_err(|error| error.to_string())?;
+    let cache = read_saved_cache(connection.as_ref())
+        .map_err(|_| "saved model catalogue is unavailable; use ego models --refresh".to_owned())?;
     let configured_providers = providers;
     let mut providers = Vec::new();
     let mut models = BTreeMap::new();
+    let mut unused_sources = Vec::new();
     for row in &rows {
         let connection =
             row_connection(row, connection.as_ref(), configured_providers, connections);
@@ -1477,61 +1548,34 @@ pub(crate) fn read_only_provider_catalogue(
                     ))))
             .then_some(true),
         });
+        let mut entries = Vec::new();
+        let empty = BTreeSet::new();
         if let Some(slice) = cache.providers.get(row.id()) {
-            for cached in &slice.models {
-                models.insert(
-                    cached.entry.slug.to_string(),
-                    CatalogueModel {
-                        id: cached.entry.slug.to_string(),
-                        purpose: purposes.get(&cached.entry.slug.to_string()).cloned(),
-                        efforts: cached.entry.capabilities.reasoning_efforts.clone(),
-                        selection_allowed: true,
-                        availability: cached.failure.as_ref().map_or_else(
-                            || "unknown".to_owned(),
-                            |failure| {
-                                match failure.cause {
-                                    ModelDiscoveryFailureCause::SourceUnreachable => {
-                                        "source_unreachable"
-                                    }
-                                    ModelDiscoveryFailureCause::SourceMalformed => {
-                                        "source_malformed"
-                                    }
-                                    ModelDiscoveryFailureCause::IncompleteFacts => {
-                                        "incomplete_facts"
-                                    }
-                                }
-                                .to_owned()
-                            },
-                        ),
-                        freshness: "cached".into(),
-                        provenance: provenance(&cached.entry.provenance),
-                    },
-                );
-            }
-        }
-        // This is a pure supplied-fact projection, not resolver enumeration.
-        for entry in catalogue.enumerate_hosted(row.id(), None)?.models() {
-            models.insert(
-                entry.slug.to_string(),
-                CatalogueModel {
-                    id: entry.slug.to_string(),
-                    purpose: purposes.get(&entry.slug.to_string()).cloned(),
-                    efforts: entry.capabilities.reasoning_efforts.clone(),
-                    selection_allowed: true,
-                    availability: if mapping_unavailability(row).is_some() {
-                        "mapping_unavailable"
-                    } else {
-                        "unknown"
-                    }
-                    .into(),
-                    freshness: "current".into(),
-                    provenance: provenance(&entry.provenance),
-                },
+            project_cached(
+                row,
+                slice,
+                &empty,
+                &BTreeSet::new(),
+                None,
+                None,
+                &mut entries,
+                &mut unused_sources,
             );
+            unused_sources.clear();
+        }
+        // Read-only callers retain mapping status for supplied facts without
+        // promoting a provider's saved observation to an active discovery.
+        let supplied = catalogue.enumerate_hosted(row.id(), None)?;
+        let unavailable = mapping_unavailability(row);
+        overlay_supplied(supplied.models(), unavailable.as_ref(), &mut entries);
+        attach_purposes(&mut entries, &purposes);
+        for entry in entries {
+            models.insert(entry.slug.to_string(), catalogue_model(&entry, "unknown"));
         }
     }
     providers.sort_by(|a, b| a.id.cmp(&b.id));
     let mut result = ModelCatalogue {
+        accounts: vec![],
         snapshot: String::new(),
         effort_ceiling: None,
         providers,
@@ -1548,7 +1592,7 @@ pub(crate) fn catalogue_snapshot_view(
     snapshot: &ModelCatalogueSnapshot,
     auth: &std::collections::HashMap<String, ego_core::config::AuthProviderLayer>,
 ) -> Result<ego_core::model_catalogue::ModelCatalogue, String> {
-    use ego_core::model_catalogue::{CatalogueModel, CatalogueProvider, ModelCatalogue};
+    use ego_core::model_catalogue::{CatalogueProvider, ModelCatalogue};
     let rows = model::rows(auth).map_err(|error| error.to_string())?;
     let mut providers: BTreeMap<String, CatalogueProvider> = rows
         .iter()
@@ -1581,31 +1625,14 @@ pub(crate) fn catalogue_snapshot_view(
             });
     }
     let mut result = ModelCatalogue {
+        accounts: vec![],
         snapshot: String::new(),
         providers: providers.into_values().collect(),
         effort_ceiling: None,
         models: snapshot
             .models
             .iter()
-            .map(|entry| CatalogueModel {
-                id: entry.slug.to_string(),
-                purpose: entry.purpose.clone(),
-                efforts: entry.capabilities.reasoning_efforts.clone(),
-                selection_allowed: !matches!(
-                    entry.availability,
-                    ModelAvailability::Unavailable {
-                        cause: ModelAvailabilityCause::SessionAccountBound,
-                        ..
-                    }
-                ),
-                availability: match &entry.availability {
-                    ModelAvailability::Available => "available",
-                    ModelAvailability::Unavailable { cause, .. } => availability_cause(*cause),
-                }
-                .into(),
-                freshness: freshness(entry.freshness).into(),
-                provenance: provenance(&entry.provenance),
-            })
+            .map(|entry| catalogue_model(entry, "available"))
             .collect(),
     };
     result.snapshot = ego_core::digest::sha256_hex(
@@ -1614,10 +1641,146 @@ pub(crate) fn catalogue_snapshot_view(
     Ok(result)
 }
 
+fn catalogue_model(
+    entry: &ModelCatalogueEntry,
+    available_label: &str,
+) -> ego_core::model_catalogue::CatalogueModel {
+    ego_core::model_catalogue::CatalogueModel {
+        id: entry.slug.to_string(),
+        purpose: entry.purpose.clone(),
+        efforts: entry.capabilities.reasoning_efforts.clone(),
+        selection_allowed: !matches!(
+            entry.availability,
+            ModelAvailability::Unavailable {
+                cause: ModelAvailabilityCause::SessionAccountBound,
+                ..
+            }
+        ),
+        availability: match &entry.availability {
+            ModelAvailability::Available => available_label,
+            ModelAvailability::Unavailable { cause, .. } => availability_cause(*cause),
+        }
+        .into(),
+        freshness: freshness(entry.freshness).into(),
+        provenance: provenance(&entry.provenance),
+    }
+}
+
 #[cfg(test)]
 mod agent_catalogue_tests {
     use super::*;
     use ego_core::generator::types::ThinkingLevel;
+
+    // Catches: the account listing reuses the active account or ambient credential,
+    // leaks connection metadata.
+    #[test]
+    fn account_catalogue_capture_keeps_provider_local_credentials_and_redacts_sources() {
+        const CHILD: &str = "EGO_ACCOUNT_CATALOGUE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "models::agent_catalogue_tests::account_catalogue_capture_keeps_provider_local_credentials_and_redacts_sources", "--nocapture"])
+                .env(CHILD, "1").env("EGO_HOME", home.path())
+                .env("FIXTURE_ONE_API_KEY", "fixture-private-key-marker")
+                .env_remove("FIXTURE_TWO_API_KEY")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "re-exec must select the child test"
+            );
+            return;
+        }
+        use ego_core::config::{ConnectionAccess, ConnectionConfig};
+        let connections: BTreeMap<String, ConnectionConfig> = [
+            ("opaque_account_a", "anthropic", "FIXTURE_ONE_API_KEY"),
+            ("opaque_account_b", "anthropic", "FIXTURE_TWO_API_KEY"),
+            ("opaque_account_c", "openai", "FIXTURE_ONE_API_KEY"),
+        ]
+        .into_iter()
+        .map(|(id, vendor, env)| {
+            (
+                id.into(),
+                ConnectionConfig {
+                    name: "private-label-marker".into(),
+                    vendor: vendor.into(),
+                    access: ConnectionAccess::Key,
+                    key_env: Some(env.into()),
+                    azure_resource: None,
+                },
+            )
+        })
+        .collect();
+        let numbers = BTreeMap::from([
+            (
+                "anthropic".into(),
+                BTreeMap::from([
+                    ("opaque_account_a".into(), 1),
+                    ("opaque_account_b".into(), 2),
+                ]),
+            ),
+            (
+                "openai".into(),
+                BTreeMap::from([("opaque_account_c".into(), 1)]),
+            ),
+        ]);
+        let auth = std::collections::HashMap::new();
+        let metadata = read_only_provider_catalogue(
+            &auth,
+            &Ceilings::default(),
+            Some("opaque_account_a"),
+            &connections,
+            &numbers,
+            Some("anthropic"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(metadata.accounts.len(), 3);
+        let account = |provider: &str, number| {
+            metadata
+                .accounts
+                .iter()
+                .find(|row| row.provider == provider && row.account == number)
+                .unwrap()
+        };
+        let a = account("anthropic", 1);
+        let b = account("anthropic", 2);
+        let c = account("openai", 1);
+        assert_eq!(a.credential, "present");
+        assert_eq!(b.credential, "not_observed");
+        assert_eq!(c.credential, "present");
+        assert!(!a.models.is_empty());
+        assert!(!b.models.is_empty());
+        assert!(!c.models.is_empty());
+        assert!(
+            a.models
+                .iter()
+                .all(|model| model.id.starts_with("anthropic/")
+                    && !model.availability.starts_with("missing_credential")
+                    && !model.selection_allowed)
+        );
+        assert!(
+            b.models
+                .iter()
+                .all(|model| model.availability == "credential_not_observed")
+        );
+        assert!(c.models.iter().all(|model| model.id.starts_with("openai/")));
+        let encoded = serde_json::to_string(&metadata).unwrap();
+        for secret in [
+            "fixture-private-key-marker",
+            "private-label-marker",
+            "opaque_account_a",
+            "FIXTURE_ONE_API_KEY",
+            "auth.json",
+        ] {
+            assert!(!encoded.contains(secret), "leaked {secret}");
+        }
+    }
 
     // Catches: agent metadata re-enumerating instead of using the admitted
     // picker snapshot, losing empty configured providers, or exposing errors
@@ -1845,6 +2008,7 @@ mod named_discovery_tests {
             &Ceilings::default(),
             Some("account_a"),
             &effective.connections,
+            &effective.account_numbers,
             Some("openrouter"),
             &effective.providers,
         )
@@ -1854,6 +2018,7 @@ mod named_discovery_tests {
             &Ceilings::default(),
             Some("account_b"),
             &effective.connections,
+            &effective.account_numbers,
             Some("openrouter"),
             &effective.providers,
         )
@@ -1963,13 +2128,14 @@ mod named_discovery_tests {
                 self.has_nonblank(name)
             }
         }
-        let (startup, _) = build_startup_catalogue_snapshot(
+        let (startup, _) = build_interactive_catalogue_snapshot(
             &http,
             &OnlyCustomKey,
             &BTreeSet::new(),
             Some("account_b"),
             Some("openrouter"),
             &effective,
+            false,
         )
         .await
         .unwrap();
@@ -2027,6 +2193,7 @@ mod named_discovery_tests {
             &Ceilings::default(),
             Some("account_b"),
             &effective.connections,
+            &effective.account_numbers,
             Some("openrouter"),
             &effective.providers,
         )
@@ -2200,6 +2367,7 @@ mod provider_instance_tests {
                 &Ceilings::default(),
                 Some("account"),
                 &effective.connections,
+                &effective.account_numbers,
                 Some("anthropic"),
                 &effective.providers,
             )
@@ -2289,13 +2457,14 @@ mod provider_instance_tests {
             let captured = build_captured_catalogue_snapshot(&args, &http, &effective)
                 .await
                 .unwrap();
-            let (startup, _) = build_startup_catalogue_snapshot(
+            let (startup, _) = build_interactive_catalogue_snapshot(
                 &http,
                 &NoEnvironment,
                 &BTreeSet::new(),
                 None,
                 Some("office"),
                 &effective,
+                false,
             )
             .await
             .unwrap();
@@ -2305,6 +2474,7 @@ mod provider_instance_tests {
                 &Ceilings::default(),
                 None,
                 &effective.connections,
+                &effective.account_numbers,
                 Some("office"),
                 &effective.providers,
             )
@@ -2490,13 +2660,14 @@ mod provider_instance_tests {
             let old = build_captured_catalogue_snapshot(&args, &http, &captured)
                 .await
                 .unwrap();
-            let (startup, _) = build_startup_catalogue_snapshot(
+            let (startup, _) = build_interactive_catalogue_snapshot(
                 &http,
                 &NoEnvironment,
                 &BTreeSet::new(),
                 None,
                 Some("office"),
                 &captured,
+                false,
             )
             .await
             .unwrap();
@@ -2622,13 +2793,14 @@ mod provider_instance_tests {
                 .is_err()
         );
         assert!(
-            build_startup_catalogue_snapshot(
+            build_interactive_catalogue_snapshot(
                 &http,
                 &NoEnvironment,
                 &BTreeSet::new(),
                 None,
                 Some("office"),
-                &invalid
+                &invalid,
+                false,
             )
             .await
             .is_err()
@@ -2670,19 +2842,32 @@ mod provider_instance_tests {
     #[test]
     fn provider_instances_share_the_model_listing_authority_without_account_rebinding() {
         let (providers, connections) = fixtures();
+        let numbers = ego_core::config::AccountNumbers::new();
         assert!(
-            instance_discovery_connection(&providers, &connections, None, None)
+            instance_discovery_connection(&providers, &connections, &numbers, None, None)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            instance_discovery_connection(&providers, &connections, Some("office"), Some("office"))
-                .unwrap()
-                .is_none()
+            instance_discovery_connection(
+                &providers,
+                &connections,
+                &numbers,
+                Some("office"),
+                Some("office")
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            instance_discovery_connection(&providers, &connections, Some("home"), Some("office"))
-                .is_err()
+            instance_discovery_connection(
+                &providers,
+                &connections,
+                &numbers,
+                Some("home"),
+                Some("office")
+            )
+            .is_err()
         );
         let (catalogue, rows) =
             configured_catalogue_rows(&Default::default(), &providers, &connections).unwrap();

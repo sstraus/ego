@@ -1,6 +1,6 @@
 //! The parties that may answer a question the rules did not settle.
 //!
-//! `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6 orders three of
+//! `docs/guides/permissions.md` orders three of
 //! them: the mode at step 5, the judge at step 6, the human at step 7. One
 //! trait serves the policy parties because "may this proceed" is one question
 //! however it is answered — and the engine, not the party, decides what the
@@ -63,7 +63,7 @@ pub enum Verdict {
     /// away, and do not read its absence from the production path as a bug.
     Deny { by: Authority },
     /// Not this party's to answer. The question moves on with the reason
-    /// attached, which is what `ARCHITECTURE.md` §3.4 requires to reach both
+    /// attached, which is what `ARCHITECTURE.md`  requires to reach both
     /// the next party and the audit event.
     Escalate { why: Escalation },
 }

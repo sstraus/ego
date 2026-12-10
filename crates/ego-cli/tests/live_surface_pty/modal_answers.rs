@@ -33,20 +33,31 @@ fn modal_unknown_slash_answer_reaches_question() {
 #[test]
 fn modal_prefilled_absolute_path_is_preserved() {
     // The read-only `pwd` command no longer asks; the env launcher still does.
-    let mut session = modal_session((
-        "exec",
-        r#"{"argv":["env","pwd"],"cwd":"/","timeout_ms":5000}"#,
-    ));
+    #[cfg(not(windows))]
+    let arguments = r#"{"argv":["env","pwd"],"cwd":"/","timeout_ms":5000}"#.to_owned();
+    #[cfg(windows)]
+    let cwd = tempfile::tempdir().expect("absolute prefilled cwd fixture");
+    // The POSIX launcher strips backslashes from a canonical native child path.
+    // Use its ordinary PATH lookup, as the Unix env/pwd fixture does.
+    #[cfg(windows)]
+    let arguments = serde_json::json!({
+        "argv": ["env", "python.exe", "-c",
+            "import json, os; print('CWD-732:' + json.dumps(os.getcwd()))"],
+        "cwd": cwd.path(),
+        "timeout_ms": 5000,
+    })
+    .to_string();
+    let mut session = modal_session(("exec", &arguments));
     session.press(b"use the tools\r");
     session.wait("[d] details");
     session.press(b"e");
-    session.wait("argv: ");
+    session.wait("argv:");
     session.press(b"\r");
-    session.wait("cwd: ");
+    session.wait("cwd:");
     session.press(b"\r");
-    session.wait("timeout_ms: ");
+    session.wait("timeout_ms:");
     session.press(b"\r");
-    session.wait("background: ");
+    session.wait("background:");
     session.press(b"false\r");
     session.wait("[d] details");
     assert_eq!(
@@ -64,5 +75,21 @@ fn modal_prefilled_absolute_path_is_preserved() {
         .find(|message| message["role"] == "tool")
         .and_then(|message| message["content"].as_str())
         .expect("the amended call result");
+    #[cfg(not(windows))]
     assert!(result.contains("/\n"), "cwd was not preserved: {result}");
+    #[cfg(windows)]
+    {
+        // A POSIX utility can display a native drive root as /c, not Unix /.
+        // Compare native directory identity instead of accepting a display spelling.
+        let observed = result
+            .lines()
+            .find_map(|line| line.strip_prefix("CWD-732:"))
+            .unwrap_or_else(|| panic!("native cwd result is absent: {result}"));
+        let observed: String = serde_json::from_str(observed).expect("JSON native cwd");
+        assert_eq!(
+            std::fs::canonicalize(&observed).expect("observed cwd exists"),
+            std::fs::canonicalize(cwd.path()).expect("fixture cwd exists"),
+            "cwd was not preserved: {result}",
+        );
+    }
 }

@@ -104,6 +104,7 @@ fn unsupported_controls_and_state_refuse_before_dispatch() {
     let mut search = request();
     search.web_search = Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(1).unwrap(),
+        used_in_turn: 0,
         allow_live_access: false,
     });
     cases.push(("hosted search".into(), search));

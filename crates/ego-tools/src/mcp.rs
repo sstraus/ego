@@ -25,16 +25,10 @@ use crate::exec::RunEffectPorts;
 pub fn materialize_admissions(
     selected: Vec<(McpServerName, McpServerConfig, McpConfigProvenance)>,
 ) -> Vec<McpRegistryCandidate> {
-    let home = std::env::var_os("EGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".ego"))
-        });
+    let home = crate::paths::ego_home();
     let credentials_root = home.as_deref().map(|home| home.join("secrets"));
-    let backend = crate::credentials::SelectedCredentialBackend::from_environment(
-        credentials_root
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("secrets")),
+    let backend = crate::credentials::SelectedCredentialBackend::from_environment_in(
+        credentials_root.as_deref(),
     )
     .unwrap_or(crate::credentials::SelectedCredentialBackend::InvalidSelection);
     materialize_admissions_with_credentials(

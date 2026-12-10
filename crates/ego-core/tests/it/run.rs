@@ -1,7 +1,7 @@
-//! How an invocation ends: the exit codes of `CLI.md` §4.3 and the
-//! `exit_reason` words of §4.1, and how a turn's ending becomes a run's.
+//! How an invocation ends: the exit codes of `CLI.md`  and the
+//! `exit_reason` words of , and how a turn's ending becomes a run's.
 //!
-//! See `docs/internals/decisions/2026-08-21-two-levels-of-ending.md` and
+//! See `ARCHITECTURE.md` and
 //! `plans/m0b-vertical-slice.md` Step 13.6.
 //!
 //! These are contract tests, not implementation tests: every assertion here
@@ -277,7 +277,7 @@ fn a_refused_call_carries_its_subject_all_the_way_to_exit_three() {
 
 /// The fifth case, and the whole reason `by` exists.
 ///
-/// `CLI.md` §4.4's three opt-ins "act on different axes": the boundary wants
+/// `CLI.md` 's three opt-ins "act on different axes": the boundary wants
 /// `--sandbox` and explicitly not `--yolo`, a question nobody answered wants
 /// `--allow`, and a deny rule wants none of them — it wants the config layer
 /// edited. Every one of those is exit 3 and every one is the word

@@ -2,7 +2,8 @@
 
 use super::*;
 
-use crate::auth::{Credential, TOKEN_VAR};
+use crate::auth::TOKEN_VAR;
+use ego_listen::BearerCredential;
 
 pub(crate) const ACP_PATH: &str = "/acp";
 
@@ -15,7 +16,7 @@ pub(crate) const ACP_PATH: &str = "/acp";
 pub async fn serve_on<F, C, Shutdown>(
     bound: Bound,
     admitted: &Admitted,
-    credential: Option<Credential>,
+    credential: Option<BearerCredential>,
     gate: ConnectionGate,
     factory: F,
     shutdown: Shutdown,
@@ -80,7 +81,7 @@ where
 
 #[derive(Clone)]
 pub(crate) struct NetworkAdmission {
-    pub(crate) credential: Arc<Credential>,
+    pub(crate) credential: Arc<BearerCredential>,
 }
 
 pub(crate) async fn admit_network_request(
@@ -105,7 +106,7 @@ pub(crate) async fn admit_network_request(
 
 pub(crate) fn presents_exactly_one_credential(
     headers: &HeaderMap,
-    credential: &Credential,
+    credential: &BearerCredential,
 ) -> bool {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let Some(value) = values.next() else {
@@ -123,19 +124,9 @@ pub(crate) fn header_contains_token(
         value
             .as_bytes()
             .split(|byte| *byte == b',')
-            .map(trim_ascii_whitespace)
+            .map(<[u8]>::trim_ascii)
             .any(|token| token.eq_ignore_ascii_case(expected))
     })
-}
-
-pub(crate) fn trim_ascii_whitespace(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 pub(crate) fn unauthorized() -> AxumResponse {
@@ -149,7 +140,7 @@ pub(crate) fn unauthorized() -> AxumResponse {
 pub(crate) async fn serve_network<F, C, Shutdown>(
     bound: Bound,
     gate: ConnectionGate,
-    credential: Credential,
+    credential: BearerCredential,
     factory: F,
     shutdown: Shutdown,
 ) -> io::Result<()>

@@ -29,7 +29,7 @@ where
 
     /// v2 `session/prompt`: the shared admission with a reply that answers
     /// `messageId` at insertion and ends the turn on `state_update`.
-    pub(super) fn prompt_v2_durable(
+    pub(super) fn prompt_v2(
         &self,
         request: agent_client_protocol_schema::v2::PromptRequest,
         responder: Responder<agent_client_protocol_schema::v2::PromptResponse>,
@@ -66,8 +66,20 @@ where
                 .idempotency_key
                 .as_ref()
                 .map(|key| key.as_str().to_owned());
-            let Some(ticket) = sessions.queue_v2_prompt(&session) else {
-                return responder.respond_with_error(super::session::session_not_found(&session));
+            let ticket = match sessions.queue_v2_prompt(&session) {
+                Ok(ticket) => ticket,
+                Err(super::sessions::QueueRefusal::NoSession) => {
+                    return responder
+                        .respond_with_error(super::session::session_not_found(&session));
+                }
+                Err(super::sessions::QueueRefusal::Full) => {
+                    return responder.respond_with_error(custom(
+                        SESSION_BUSY,
+                        KIND_SESSION_BUSY,
+                        "too many prompts are queued; retry when an earlier prompt has finished",
+                        Some("prompt_queue_full".to_owned()),
+                    ));
+                }
             };
             let reply = v2_turn::V2Reply::new(
                 responder,
@@ -153,9 +165,10 @@ where
                 let sessions = sessions.clone();
                 async move {
                     if request.v != 1 {
-                        return responder.respond_with_error(refused_params(
-                            "unsupported _it.straus.ego/steer version",
-                        ));
+                        return responder.respond_with_error(refused_params(format!(
+                            "unsupported {} version",
+                            ego_acp::ns::STEER
+                        )));
                     }
                     let id = v1::SessionId::new(request.session_id.clone());
                     if let Err(error) = parse_session(&id) {
@@ -215,9 +228,10 @@ where
                 let sessions = sessions.clone();
                 async move {
                     if request.v != 1 {
-                        return responder.respond_with_error(refused_params(
-                            "unsupported _it.straus.ego/retry version",
-                        ));
+                        return responder.respond_with_error(refused_params(format!(
+                            "unsupported {} version",
+                            ego_acp::ns::RETRY
+                        )));
                     }
                     let id = v1::SessionId::new(request.session_id);
                     if let Err(error) = parse_session(&id) {

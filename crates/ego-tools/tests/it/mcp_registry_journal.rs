@@ -4,6 +4,7 @@
 //! adapter and reopens it to prove that replay does not infer settlement.
 
 use crate::private_logs;
+use crate::store_io::{Fault, FaultIo, Operation};
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -12,61 +13,33 @@ use ego_core::turn::{
     McpRegistryEvent, McpRegistryJournal, McpRegistryJournalErrorKind, McpRegistryJournalOperation,
 };
 use ego_tools::mcp_registry::JsonlMcpRegistryJournal;
-use ego_tools::store::{AtomicReplacePublication, OsIo, StoreIo};
+use ego_tools::store::{OsIo, StoreIo};
 
 fn journal(root: &std::path::Path) -> JsonlMcpRegistryJournal {
     JsonlMcpRegistryJournal::new(root.join("mcp"), Box::new(OsIo))
 }
 
-struct FailingFsyncIo;
+// Returns a private writer that echoes its input in an error; an operation fault cannot provide a writer.
+struct EchoingPrivateWriterIo;
 
-impl StoreIo for FailingFsyncIo {
+fn fsync_failure() -> FaultIo {
+    FaultIo::new(|operation, _| match operation {
+        Operation::Fsync => Fault::Fail("injected journal durability failure"),
+        _ => Fault::Pass,
+    })
+}
+
+impl StoreIo for EchoingPrivateWriterIo {
+    crate::store_io::forward_store_io!(self => OsIo;
+        append_line, fsync, read, exists, replace_atomic, replace_atomic_publication, truncate,
+        remove_file, list_dirs
+    );
     fn open_private_log(
         &self,
         _root: &Path,
         _max_bytes: u64,
     ) -> io::Result<Box<dyn ego_tools::store::PrivateLogWriter>> {
         Ok(Box::new(private_logs::EchoingFailure))
-    }
-
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, line)
-    }
-
-    fn fsync(&self, _path: &Path) -> io::Result<()> {
-        Err(io::Error::other("injected journal durability failure"))
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        OsIo.replace_atomic_publication(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<std::path::PathBuf>> {
-        OsIo.list_dirs(path)
     }
 }
 
@@ -104,19 +77,9 @@ fn replay_preserves_all_machine_event_kinds_and_their_sanitized_fields() {
             current: "degraded".to_owned(),
         })
         .expect("health transition");
-    writer
-        .append(McpRegistryEvent::AuthorizationRequired {
-            server: "example".to_owned(),
-            issuer: "https://issuer.example".to_owned(),
-            protected_resource: "https://mcp.example".to_owned(),
-            scopes: vec!["tools".to_owned()],
-            request_correlation: "request-1".to_owned(),
-        })
-        .expect("authorization state");
-
     let events = journal(home.path()).replay().expect("replay");
-    assert_eq!(events.len(), 5);
-    let mut kinds = [false; 5];
+    assert_eq!(events.len(), 4);
+    let mut kinds = [false; 4];
     for event in events {
         match event {
             McpRegistryEvent::RefreshRequested {
@@ -163,23 +126,9 @@ fn replay_preserves_all_machine_event_kinds_and_their_sanitized_fields() {
                 assert_eq!(prior, "ready");
                 assert_eq!(current, "degraded");
             }
-            McpRegistryEvent::AuthorizationRequired {
-                server,
-                issuer,
-                protected_resource,
-                scopes,
-                request_correlation,
-            } => {
-                kinds[4] = true;
-                assert_eq!(server, "example");
-                assert_eq!(issuer, "https://issuer.example");
-                assert_eq!(protected_resource, "https://mcp.example");
-                assert_eq!(scopes, ["tools"]);
-                assert_eq!(request_correlation, "request-1");
-            }
         }
     }
-    assert_eq!(kinds, [true; 5]);
+    assert_eq!(kinds, [true; 4]);
 
     let raw =
         std::fs::read_to_string(home.path().join("mcp/registry.jsonl")).expect("journal bytes");
@@ -280,7 +229,7 @@ fn begin_refresh_checks_committed_records_and_repairs_only_the_torn_tail() {
 fn begin_refresh_durability_uncertainty_returns_no_epoch_or_snapshot() {
     let home = tempfile::tempdir().expect("temp EGO_HOME");
     let mcp = home.path().join("mcp");
-    let failing_adapter = JsonlMcpRegistryJournal::new(mcp.clone(), Box::new(FailingFsyncIo));
+    let failing_adapter = JsonlMcpRegistryJournal::new(mcp.clone(), Box::new(fsync_failure()));
 
     let error = failing_adapter
         .begin_refresh("uncertain-request".to_owned(), "reload".to_owned(), None)
@@ -391,7 +340,7 @@ fn append_reports_durability_uncertain_after_the_record_was_written() {
         server_scope: None,
         config_revision: 2,
     };
-    let error = JsonlMcpRegistryJournal::new(mcp.clone(), Box::new(FailingFsyncIo))
+    let error = JsonlMcpRegistryJournal::new(mcp.clone(), Box::new(fsync_failure()))
         .append(event)
         .expect_err("fsync failure must be reported");
 
@@ -528,7 +477,8 @@ fn private_diagnostics_keep_original_text_out_of_replay_and_use_owner_only_acces
 #[test]
 fn private_diagnostics_storage_failure_is_fixed_and_never_falls_back_to_public_append() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let adapter = JsonlMcpRegistryJournal::new(temp.path().join("mcp"), Box::new(FailingFsyncIo));
+    let adapter =
+        JsonlMcpRegistryJournal::new(temp.path().join("mcp"), Box::new(EchoingPrivateWriterIo));
     let error = adapter
         .record_private_diagnostic("alpha", "PRIVATE-RAW")
         .expect_err("no private IO");

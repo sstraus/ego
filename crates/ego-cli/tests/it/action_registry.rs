@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ego_cli::repl::actions::{
     ActionDispatch, ActionId, ActionKind, ActionRegistration, ActionRegistry, ActionSink,
-    Availability, CompositeActionSink, Dispatch, InputOrigin, LocalAction, LocalActionOutcome,
+    Availability, Dispatch, InputOrigin, LocalAction, LocalActionOutcome,
 };
 use ego_cli::repl::selector::{Selector, SelectorKey, SelectorKind};
 
@@ -258,14 +258,12 @@ fn tools_slash_dispatch_uses_the_shared_handler_and_preserves_catalogue_identity
     let selection = registry
         .select(ActionId::Tools, &displayed)
         .expect("/tools is selectable when its shared handler is installed");
-    let mut sink = CompositeActionSink::new();
-    let recording = RecordingSink { calls: Vec::new() };
-    sink.register(ActionId::Tools, Box::new(recording))
-        .expect("the /tools handler is registered once");
+    let mut sink = RecordingSink { calls: Vec::new() };
     assert_eq!(
         registry.dispatch_to(selection, &displayed, false, &mut sink),
         ActionDispatch::Local(LocalActionOutcome::Completed)
     );
+    assert_eq!(sink.calls[0].id, ActionId::Tools);
 }
 
 #[test]

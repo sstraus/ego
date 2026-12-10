@@ -1,5 +1,7 @@
 //! contract for the target-log-backed Story 068 compaction transition.
 
+use crate::support::fixed_clock::FixedClock;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -10,18 +12,10 @@ use ego_core::compact::{
     PreparedCompaction,
 };
 use ego_core::event::id::{Seq, SessionId};
-use ego_core::event::time::{Clock, Timestamp};
 use ego_core::run::RequestId;
 use ego_core::session::TargetPublication;
 
-#[derive(Clone, Copy, Default)]
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(68_000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(68_000);
 
 fn request(value: u128) -> CompactionTransitionRequest {
     CompactionTransitionRequest {
@@ -173,9 +167,11 @@ fn request_id_deterministically_identifies_target_and_successor_start() {
         calls: Arc::clone(&calls),
     };
 
-    let receipt = futures::executor::block_on(
-        CompactionTransitionService::new(FixedClock).compact(request, &mut preparation, &targets),
-    )
+    let receipt = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
+        request,
+        &mut preparation,
+        &targets,
+    ))
     .expect("matching target confirms");
     assert_eq!(receipt.target, target);
     assert_eq!(receipt.successor_start_request_id, request.request_id);
@@ -199,9 +195,11 @@ fn matching_target_confirmation_returns_uncertainty_without_retry_permission() {
             diagnostic: "parent barrier failed".to_owned(),
         })],
     );
-    let receipt = futures::executor::block_on(
-        CompactionTransitionService::new(FixedClock).compact(request, &mut preparation, &targets),
-    )
+    let receipt = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
+        request,
+        &mut preparation,
+        &targets,
+    ))
     .expect("published uncertainty remains an authoritative receipt");
     assert!(matches!(
         receipt.publication,
@@ -218,7 +216,7 @@ fn source_mismatch_is_rejected_before_target_inspection_or_preparation() {
         calls: Arc::clone(&calls),
     };
     let targets = Targets::with_inspections([]);
-    let result = futures::executor::block_on(CompactionTransitionService::new(FixedClock).compact(
+    let result = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
         request,
         &mut preparation,
         &targets,
@@ -239,7 +237,7 @@ fn occupied_target_is_an_identity_collision_without_preparation() {
         calls: Arc::clone(&calls),
     };
     let targets = Targets::with_inspections([Ok(CompactionTargetInspection::Occupied)]);
-    let result = futures::executor::block_on(CompactionTransitionService::new(FixedClock).compact(
+    let result = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
         request,
         &mut preparation,
         &targets,
@@ -260,7 +258,7 @@ fn missing_target_prepares_once_and_exposes_the_preparation_failure() {
         calls: Arc::clone(&calls),
     };
     let targets = Targets::with_inspections([Ok(CompactionTargetInspection::Missing)]);
-    let result = futures::executor::block_on(CompactionTransitionService::new(FixedClock).compact(
+    let result = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
         request,
         &mut preparation,
         &targets,
@@ -282,9 +280,11 @@ fn matching_target_confirmation_returns_a_durable_receipt() {
     let targets = Targets::with_inspections([Ok(CompactionTargetInspection::Compaction(facts(
         request.source,
     )))]);
-    let receipt = futures::executor::block_on(
-        CompactionTransitionService::new(FixedClock).compact(request, &mut preparation, &targets),
-    )
+    let receipt = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
+        request,
+        &mut preparation,
+        &targets,
+    ))
     .expect("matching target is authoritative");
     assert_eq!(
         receipt.publication,
@@ -303,7 +303,7 @@ fn target_inspection_failure_is_not_reinterpreted_as_preparation_work() {
     let targets = Targets::with_inspections([Err(CompactionTargetError {
         diagnostic: "corrupt target".to_owned(),
     })]);
-    let result = futures::executor::block_on(CompactionTransitionService::new(FixedClock).compact(
+    let result = futures::executor::block_on(CompactionTransitionService::new(CLOCK).compact(
         request,
         &mut preparation,
         &targets,

@@ -250,6 +250,16 @@ pub enum ExportEvent {
     PromptDeliveryExpedited {
         through: QueuedPromptId,
     },
+    HostCommandQueued {
+        id: QueuedPromptId,
+        command: crate::event::domain::QueuedHostCommand,
+    },
+    QueuedHostCommandRemoved {
+        id: QueuedPromptId,
+    },
+    QueuedSkillStarted {
+        id: QueuedPromptId,
+    },
     PromptRetracted {
         id: QueuedPromptId,
     },
@@ -260,8 +270,6 @@ pub enum ExportEvent {
         audio: Vec<crate::generator::audio::AudioRef>,
         queued_prompt: Option<QueuedPromptId>,
     },
-    // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-    AssistantDelta,
     AssistantMessageStarted,
     AssistantMessage,
     HostContextAppended,
@@ -363,7 +371,7 @@ pub enum ExportEvent {
     UsageUpdated {
         usage: Usage,
         cost_delta: CostDelta,
-        attempt: Option<AttemptRef>,
+        attempt: AttemptRef,
     },
     UsageCorrected {
         attempt: AttemptRef,
@@ -936,6 +944,7 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
             id,
             text: _,
             images,
+            skill: _,
         } => {
             redactions.opaque_prose += 1;
             ExportEvent::PromptQueued {
@@ -947,6 +956,14 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
         EventKind::PromptDeliveryExpedited { through } => {
             ExportEvent::PromptDeliveryExpedited { through: *through }
         }
+        EventKind::HostCommandQueued { id, command } => ExportEvent::HostCommandQueued {
+            id: *id,
+            command: *command,
+        },
+        EventKind::QueuedHostCommandRemoved { id } => {
+            ExportEvent::QueuedHostCommandRemoved { id: *id }
+        }
+        EventKind::QueuedSkillStarted { id } => ExportEvent::QueuedSkillStarted { id: *id },
         EventKind::PromptRetracted { id } => ExportEvent::PromptRetracted { id: *id },
         EventKind::UserPrompt {
             audio,
@@ -960,11 +977,6 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
                 audio: audio.clone(),
                 queued_prompt: *queued_prompt,
             }
-        }
-        // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-        EventKind::AssistantDelta { text: _ } => {
-            redactions.opaque_prose += 1;
-            ExportEvent::AssistantDelta
         }
         EventKind::AssistantMessageStarted => ExportEvent::AssistantMessageStarted,
         EventKind::AssistantMessage { text: _ } => {
@@ -983,7 +995,8 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
             redactions.hidden_reasoning += 1;
             ExportEvent::ReasoningState
         }
-        EventKind::ContextCommandStarted { name: _, args: _ } => {
+        EventKind::ContextCommandStarted { name: _, args: _ }
+        | EventKind::CommandCaptureStarted { name: _, args: _ } => {
             redactions.tool_material += 2;
             ExportEvent::ToolCallStarted
         }

@@ -8,27 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use ego_core::config::{ConfigLayer, ModelRef, Source, Sourced, Trust, resolve};
-use ego_core::event::hook::HookLifecycle;
 use ego_core::event::skill::{
-    SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillInvocationId, SkillSourceLocation,
+    SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillSourceLocation,
 };
-use ego_core::hook::{HookConfigEntry, HookHandlerConfig, HookMatcher};
-use ego_core::permit::rule::Rule;
+use ego_core::hook::HookConfigEntry;
 use ego_core::skill::{SkillCatalogue as CoreSkillCatalogue, SkillSpec};
 use ego_core::subagent::ChildWait;
+use ego_core::tool_catalogue::{self as catalogue, SkillAccess};
 
 use crate::yaml_envelope::{self, MAX_FILE_BYTES, Node};
-
-const PORTABLE_TOOLS: &[&str] = &[
-    "ask_question",
-    "edit",
-    "exec",
-    "glob",
-    "grep",
-    "read",
-    "read_tool_result",
-    "write",
-];
 
 pub(crate) use ego_core::event::skill::SkillSourceAuthority;
 
@@ -74,7 +62,7 @@ impl SkillDiscovery {
     }
 
     pub(crate) fn for_workspace(workspace: &Path, trusted_project: bool) -> Option<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = ego_tools::paths::user_home().ok();
         let mut roots = crate::capability_roots::discover_capability_roots(
             workspace,
             trusted_project,
@@ -120,10 +108,12 @@ pub(crate) struct SkillDiagnostic {
     collision: bool,
 }
 
+#[cfg(test)]
 impl SkillDiagnostic {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+    #[cfg(unix)]
     pub(crate) fn source(&self) -> SkillSourceAuthority {
         self.source
     }
@@ -951,7 +941,7 @@ fn load_skill(
         .map(ModelRef);
     let effort = take_optional_string(&mut entries, "effort")?.map(|value| value.to_lowercase());
     if let Some(value) = effort.as_deref()
-        && ego_core::skill::parse_skill_effort(value).is_none()
+        && ego_core::generator::types::ThinkingLevel::parse_name(value).is_none()
     {
         return Err(format!("field `effort` has unsupported value `{value}`"));
     }
@@ -1304,11 +1294,18 @@ pub(crate) fn take_tools(
                     tools.insert(tool.to_owned());
                 }
             } else {
-                if !PORTABLE_TOOLS.contains(&tool) {
+                if !catalogue::by_name(tool)
+                    .is_some_and(|entry| entry.skill_access == SkillAccess::Portable)
+                {
                     if reference_tool(tool).is_some() || tool.contains('(') {
                         return Err(format!(
                             "field `{key}` names `{tool}`, which is not an ego tool name; in ego the field narrows the tools a skill may use, so name them as {}",
-                            PORTABLE_TOOLS.join(", ")
+                            catalogue::BUILTINS
+                                .iter()
+                                .filter(|entry| entry.skill_access == SkillAccess::Portable)
+                                .map(|entry| entry.name)
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ));
                     }
                     return Err(format!("field `{key}` contains unknown tool `{tool}`"));
@@ -1322,18 +1319,18 @@ pub(crate) fn take_tools(
 
 fn reference_tool(tool: &str) -> Option<&str> {
     Some(match tool {
-        "Bash" => "exec",
-        "Read" => "read",
-        "Write" => "write",
-        "Edit" | "MultiEdit" => "edit",
-        "Glob" => "glob",
-        "Grep" => "grep",
-        "AskUserQuestion" => "ask_question",
-        "WebFetch" => "web_fetch",
-        "NotebookEdit" => "notebook_edit",
-        "Task" | "Agent" => "task",
-        tool if PORTABLE_TOOLS.contains(&tool)
-            || matches!(tool, "web_fetch" | "notebook_edit" | "task") =>
+        "Bash" => catalogue::EXEC.name,
+        "Read" => catalogue::READ.name,
+        "Write" => catalogue::WRITE.name,
+        "Edit" | "MultiEdit" => catalogue::EDIT.name,
+        "Glob" => catalogue::GLOB.name,
+        "Grep" => catalogue::GREP.name,
+        "AskUserQuestion" => catalogue::ASK_QUESTION.name,
+        "WebFetch" => catalogue::WEB_FETCH.name,
+        "NotebookEdit" => catalogue::NOTEBOOK_EDIT.name,
+        "Task" | "Agent" => catalogue::TASK.name,
+        tool if catalogue::by_name(tool)
+            .is_some_and(|entry| entry.skill_access != SkillAccess::None) =>
         {
             tool
         }
@@ -1389,10 +1386,11 @@ fn diagnostic(
 }
 
 /// Project the closed invocation-scoped hook envelope without reading a skill body.
+#[cfg(test)]
 pub(crate) fn project_skill_hooks(
     header: &str,
     logical_location: &str,
-    invocation: SkillInvocationId,
+    invocation: ego_core::event::skill::SkillInvocationId,
 ) -> Result<Vec<HookConfigEntry>, String> {
     let location = SkillSourceLocation::parse(logical_location)
         .map_err(|error| format!("invalid skill hook source location: {error}"))?;
@@ -1425,132 +1423,84 @@ pub(crate) fn project_skill_hooks(
 }
 
 fn project_hook_entry(node: Node, ordinal: usize) -> Result<HookConfigEntry, String> {
-    let mut fields = hook_mapping(node, &format!("hooks[{ordinal}]"))?;
-    reject_unknown_hook_fields(&fields, &["event", "matcher", "once", "handler"])?;
-    let event = hook_required_string(&mut fields, "event")?;
-    let event =
-        HookLifecycle::parse(&event).ok_or_else(|| format!("unsupported hook event `{event}`"))?;
-    let matcher = hook_optional_string(&mut fields, "matcher")?
-        .map(project_hook_matcher)
-        .transpose()?;
-    let once = hook_optional_bool(&mut fields, "once")?.unwrap_or(false);
-    let handler = fields
-        .remove("handler")
-        .ok_or_else(|| "skill hook is missing required field `handler`".to_owned())?;
-    let handler = project_hook_handler(handler)?;
-    Ok(HookConfigEntry::new(event, matcher, handler).with_once(once))
-}
-
-fn project_hook_matcher(value: String) -> Result<HookMatcher, String> {
-    if let Ok(rule) = Rule::load(&value) {
-        return Ok(HookMatcher::Permission(rule));
-    }
-    if value.is_empty()
-        || value.len() > 16 * 1024
-        || value.chars().any(char::is_control)
-        || (value.starts_with('/') && value.ends_with('/'))
-    {
-        return Err(format!("invalid exact hook matcher `{value}`"));
-    }
-    Ok(HookMatcher::Exact(value))
-}
-
-fn project_hook_handler(node: Node) -> Result<HookHandlerConfig, String> {
-    let mut fields = hook_mapping(node, "handler")?;
-    let handler_type = hook_required_string(&mut fields, "type")?;
-    match handler_type.as_str() {
-        "command" => {
-            reject_unknown_hook_fields(&fields, &["command", "args", "shell", "timeout"])?;
-            let args = hook_optional_strings(&mut fields, "args")?;
-            let shell = hook_optional_string(&mut fields, "shell")?;
-            if args.is_some() && shell.is_some() {
-                return Err(
-                    "skill hook command fields `args` and `shell` are mutually exclusive"
-                        .to_owned(),
-                );
-            }
-            if let Some(shell) = shell.as_deref()
-                && !matches!(shell, "bash" | "powershell")
-            {
-                return Err(
-                    "skill hook field `shell` must be exactly `bash` or `powershell`".to_owned(),
-                );
-            }
-            Ok(HookHandlerConfig::Command {
-                command: hook_required_string(&mut fields, "command")?,
-                args,
-                shell,
-                timeout_seconds: hook_optional_timeout(&mut fields)?,
-            })
-        }
-        "http" => {
-            reject_unknown_hook_fields(
-                &fields,
-                &["url", "headers", "allowed_env_vars", "timeout"],
-            )?;
-            Ok(HookHandlerConfig::Http {
-                url: hook_required_string(&mut fields, "url")?,
-                headers: hook_optional_string_map(&mut fields, "headers")?.unwrap_or_default(),
-                allowed_env_vars: hook_optional_strings(&mut fields, "allowed_env_vars")?,
-                timeout_seconds: hook_optional_timeout(&mut fields)?,
-            })
-        }
-        "mcp_tool" => {
-            reject_unknown_hook_fields(&fields, &["server", "tool", "input", "timeout"])?;
-            let input = fields
-                .remove("input")
-                .ok_or_else(|| "skill hook is missing required field `input`".to_owned())?;
-            let input = hook_json_object(input, "input")?;
-            Ok(HookHandlerConfig::McpTool {
-                server: hook_required_string(&mut fields, "server")?,
-                tool: hook_required_string(&mut fields, "tool")?,
-                input,
-                timeout_seconds: hook_optional_timeout(&mut fields)?,
-            })
-        }
-        "prompt" => {
-            reject_unknown_hook_fields(&fields, &["prompt", "model", "timeout"])?;
-            Ok(HookHandlerConfig::Prompt {
-                prompt: hook_required_string(&mut fields, "prompt")?,
-                model: hook_optional_string(&mut fields, "model")?,
-                timeout_seconds: hook_optional_timeout(&mut fields)?,
-            })
-        }
-        _ => Err(format!("unsupported hook handler `{handler_type}`")),
-    }
-}
-
-fn hook_mapping(node: Node, field: &str) -> Result<BTreeMap<String, Node>, String> {
-    let Node::Mapping(entries) = node else {
-        return Err(format!("skill hook field `{field}` must be a mapping"));
+    let Node::Mapping(fields) = node else {
+        return Err(format!("hooks[{ordinal}] must be a mapping"));
     };
-    let mut mapped = BTreeMap::new();
-    for (key, value) in entries {
-        let Node::Scalar { value: key, .. } = key else {
-            return Err(format!("skill hook field `{field}` has a non-string key"));
+    let mut entry = serde_json::Map::new();
+    for (key, node) in fields {
+        let key = yaml_envelope::scalar(key)
+            .ok_or_else(|| format!("hooks[{ordinal}] keys must be strings"))?;
+        let value = match key.as_str() {
+            "on_failure" => return Err("unsupported skill hook field `on_failure`".into()),
+            "handler" => skill_hook_handler_value(node)?,
+            "once" => match node {
+                Node::Scalar { value, plain: true } if value == "true" || value == "false" => {
+                    serde_json::Value::Bool(value == "true")
+                }
+                _ => return Err("skill hook field `once` must be a boolean".into()),
+            },
+            _ => hook_string_value(node, &key)?,
         };
-        if mapped.insert(key.clone(), value).is_some() {
-            return Err(format!(
-                "skill hook field `{field}` contains duplicate `{key}`"
-            ));
-        }
+        entry.insert(key, value);
     }
-    Ok(mapped)
+    if !entry.contains_key("handler") {
+        return Err("skill hook is missing required field `handler`".into());
+    }
+    let entry: HookConfigEntry = serde_json::from_value(serde_json::Value::Object(entry))
+        .map_err(|error| format!("invalid skill hook hooks[{ordinal}]: {error}"))?;
+    entry
+        .handler()
+        .validate_declaration()
+        .map_err(|error| error.to_string())?;
+    Ok(entry)
 }
 
-fn hook_json_object(node: Node, field: &str) -> Result<serde_json::Value, String> {
-    let value = hook_json_value(node, field)?;
-    if !value.is_object() {
-        return Err(format!("skill hook field `{field}` must be an object"));
+fn skill_hook_handler_value(node: Node) -> Result<serde_json::Value, String> {
+    let Node::Mapping(fields) = node else {
+        return Err("skill hook field `handler` must be a mapping".into());
+    };
+    let mut handler = serde_json::Map::new();
+    for (key, node) in fields {
+        let key = yaml_envelope::scalar(key)
+            .ok_or_else(|| "skill hook handler keys must be strings".to_owned())?;
+        let value = match (key.as_str(), node) {
+            ("timeout", Node::Scalar { value, plain: true }) => value
+                .parse::<u64>()
+                .map(serde_json::Value::from)
+                .map_err(|_| "skill hook field `timeout` must be an integer".to_owned())?,
+            ("timeout", _) => return Err("skill hook field `timeout` must be an integer".into()),
+            ("input", node) => hook_json_value(node, &key)?,
+            ("headers", Node::Mapping(headers)) => serde_json::Value::Array(
+                headers
+                    .into_iter()
+                    .map(|(name, value)| {
+                        Ok(serde_json::Value::Array(vec![
+                            hook_string_value(name, &key)?,
+                            hook_string_value(value, &key)?,
+                        ]))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            ),
+            ("headers", _) => {
+                return Err("skill hook field `headers` must be a string mapping".into());
+            }
+            (_, Node::Sequence(values)) => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(|node| hook_string_value(node, &key))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            (_, node) => hook_string_value(node, &key)?,
+        };
+        handler.insert(key, value);
     }
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| format!("skill hook field `{field}` is not JSON: {error}"))?;
-    if bytes.len() > 64 * 1024 {
-        return Err(format!(
-            "skill hook field `{field}` exceeds 65536 encoded bytes"
-        ));
-    }
-    Ok(value)
+    Ok(serde_json::Value::Object(handler))
+}
+
+fn hook_string_value(node: Node, field: &str) -> Result<serde_json::Value, String> {
+    yaml_envelope::scalar(node)
+        .map(serde_json::Value::String)
+        .ok_or_else(|| format!("skill hook field `{field}` must be a non-empty string"))
 }
 
 fn hook_json_value(node: Node, field: &str) -> Result<serde_json::Value, String> {
@@ -1591,116 +1541,6 @@ fn hook_json_value(node: Node, field: &str) -> Result<serde_json::Value, String>
             Ok(serde_json::Value::Object(object))
         }
     }
-}
-
-fn reject_unknown_hook_fields(
-    fields: &BTreeMap<String, Node>,
-    allowed: &[&str],
-) -> Result<(), String> {
-    if let Some(field) = fields
-        .keys()
-        .find(|field| !allowed.contains(&field.as_str()))
-    {
-        return Err(format!("unsupported skill hook field `{field}`"));
-    }
-    Ok(())
-}
-
-fn hook_required_string(
-    fields: &mut BTreeMap<String, Node>,
-    field: &str,
-) -> Result<String, String> {
-    hook_optional_string(fields, field)?
-        .ok_or_else(|| format!("skill hook is missing required field `{field}`"))
-}
-
-fn hook_optional_string(
-    fields: &mut BTreeMap<String, Node>,
-    field: &str,
-) -> Result<Option<String>, String> {
-    let Some(value) = fields.remove(field) else {
-        return Ok(None);
-    };
-    yaml_envelope::scalar(value)
-        .map(Some)
-        .ok_or_else(|| format!("skill hook field `{field}` must be a non-empty string"))
-}
-
-fn hook_optional_bool(
-    fields: &mut BTreeMap<String, Node>,
-    field: &str,
-) -> Result<Option<bool>, String> {
-    let Some(value) = fields.remove(field) else {
-        return Ok(None);
-    };
-    match value {
-        Node::Scalar { value, plain: true } if value == "true" => Ok(Some(true)),
-        Node::Scalar { value, plain: true } if value == "false" => Ok(Some(false)),
-        _ => Err(format!("skill hook field `{field}` must be a boolean")),
-    }
-}
-
-fn hook_optional_strings(
-    fields: &mut BTreeMap<String, Node>,
-    field: &str,
-) -> Result<Option<Vec<String>>, String> {
-    let Some(value) = fields.remove(field) else {
-        return Ok(None);
-    };
-    let Node::Sequence(values) = value else {
-        return Err(format!(
-            "skill hook field `{field}` must be a string sequence"
-        ));
-    };
-    values
-        .into_iter()
-        .map(|value| {
-            yaml_envelope::scalar(value)
-                .ok_or_else(|| format!("skill hook field `{field}` must contain non-empty strings"))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-}
-
-fn hook_optional_string_map(
-    fields: &mut BTreeMap<String, Node>,
-    field: &str,
-) -> Result<Option<Vec<(String, String)>>, String> {
-    let Some(value) = fields.remove(field) else {
-        return Ok(None);
-    };
-    let Node::Mapping(values) = value else {
-        return Err(format!(
-            "skill hook field `{field}` must be a string mapping"
-        ));
-    };
-    values
-        .into_iter()
-        .map(|(name, value)| {
-            let name = yaml_envelope::scalar(name)
-                .ok_or_else(|| format!("skill hook field `{field}` has a non-string name"))?;
-            let value = yaml_envelope::scalar(value)
-                .ok_or_else(|| format!("skill hook field `{field}` has a non-string value"))?;
-            Ok((name, value))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-}
-
-fn hook_optional_timeout(fields: &mut BTreeMap<String, Node>) -> Result<Option<u64>, String> {
-    let Some(value) = fields.remove("timeout") else {
-        return Ok(None);
-    };
-    let Node::Scalar { value, plain: true } = value else {
-        return Err("skill hook field `timeout` must be an integer".to_owned());
-    };
-    let seconds = value
-        .parse::<u64>()
-        .map_err(|_| "skill hook field `timeout` must be an integer".to_owned())?;
-    if !(1..=3600).contains(&seconds) {
-        return Err("skill hook field `timeout` must be between 1 and 3600 seconds".to_owned());
-    }
-    Ok(Some(seconds))
 }
 
 #[cfg(test)]

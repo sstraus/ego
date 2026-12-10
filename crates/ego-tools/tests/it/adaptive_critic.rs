@@ -2,8 +2,6 @@
 
 #![cfg(target_os = "macos")]
 
-use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,41 +15,26 @@ use ego_tools::exec::{
 use ego_tools::http::SystemResolver;
 
 fn isolated_case(name: &str, paths: &[&str]) {
-    if std::env::var("EGO_CRITIC_CASE").as_deref() != Ok(name) {
-        let root = tempfile::Builder::new()
-            .prefix(".ego-critic-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
-        for dir in ["home", "workspace", "tmp", "cargo", "rustup", "ego"] {
-            std::fs::create_dir(root.path().join(dir)).unwrap();
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("adaptive_critic::{name}"),
-                "--nocapture",
-            ])
-            .env("EGO_CRITIC_CASE", name)
-            .env("EGO_CRITIC_ROOT", root.path())
-            .env("HOME", root.path().join("home"))
-            .env("TMPDIR", root.path().join("tmp"))
-            .env("CARGO_HOME", root.path().join("cargo"))
-            .env("RUSTUP_HOME", root.path().join("rustup"))
-            .env("EGO_HOME", root.path().join("ego"))
-            .env_remove("CARGO_TARGET_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated credential probe failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let Some(root) = crate::reexec::run_isolated(
+        name,
+        ("EGO_CRITIC_CASE", "EGO_CRITIC_ROOT"),
+        || {
+            tempfile::Builder::new()
+                .prefix(".ego-critic-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap()
+        },
+        &["home", "workspace", "tmp", "cargo", "rustup", "ego"],
+        "ego",
+        |command, root| {
+            command
+                .env("CARGO_HOME", root.join("cargo"))
+                .env("RUSTUP_HOME", root.join("rustup"))
+                .env_remove("CARGO_TARGET_DIR");
+        },
+    ) else {
         return;
-    }
-
-    let root = std::env::var_os("EGO_CRITIC_ROOT").unwrap();
-    let root = Path::new(&root);
+    };
     let home = root.join("home");
     // Only synthetic stores under the task-owned HOME are ever opened.
     for path in paths
@@ -122,7 +105,7 @@ fn isolated_case(name: &str, paths: &[&str]) {
 #[test]
 fn adaptive_denies_git_and_github_credential_stores() {
     isolated_case(
-        "adaptive_denies_git_and_github_credential_stores",
+        crate::reexec::child_test!(),
         &[".git-credentials", ".config/gh/hosts.yml"],
     );
 }
@@ -130,8 +113,5 @@ fn adaptive_denies_git_and_github_credential_stores() {
 // Catches: relocating CARGO_HOME removes the floor from an existing default token store.
 #[test]
 fn adaptive_denies_default_cargo_credentials_after_cargo_home_moves() {
-    isolated_case(
-        "adaptive_denies_default_cargo_credentials_after_cargo_home_moves",
-        &[".cargo/credentials.toml"],
-    );
+    isolated_case(crate::reexec::child_test!(), &[".cargo/credentials.toml"]);
 }

@@ -69,9 +69,9 @@ fn server_with_ceilings(controller: Arc<Controller>, ceilings: Ceilings) -> impl
 fn factory(
     controller: Arc<Controller>,
 ) -> McpRunServerFactory<
-    run_fixture::SessionStoreFixture,
+    run_fixture::MemorySessionStore,
     run_fixture::ExecutorFixture,
-    run_fixture::ClockFixture,
+    run_fixture::FixedClock,
     run_fixture::IdFixture,
 > {
     McpRunServerFactory::new(controller, config(), run_fixture::ports())
@@ -81,9 +81,9 @@ fn factory_with_spawner(
     controller: Arc<Controller>,
 ) -> (
     McpRunServerFactory<
-        run_fixture::SessionStoreFixture,
+        run_fixture::MemorySessionStore,
         run_fixture::ExecutorFixture,
-        run_fixture::ClockFixture,
+        run_fixture::FixedClock,
         run_fixture::IdFixture,
     >,
     Arc<run_fixture::ExecutionSpawner>,
@@ -335,7 +335,7 @@ fn admitted_execution_is_driven_separately_and_propagates_all_selections() {
 
 #[test]
 fn fresh_controller_replay_attaches_shared_durable_run_and_recovers() {
-    let store = Arc::new(run_fixture::SessionStoreFixture::default());
+    let store = Arc::new(run_fixture::MemorySessionStore::default());
     let executor = Arc::new(run_fixture::ExecutorFixture::default());
     let controller1 = run_fixture::controller_from(store.clone(), executor.clone());
     let (factory1, spawner1) = factory_with_spawner(controller1);
@@ -505,6 +505,8 @@ fn resources_are_connection_scoped_authorized_redacted_bounded_and_absent_when_u
     )
     .expect("authorized artifact");
     assert_eq!(artifact.mime_type, "application/octet-stream");
+    // Catches: returning raw artifact text or encoding a different byte sequence.
+    assert_eq!(artifact.blob.as_deref(), Some("YXJ0aWZhY3Q6b3V0cHV0"));
     assert!(
         artifact
             .blob

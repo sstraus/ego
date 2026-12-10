@@ -21,8 +21,8 @@ use ego_core::permit::{
 };
 use ego_core::turn::{McpRegistryEvent, McpRegistryJournal, McpRegistryJournalError};
 use ego_mcp::{
-    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateError,
-    McpCandidateIdentity, McpCandidateInventory, McpCapabilities, McpCollapsedCatalogue, McpFuture,
+    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateIdentity,
+    McpCandidateInventory, McpCapabilities, McpCollapsedCatalogue, McpError, McpFailure, McpFuture,
     McpOperation, McpOperationFactory, McpRegistryCandidate, McpRegistryController,
     McpRegistryRefresh, McpServerAdmission, McpTransportMaterial, RegistryScope, RegistryTrigger,
 };
@@ -364,12 +364,10 @@ impl McpCandidateAdmission for FakeAdmission {
     fn admit(
         &self,
         _: ego_mcp::McpCandidateRequest,
-    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let candidate = self.queue.lock().expect("queue").pop_front();
         Box::pin(async move {
-            candidate.ok_or_else(|| McpCandidateError::Invalid {
-                cause: "no candidate".into(),
-            })
+            candidate.ok_or_else(|| McpError::new(McpFailure::InvalidValue, "no candidate"))
         })
     }
 }

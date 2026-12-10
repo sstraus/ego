@@ -1,10 +1,9 @@
-//! Where the config layers of `CLI.md` §7 live, and how the command line
+//! Where the config layers of `CLI.md`  live, and how the command line
 //! becomes one of them.
 //!
 //! Only the *locations* are here. Parsing is `ConfigLayer::parse` and
 //! precedence is `config::resolve`, both pure and both in `ego-core`; this
-//! module knows which files to look in and what `EGO_HOME` means, which is
-//! process knowledge and belongs to the process.
+//! module locates configuration layers using the process-owned paths.
 //!
 //! Invalid config is never skipped (§4.5): an unknown key is a hard error
 //! from the layer it was written in, with the key and the source named.
@@ -26,6 +25,7 @@ use ego_core::run::RunTermination;
 use ego_core::turn::CancelToken;
 use ego_tools::config::OsUserConfigStore;
 use ego_tools::exec::run_editor_process;
+pub use ego_tools::paths::ego_home;
 use ego_tools::store::{OsIo, StoreIo};
 use serde::Deserialize;
 
@@ -43,8 +43,6 @@ const SYSTEM_CONFIG: &str = "/etc/ego/config.toml";
 /// that file there deliberately, so saying which one is broken is the help,
 /// not a leak.
 pub(crate) const SYSTEM_CONFIG_DIR: &str = "/etc/ego";
-/// Overrides `~/.ego` for the user layer (`CLI.md` §7).
-const EGO_HOME: &str = "EGO_HOME";
 /// Environment overrides, between the flags and the project layers.
 const ENV_MODEL: &str = "EGO_MODEL";
 const ENV_PROFILE: &str = "EGO_PROFILE";
@@ -524,6 +522,24 @@ fn render_json(
     render_json_revision(target, values, None, out)
 }
 
+#[derive(serde::Serialize)]
+struct ConfigValuesView<'a> {
+    v: u8,
+    scope: &'static str,
+    profile: Option<&'a str>,
+    #[serde(serialize_with = "serialize_config_values")]
+    values: Vec<(String, serde_json::Value)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<&'a str>,
+}
+
+fn serialize_config_values<S: serde::Serializer>(
+    values: &[(String, serde_json::Value)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(values.iter().map(|(key, value)| (key, value)))
+}
+
 fn render_json_revision(
     target: &UserConfigTarget,
     values: impl IntoIterator<
@@ -552,24 +568,18 @@ fn render_json_revision(
                 }
                 None => serde_json::Value::Null,
             };
-        let key = serde_json::to_string(&key.as_str()).expect("a string is always valid JSON");
-        let value = serde_json::to_string(&json).map_err(|error| RunTermination::Failed {
-            message: format!("config value could not be rendered: {error}"),
-        })?;
-        rendered.push(format!("{key}:{value}"));
+        rendered.push((key.as_str().into_owned(), json));
     }
-    let profile = match target.profile() {
-        Some(profile) => serde_json::to_string(profile.as_str())
-            .expect("a validated profile string is always valid JSON"),
-        None => "null".to_owned(),
-    };
-    let revision = revision
-        .map(|revision| format!(",\"revision\":\"{revision}\""))
-        .unwrap_or_default();
-    let line = format!(
-        "{{\"v\":1,\"scope\":\"user\",\"profile\":{profile},\"values\":{{{}}}{revision}}}",
-        rendered.join(",")
-    );
+    let line = serde_json::to_string(&ConfigValuesView {
+        v: 1,
+        scope: "user",
+        profile: target.profile().map(|profile| profile.as_str()),
+        values: rendered,
+        revision,
+    })
+    .map_err(|error| RunTermination::Failed {
+        message: format!("config value could not be rendered: {error}"),
+    })?;
     out.line(&line);
     Ok(())
 }
@@ -642,14 +652,6 @@ pub(crate) fn user_target(target: &UserConfigTarget) -> String {
             serde_json::to_string(profile.as_str()).expect("a string is always valid JSON")
         ),
     }
-}
-
-/// The user layer's directory: `$EGO_HOME`, else `~/.ego`.
-pub fn ego_home() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var(EGO_HOME) {
-        return Some(PathBuf::from(home));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ego"))
 }
 
 /// Process keyboard preferences come only from the user file, before any terminal
@@ -1136,19 +1138,15 @@ pub(crate) fn resolve_session_profile(
         .filter(|layer| matches!(layer.source, Source::System | Source::User | Source::Env))
         .cloned()
         .collect();
-    let mut ceiling = resolve_selected(
+    let ceiling = resolve_selected(
         &machine_layers,
         Trust::Untrusted,
         Some((name, Source::Flags)),
     )
     .map_err(|error| UsageError(error.to_string()))?;
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| UsageError("profile ceilings require HOME".into()))?;
-    crate::run::profile_roots::defaults(&mut ceiling, Path::new(&home));
     let mut effective =
         ego_core::config::resolve_with_profile_ceiling(layers, trust, selected, Some(&ceiling))
             .map_err(|error| UsageError(error.to_string()))?;
-    crate::run::profile_roots::defaults(&mut effective, Path::new(&home));
     crate::run::profile_roots::clamp(&mut effective, &ceiling, workspace).map_err(UsageError)?;
     Ok(effective)
 }
@@ -1156,6 +1154,51 @@ pub(crate) fn resolve_session_profile(
 #[cfg(test)]
 mod profile_ceiling_tests {
     use super::*;
+
+    // Catches: requiring HOME for a path-free ceiling or dropping its external-write restriction.
+    #[test]
+    fn pathless_profile_ceiling_limits_mode_without_home() {
+        const CHILD: &str = "EGO_TEST_PROFILE_CEILING_WITHOUT_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::profile_ceiling_tests::pathless_profile_ceiling_limits_mode_without_home",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("HOME")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(std::env::var_os("HOME").is_none());
+        let workspace = tempfile::tempdir().unwrap();
+        let layers = [ConfigLayer::parse(
+            Source::User,
+            "[profile.machine]\nmode='default'\n[profile.requested]\nmode='yolo'",
+        )
+        .unwrap()];
+        let effective = resolve_session_profile(
+            &layers,
+            Trust::Untrusted,
+            Some(("requested", Source::Flags)),
+            Some("machine"),
+            workspace.path(),
+        )
+        .expect("a pathless profile ceiling should resolve without HOME");
+        assert_eq!(effective.mode, Some(ego_core::config::Mode::Default));
+        assert_eq!(
+            crate::run::profile_roots::write_ceilings(&effective).0,
+            ego_core::permit::RootCeilings::new(vec![vec![]])
+        );
+    }
 
     // Catches read-write reach escaping a read ceiling, exec roots escaping it,
     // and trusted project configuration redefining the machine profile.
@@ -1222,7 +1265,7 @@ exec_paths=['{}','{}']
     // Catches a symlink spelling inside a ceiling granting an outside canonical target.
     #[cfg(unix)]
     #[test]
-    fn acp_profile_ceiling_drops_symlink_escape_and_does_not_restore_default_roots() {
+    fn acp_profile_ceiling_drops_symlink_escape() {
         let workspace = tempfile::tempdir().unwrap();
         let allowed = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1244,7 +1287,7 @@ roots=[{{path="{}",access="read-write"}}]
             )
             .unwrap(),
         ];
-        let mut effective = resolve_session_profile(
+        let effective = resolve_session_profile(
             &layers,
             Trust::Untrusted,
             Some(("repo", Source::Flags)),
@@ -1254,8 +1297,6 @@ roots=[{{path="{}",access="read-write"}}]
         .unwrap();
         assert!(effective.roots.is_empty());
         assert_eq!(effective.profile_warnings.len(), 1);
-        crate::run::profile_roots::defaults(&mut effective, allowed.path());
-        assert!(effective.roots.is_empty());
     }
 }
 
@@ -1557,7 +1598,7 @@ fn args_layer(args: &Args) -> Result<Sourced<ConfigLayer>, UsageError> {
     // "the command line" are the same layer. The fix worth making is to give
     // `Source`'s `Display` a form that reads correctly in a sentence, which
     // changes every config diagnostic and belongs with `Source::rank` going
-    // public (`docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md`
+    // public (`docs/guides/permissions.md`
     // "Consequences"), not with whichever caller noticed it.
     let layer = ConfigLayer::parse(Source::Flags, &toml)
         .map_err(|err| UsageError(format!("the command line: {err}")))?;
@@ -1737,13 +1778,7 @@ mod tests {
     // project file, or suppressing the warning for a genuinely distinct file.
     #[test]
     fn bare_diagnostics_preserve_user_identity_and_warn_for_distinct_project() {
-        #[derive(Default)]
-        struct Recorded(std::sync::Mutex<Vec<String>>);
-        impl Diagnostics for Recorded {
-            fn note(&self, message: &str) {
-                self.0.lock().unwrap().push(message.to_owned());
-            }
-        }
+        use crate::diagnostics::RecordedNotes as Recorded;
 
         let owner = tempfile::tempdir().unwrap();
         let user_dir = owner.path().join(".ego");

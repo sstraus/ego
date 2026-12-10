@@ -3,8 +3,7 @@ use super::*;
 // Catches: allowing operator pnpm home also opens dlx code outside that home.
 #[test]
 fn adaptive_keeps_dlx_code_outside_pnpm_home_readonly() {
-    let name = "js_host_code::adaptive_keeps_dlx_code_outside_pnpm_home_readonly";
-    let Some(root) = isolated(name) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let dlx = root.join("home/Library/Caches/pnpm/dlx/hash/node_modules/knip/bin/knip.js");

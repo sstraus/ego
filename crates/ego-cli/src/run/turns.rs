@@ -19,17 +19,19 @@ pub(super) enum Driver<'a> {
     /// One prompt from argv or stdin, and the run is over.
     Once,
     /// Lines from a person, until they stop.
-    Interactive {
-        seat: Arc<dyn InteractiveSeat>,
-        /// Run after each turn: the screen holds the last block back until it
-        /// knows no more is coming, and between turns is when it knows.
-        between: &'a (dyn Fn() + Send + Sync),
-        /// Continue only the same session's root-admission boundary.
-        resume_after_root: Option<ego_core::event::id::TurnId>,
-        root_transition: RootTransitionSlot,
-        /// The opening argv, stdin or agent-file prompt is consumed only once.
-        seed_opening_prompt: bool,
-    },
+    Interactive(InteractiveDriver<'a>),
+}
+
+pub(super) struct InteractiveDriver<'a> {
+    pub(super) seat: Arc<dyn InteractiveSeat>,
+    /// Run after each turn: the screen holds the last block back until it
+    /// knows no more is coming, and between turns is when it knows.
+    pub(super) between: &'a (dyn Fn() + Send + Sync),
+    /// Continue only the same session's root-admission boundary.
+    pub(super) resume_after_root: Option<ego_core::event::id::TurnId>,
+    pub(super) root_transition: RootTransitionSlot,
+    /// The opening argv, stdin or agent-file prompt is consumed only once.
+    pub(super) seed_opening_prompt: bool,
 }
 
 pub(super) struct RunHost<'a> {
@@ -78,20 +80,12 @@ pub(super) fn run_trust(
         args.trust_development_programs,
         selected.as_deref(),
         |context| match driver {
-            Driver::Interactive { seat, .. } if seat.has_human() => Some(seat.trust(root, context)),
+            Driver::Interactive(InteractiveDriver { seat, .. }) if seat.has_human() => {
+                Some(seat.trust(root, context))
+            }
             _ => None,
         },
     )
-}
-
-/// The seat, as the run loop needs it.
-///
-/// A trait so a test can drive the whole interactive path from a script of
-/// lines, with no terminal and no editor — the real [`repl::Seat`] needs a tty
-/// and would make every one of those tests unrunnable in CI.
-pub trait Reads {
-    /// Read one line, blocking until there is one.
-    fn read(&self) -> repl::Line;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,8 +95,10 @@ pub enum PasteboardKind {
     Empty,
 }
 
-/// The two explicit decisions only a human-driven run may make.
-pub trait InteractiveSeat: Reads + std::fmt::Debug + Send + Sync {
+/// Terminal input, presentation, and human decisions owned by the interactive host.
+pub trait InteractiveSeat: std::fmt::Debug + Send + Sync {
+    /// Read one line, blocking until there is one.
+    fn read(&self) -> repl::Line;
     fn has_human(&self) -> bool;
     fn width(&self) -> usize {
         80
@@ -190,9 +186,7 @@ pub trait InteractiveSeat: Reads + std::fmt::Debug + Send + Sync {
     /// Publish the coordinator-owned compaction guard to the interactive surface.
     fn set_compaction_availability(&self, _availability: repl::actions::Availability) {}
     /// Confirm a source-owned clean-session transition.
-    fn confirm_compaction(&self, _source: SessionId) -> bool {
-        false
-    }
+    fn confirm_compaction(&self, source: SessionId) -> bool;
     /// Select an existing session through the terminal owner.
     fn pick_session(
         &self,
@@ -201,9 +195,7 @@ pub trait InteractiveSeat: Reads + std::fmt::Debug + Send + Sync {
         crate::catalogue::SessionPick::Cancelled
     }
     /// Switch the terminal and its draft namespace after publication.
-    fn activate_session(&self, _target: SessionId) -> bool {
-        false
-    }
+    fn activate_session(&self, target: SessionId) -> bool;
     fn trust(&self, workspace: &Path, context: &str) -> Trust;
     /// Acknowledge, once for this user, the Windows host's lack of confinement.
     /// Test and non-human seats deny unless they explicitly own this authority.
@@ -458,6 +450,14 @@ impl RootTransitionContext {
     }
 }
 
+fn root_choice_config(mut effective: Effective, requested: ego_core::permit::RootCfg) -> Effective {
+    // Admission also owns absent roots: an exact write target can be absent,
+    // and an absent read root can still restrict writes.
+    effective.roots.retain(|root| root.path != requested.path);
+    effective.roots.push(requested);
+    effective
+}
+
 /// Reapply the durable session receipts just as fresh-process re-admission
 /// does. A configured Permanent root precedes those receipts; a new Session
 /// receipt follows them. Do not replace this assembly with set equivalence:
@@ -524,6 +524,10 @@ impl ego_core::turn::RootGrantPort for SeatRootGrants {
         self.resume_turn
     }
 
+    fn home(&self) -> Option<CanonPath> {
+        ego_tools::paths::user_home().ok().map(CanonPath::new)
+    }
+
     fn ask<'a>(
         &'a self,
         session: SessionId,
@@ -571,18 +575,14 @@ impl ego_core::turn::RootGrantPort for SeatRootGrants {
             {
                 return Ok(RootGrantChoice::Deny);
             }
-            let mut proposed = self.effective.clone();
-            // A root removed from disk since admission (a deleted adjacent
-            // checkout) has no reach left; it must not block this question.
-            proposed.roots.retain(|root| {
-                root.path != path.as_path()
-                    && !(root.path.is_absolute() && matches!(root.path.try_exists(), Ok(false)))
-            });
-            proposed.roots.push(ego_core::permit::RootCfg {
-                consent: None,
-                path: path.as_path().to_path_buf(),
-                access: request.access,
-            });
+            let proposed = root_choice_config(
+                self.effective.clone(),
+                ego_core::permit::RootCfg {
+                    consent: None,
+                    path: path.as_path().to_path_buf(),
+                    access: request.access,
+                },
+            );
             let admitted = super::profile_roots::admit(&proposed, &self.workspace)?;
             if !admitted
                 .iter()
@@ -629,6 +629,9 @@ impl ego_core::turn::RootGrantPort for SeatRootGrants {
             }
             if request.access == ego_core::permit::RootAccess::ReadWrite {
                 prompt.push_str("\nWrite access can change instruction files and Git controls used by later commands.");
+                if ego_core::permit::is_skills_root(&path) {
+                    prompt.push_str("\nBuilt-in file tools still ask before they change AGENTS.md, CLAUDE.md or Git controls below this skills directory.");
+                }
                 if cfg!(target_os = "linux") {
                     prompt.push_str("\nFor confined Linux child processes, a read-write root also carries executable reach under both Landlock and the namespace backend; native exec authorization remains separate.");
                 }
@@ -1254,6 +1257,36 @@ impl Turns<'_> {
         }
     }
 
+    /// Bridge stop causes during automatic recovery. Preparation owns its
+    /// terminal journal records, and a published receipt still wins.
+    pub(super) async fn during_compaction(
+        &self,
+        work: impl Future<Output = Option<CompactionReceipt>>,
+        cancel: &CancelToken,
+    ) -> Option<CompactionReceipt> {
+        tokio::pin!(work);
+        let receipt = tokio::select! {
+            biased;
+            cause = self.parent_cancel.cancelled() => {
+                cancel.cancel(cause);
+                work.await
+            }
+            cause = stop_signal(self.deadline) => {
+                cancel.cancel(cause);
+                work.await
+            }
+            result = &mut work => result,
+        };
+        if receipt.is_none()
+            && self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            cancel.cancel(CancelCause::Timeout);
+        }
+        receipt
+    }
+
     /// The last assistant message, as `CLI.md` §4.1's `result`.
     fn answer(&self, state: &SessionState) -> Value {
         Value::String(last_assistant_message(state))
@@ -1532,6 +1565,69 @@ mod root_grant_ceiling_tests {
                 assert_eq!(std::fs::read(&path).unwrap(), b"original");
             }
         }
+    }
+
+    // Story 1365-30d1. Catches: the skills directory question hides that it
+    // covers every skill file, or claims to cover instruction files below it.
+    #[tokio::test]
+    async fn skills_directory_root_question_names_the_directory_and_its_exclusions() {
+        struct Owner(Mutex<Vec<String>>);
+        impl Elicitor for Owner {
+            fn elicit<'a>(
+                &'a self,
+                _: ItemId,
+                request: ego_core::question::QuestionRequest,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<QuestionOutcome, ego_core::question::ElicitorError>,
+            > {
+                self.0.lock().unwrap().push(request.prompt);
+                Box::pin(async {
+                    Ok(QuestionOutcome::Answered(QuestionAnswer::Single(
+                        "session".into(),
+                    )))
+                })
+            }
+        }
+        let tree = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tree.path()).unwrap();
+        let workspace = root.join("workspace");
+        let skills = root.join("home/.codex/skills");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(skills.join("why")).unwrap();
+        let owner = Arc::new(Owner(Mutex::new(Vec::new())));
+        let seat = SeatRootGrants {
+            resume_turn: false,
+            transition: None,
+            elicitor: owner.clone(),
+            effective: ego_core::config::resolve(&[], ego_core::config::Trust::Untrusted, None)
+                .unwrap(),
+            workspace: canon(&workspace),
+            target: UserConfigTarget::Base,
+            rule_writer: None,
+            store_root: root.join("store"),
+        };
+        let result = seat
+            .ask(
+                SessionId::new(),
+                ItemId::new(),
+                RootGrantRequest {
+                    continuation: None,
+                    tool: "write".into(),
+                    operation: ego_core::permit::OpName::Write,
+                    path: CanonPath::new(&skills),
+                    access: RootAccess::ReadWrite,
+                },
+            )
+            .await;
+        assert!(matches!(result, Ok(RootGrantChoice::Session)), "{result:?}");
+        let prompts = owner.0.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains(&format!("Path: {}\n", skills.display())));
+        assert!(prompts[0].contains("Includes all files below this directory"));
+        assert!(prompts[0].contains(
+            "Built-in file tools still ask before they change AGENTS.md, CLAUDE.md or Git controls below this skills directory."
+        ));
     }
 
     // Catches: the native same-turn host silently falling back to an
@@ -1957,8 +2053,7 @@ mod root_transition_tests {
             access: RootAccess::Read,
             consent: None,
         };
-        let mut proposed = current;
-        proposed.roots.push(configured_b.clone());
+        let proposed = root_choice_config(current, configured_b.clone());
         let request = RootGrantRequest {
             continuation: Some(TurnId::new()),
             tool: "read".into(),
@@ -1993,6 +2088,61 @@ mod root_transition_tests {
         )
         .unwrap();
         assert_eq!(permanent.roots(), actual.as_slice());
+    }
+
+    // Catches: proposal-only pruning of a valid absent write root or a
+    // write restriction that must still be active if the file is absent.
+    #[test]
+    fn root_choice_proposal_preserves_absent_configured_roots_on_readmission() {
+        let tree = tempfile::tempdir().unwrap();
+        let base = tree.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let sibling = base.join("sibling");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let workspace = CanonPath::new(app.clone());
+        let absent_write = sibling.join("configured.txt");
+        let absent_read = app.join("protected.txt");
+        let target = sibling.join("requested.txt");
+        let config = |path, access| ego_core::permit::RootCfg {
+            path,
+            access,
+            consent: None,
+        };
+        let mut effective = ego_core::config::resolve(&[], Trust::Untrusted, None).unwrap();
+        effective.roots.extend([
+            config(absent_write.clone(), RootAccess::ReadWrite),
+            config(absent_read.clone(), RootAccess::Read),
+        ]);
+        let proposed = root_choice_config(
+            effective.clone(),
+            config(target.clone(), RootAccess::ReadWrite),
+        );
+        let request = RootGrantRequest {
+            continuation: Some(TurnId::new()),
+            tool: "write".into(),
+            operation: ego_core::permit::OpName::Write,
+            path: CanonPath::new(target.clone()),
+            access: RootAccess::ReadWrite,
+        };
+        let confinement =
+            RunConfinement::new(Confinement::Workspace, false, workspace.clone()).unwrap();
+        let (session, _) =
+            root_choice_confinements(&proposed, &confinement, &[], &request).unwrap();
+        let restored = super::super::execution::assemble_session_roots(
+            &mut effective,
+            &[ProfileRoot::new(request.path, request.access)],
+            &workspace,
+            |_| {},
+        )
+        .unwrap();
+        let exact_roots = [
+            ProfileRoot::new(CanonPath::new(absent_write), RootAccess::ReadWrite),
+            ProfileRoot::new(CanonPath::new(absent_read), RootAccess::Read),
+            ProfileRoot::new(CanonPath::new(target), RootAccess::ReadWrite),
+        ];
+        assert_eq!(session.roots(), exact_roots.as_slice());
+        assert_eq!(restored, exact_roots);
     }
 
     // Catches: displaying an approval which final session-root assembly

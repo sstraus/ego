@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use agent_client_protocol::{ByteStreams, Client, ConnectTo, ConnectionTo};
 use agent_client_protocol_schema::v1;
-use ego_acp_durable::auth::Credential;
+use ego_acp_durable::auth::TOKEN_VAR;
 use ego_acp_durable::serve::{
-    AcpRunBindingsBuilder, McpAdmissionContext, McpSessionAdmissionError,
+    AcpOptions, AcpRunBindingsBuilder, McpAdmissionContext, McpSessionAdmissionError,
     McpSessionAdmissionFuture, McpSessionAdmitter, RunBindingsBuilder, SessionConfinementAdmission,
     SessionMcpAdmission, SessionTrustAdmission,
 };
@@ -30,6 +30,7 @@ use ego_core::run::{RunController, RunRetention, RunTermination};
 use ego_core::session_lifecycle::{SessionLifecycle, SessionRunLifecycle};
 use ego_core::suspension::ContinuationJournal;
 use ego_core::turn::{AdmittedToolSource, CancelToken, CapturedToolCatalogue, ToolCatalogueError};
+use ego_listen::BearerCredential;
 use ego_mcp::{
     MCP_DEFAULT_MAX_SSE_EVENT_SIZE, MCP_DEFAULT_OPERATION_TIMEOUT, McpAcpEffects, McpDuplexEffects,
     McpDuplexEffectsFactory, McpEnvironmentBinding, McpError, McpFailure, McpHeaderBinding,
@@ -211,7 +212,7 @@ impl SessionMcpAdmission for AcpSessionMcpAdmission {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(effects) = &self.acp_effects {
-                effects.close_all().await;
+                effects.close_all();
             }
             if let Some(scope) = &self.scope {
                 scope.cancel.cancel(CancelCause::Host);
@@ -242,7 +243,7 @@ struct CliAcpMcpEffects {
     inbox: Mutex<Option<String>>,
     self_ref: Weak<CliAcpMcpEffects>,
     connections: Arc<Mutex<HashMap<String, Weak<CliAcpMcpEffects>>>>,
-    refreshes: Mutex<HashMap<String, RefreshSlot>>,
+    refreshes: Mutex<HashMap<(String, String), RefreshSlot>>,
 }
 
 #[derive(Default)]
@@ -264,12 +265,14 @@ fn drain_active_connections(active: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 impl CliAcpMcpEffects {
-    fn schedule_refresh(&self, uri: &str) -> bool {
+    fn schedule_refresh(&self, id: &str, uri: &str) -> bool {
         let mut refreshes = self
             .refreshes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = refreshes.entry(uri.to_owned()).or_default();
+        let slot = refreshes
+            .entry((id.to_owned(), uri.to_owned()))
+            .or_default();
         if slot.in_flight {
             slot.pending = true;
             false
@@ -280,6 +283,7 @@ impl CliAcpMcpEffects {
     }
 
     async fn refresh_until_quiet(&self, connection_id: String, uri: String) {
+        let key = (connection_id.clone(), uri.clone());
         loop {
             self.refresh_resource(connection_id.clone(), uri.clone())
                 .await;
@@ -288,14 +292,14 @@ impl CliAcpMcpEffects {
                     .refreshes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(slot) = refreshes.get_mut(&uri) else {
+                let Some(slot) = refreshes.get_mut(&key) else {
                     break;
                 };
                 if slot.pending {
                     slot.pending = false;
                     true
                 } else {
-                    refreshes.remove(&uri);
+                    refreshes.remove(&key);
                     false
                 }
             };
@@ -308,7 +312,12 @@ impl CliAcpMcpEffects {
     async fn refresh_resource(&self, connection_id: String, uri: String) {
         let params = serde_json::json!({"uri":uri}).as_object().cloned();
         let result = self
-            .request(connection_id, "resources/read".to_owned(), params, None)
+            .request(
+                connection_id.clone(),
+                "resources/read".to_owned(),
+                params,
+                None,
+            )
             .await;
         match result {
             Ok(read) => {
@@ -316,6 +325,8 @@ impl CliAcpMcpEffects {
                     .as_array()
                     .and_then(|contents| contents.iter().find(|content| content["uri"] == uri))
                     .and_then(|content| content["text"].as_str())
+                    && let Ok(routes) = self.connections.lock()
+                    && routes.contains_key(&connection_id)
                 {
                     self.publish_resource(&uri, text.to_owned());
                 }
@@ -348,17 +359,13 @@ impl CliAcpMcpEffects {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    async fn close_all(&self) {
+    fn close_all(&self) {
         let connections = drain_active_connections(&self.active);
         for connection_id in connections {
-            if let Err(error) = self.disconnect(connection_id).await {
-                tracing::warn!(%error, "ACP MCP disconnect failed on session close");
-            }
+            self.disconnect(&connection_id);
         }
     }
-}
 
-impl McpAcpEffects for CliAcpMcpEffects {
     fn publish_resource(&self, uri: &str, text: String) {
         let text: String = text.chars().take(16_384).collect();
         let target = match uri {
@@ -370,6 +377,28 @@ impl McpAcpEffects for CliAcpMcpEffects {
             *current = Some(text);
         }
     }
+}
+
+impl McpAcpEffects for CliAcpMcpEffects {
+    fn commit(&self, connection_id: &str, resources: Vec<(&'static str, String)>) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !active.iter().any(|id| id == connection_id) {
+            return;
+        }
+        let mut routes = self
+            .connections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let server = channel_server(connection_id);
+        routes.retain(|id, owner| !owner.ptr_eq(&self.self_ref) || channel_server(id) != server);
+        for (uri, text) in resources {
+            self.publish_resource(uri, text);
+        }
+        routes.insert(connection_id.to_owned(), self.self_ref.clone());
+    }
 
     fn connect(
         &self,
@@ -380,8 +409,6 @@ impl McpAcpEffects for CliAcpMcpEffects {
         // keeps two sessions that declare the same server apart.
         let connection_id = local_channel_id(&server_id);
         let active = Arc::clone(&self.active);
-        let connections = Arc::clone(&self.connections);
-        let self_ref = self.self_ref.clone();
         Box::pin(async move {
             let mut active = active.lock().map_err(|_| {
                 ego_mcp::McpError::new(
@@ -389,13 +416,6 @@ impl McpAcpEffects for CliAcpMcpEffects {
                     "ACP MCP connection state is unavailable",
                 )
             })?;
-            let mut routes = connections.lock().map_err(|_| {
-                ego_mcp::McpError::new(
-                    ego_mcp::McpFailure::Transport,
-                    "ACP MCP connection routes are unavailable",
-                )
-            })?;
-            routes.insert(connection_id.clone(), self_ref);
             active.push(connection_id.clone());
             Ok(connection_id)
         })
@@ -465,26 +485,17 @@ impl McpAcpEffects for CliAcpMcpEffects {
             })
     }
 
-    fn disconnect(
-        &self,
-        connection_id: String,
-    ) -> ego_mcp::McpFuture<'static, Result<(), ego_mcp::McpError>> {
-        let active = Arc::clone(&self.active);
-        let connections = Arc::clone(&self.connections);
-        let self_ref = self.self_ref.clone();
-        Box::pin(async move {
-            if let Ok(mut active) = active.lock() {
-                active.retain(|id| id != &connection_id);
-            }
-            if let Ok(mut routes) = connections.lock()
-                && routes
-                    .get(&connection_id)
-                    .is_some_and(|owner| owner.ptr_eq(&self_ref))
-            {
-                routes.remove(&connection_id);
-            }
-            Ok(())
-        })
+    fn disconnect(&self, connection_id: &str) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active.retain(|id| id != connection_id);
+        let mut routes = self
+            .connections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        routes.remove(connection_id);
     }
 }
 
@@ -704,7 +715,7 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
                     .upgrade()
                     .map(|effects| (connection_id.clone(), effects))
             })
-            .filter(|(_, effects)| effects.schedule_refresh(uri))
+            .filter(|(id, effects)| effects.schedule_refresh(id, uri))
             .collect();
         if targets.is_empty() {
             return None;
@@ -865,7 +876,7 @@ impl McpSessionAdmitter for AcpMcpSessionAdmitter {
             if result.is_err()
                 && let Some(effects) = cleanup_effects
             {
-                effects.close_all().await;
+                effects.close_all();
             }
             attempt.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
             result
@@ -993,7 +1004,7 @@ fn safe_mcp_error(message: impl Into<String>) -> McpSessionAdmissionError {
 struct AcpListener {
     admitted: Admitted,
     bound: ego_listen::Bound,
-    credential: Option<Credential>,
+    credential: Option<BearerCredential>,
     gate: ego_listen::ConnectionGate,
 }
 
@@ -1005,16 +1016,20 @@ async fn prepare_listener(args: &AcpArgs) -> Result<Option<AcpListener>, RunTerm
         .map_err(|error| failed(error.to_string()))?;
     let credential = if ego_listen::credential_required(&admitted) {
         Some(
-            Credential::from_env(|name| std::env::var(name).ok())
+            BearerCredential::from_env(TOKEN_VAR, |name| std::env::var(name).ok())
                 .map_err(|error| failed(error.to_string()))?,
         )
     } else {
         None
     };
+    let defaults = ego_listen::ConnectionLimits::default();
     let limits = ego_listen::ConnectionLimits::new(
-        args.max_connections,
-        args.connection_lifetime,
-        args.max_ingress_bytes,
+        args.max_connections
+            .map_or(defaults.max_connections(), std::num::NonZeroU32::get),
+        args.connection_lifetime
+            .unwrap_or(defaults.connection_lifetime()),
+        args.max_ingress_bytes
+            .map_or(defaults.max_ingress_bytes(), std::num::NonZeroU64::get),
     )
     .map_err(|error| failed(format!("the ACP listener limits are invalid: {error}")))?;
     let gate = ego_listen::ConnectionGate::new(limits);
@@ -1348,24 +1363,15 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
     let trust_port: Arc<dyn SessionTrustAdmission> = Arc::new(trust);
 
     let notices = ego_acp_durable::serve::AcpNotices::default();
-    notices.set_auth(Arc::new(crate::auth::AcpAuth::new(
-        crate::config::ego_home(),
-    )));
-    let notice_store = Arc::clone(&store);
-    notices.set_delivery_recorder(Arc::new(move |session, notice| {
-        notice_store
-            .record_notice(&session, notice)
-            .map_err(|error| error.to_string())
-    }));
+    let auth = Arc::new(crate::auth::AcpAuth::new(crate::config::ego_home()));
     let roots = Arc::new(CanonicalRoots { base: root });
     let spawner = Arc::new(TokioExecutionSpawner);
     let turns = Arc::new(Mutex::new(HashMap::<v1::SessionId, CancelToken>::new()));
     let shutdown_turns = Arc::clone(&turns);
     let shutdown_lifecycle = Arc::clone(&lifecycle);
     let factory = move || {
-        ego_acp_durable::serve::durable_agent_with_compaction(
+        ego_acp_durable::serve::router(
             Arc::clone(&controller),
-            Arc::clone(&lifecycle),
             roots.clone(),
             spawner.clone(),
             ids.clone(),
@@ -1381,11 +1387,15 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
                 turns: Arc::clone(&turns),
             }),
             Arc::clone(&mcp_admitter),
-            Arc::clone(&compaction),
-            Some(Arc::clone(&control_port)),
-            Some(Arc::clone(&confinement_port)),
-            Some(Arc::clone(&trust_port)),
-            notices.clone(),
+            AcpOptions::production(
+                Arc::clone(&lifecycle),
+                Arc::clone(&compaction),
+                Arc::clone(&control_port),
+                Arc::clone(&confinement_port),
+                Arc::clone(&trust_port),
+                auth.clone(),
+                notices.clone(),
+            ),
         )
     };
     let serving = async {

@@ -1,6 +1,9 @@
 //! Resolve operator-owned adaptive sources once, before a child can mutate them.
 
-use ego_core::permit::{AdaptivePerimeter, CanonPath, Confinement, ProcessError, RunConfinement};
+#[cfg(target_os = "macos")]
+use ego_core::permit::AdaptivePerimeter;
+use ego_core::permit::{CanonPath, Confinement, ProcessError, RunConfinement};
+#[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -12,38 +15,41 @@ pub fn admit_confinement(
     offline: bool,
     workspace: CanonPath,
 ) -> Result<RunConfinement, ProcessError> {
-    let policy = RunConfinement::new(level, offline, workspace.clone())
+    let policy = RunConfinement::new(level, offline, workspace)
         .map_err(|error| ProcessError::Backend(error.to_string()))?;
     if level != Confinement::Adaptive {
         return Ok(policy);
     }
-    if !cfg!(target_os = "macos") {
-        return Err(error(
-            "adaptive confinement is currently demonstrated only on macOS; select workspace, ro or off explicitly",
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        let perimeter = capture_adaptive_perimeter(level, policy.workspace())?;
+        Ok(policy.with_adaptive_perimeter(perimeter))
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| error("adaptive requires HOME"))?;
-    let home = resolve(Path::new(&home))?;
+    #[cfg(not(target_os = "macos"))]
+    Err(error(
+        "adaptive confinement is currently demonstrated only on macOS; select workspace, ro or off explicitly",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_adaptive_perimeter(
+    level: Confinement,
+    workspace: &CanonPath,
+) -> Result<AdaptivePerimeter, ProcessError> {
+    let home = crate::paths::user_home().map_err(|cause| error(format!("adaptive: {cause}")))?;
     let env = |key| std::env::var_os(key).map(PathBuf::from);
-    let cargo = env("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
-    let rustup = env("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup"));
-    for source in [&cargo, &rustup] {
-        check_write_root(&home, workspace.as_path(), &resolve(source)?, &[])?;
+    let toolchain = super::dev_roots::Toolchain::capture(&home);
+    let cargo_root = resolve(&toolchain.cargo)?;
+    let rustup_root = resolve(&toolchain.rustup)?;
+    for source in [&cargo_root, &rustup_root] {
+        check_write_root(&home, workspace.as_path(), source, &[])?;
     }
-    let temporary = env("TMPDIR").unwrap_or_else(std::env::temp_dir);
-    let mut writable = vec![
-        cargo.join("registry"),
-        cargo.join("git"),
-        cargo.join(".package-cache"),
-        cargo.join(".package-cache-mutate"),
-        cargo.join(".global-cache"),
-        rustup.join("downloads"),
-        rustup.join("tmp"),
-        temporary,
-    ];
+    let mut writable =
+        super::dev_roots::Toolchain::writable(level, Some(&cargo_root), Some(&rustup_root));
+    writable.push(env("TMPDIR").unwrap_or_else(std::env::temp_dir));
+    let super::dev_roots::Toolchain { cargo, rustup } = toolchain;
     writable.extend(env("CARGO_TARGET_DIR"));
     let set = |key| env(key).filter(|path| !path.as_os_str().is_empty());
-    #[cfg(target_os = "macos")]
     writable.extend(super::pnpm::roots(&home, workspace.as_path())?);
     let caches = set("XDG_CACHE_HOME").unwrap_or_else(|| home.join("Library/Caches"));
     let npm = set("npm_config_cache")
@@ -98,10 +104,9 @@ pub fn admit_confinement(
     .collect::<Vec<_>>();
     credentials.extend(env("GH_CONFIG_DIR").map(|root| root.join("hosts.yml")));
     credentials.extend([cargo.join("credentials"), cargo.join("credentials.toml")]);
-    let ego = env("EGO_HOME").unwrap_or_else(|| home.join(".ego"));
+    let ego = crate::paths::ego_home_from(&home);
     credentials.extend([ego.join("auth.json"), ego.join("auth.json.tmp")]);
-    let perimeter = capture(&home, workspace.as_path(), writable, credentials, controls)?;
-    Ok(policy.with_adaptive_perimeter(perimeter))
+    capture(&home, workspace.as_path(), writable, credentials, controls)
 }
 
 pub(super) fn error(message: impl Into<String>) -> ProcessError {
@@ -109,6 +114,7 @@ pub(super) fn error(message: impl Into<String>) -> ProcessError {
 }
 
 /// Resolve absent paths through the nearest existing ancestor without creating it.
+#[cfg(target_os = "macos")]
 pub(super) fn resolve(path: &Path) -> Result<PathBuf, ProcessError> {
     if !path.is_absolute()
         || path
@@ -154,6 +160,7 @@ pub(super) fn resolve_filesystem(path: &Path) -> Result<PathBuf, ProcessError> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn capture(
     home: &Path,
     workspace: &Path,
@@ -191,6 +198,7 @@ fn capture(
     })
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn check_write_root(
     home: &Path,
     workspace: &Path,

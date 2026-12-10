@@ -94,7 +94,7 @@ async fn vertex_gemini_refresh_refuses_a_different_adc_principal() {
     let route = ego_ai::provider::VERTEX_GEMINI;
     let result = refresh_connection_at(
         home.path(),
-        &id,
+        "vertex-work",
         route,
         CredentialSource::BuiltIn(route.into()),
         None,

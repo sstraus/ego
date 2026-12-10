@@ -160,7 +160,7 @@ pub(crate) fn repository_profile(workspace: &std::path::Path) -> Vec<String> {
             worktrees.join(", ")
         ));
     }
-    for name in ["AGENTS.md", "CLAUDE.md"] {
+    for name in crate::instruction_files::NAMES {
         let mut head = String::new();
         if let Ok(file) = std::fs::File::open(workspace.join(name))
             && file.take(2048).read_to_string(&mut head).is_ok()
@@ -170,4 +170,37 @@ pub(crate) fn repository_profile(workspace: &std::path::Path) -> Vec<String> {
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repository_profile;
+
+    #[test]
+    fn shared_instruction_names_reach_judge_repository_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "ego-judge-instructions-{}",
+            crate::event::id::ItemId::new()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let observations = crate::instruction_files::NAMES
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, "judge evidence").unwrap();
+                let reported = repository_profile(&dir);
+                std::fs::remove_file(path).unwrap();
+                (name, reported)
+            })
+            .collect::<Vec<_>>();
+        std::fs::remove_dir(dir).unwrap();
+        for (name, reported) in observations {
+            assert!(
+                reported.contains(&format!(
+                    "project instructions ({name}, start): judge evidence"
+                )),
+                "{name}: {reported:?}"
+            );
+        }
+    }
 }

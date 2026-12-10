@@ -39,8 +39,8 @@ use ego_core::store::evidence::{
 };
 use ego_core::turn::{McpRegistryEvent, McpRegistryJournal, McpRegistryJournalError};
 use ego_mcp::{
-    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateError,
-    McpCandidateIdentity, McpCandidateInventory, McpCandidateRequest, McpCapabilities, McpFuture,
+    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateIdentity,
+    McpCandidateInventory, McpCandidateRequest, McpCapabilities, McpError, McpFailure, McpFuture,
     McpHookAdapter, McpHookFailure, McpOperation, McpOperationFactory, McpRegistryCandidate,
     McpRegistryCapture, McpRegistryController, McpRegistryRefresh, McpServerAdmission,
     McpTransportMaterial, RegistryScope, RegistryTrigger,
@@ -433,12 +433,10 @@ impl McpCandidateAdmission for OneCandidate {
     fn admit(
         &self,
         _request: McpCandidateRequest,
-    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let candidate = self.candidate.lock().expect("candidate").take();
         Box::pin(async move {
-            candidate.ok_or_else(|| McpCandidateError::Invalid {
-                cause: "candidate reused".to_owned(),
-            })
+            candidate.ok_or_else(|| McpError::new(McpFailure::InvalidValue, "candidate reused"))
         })
     }
 }

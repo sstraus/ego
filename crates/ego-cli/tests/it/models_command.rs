@@ -11,6 +11,53 @@ const MODEL_HEADER: &str =
 const SOURCE_HEADER: &str = "PROVIDER  SOURCE  FRESHNESS  AVAILABILITY";
 const CACHE_RELATIVE_PATH: &str = "model-catalogue/snapshot-v1.json";
 
+// Catches a selectable Fast slug that sends a standard request, or an
+// unlisted premium slug that silently falls back to Standard.
+#[test]
+fn selecting_fast_sends_the_tier_on_the_provider_request() {
+    let places = support::Places::new();
+    let stub = Stub::start(Plan {
+        completions: vec![support::Reply::Status(400)],
+        ..Plan::default()
+    });
+    let run = |slug| {
+        places
+            .ego(&stub)
+            .env("OPENAI_API_KEY", "sk-test")
+            .args([
+                "--sandbox",
+                "off",
+                "--model",
+                slug,
+                "--thinking",
+                "low",
+                "--retry",
+                "0",
+                "Check selected speed",
+            ])
+            .run()
+    };
+    let selected = run("openai/gpt-6.2-sol-fast");
+    let requests = stub.requests();
+    let request = requests
+        .iter()
+        .find(|request| request.path.ends_with("/responses"))
+        .unwrap_or_else(|| panic!("Fast must reach the provider: {}", selected.stderr));
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["model"], "gpt-6.2-sol");
+    assert_eq!(body["service_tier"], "fast");
+
+    let refused = run("openai/gpt-6.1-terra-ultrafast");
+    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+    assert_eq!(
+        stub.requests()
+            .iter()
+            .filter(|req| req.path.ends_with("/responses"))
+            .count(),
+        1
+    );
+}
+
 // Catches: exporting Fast only as metadata or changing the native Codex wire spelling.
 #[test]
 fn speed_catalogue_has_selectable_slugs_and_route_specific_wire() {

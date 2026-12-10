@@ -805,35 +805,23 @@ fn missing_kimi_credential_refuses_before_discovery() {
     assert!(error.to_string().contains("ego auth login kimi-coding"));
 }
 
+// Catches: the default catalogue or login flow makes the removed OAuth provider selectable.
 #[test]
 fn qwen_oauth_has_no_selectable_compatibility_surface() {
-    // ego-ai has no public provider inventory API. This negative inventory
-    // check is therefore limited to the selectable source surfaces; all
-    // positive Story 063 assertions use the public resolution API.
-    // `qwen` alone is not retired: Ollama's current local `ollama/qwen3`
-    // model is a valid selectable surface. Match the removed OAuth contract,
-    // not that unrelated model family.
-    let retired_markers = ["qwen-oauth", "qwen_portal", "portal.qwen.ai"];
-    let provider = include_str!("../../src/provider.rs");
-    let model_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ego-cli/src/model.rs");
-    let model = std::fs::read_to_string(&model_path).expect("CLI model source exists");
-    let oauth = include_str!("../../src/oauth.rs");
-    let wire_mod = include_str!("../../src/wire/mod.rs");
-    for (name, source) in [
-        ("provider", provider),
-        ("CLI model", model.as_str()),
-        ("OAuth", oauth),
-        ("wire module", wire_mod),
-    ] {
-        let source = source.to_ascii_lowercase();
-        assert!(
-            !retired_markers.iter().any(|marker| source.contains(marker)),
-            "{name} still exposes retired Qwen OAuth"
-        );
-    }
-    let wire = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wire/qwen_portal.rs");
-    assert!(!wire.exists(), "retired Qwen mapping remains on disk");
+    use ego_ai::catalogue::ResolveError;
+    use ego_ai::conformance::default_final_provider_rows;
+
+    let catalogue = Catalogue::new(default_final_provider_rows().expect("default providers"));
+    let (http, stub) = server(Vec::<Answer>::new());
+    let slug = ModelSlug::parse("qwen-oauth/qwen3-coder").expect("valid provider/model syntax");
+    assert!(matches!(
+        block_on(catalogue.resolve(&slug, &http, &credential())),
+        Err(ResolveError::UnknownProvider { provider, known })
+            if provider == "qwen-oauth" && known.iter().any(|id| id == "ollama")
+    ));
+    assert!(stub.paths().is_empty(), "refusal must precede discovery");
+    assert!(ego_ai::oauth::built_in("qwen-oauth").is_none());
+    assert!(ego_ai::oauth::built_in("openai-codex").is_some());
 }
 
 fn unasked_http() -> Arc<dyn Http> {

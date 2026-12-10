@@ -1,7 +1,7 @@
 //! Story 084 contract for typed, atomic managed configuration mutations.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use crate::store_io::{Fault, FaultIo, Operation};
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -11,72 +11,6 @@ use ego_core::config::{
     UserConfigTarget,
 };
 use ego_tools::config::OsUserConfigStore;
-use ego_tools::store::{AtomicReplacePublication, OsIo, StoreIo};
-
-#[derive(Default)]
-struct FaultIo {
-    inner: OsIo,
-    replace_calls: std::sync::atomic::AtomicUsize,
-    fail_before_publish: std::sync::atomic::AtomicBool,
-    uncertain_after_publish: std::sync::atomic::AtomicBool,
-}
-
-impl FaultIo {
-    fn calls(&self) -> usize {
-        self.replace_calls.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl StoreIo for FaultIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.replace_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self
-            .fail_before_publish
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(io::Error::other("injected pre-publication failure"));
-        }
-        self.inner.replace_atomic(path, bytes)?;
-        if self
-            .uncertain_after_publish
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-                diagnostic: "injected post-publication uncertainty".into(),
-            });
-        }
-        Ok(AtomicReplacePublication::PublishedDurably)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
-}
 
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -107,7 +41,7 @@ fn set(target: UserConfigTarget, key: ManagedConfigKey, raw: &str) -> UserConfig
 fn base_profile_and_ci_managed_set_unset_are_typed_and_strictly_reparseable() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let store = adapter(&path, &io);
     let dev = UserConfigTarget::Profile(ProfileName::parse("dev").unwrap());
     let ci = UserConfigTarget::Profile(ProfileName::parse("ci").unwrap());
@@ -186,7 +120,7 @@ fn base_profile_and_ci_managed_set_unset_are_typed_and_strictly_reparseable() {
 fn nested_insertion_pruning_preserves_unrelated_profile_content_and_comments() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let store = adapter(&path, &io);
     let profile = UserConfigTarget::Profile(ProfileName::parse("other").unwrap());
     store
@@ -247,7 +181,7 @@ fn nested_insertion_pruning_preserves_unrelated_profile_content_and_comments() {
 fn invalid_target_key_and_value_are_refused_before_replace() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let store = adapter(&path, &io);
     assert!(ManagedConfigValue::parse(ManagedConfigKey::Budget, "'not-a-budget'").is_err());
     assert!(
@@ -265,14 +199,14 @@ fn invalid_target_key_and_value_are_refused_before_replace() {
             })
             .is_err()
     );
-    assert_eq!(io.calls(), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
 }
 
 #[test]
 fn no_op_unset_publishes_nothing_and_calls_replace_zero_times() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let store = adapter(&path, &io);
     let result = store.mutate(UserConfigMutation::ManagedUnset {
         target: UserConfigTarget::Profile(ProfileName::parse("missing").unwrap()),
@@ -286,18 +220,25 @@ fn no_op_unset_publishes_nothing_and_calls_replace_zero_times() {
             ..
         })
     ));
-    assert_eq!(io.calls(), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
 }
 
 #[test]
 fn publication_cuts_preserve_old_authority_or_report_new_authority_without_retry() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let fault = Arc::new(std::sync::Mutex::new(Fault::Fail(
+        "injected pre-publication failure",
+    )));
+    let io = Arc::new(FaultIo::new({
+        let fault = fault.clone();
+        move |operation, _| match operation {
+            Operation::Publish => *fault.lock().unwrap(),
+            _ => Fault::Pass,
+        }
+    }));
     let store = adapter(&path, &io);
     let before = std::fs::read(&path).unwrap();
-    io.fail_before_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
         store
             .mutate(set(
@@ -308,10 +249,7 @@ fn publication_cuts_preserve_old_authority_or_report_new_authority_without_retry
             .is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    io.fail_before_publish
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    io.uncertain_after_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *fault.lock().unwrap() = Fault::PublishUncertain("injected post-publication uncertainty");
     let result = store
         .mutate(set(
             UserConfigTarget::Base,
@@ -327,7 +265,7 @@ fn publication_cuts_preserve_old_authority_or_report_new_authority_without_retry
             ..
         }
     ));
-    assert_eq!(io.calls(), 2);
+    assert_eq!(io.calls(Operation::Publish), 2);
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
@@ -339,7 +277,7 @@ fn publication_cuts_preserve_old_authority_or_report_new_authority_without_retry
 fn concurrent_distinct_managed_writes_serialize_without_lost_updates() {
     let dir = fixture();
     let path = dir.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let barrier = Arc::new(Barrier::new(2));
     let mut workers = Vec::new();
     for (key, value) in [
@@ -371,7 +309,7 @@ fn concurrent_roots_add_preserves_both_atomic_edits() {
     use ego_core::permit::RootAccess;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.toml");
-    let io = Arc::new(FaultIo::default());
+    let io = Arc::new(FaultIo::new(|_, _| Fault::Pass));
     let barrier = Arc::new(Barrier::new(2));
     let workers = ["first", "second"].map(|name| {
         let path = path.clone();

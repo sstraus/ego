@@ -4,6 +4,7 @@
 //! cache. These tests deliberately inspect bytes through the public
 //! `JsonlStore`/`StoreIo` surface, never a private manifest wrapper.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,7 @@ use ego_core::event::time::Timestamp;
 use ego_core::permit::{BackendIdentity, ExecCaps, ExecObservation, PolicyDigest};
 use ego_core::store::evidence::{EvidenceRead, EvidenceStore};
 use ego_core::store::session_store::SessionStore;
-use ego_tools::store::{JsonlStore, LeaseInputs, OsIo, SessionEvidenceStore, StoreIo};
+use ego_tools::store::{JsonlStore, LeaseInputs, OsIo, SessionEvidenceStore};
 use futures::executor::block_on;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -165,55 +166,21 @@ fn retains_probe_evidence_across_writer_reopen_gc(measurement: bool) {
 
 #[test]
 fn execution_observation_fsyncs_the_log_before_replacing_the_manifest() {
-    #[derive(Clone)]
-    struct OrderingIo {
-        inner: OsIo,
-        calls: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    impl StoreIo for OrderingIo {
-        fn append_line(&self, path: &Path, line: &[u8]) -> std::io::Result<()> {
-            self.calls.lock().unwrap().push("append");
-            self.inner.append_line(path, line)
-        }
-
-        fn fsync(&self, path: &Path) -> std::io::Result<()> {
-            self.calls.lock().unwrap().push("fsync");
-            self.inner.fsync(path)
-        }
-
-        fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read(path)
-        }
-
-        fn exists(&self, path: &Path) -> std::io::Result<bool> {
-            self.inner.exists(path)
-        }
-
-        fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-            self.calls.lock().unwrap().push("replace");
-            self.inner.replace_atomic(path, bytes)
-        }
-
-        fn truncate(&self, path: &Path, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(path, len)
-        }
-
-        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-            self.inner.remove_file(path)
-        }
-
-        fn list_dirs(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
-            self.inner.list_dirs(path)
-        }
-    }
-
     let root = tempdir().expect("store root");
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let io = OrderingIo {
-        inner: OsIo,
-        calls: Arc::clone(&calls),
-    };
+    let io = FaultIo::new({
+        let calls = Arc::clone(&calls);
+        move |operation, _| {
+            let name = match operation {
+                Operation::Append => "append",
+                Operation::Fsync => "fsync",
+                Operation::Replace => "replace",
+                _ => return Fault::Pass,
+            };
+            calls.lock().unwrap().push(name);
+            Fault::Pass
+        }
+    });
     let store = JsonlStore::new(root.path(), "/workspace", Box::new(io));
     let id = SessionId::new();
     let mut seq = Seq::default();

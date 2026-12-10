@@ -120,7 +120,8 @@ pub trait SessionLifecycleStore:
     /// Up to `limit` visible catalogue rows after `after`, newest first by
     /// `order` and then by id, from an index the store keeps. `None` means this
     /// store keeps no such index, and the caller filters and sorts
-    /// [`SessionStore::list`].
+    /// [`SessionStore::list`]. For recent listings, the index orders the returned
+    /// rows and resolves the cursor's id against the same ordering keys.
     fn catalogue_page(
         &self,
         _root: Option<&Path>,
@@ -133,7 +134,10 @@ pub trait SessionLifecycleStore:
 
     /// Record that a client opened `id` at `at`, so retention keeps a session
     /// that is read without new events. A store without retention ignores it.
-    fn note_opened(&self, _id: SessionId, _at: Timestamp) {}
+    /// Return an error if the store cannot record the opening durably.
+    fn note_opened(&self, _id: SessionId, _at: Timestamp) -> Result<(), StoreError> {
+        Ok(())
+    }
 
     /// Metadata for optional catalogue ancestry, not restoration authority.
     fn listed_meta(&self, id: SessionId) -> Result<Option<SessionMeta>, StoreError> {
@@ -159,9 +163,7 @@ pub trait SessionLifecycleStore:
                     if event.env.seq <= cutoff
                         && matches!(
                             event.kind,
-                            EventKind::UserPrompt { .. }
-                                | EventKind::AssistantDelta { .. }
-                                | EventKind::AssistantMessage { .. }
+                            EventKind::UserPrompt { .. } | EventKind::AssistantMessage { .. }
                         ) =>
                 {
                     event.env.item
@@ -396,6 +398,8 @@ pub struct SessionAttachment {
     pub root: PathBuf,
     pub meta: SessionMeta,
     pub context_window: Option<u64>,
+    pub context: crate::state::ContextWindow,
+    pub monetary_cost: Option<crate::cost::Money>,
     pub replay: Vec<ReplayFrame>,
     /// Local child facts remain available on history-free resume.
     pub child_activity: Vec<PublicEvent>,
@@ -995,6 +999,34 @@ where
         id: SessionId,
         cutoff: Option<Seq>,
     ) -> Result<(SessionState, Vec<ReplayFrame>), LifecycleError> {
+        let (state, frames) = self.fold_prefix(id, cutoff, FrameMode::All)?;
+        Ok((state, frames.into_frames()))
+    }
+
+    /// The state alone: no replay frame, so no per-event state snapshot.
+    fn reduce_prefix(
+        &self,
+        id: SessionId,
+        cutoff: Option<Seq>,
+    ) -> Result<SessionState, LifecycleError> {
+        Ok(self.fold_prefix(id, cutoff, FrameMode::Off)?.0)
+    }
+
+    /// The state and only the child-lifecycle and turn-completion events.
+    fn reduce_with_child_activity(
+        &self,
+        id: SessionId,
+    ) -> Result<(SessionState, Vec<PublicEvent>), LifecycleError> {
+        let (state, frames) = self.fold_prefix(id, None, FrameMode::ChildActivity)?;
+        Ok((state, frames.into_events()))
+    }
+
+    fn fold_prefix(
+        &self,
+        id: SessionId,
+        cutoff: Option<Seq>,
+        mode: FrameMode,
+    ) -> Result<(SessionState, Frames), LifecycleError> {
         if self.store.is_quarantined(id)? {
             return Err(self.unknown_session(id));
         }
@@ -1003,7 +1035,7 @@ where
             .entries(&id)?
             .ok_or_else(|| self.unknown_session(id))?;
         let mut state = SessionState::default();
-        let mut frames = Vec::new();
+        let mut frames = Frames::new(mode);
         let mut semantic = Seq::ZERO;
         // Receipt facts are display-only: never apply them to semantic state.
         // A fork stops at its exact semantic boundary, including receipt facts
@@ -1050,18 +1082,17 @@ where
                         admissions.insert(*lease, *request_id);
                         errors.clear();
                         if !semantic_prompts.contains(request_id) {
-                            frames.push(ReplayFrame {
-                                event: PublicEvent::ItemCompleted {
+                            frames.push(
+                                || PublicEvent::ItemCompleted {
                                     turn: TurnId::from_uuid(request_id.uuid()),
                                     item: ItemId::from_uuid(request_id.uuid()),
                                     kind: crate::public::ItemKind::UserMessage,
                                     ok: true,
                                     text: Some(prompt.clone()),
                                 },
-                                state: state.clone(),
-                                inherited: false,
-                                images: Vec::new(),
-                            });
+                                &state,
+                                (None, None),
+                            );
                         }
                     }
                     RunCommand::CommandSettled { lease, settlement } => {
@@ -1080,17 +1111,16 @@ where
                             && !errors.contains(message)
                             && let Some(request_id) = admissions.get(lease)
                         {
-                            frames.push(ReplayFrame {
-                                event: PublicEvent::Error {
+                            frames.push(
+                                || PublicEvent::Error {
                                     turn: TurnId::from_uuid(request_id.uuid()),
                                     item: None,
                                     message: message.to_owned(),
                                     kind: crate::generator::types::ErrorKind::Unclassified,
                                 },
-                                state: state.clone(),
-                                inherited: false,
-                                images: Vec::new(),
-                            });
+                                &state,
+                                (None, None),
+                            );
                         }
                     }
                     RunCommand::CancelRequested { .. } => {}
@@ -1112,21 +1142,15 @@ where
                 if let EventKind::Error { message, .. } = &event.kind {
                     errors.insert(message.clone());
                 }
-                if let Some(public) = project_public(event) {
-                    frames.push(ReplayFrame {
-                        event: public,
-                        state: state.clone(),
-                        inherited: false,
-                        images: Vec::new(),
-                    });
+                if let Some(public) = frames.wanted().then(|| project_public(event)).flatten() {
+                    frames.push(|| public, &state, (event.env.item, Some(event.env.turn)));
                 }
-                if let Some(public) = crate::public::project_child_lifecycle(event) {
-                    frames.push(ReplayFrame {
-                        event: public,
-                        state: state.clone(),
-                        inherited: false,
-                        images: Vec::new(),
-                    });
+                if let Some(public) = frames
+                    .wanted()
+                    .then(|| crate::public::project_child_lifecycle(event))
+                    .flatten()
+                {
+                    frames.push(|| public, &state, (event.env.item, Some(event.env.turn)));
                 }
             }
         }
@@ -1137,6 +1161,71 @@ where
             }));
         }
         Ok((state, frames))
+    }
+}
+
+/// What a fold keeps besides the state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    /// The state alone.
+    Off,
+    /// Every public event with the state after it.
+    All,
+    /// Child-lifecycle and turn-completion events, without state snapshots.
+    ChildActivity,
+}
+
+struct Frames {
+    mode: FrameMode,
+    frames: Vec<ReplayFrame>,
+    events: Vec<PublicEvent>,
+}
+
+impl Frames {
+    fn new(mode: FrameMode) -> Self {
+        Self {
+            mode,
+            frames: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn wanted(&self) -> bool {
+        self.mode != FrameMode::Off
+    }
+
+    fn push(
+        &mut self,
+        event: impl FnOnce() -> PublicEvent,
+        state: &SessionState,
+        names: (Option<ItemId>, Option<TurnId>),
+    ) {
+        match self.mode {
+            FrameMode::Off => {}
+            FrameMode::All => self.frames.push(ReplayFrame {
+                event: event(),
+                state: state.replay_slice(names.0, names.1),
+                inherited: false,
+                images: Vec::new(),
+            }),
+            FrameMode::ChildActivity => {
+                let event = event();
+                if matches!(
+                    event,
+                    PublicEvent::ChildLifecycle { .. } | PublicEvent::TurnCompleted { .. }
+                ) {
+                    self.events.push(event);
+                }
+            }
+        }
+    }
+
+    fn into_frames(self) -> Vec<ReplayFrame> {
+        self.frames
+    }
+
+    fn into_events(self) -> Vec<PublicEvent> {
+        self.events
     }
 }
 
@@ -1300,10 +1389,7 @@ where
                         if event.env.seq <= cutoff
                             && matches!(
                                 event.kind,
-                                EventKind::UserPrompt { .. }
-                                    // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-                                    | EventKind::AssistantDelta { .. }
-                                    | EventKind::AssistantMessage { .. }
+                                EventKind::UserPrompt { .. } | EventKind::AssistantMessage { .. }
                             ) =>
                     {
                         event.env.item
@@ -1433,14 +1519,6 @@ where
             Some(items) => items,
             None => self.scan_catalogue(root, order, keyset)?,
         };
-        // A store corrects a stale index row while it reads; keep the page in
-        // order whatever it corrected.
-        items.sort_by(|left, right| {
-            order
-                .key(right)
-                .cmp(&order.key(left))
-                .then_with(|| left.id.cmp(&right.id))
-        });
         let has_more = items.len() > limit;
         items.truncate(limit);
         Ok(RecentPage { items, has_more })
@@ -1605,7 +1683,15 @@ where
                 requested: root.to_path_buf(),
             });
         }
-        let (state, mut frames) = self.metadata.replay(id)?;
+        // Without a replay request only the child activity is read from the
+        // journal, so no state snapshot is built per event.
+        let (state, mut frames, child_events) = if replay.is_some() {
+            let (state, frames) = self.metadata.replay(id)?;
+            (state, frames, None)
+        } else {
+            let (state, events) = self.metadata.reduce_with_child_activity(id)?;
+            (state, Vec::new(), Some(events))
+        };
         if state.deleted {
             return Err(LifecycleError::Deleted);
         }
@@ -1614,7 +1700,7 @@ where
         }
         self.metadata
             .store
-            .note_opened(id, self.metadata.clock.now());
+            .note_opened(id, self.metadata.clock.now())?;
         if self.runs.activity(id).await? == SessionActivity::Uncertain {
             return Err(LifecycleError::EffectUncertain);
         }
@@ -1623,16 +1709,18 @@ where
         if self.metadata.store.is_quarantined(id)? {
             return Err(self.metadata.unknown_session(id));
         }
-        let child_activity = frames
-            .iter()
-            .filter(|frame| {
-                matches!(
-                    frame.event,
-                    PublicEvent::ChildLifecycle { .. } | PublicEvent::TurnCompleted { .. }
-                )
-            })
-            .map(|frame| frame.event.clone())
-            .collect();
+        let child_activity = child_events.unwrap_or_else(|| {
+            frames
+                .iter()
+                .filter(|frame| {
+                    matches!(
+                        frame.event,
+                        PublicEvent::ChildLifecycle { .. } | PublicEvent::TurnCompleted { .. }
+                    )
+                })
+                .map(|frame| frame.event.clone())
+                .collect()
+        });
         if let Some(edges) = replay
             && let Some(lineage) = state.lineage
         {
@@ -1679,6 +1767,8 @@ where
             root: root.to_path_buf(),
             meta,
             context_window,
+            context: state.context,
+            monetary_cost: state.monetary_cost().copied(),
             replay: if replay.is_some() { frames } else { Vec::new() },
             child_activity,
         })
@@ -1697,7 +1787,7 @@ where
     ) -> Result<CreatedSession, LifecycleError> {
         let _source_lease = self.require_inactive(source).await?;
         self.metadata.meta(source)?;
-        let (state, _) = self.metadata.replay(source)?;
+        let state = self.metadata.reduce_prefix(source, None)?;
         let prepared = PreparedFork::new(source, &state, self.metadata.clock.now())?;
         let publication = self.publish_prepared_fork(target, &prepared)?;
         Ok(CreatedSession {
@@ -1754,7 +1844,7 @@ where
         };
         self.metadata.meta(source)?;
         let state = match &lease {
-            Some(_) => self.metadata.replay(source)?.0,
+            Some(_) => self.metadata.reduce_prefix(source, None)?,
             None => self.completed_prefix(source)?,
         };
         let prepared = PreparedFork::new(source, &state, self.metadata.clock.now())?;
@@ -1787,7 +1877,7 @@ where
                 _ => None,
             })
             .ok_or(ForkError::UnsettledTurn)?;
-        Ok(self.metadata.replay_prefix(source, Some(cutoff))?.0)
+        self.metadata.reduce_prefix(source, Some(cutoff))
     }
 
     /// Fork at a visible user or assistant message without taking the source writer lease.

@@ -46,6 +46,7 @@ pub(super) struct HeadlessEffects<'a> {
     pub(super) mcp_runtime: Option<Arc<dyn McpRuntimeBinding>>,
     pub(super) registry: &'a [RegisteredTool],
     pub(super) admitted_tools: Option<Arc<dyn AdmittedToolSource>>,
+    pub(super) root: &'a Path,
     pub(super) cwd: &'a Path,
     pub(super) confinement: &'a RunConfinement,
     pub(super) run_deadline: Option<Instant>,
@@ -82,10 +83,73 @@ pub(super) type HeadlessDriven = (
     Option<HeadlessCompaction>,
 );
 
-/// Test-only override for comparing headless requests with and without `mcp_batch`.
-#[cfg(test)]
-pub(super) static TEST_MCP_BATCH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Keep the lending segment body in its callers' async futures so their
+/// `Send` contracts do not depend on an opaque async callback's future type.
+macro_rules! drive_headless_segments {
+    ($active:expr, $input:expr, $turns:expr, $store:expr, $clock:expr,
+     $admission:expr, $sink:expr, $started:expr, $map_error:expr,
+     |$session:ident, $segment_input:ident, $segment_turns:ident| $segment:block $(,)?) => {{
+        let active = $active;
+        let mut input = $input;
+        let turns = $turns;
+        let store = $store;
+        let clock = $clock;
+        let admission = $admission;
+        let sink = $sink;
+        let started = $started;
+        let map_error = $map_error;
+        let mut turns_taken: u32 = 0;
+        loop {
+            let segment_turns = Turns {
+                parent_cancel: turns.parent_cancel.clone(),
+                schema: turns.schema,
+                retries: turns.retries,
+                max_turns: turns.max_turns.map(|max| max.saturating_sub(turns_taken)),
+                deadline: turns.deadline,
+            };
+            let (termination, state, result, compaction) = match async {
+                let $session = &mut *active;
+                let $segment_input = input;
+                let $segment_turns = &segment_turns;
+                $segment
+            }
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => break Err(error),
+            };
+            let Some(compaction) = compaction else {
+                break Ok((termination, state, result));
+            };
+            active.replace_state(state);
+            let receipt = compaction.receipt;
+            if let Err(termination) = super::driver_runtime::activate_headless_successor(
+                active, &receipt, store, clock, admission,
+            ) {
+                sink.compaction_progress(
+                    receipt.target,
+                    ego_core::sink::CompactionProgress::Failed,
+                );
+                break Err(map_error(termination));
+            }
+            let opening = active.state();
+            sink.publish(
+                &PublicEvent::SessionCompacted {
+                    source: receipt.source,
+                    source_seq: receipt.source_seq,
+                    target: active.id(),
+                },
+                opening,
+            );
+            sink.publish(&started(active.id()), opening);
+            turns_taken = turns_taken.saturating_add(compaction.turns_taken);
+            input = HeadlessInput::Checkpoint {
+                request: compaction.request,
+            };
+        }
+    }};
+}
+pub(super) use drive_headless_segments;
 
 pub(super) async fn drive_headless_turn(
     session: HeadlessSession<'_, '_>,
@@ -135,6 +199,7 @@ pub(super) async fn drive_headless_turn(
         mcp_runtime,
         registry,
         admitted_tools,
+        root,
         cwd,
         confinement,
         run_deadline,
@@ -188,8 +253,6 @@ pub(super) async fn drive_headless_turn(
         active.evidence().blob_store(),
     )
     .await?;
-    let execution_capabilities = observation.capabilities();
-    let http = source.provider_http(Arc::clone(&ports));
     let journal = SharedJournal::new(Journal::new(
         active.id(),
         active.store(),
@@ -201,35 +264,30 @@ pub(super) async fn drive_headless_turn(
     let instructions_loaded = config.system.is_some();
     // Fresh instructions and tools of this run seed a compaction successor.
     let target_system = config.system.clone();
-    let runtime = GenerationRuntime {
-        source: ego_core::model_catalogue::admit_source(
-            source.bind(http, cancel.clone(), run_deadline),
-            source
-                .selection()
-                .snapshot()
-                .map_err(generation_refusal)?
-                .identity,
-            model_catalogue.clone(),
-            model_ceiling.clone(),
-        ),
-        policy_source: Arc::clone(&policy_source),
-        gate: gate.clone(),
-        config,
-        admission: Arc::clone(&admission),
-        invocation,
-        retry_pause: Arc::new(TokioRetryPause),
-    };
-    let fs = &active.checkpoint_fs;
-    let effect_ports = ToolEffectPorts::new(
-        fs,
-        ports.process(),
-        active.evidence(),
-        ports.resolver_handle(),
-        ports.one_hop_handle(),
-        ports.duplex_handle(),
-    )
-    .with_secret_values(ego_tools::secrets::from_env())
-    .with_cancel(cancel.clone());
+    let mut runtime = generation_runtime(
+        &source,
+        &ports,
+        cancel,
+        run_deadline,
+        GenerationSetup {
+            policy_source: Arc::clone(&policy_source),
+            gate: gate.clone(),
+            config,
+            admission: Arc::clone(&admission),
+            invocation,
+        },
+    );
+    runtime.source = ego_core::model_catalogue::admit_source(
+        runtime.source,
+        source
+            .selection()
+            .snapshot()
+            .map_err(generation_refusal)?
+            .identity,
+        model_catalogue.clone(),
+        model_ceiling.clone(),
+    );
+    let effect_ports = tool_effect_ports(active, &ports, cancel, run_deadline);
     let hook_policy = match recovered_policy.as_ref() {
         Some(policy) => Arc::clone(policy),
         None => policy_source
@@ -238,6 +296,7 @@ pub(super) async fn drive_headless_turn(
     };
     let hooks = compose_session_hooks(SessionHookInput {
         session: active.id(),
+        cwd,
         journal: journal.clone(),
         run_evidence: active.run_evidence(),
         response_evidence: active.evidence(),
@@ -345,109 +404,46 @@ pub(super) async fn drive_headless_turn(
             message: "custom commands do not accept image or audio attachments".to_owned(),
         });
     }
-    let tools = match admitted_tools {
-        Some(source) => {
-            Tools::from_registry_with_source(registry, source, effect_ports, CanonPath::new(cwd))
-                .map_err(|error| RunTermination::Failed {
-                    message: format!("the admitted MCP tool catalogue is invalid: {error}"),
-                })?
-        }
-        None => Tools::from_registry(registry, effect_ports, CanonPath::new(cwd)),
-    };
-    let tools = tools
-        .with_named_agents(
-            crate::named_agents::discover(cwd, hook_trust)
-                .map_err(|error| RunTermination::UsageError { message: error.0 })?,
-        )
-        .with_child_defaults(child_defaults);
-    let tools = match mcp_runtime.as_ref().and_then(|mcp| mcp.resume_sealer()) {
-        Some(resume) => {
-            #[cfg(not(test))]
-            let offer_batch = true;
-            #[cfg(test)]
-            let offer_batch = TEST_MCP_BATCH.load(std::sync::atomic::Ordering::SeqCst);
-            tools
-                .with_resume(resume)
-                .with_mcp_batch(offer_batch && !worker)
-        }
-        None => tools,
-    };
-    let loop_ = TurnLoop::from_shared_journal(
-        active.id(),
-        journal.clone(),
-        active.run_evidence(),
-        cancel.clone(),
-        runtime,
-        tools,
-    )
-    .map_err(|error| RunTermination::Failed {
-        message: error.to_string(),
-    })?
-    .with_hook_binding(
-        hooks.state.clone(),
-        Arc::clone(&hooks.binding),
-        hooks.mcp.as_ref().map(Arc::clone),
-    )
-    .map_err(|error| RunTermination::Failed {
-        message: error.to_string(),
-    })?
-    .with_skill_review(skill_review)
-    .with_skill_review_cache(crate::skill_review_cache::for_process(skill_review))
-    .with_remote_skill_consent(crate::remote_skill_consent::FileRemoteSkillConsent::for_process())
-    .with_goal(goal, goal_turns)
-    .with_goal_policy(goal_ceilings)
-    .with_external_reprompt(super::managed_by_tuic())
-    .with_provider_recovery(provider_recovery.then_some(ego_core::turn::PROVIDER_RECOVERY_HORIZON))
-    .with_skill_invocation_port(skill_owner.clone())
-    .with_background_task_port(skill_owner.clone())
-    .with_task_guidance()
-    .with_pause_token(pause.clone());
-    let loop_ = loop_.with_orchestration_guidance();
-    let loop_ = match automatic_compaction {
-        Some(threshold) => loop_
-            .with_automatic_compaction()
-            .with_compaction_threshold(threshold),
-        None => loop_,
-    };
-    let loop_ = match recovered_policy.as_ref() {
-        Some(policy) => loop_
-            .with_hook_policy(Arc::clone(policy))
-            .map_err(|message| RunTermination::Failed { message })?,
-        None => loop_,
-    };
-    let loop_ = match inherited_effect_tools {
-        Some(tools) => loop_.with_effect_tool_ceiling(tools),
-        None => loop_,
-    };
-    let loop_ = match active.replayed() {
-        Some(replayed) => loop_.with_replayed_context(replayed),
-        None => loop_,
-    };
-    // Replay can replace the prompt snapshot. Select the worker role only
-    // after that replacement, before the child's first generation.
-    let loop_ = if worker {
-        loop_.with_internal_child_role()
-    } else {
-        loop_
-    };
-    let loop_ = match elicitor {
-        Some(elicitor) => loop_.with_elicitor(elicitor),
-        None => loop_,
-    };
-    let loop_ = match root_grants {
-        Some(grants) => loop_.with_root_grants(grants),
-        None => loop_,
-    };
-    let loop_ = super::composition::with_permission_analysis(loop_, hook_trust);
-    let loop_ = if judge_available {
-        loop_.with_judge(JudgeContext {
-            confinement: confinement.clone(),
-            exec_caps: execution_capabilities,
-        })
-    } else {
-        loop_
-    }
-    .with_execution_observation(observation, probe_evidence);
+    let loop_ = build_turn_loop(
+        active,
+        TurnLoopBuild {
+            journal: journal.clone(),
+            cancel,
+            runtime,
+            effects: effect_ports,
+            registry,
+            admitted_tools,
+            cwd,
+            judge: judge_available.then_some(confinement),
+            observation,
+            probe_evidence,
+        },
+        TurnHost {
+            purpose: TurnPurpose::Live(LiveTurn {
+                child_defaults,
+                skill_review,
+                skill_owner: Arc::clone(&skill_owner),
+                goal,
+                goal_turns,
+                goal_ceilings,
+                worker,
+                root_grants,
+                mcp_task_ledger: None,
+                pause: Some(pause.clone()),
+                automatic_compaction,
+                recovered_policy: recovered_policy.clone(),
+                inherited_effect_tools,
+            }),
+            interactive: None,
+            hooks: Some(&hooks),
+            skill_workspace: Some(root),
+            mcp_runtime: mcp_runtime.as_deref(),
+            offer_mcp_batch: !worker,
+            provider_recovery,
+            elicitor,
+            trust: hook_trust,
+        },
+    )?;
     let has_interactive_input = control.is_some();
     let mut loop_ = match control.as_mut() {
         Some(control) => {
@@ -505,13 +501,12 @@ pub(super) async fn drive_headless_turn(
         })
         .unwrap_or_default();
     sink.context_commands(context_descriptors, &loop_.state());
-    let from_checkpoint = match &input {
-        HeadlessInput::Checkpoint { request } => {
-            dispatch_post_compact(&hooks, *request, diagnostics).await;
-            true
-        }
-        _ => false,
+    let checkpoint_request = match &input {
+        HeadlessInput::Checkpoint { request } => Some(*request),
+        _ => None,
     };
+    post_compact_on_adoption(&hooks, active.id(), checkpoint_request, diagnostics).await;
+    let from_checkpoint = checkpoint_request.is_some();
     let (mut termination, mut result) = match input {
         HeadlessInput::Prompt(_) if mcp_command.is_some() => {
             turns
@@ -588,28 +583,35 @@ pub(super) async fn drive_headless_turn(
     {
         let turns_taken = u32::try_from(loop_.state().turns.len().saturating_sub(opening_turns))
             .unwrap_or(u32::MAX);
+        // The successor does not inherit this receiver. Refuse prompts before
+        // advertising compaction, not after the summary is written.
+        loop_.close_prompt_ingress();
         let target_tools = registry.iter().map(RegisteredTool::descriptor).collect();
         use ego_core::sink::CompactionProgress;
 
         let request = RequestId::from_uuid(uuid::Uuid::now_v7());
         let target = RequestId::session_id(request);
-        sink.compaction_progress(target, CompactionProgress::Started);
-        let receipt = compact_source(
-            &mut loop_,
-            &hooks,
-            (target_system, target_tools),
-            (active.id(), session_store.as_ref(), clock),
-            request,
-            diagnostics,
-        )
-        .await;
+        let compacting = async {
+            sink.compaction_progress(target, CompactionProgress::Started);
+            Box::pin(compact_source(
+                &mut loop_,
+                &hooks,
+                (target_system, target_tools),
+                (active.id(), session_store.as_ref(), clock),
+                request,
+                diagnostics,
+            ))
+            .await
+        };
+        let receipt = turns.during_compaction(compacting, cancel).await;
+        if loop_.state().context_request.is_some() {
+            consume_context_request_after_compaction(sink, target, || {
+                journal.append(TurnId::new(), None, None, EventKind::ContextRequestConsumed)
+            })?;
+        }
         if receipt.is_none() {
-            let phase = if let Some(cause) = cancel.cause() {
-                termination = match cause {
-                    CancelCause::Timeout => RunTermination::TimedOut,
-                    CancelCause::User => RunTermination::Signalled(Signal::Int),
-                    CancelCause::Host => RunTermination::Signalled(Signal::Term),
-                };
+            let phase = if cancel.is_cancelled() {
+                termination = cancelled_termination(cancel);
                 CompactionProgress::Cancelled
             } else {
                 CompactionProgress::Failed
@@ -670,6 +672,17 @@ pub(super) async fn drive_headless_turn(
     Ok((termination, state, result, compaction))
 }
 
+fn consume_context_request_after_compaction<T>(
+    sink: &dyn EventSink,
+    target: SessionId,
+    append: impl FnOnce() -> Result<T, ego_core::turn::SharedJournalError>,
+) -> Result<(), RunTermination> {
+    append().map(|_| ()).map_err(|error| {
+        sink.compaction_progress(target, ego_core::sink::CompactionProgress::Failed);
+        hook_journal_termination(error)
+    })
+}
+
 /// Until finalization succeeds, the source still owns the terminal progress
 /// even though the receipt proves that a checkpoint was published.
 async fn finish_source_after_compaction(
@@ -704,64 +717,25 @@ async fn compact_source<'session: 'turn, 'turn>(
         ));
         None
     };
-    if let Err(error) = dispatch_request_hook(
-        &hooks.runtime,
-        request,
-        hooks.turn,
-        None,
-        HookLifecycle::PreCompact,
+    let receipt = publish_compaction(
+        *clock,
+        store,
+        CompactionTransitionRequest {
+            request_id: request,
+            source,
+        },
+        // Boxed: the preparation future holds the whole turn loop state and
+        // would otherwise inline into this driver's frame.
+        Box::pin(prepare_with_pre_compact(
+            hooks,
+            request,
+            loop_.prepare_compaction(target_system, target_tools),
+        )),
     )
-    .await
-    {
-        return failed(format!(
-            "blocked before preparation: {}",
-            error.exit_reason()
-        ));
-    }
-    let future: CompactionFuture<'_, Result<PreparedCompaction, CompactionError>> =
-        Box::pin(loop_.prepare_compaction(target_system, target_tools));
-    let mut preparation = DeferredCompactionPreparation {
-        source,
-        future: Some(future),
-    };
-    let receipt = CompactionTransitionService::new(*clock)
-        .compact(
-            CompactionTransitionRequest {
-                request_id: request,
-                source,
-            },
-            &mut preparation,
-            store,
-        )
-        .await;
-    drop(preparation);
+    .await;
     match receipt {
         Ok(receipt) => Some(receipt),
         Err(error) => failed(error.to_string()),
-    }
-}
-
-/// The successor's first hook boundary, as in an interactive compaction epoch.
-async fn dispatch_post_compact(
-    hooks: &SessionHookComposition<'_>,
-    request: RequestId,
-    diagnostics: &dyn Diagnostics,
-) {
-    // Compaction starts a clean event stream: the source PreCompact closure is
-    // not a parent in this session, and the request identifies the lifecycle.
-    if let Err(error) = dispatch_request_hook(
-        &hooks.runtime,
-        request,
-        hooks.turn,
-        None,
-        HookLifecycle::PostCompact,
-    )
-    .await
-    {
-        diagnostics.note(&format!(
-            "the compaction post hook failed: {}",
-            error.exit_reason()
-        ));
     }
 }
 
@@ -785,6 +759,24 @@ mod tests {
             };
             self.0.lock().unwrap().push((target, phase));
         }
+    }
+
+    // Catches: a journal error propagates after Started without settling the same target.
+    #[test]
+    fn context_request_append_failure_settles_compaction_progress() {
+        let progress = Progress::default();
+        let target = SessionId::new();
+        progress.compaction_progress(target, CompactionProgress::Started);
+        let result = consume_context_request_after_compaction(&progress, target, || {
+            Err::<(), _>(ego_core::turn::SharedJournalError::Synchronization)
+        });
+        assert!(
+            matches!(result, Err(RunTermination::Failed { message }) if message.contains("the shared journal lock is poisoned"))
+        );
+        assert_eq!(
+            *progress.0.lock().unwrap(),
+            [(target, "started"), (target, "failed")]
+        );
     }
 
     // Catches: the accepted receipt is lost on a propagated source error

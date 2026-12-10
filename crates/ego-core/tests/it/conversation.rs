@@ -1,7 +1,7 @@
 //! The provider-neutral conversation: what a valid tool-use history is, and
 //! what happens to one that a crash left half-finished.
 //!
-//! See `docs/internals/decisions/2026-08-21-tool-use-history.md`. The invariants tested
+//! See `docs/guides/sessions.md`. The invariants tested
 //! here are the ones *every* wire format shares — a result answers an earlier
 //! call, exactly once, and no call is left hanging. Rules only one provider
 //! has (Anthropic's grouping and ordering; chat-completions' encodability)
@@ -547,40 +547,14 @@ mod rebuild {
         );
     }
 
-    /// A record written before `call_id` was persisted. The id is the
-    /// provider's and unguessable, so this call can never be sent — and,
-    /// because a call must appear before its answer, neither can anything
-    /// after it. Truncation is the only option here, and the only place it is
-    /// the right one.
     #[test]
-    fn a_call_with_no_id_truncates_instead_of_being_answered() {
+    fn replay_refuses_a_provider_call_without_an_id() {
         let mut log = Log::new();
         log.item(prompt("read it"));
-        let call = log.item(started(None));
-        log.push(
-            Some(call),
-            EventKind::ToolCallCompleted {
-                ok: true,
-                result: ToolResult::builtin("contents"),
-            },
-        );
-        log.item(EventKind::AssistantMessage {
-            text: "it says hello".to_string(),
-        });
+        log.item(started(None));
 
-        let (conversation, repairs) =
-            conversation_from(&log.state).expect("a repairable history rebuilds");
-        assert_eq!(repairs, vec![Repair::TruncatedUnidentifiedCall]);
-        assert_eq!(
-            conversation.messages(),
-            &[Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "read it".to_string()
-                }],
-            }],
-            "everything from the unidentifiable call onwards is dropped"
-        );
+        let error = conversation_from(&log.state).unwrap_err();
+        assert_eq!(error, HistoryError::MissingCallId);
     }
 
     /// A log that already contains two calls under one provider id — written
@@ -868,45 +842,6 @@ mod rebuild {
                 (Role::User, 1),
             ],
             "the model did see the first answer before choosing the second"
-        );
-    }
-
-    /// Truncation cuts at the unidentifiable call, and grouping does not move
-    /// the cut. The call beside it in the same generation was sent, answered
-    /// and recorded, so it keeps the result it earned — a group is not an
-    /// all-or-nothing unit, and answering it with the torn-call text would
-    /// tell the model its tool said something it never said.
-    #[test]
-    fn an_unidentified_call_does_not_take_its_generations_answered_call_with_it() {
-        let mut log = Log::new();
-        log.item(prompt("read both"));
-        let generation = log.generation();
-        let answered = log.item_under(generation, started(Some("call_a")));
-        log.push(
-            Some(answered),
-            EventKind::ToolCallCompleted {
-                ok: true,
-                result: ToolResult::builtin("contents"),
-            },
-        );
-        log.item_under(generation, started(None));
-
-        let (conversation, repairs) =
-            conversation_from(&log.state).expect("a repairable history rebuilds");
-        assert_eq!(repairs, vec![Repair::TruncatedUnidentifiedCall]);
-        assert_eq!(
-            shape(&conversation),
-            [(Role::User, 1), (Role::Assistant, 1), (Role::User, 1)],
-            "the identified call and its answer survive; the other is dropped"
-        );
-        assert_eq!(
-            conversation.messages()[2].content,
-            vec![ContentBlock::ToolResult {
-                call_id: "call_a".to_string(),
-                output: "contents".to_string(),
-                is_error: false,
-            }],
-            "the surviving call keeps the result the tool actually returned"
         );
     }
 

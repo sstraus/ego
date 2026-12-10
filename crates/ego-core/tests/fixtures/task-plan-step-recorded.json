@@ -1,5 +1,5 @@
 {
-  "source": "docs/internals/741-live-replay-transcript.json",
+  "source": "internals/741-live-replay-transcript.json",
   "model": "openai-codex/gpt-6-luna",
   "session": "83c2f657-c4fd-5a09-a433-042a048022c6",
   "payloads": {

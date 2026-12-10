@@ -22,11 +22,11 @@ impl TypedTool for ExecStatusTool {
     type Params = ExecStatusParams;
 
     fn name(&self) -> &str {
-        "exec_status"
+        ego_core::tool_catalogue::EXEC_STATUS.name
     }
 
     fn description(&self) -> &str {
-        "Read bounded output and settlement for a background exec ID owned by this session. Use the ID returned by exec with background=true. A running status does not mean completion; use read_tool_result for any returned full-output reference"
+        "Read bounded output and settlement for a background exec ID owned by this session. Use the ID returned by exec with background=true. A running status does not mean completion; use read_tool_result for any returned full-output reference. Do not poll in a loop; use exec_monitor or the completion wake when available"
     }
 
     fn prepare_typed(
@@ -63,8 +63,7 @@ impl TypedTool for ExecStatusTool {
                 return Err(wrong_op(self.name()));
             };
             let status = io.background_status(id).map_err(ToolError::Process)?;
-            Ok(ToolResult::builtin(status.model_text())
-                .with_session_output(status.output_observation()))
+            Ok(ToolResult::builtin(status.model_text()))
         })
     }
 }

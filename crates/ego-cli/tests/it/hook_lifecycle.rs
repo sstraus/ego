@@ -362,7 +362,10 @@ where
         ego_core::state::SessionState::default(),
     ));
     SessionHookState::new(
-        HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue()),
+        HookLifecycleDispatcher::new(
+            HookRunner::new(|_| Box::pin(std::future::pending())),
+            hook_catalogue(),
+        ),
         journal,
         CancelToken::new(),
         std::time::Instant::now() + Duration::from_secs(30),
@@ -536,7 +539,10 @@ fn cli_owner_matrix_routes_each_declared_lifecycle_once_in_order() {
     let session = SessionId::new();
     let journal_port = RecordingPort::default();
     let invocation_port = RecordingPort::default();
-    let dispatcher = HookLifecycleDispatcher::new(HookRunner::new(), hook_catalogue());
+    let dispatcher = HookLifecycleDispatcher::new(
+        HookRunner::new(|_| Box::pin(std::future::pending())),
+        hook_catalogue(),
+    );
     for (_, lifecycle) in CLI_OWNERS {
         let occurrence = HookOccurrence::new(
             HookOccurrenceKey::new(lifecycle, HookOccurrenceOwner::Session { session }),
@@ -1044,7 +1050,7 @@ fn resume_uses_last_successful_session_model_switch() {
         ));
         let hooks = SessionHookState::new(
             HookLifecycleDispatcher::new(
-                HookRunner::new(),
+                HookRunner::new(|_| Box::pin(std::future::pending())),
                 HookCatalogue::admit_typed(&[], &[], Trust::Trusted).unwrap(),
             ),
             journal,

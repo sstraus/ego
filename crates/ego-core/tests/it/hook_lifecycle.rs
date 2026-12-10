@@ -1,6 +1,9 @@
 //! contract for lifecycle production at the real core owners (M4 S7).
 
+use crate::support::fixed_clock::FixedClock;
+
 use crate::common;
+use crate::common::pending_hook_deadline;
 
 use std::ffi::OsString;
 use std::sync::{
@@ -22,7 +25,7 @@ use ego_core::event::id::{EventId, ItemId, Producer, Seq, SessionId, TurnId};
 use ego_core::event::skill::{
     SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillSourceAuthority, SkillSourceLocation,
 };
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::evidence::{
     EvidenceAdmissionService, EvidenceKey, EvidenceRecord, EvidenceWrite, RunInvocationId,
 };
@@ -68,33 +71,8 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
-const LIFECYCLES: [HookLifecycle; 22] = [
-    HookLifecycle::SessionStart,
-    HookLifecycle::InstructionsLoaded,
-    HookLifecycle::UserPromptSubmit,
-    HookLifecycle::UserPromptExpansion,
-    HookLifecycle::PreToolUse,
-    HookLifecycle::PermissionRequest,
-    HookLifecycle::PermissionDenied,
-    HookLifecycle::PostToolUse,
-    HookLifecycle::PostToolUseFailure,
-    HookLifecycle::PostToolBatch,
-    HookLifecycle::PreModelSwitch,
-    HookLifecycle::PostModelSwitch,
-    HookLifecycle::SubagentStart,
-    HookLifecycle::SubagentStop,
-    HookLifecycle::Stop,
-    HookLifecycle::StopFailure,
-    HookLifecycle::Interrupt,
-    HookLifecycle::PreCompact,
-    HookLifecycle::PostCompact,
-    HookLifecycle::Elicitation,
-    HookLifecycle::ElicitationResult,
-    HookLifecycle::SessionEnd,
-];
-
 fn catalogue() -> HookCatalogue {
-    let source = LIFECYCLES
+    let source = HookLifecycle::ALL
         .iter()
         .map(|event| format!("[[hooks]]\nevent = \"{}\"\n[hooks.handler]\ntype = \"prompt\"\nprompt = \"continue\"\n", event.as_str()))
         .collect::<String>();
@@ -157,7 +135,7 @@ where
 {
     fn new(port: P) -> Self {
         Self {
-            inner: CoreHookRunner::new(),
+            inner: CoreHookRunner::new(pending_hook_deadline),
             port: Arc::new(port),
         }
     }
@@ -167,7 +145,7 @@ where
         I: IntoIterator<Item = HookStartedEvidence>,
     {
         Self {
-            inner: CoreHookRunner::new_with_durable_started(started),
+            inner: CoreHookRunner::new_with_durable_started(pending_hook_deadline, started),
             port: Arc::new(port),
         }
     }
@@ -394,12 +372,7 @@ impl SessionStore for Store {
     }
 }
 
-struct FixedClock;
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(1_787_000_000_000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(1_787_000_000_000);
 
 #[derive(Clone, Default)]
 struct NoProcess {
@@ -679,7 +652,7 @@ fn run_turn_with_catalogue<P: HookInvocationPort + Clone + 'static>(
     catalogue: HookCatalogue,
 ) -> (Vec<DomainEvent>, SessionState, usize) {
     let store = Store::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = CollectingSink::new();
     let generator = Arc::new(FakeGenerator::new(scripts));
     let gate = SharedBudgetGate::new(BudgetGate::new(ego_core::cost::Money::new(
@@ -747,7 +720,7 @@ fn run_turn_with_catalogue<P: HookInvocationPort + Clone + 'static>(
             source: Arc::new(GeneratorSource { generator }),
             gate,
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system: None,
                 identity: None,
                 token_ceiling: None,
@@ -772,7 +745,7 @@ fn run_turn_with_catalogue<P: HookInvocationPort + Clone + 'static>(
         )
         .expect("hook catalogue admission");
     let hook_state = SessionHookState::new(
-        HookLifecycleDispatcher::new(CoreHookRunner::new(), catalogue),
+        HookLifecycleDispatcher::new(CoreHookRunner::new(pending_hook_deadline), catalogue),
         turn.journal(),
         cancel.clone(),
         Instant::now() + Duration::from_secs(30),
@@ -876,7 +849,7 @@ fn completed_turn_does_not_run_interrupt_hook() {
 #[test]
 fn session_hook_state_binds_distinct_invokers_over_one_shared_catalogue_and_journal() {
     let store = Store::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = CollectingSink::new();
     let session = SessionId::new();
     let journal = SharedJournal::new(ego_core::turn::Journal::new(
@@ -888,7 +861,7 @@ fn session_hook_state_binds_distinct_invokers_over_one_shared_catalogue_and_jour
         SessionState::default(),
     ));
     let state = SessionHookState::new(
-        HookLifecycleDispatcher::new(CoreHookRunner::new(), catalogue()),
+        HookLifecycleDispatcher::new(CoreHookRunner::new(pending_hook_deadline), catalogue()),
         journal,
         CancelToken::new(),
         Instant::now() + Duration::from_secs(30),
@@ -940,11 +913,14 @@ fn session_hook_state_binds_distinct_invokers_over_one_shared_catalogue_and_jour
 fn dispatcher_accepts_every_admitted_lifecycle_once_in_deterministic_order() {
     let port = RecordingPort::default();
     let dispatcher = HookLifecycleDispatcher::new(
-        CoreHookRunner::new_with_durable_started(Vec::<HookStartedEvidence>::new()),
+        CoreHookRunner::new_with_durable_started(
+            pending_hook_deadline,
+            Vec::<HookStartedEvidence>::new(),
+        ),
         catalogue(),
     );
     let session = SessionId::new();
-    for lifecycle in LIFECYCLES {
+    for lifecycle in HookLifecycle::ALL {
         block_on(dispatcher.dispatch(
             &port,
             &port,
@@ -955,7 +931,7 @@ fn dispatcher_accepts_every_admitted_lifecycle_once_in_deterministic_order() {
         ))
         .expect("admitted lifecycle dispatch");
     }
-    assert_eq!(port.calls(), LIFECYCLES);
+    assert_eq!(port.calls(), HookLifecycle::ALL);
 }
 
 #[test]
@@ -1223,7 +1199,10 @@ fn runner_passes_one_complete_request_bound_to_the_durable_start() {
     .expect("matching occurrence");
     let port = RecordingPort::default();
     let dispatcher = HookLifecycleDispatcher::new(
-        CoreHookRunner::new_with_durable_started(Vec::<HookStartedEvidence>::new()),
+        CoreHookRunner::new_with_durable_started(
+            pending_hook_deadline,
+            Vec::<HookStartedEvidence>::new(),
+        ),
         catalogue,
     );
     block_on(dispatcher.dispatch(
@@ -1642,7 +1621,7 @@ fn every_accepted_lifecycle_replays_uncertainty_from_its_declared_phase() {
     state.apply(&fixture.admission(vec![admitted]));
 
     let mut dispositions = Vec::new();
-    for lifecycle in LIFECYCLES {
+    for lifecycle in HookLifecycle::ALL {
         let reached = fixture.reached(
             HookOccurrenceKey::new(lifecycle, HookOccurrenceOwner::Item { item: fixture.item }),
             ego_core::event::hook::HookSubject::Item { item: fixture.item },
@@ -1667,7 +1646,7 @@ fn every_accepted_lifecycle_replays_uncertainty_from_its_declared_phase() {
         dispositions.push((lifecycle, live.replay_disposition(), live.delivery()));
     }
 
-    assert_eq!(dispositions.len(), LIFECYCLES.len());
+    assert_eq!(dispositions.len(), HookLifecycle::ALL.len());
     for (lifecycle, disposition, delivery) in dispositions {
         match lifecycle.phase() {
             ego_core::event::hook::HookPhase::PreEffect => {
@@ -1706,7 +1685,10 @@ fn hook_dispatcher_rejects_hook_produced_reentry_before_owner_effect() {
     let event = occurrence(HookLifecycle::UserPromptSubmit, SessionId::new());
     let port = RecordingPort::default();
     let dispatcher = HookLifecycleDispatcher::new(
-        CoreHookRunner::new_with_durable_started(Vec::<HookStartedEvidence>::new()),
+        CoreHookRunner::new_with_durable_started(
+            pending_hook_deadline,
+            Vec::<HookStartedEvidence>::new(),
+        ),
         catalogue(),
     );
     let result = block_on(dispatcher.dispatch(

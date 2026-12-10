@@ -209,3 +209,46 @@ fn offline_wins_over_the_configured_opt_in() {
     let items = observed(&home, Probe::Offline);
     assert!(items[0].detail.to_string().contains("offline posture"));
 }
+
+#[test]
+fn a_probe_targets_the_configured_loopback_instance_not_its_builtin_template() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"[providers.instances.workstation]
+profile = "openai-compatible"
+base_url = "http://127.0.0.1:1234/v1/"
+
+[providers.instances.workstation.models.assistant]
+upstream_id = "served-model-id"
+contract = "chat-standard"
+
+[providers.instances.workstation.models.assistant.facts]
+schema_version = 6
+max_context_tokens = 32768
+max_output_tokens = 2048
+max_tools = 0
+supports_parallel_tool_calls = false
+reasoning_carryover = "unsupported"
+reasoning_efforts = { only = ["off"] }
+default_reasoning_effort = "off"
+cancel = "unsupported"
+cache = "none"
+transport = "sse"
+image_input = "unsupported"
+audio_input = "unsupported"
+
+[providers.instances.workstation.models.assistant.metering]
+kind = "unmetered"
+revision = "local-declared-v1"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        configured_targets(Some(home.path()), &|_| None).unwrap(),
+        vec![(
+            "workstation".to_owned(),
+            Url::parse("http://127.0.0.1:1234/v1/").unwrap()
+        )],
+    );
+}

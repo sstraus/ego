@@ -529,6 +529,10 @@ fn device_authorization_fixtures_supply_every_value_the_cli_polls_with() {
             .unwrap();
         assert_eq!(device.device_code, "device", "{id}");
         assert_eq!(device.verification_uri, "https://verify.example/", "{id}");
+        assert_eq!(
+            device.verification_link, "https://verify.example/?user_code=CODE",
+            "{id}"
+        );
         assert_eq!(device.interval_seconds, 3, "{id}");
     }
 
@@ -542,6 +546,23 @@ fn device_authorization_fixtures_supply_every_value_the_cli_polls_with() {
     assert_eq!(
         codex.verification_uri,
         "https://auth.openai.com/codex/device"
+    );
+}
+
+// Catches: the login line prints the bare verification page instead of the
+// server's complete link, or appends a second code to it.
+#[test]
+fn device_link_prefers_the_servers_complete_verification_uri() {
+    let device = built_in("xai-oauth")
+        .unwrap()
+        .read_device_authorization(TokenStatus::new(
+            200,
+            br#"{"device_code":"device","user_code":"Y33Q-AVW3","verification_uri":"https://accounts.x.ai/oauth2/device","verification_uri_complete":"https://accounts.x.ai/oauth2/device?code=Y33Q-AVW3"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        device.verification_link,
+        "https://accounts.x.ai/oauth2/device?code=Y33Q-AVW3"
     );
 }
 
@@ -589,6 +610,10 @@ fn pkce_and_user_code_flows_post_their_vendor_contracts() {
         )
         .unwrap();
     assert_eq!(user_code.user_code, "MINIMAX-CODE");
+    assert_eq!(
+        user_code.verification_link,
+        "https://verify.minimax.example/?user_code=MINIMAX-CODE"
+    );
 }
 
 #[test]

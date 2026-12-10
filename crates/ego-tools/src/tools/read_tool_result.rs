@@ -1,7 +1,9 @@
 //! `read_tool_result`: one bounded page from this session's complete process output.
 
+use std::sync::LazyLock;
+
 use ego_core::permit::{GuardedIo, Op, PrepareCtx, PreparedCall, ToolError, ToolResult, TypedTool};
-use ego_core::store::evidence::{EvidenceRead, EvidenceRef};
+use ego_core::store::evidence::{EVIDENCE_PAGE_BYTES, EvidenceRead, EvidenceRef};
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -25,11 +27,17 @@ impl TypedTool for ReadToolResult {
     type Params = ReadToolResultParams;
 
     fn name(&self) -> &str {
-        "read_tool_result"
+        ego_core::tool_catalogue::READ_TOOL_RESULT.name
     }
 
     fn description(&self) -> &str {
-        "Read one fixed 32 KiB page of process output owned by this session. Copy the exact full-output reference from a prior tool result and use original-byte offsets to continue; offset defaults to zero. Do not invent references"
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "Read one fixed {} KiB page of truncated tool output owned by this session (exec, MCP results, child answers). Copy the exact full-output reference from a prior tool result and use original-byte offsets to continue; offset defaults to zero. Do not invent references",
+                EVIDENCE_PAGE_BYTES / 1024
+            )
+        });
+        &DESCRIPTION
     }
 
     fn prepare_typed(

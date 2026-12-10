@@ -144,6 +144,8 @@ pub struct PreparedCompaction {
     pub(crate) title: Option<String>,
     pub(crate) goal: Option<GoalRecord>,
     pub(crate) plan: crate::plan::Plan,
+    /// Unsettled background execs the host hands to the successor session.
+    pub(crate) detached_execs: Vec<crate::event::id::DetachedExecId>,
     pub(crate) context_interval: Option<u32>,
     pub(crate) context_request: Option<crate::context::ContextRequest>,
 }
@@ -185,6 +187,7 @@ impl PreparedCompaction {
         .with_constraints(self.constraints.clone())
         .with_owner_sandbox_grants(&self.owner_sandbox_grants)
         .with_session_roots(&self.session_roots)
+        .with_detached_execs(&self.detached_execs)
         .with_title(self.title.clone())
         .with_goal(self.goal.as_ref())
         .with_plan(&self.plan)
@@ -692,6 +695,7 @@ mod transition_contract_tests {
             title: None,
             goal: None,
             plan: Default::default(),
+            detached_execs: Vec::new(),
             context_interval: None,
             context_request: None,
         }

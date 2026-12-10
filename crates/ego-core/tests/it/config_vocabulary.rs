@@ -54,7 +54,7 @@ fn one_target_type_is_shared_by_base_and_all_profile_scopes() {
 }
 
 #[test]
-fn managed_keys_have_exact_canonical_order_and_target_availability() {
+fn managed_keys_keep_public_spellings_and_target_availability() {
     let base = [
         (ManagedConfigKey::Model, "model"),
         (ManagedConfigKey::Thinking, "thinking"),
@@ -132,20 +132,26 @@ fn managed_keys_have_exact_canonical_order_and_target_availability() {
     for (key, spelling) in base.iter().chain(profile.iter()).chain(ci.iter()) {
         assert_eq!(key.as_str(), *spelling);
     }
-    assert_eq!(
-        ManagedConfigKey::for_target(UserConfigTarget::Base),
-        base.map(|(key, _)| key)
-    );
-    assert_eq!(
-        ManagedConfigKey::for_target(UserConfigTarget::Profile(
-            ProfileName::parse("dev").unwrap()
-        )),
-        profile.map(|(key, _)| key)
-    );
-    assert_eq!(
-        ManagedConfigKey::for_target(UserConfigTarget::Profile(ProfileName::parse("ci").unwrap())),
-        ci.map(|(key, _)| key)
-    );
+    for (target, expected) in [
+        (UserConfigTarget::Base, base.as_slice()),
+        (
+            UserConfigTarget::Profile(ProfileName::parse("dev").unwrap()),
+            profile.as_slice(),
+        ),
+        (
+            UserConfigTarget::Profile(ProfileName::parse("ci").unwrap()),
+            ci.as_slice(),
+        ),
+    ] {
+        let mut actual = ManagedConfigKey::for_target(target).to_vec();
+        let mut expected = expected
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]

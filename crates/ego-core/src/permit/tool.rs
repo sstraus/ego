@@ -1,7 +1,9 @@
 //! `Tool`, the dynamic-dispatch trait every tool implements, and `Typed<T>`,
 //! the adapter builtin tools use to get a `schemars`-derived JSON Schema and
-//! typed params for free (`ARCHITECTURE.md` §3.2).
+//! typed params for free (`ARCHITECTURE.md` ).
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -124,10 +126,7 @@ pub(super) fn bounded_diagnostic(message: &str) -> String {
     if message.len() <= MAX_TOOL_ERROR_DIAGNOSTIC_BYTES {
         return message.to_string();
     }
-    let mut end = MAX_TOOL_ERROR_DIAGNOSTIC_BYTES;
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(message, MAX_TOOL_ERROR_DIAGNOSTIC_BYTES);
     message[..end].to_string()
 }
 
@@ -243,10 +242,27 @@ pub struct ToolContentBlock {
     pub full_output: Option<EvidenceRef>,
 }
 
+// Above the largest explicit builtin preview (256 KiB for web_fetch), with
+// room for its source and other framing. Individual tools can budget less to
+// preserve their own structure, paging and omission notices.
+const BUILTIN_TEXT_BYTES: usize = 272 * 1024;
+
+fn bounded_builtin_text(mut text: String) -> String {
+    const MARKER: &str = "\n[builtin text result truncated]";
+    if text.len() > BUILTIN_TEXT_BYTES {
+        text.truncate(crate::text_bound::prefix(
+            &text,
+            BUILTIN_TEXT_BYTES - MARKER.len(),
+        ));
+        text.push_str(MARKER);
+    }
+    text
+}
+
 impl ToolContentBlock {
     pub fn builtin(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: bounded_builtin_text(text.into()),
             provenance: ToolOutputProvenance::Builtin,
             full_output: None,
         }
@@ -294,7 +310,7 @@ impl ToolContentBlock {
         } else if encoding == ToolOutputEncoding::Base64 {
             format!(
                 "[base64 head+tail preview; {omitted_bytes} bytes omitted between retained segments]\n{}\n[read_tool_result {full_output}]",
-                base64(&preview)
+                STANDARD.encode(&preview)
             )
         } else {
             format!(
@@ -372,8 +388,6 @@ pub struct ToolResult {
     model_projection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line_change: Option<LineChange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    before_image: Option<Box<BeforeImage>>,
     /// The session file checkpoint a builtin write created, so a rewind can
     /// find exactly the file changes after a turn. Journaled, never sent to
     /// the model.
@@ -382,14 +396,9 @@ pub struct ToolResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     file_writes: Vec<FileWriteEvidence>,
     /// Set by the turn loop when the admitted effect was a read-only inspection
-    /// of one session process. Absent in every record written before it existed,
-    /// which therefore stays ordinary work.
+    /// of one session process. Ordinary tool results omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     session_inspection: bool,
-    /// The output totals an admitted inspection read, set by the built-in status
-    /// read and kept by the turn loop only on an admitted inspection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    session_output: Option<super::SessionOutputObservation>,
     /// Set by the turn loop when the owner granted the root this call needed:
     /// the call did not run and is reissued after re-admission. Journaled for
     /// display, never sent to the model.
@@ -451,9 +460,6 @@ impl ToolResult {
         if let Some(projection) = &mut self.model_projection {
             *projection = values.mask(projection);
         }
-        if let Some(BeforeImage::Text(text)) = self.before_image.as_deref_mut() {
-            *text = values.mask(text);
-        }
         for file in &mut self.file_writes {
             if let Some(BeforeImage::Text(text)) = &mut file.before_image {
                 *text = values.mask(text);
@@ -479,11 +485,9 @@ impl ToolResult {
             provenance: ToolResultProvenance::Builtin,
             model_projection: None,
             line_change: None,
-            before_image: None,
             checkpoint: None,
             file_writes: Vec::new(),
             session_inspection: false,
-            session_output: None,
             reissue_after_grant: false,
         }
     }
@@ -520,16 +524,6 @@ impl ToolResult {
 
     pub(crate) fn set_session_inspection(&mut self, inspection: bool) {
         self.session_inspection = inspection;
-        if !inspection {
-            // Only an admitted inspection owns an output observation.
-            self.session_output = None;
-        }
-    }
-
-    /// Record the output totals the built-in status read observed.
-    pub fn with_session_output(mut self, observation: super::SessionOutputObservation) -> Self {
-        self.session_output = Some(observation);
-        self
     }
 
     pub fn with_line_change(mut self, change: LineChange) -> Self {
@@ -539,15 +533,6 @@ impl ToolResult {
 
     pub fn line_change(&self) -> Option<LineChange> {
         self.line_change
-    }
-
-    pub fn with_before_image(mut self, image: BeforeImage) -> Self {
-        self.before_image = Some(Box::new(image));
-        self
-    }
-
-    pub fn before_image(&self) -> Option<&BeforeImage> {
-        self.before_image.as_deref()
     }
 
     pub fn with_checkpoint(mut self, checkpoint: Option<String>) -> Self {
@@ -566,11 +551,9 @@ impl ToolResult {
             provenance: ToolResultProvenance::Builtin,
             model_projection: None,
             line_change: None,
-            before_image: None,
             checkpoint: None,
             file_writes: Vec::new(),
             session_inspection: false,
-            session_output: None,
             reissue_after_grant: false,
         }
     }
@@ -596,11 +579,9 @@ impl ToolResult {
             },
             model_projection: None,
             line_change: None,
-            before_image: None,
             checkpoint: None,
             file_writes: Vec::new(),
             session_inspection: false,
-            session_output: None,
             reissue_after_grant: false,
         }
     }
@@ -617,10 +598,6 @@ impl ToolResult {
             result.spill_output(store, run, call);
             self.content = vec![ToolContentBlock::builtin(result.visible_text().to_owned())];
         }
-    }
-
-    pub fn provenance_foreign_truncated(&self) -> bool {
-        matches!(&self.provenance, ToolResultProvenance::Foreign { result } if result.visible_truncated())
     }
 
     /// The image-bearing foreign result's ordered projection. The image list
@@ -770,17 +747,7 @@ fn head_tail_preview(
     let requested_head = budget / 2;
     let requested_tail = budget.saturating_sub(requested_head);
     let (head_len, tail_start) = match std::str::from_utf8(bytes) {
-        Ok(text) => {
-            let mut head = requested_head;
-            while head > 0 && !text.is_char_boundary(head) {
-                head -= 1;
-            }
-            let mut tail = bytes.len().saturating_sub(requested_tail);
-            while tail < bytes.len() && !text.is_char_boundary(tail) {
-                tail += 1;
-            }
-            (head, tail.max(head))
-        }
+        Ok(text) => crate::text_bound::head_tail(text, requested_head, requested_tail),
         Err(_) => (requested_head, bytes.len().saturating_sub(requested_tail)),
     };
     let omitted = tail_start.saturating_sub(head_len) as u64;
@@ -790,7 +757,7 @@ fn head_tail_preview(
         return (
             format!(
                 "[base64 head+tail preview; {omitted} bytes omitted between retained segments]\n{}\n[read_tool_result {reference}]",
-                base64(&retained)
+                STANDARD.encode(&retained)
             ),
             omitted,
             encoding,
@@ -820,34 +787,11 @@ fn render_bytes(bytes: &[u8], encoding: ToolOutputEncoding) -> String {
         ToolOutputEncoding::Utf8 => std::str::from_utf8(bytes)
             .expect("encoding was checked")
             .to_string(),
-        ToolOutputEncoding::Base64 => format!("[base64]\n{}", base64(bytes)),
+        ToolOutputEncoding::Base64 => format!("[base64]\n{}", STANDARD.encode(bytes)),
     }
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        output.push(ALPHABET[((word >> 18) & 0x3f) as usize] as char);
-        output.push(ALPHABET[((word >> 12) & 0x3f) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            ALPHABET[((word >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            ALPHABET[(word & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
-}
-
-/// One tool, dynamically dispatched (`ARCHITECTURE.md` §3.2): MCP tools are
+/// One tool, dynamically dispatched (`ARCHITECTURE.md` ): MCP tools are
 /// dynamic by nature, and boxing one trait beats a static registry macro
 /// plus a second registration mechanism for builtins.
 ///
@@ -857,7 +801,7 @@ fn base64(bytes: &[u8]) -> String {
 /// willingness to act: `io.read(p)` succeeds exactly when the permit covers
 /// `p`. Handing the permit over as well gave a tool a second, unchecked
 /// handle on its own grant, and gave a caller two values to pair — which is
-/// what `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §3 exists to
+/// what `docs/guides/permissions.md` exists to
 /// prevent. The permit now lives inside the `GuardedFs` and dies with it.
 pub trait Tool: Send + Sync {
     fn descriptor(&self) -> ToolDescriptor;
@@ -873,6 +817,17 @@ pub trait Tool: Send + Sync {
     }
 
     fn prepare(&self, params: Value, ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError>;
+
+    /// Prepare a call under its live run lifetime, before it is authorized.
+    fn prepare_for_run<'a>(
+        &'a self,
+        params: Value,
+        ctx: &'a PrepareCtx<'_>,
+        _cancel: &'a crate::turn::CancelToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> BoxFuture<'a, Result<PreparedCall, ToolError>> {
+        Box::pin(futures::future::ready(self.prepare(params, ctx)))
+    }
 
     fn execute<'a, 'io>(
         &'a self,
@@ -906,6 +861,16 @@ pub trait TypedTool: Send + Sync {
         ctx: &PrepareCtx<'_>,
     ) -> Result<PreparedCall, ToolError>;
 
+    fn prepare_typed_for_run<'a>(
+        &'a self,
+        params: Self::Params,
+        ctx: &'a PrepareCtx<'_>,
+        _cancel: &'a crate::turn::CancelToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> BoxFuture<'a, Result<PreparedCall, ToolError>> {
+        Box::pin(futures::future::ready(self.prepare_typed(params, ctx)))
+    }
+
     fn execute<'a, 'io>(
         &'a self,
         call: PreparedCall,
@@ -917,7 +882,7 @@ pub trait TypedTool: Send + Sync {
 
 /// Adapts any [`TypedTool`] into a [`Tool`]: derives the JSON Schema via
 /// `schemars`, and turns a parse failure into `ToolError::InvalidParams` —
-/// model feedback, not a panic (`ARCHITECTURE.md` §3.2).
+/// model feedback, not a panic (`ARCHITECTURE.md` ).
 pub struct Typed<T>(pub T);
 
 impl<T: TypedTool> Tool for Typed<T> {
@@ -938,56 +903,20 @@ impl<T: TypedTool> Tool for Typed<T> {
     }
 
     fn prepare(&self, params: Value, ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError> {
-        let params: T::Params = serde_path_to_error::deserialize(&params).map_err(|err| {
-            let detail = err.inner().to_string();
-            // Serde includes the entire value for a string type mismatch. The
-            // type and expected shape are useful; the string itself is not.
-            let mut parameter = None;
-            let detail = if let Some(variant) = detail.strip_prefix("unknown variant `") {
-                if let Some((value, expected)) = variant.rsplit_once("`, expected ") {
-                    // Flattened enums can lose their serde path. Recover the field
-                    // only when one top-level string uniquely matches the value.
-                    if let Some(object) = params.as_object() {
-                        let mut matches = object
-                            .iter()
-                            .filter(|(_, item)| item.as_str() == Some(value));
-                        if let Some((name, _)) = matches.next()
-                            && matches.next().is_none()
-                        {
-                            parameter = Some(name.as_str());
-                        }
-                    }
-                    format!("unknown variant; expected {expected}")
-                } else {
-                    "unknown variant".into()
-                }
-            } else if detail.starts_with("invalid type: string \"") {
-                match detail
-                    .rsplit_once("\", expected ")
-                    .map(|(_, expected)| expected)
-                {
-                    Some("a sequence") => "got a string; expected an array (not JSON text)".into(),
-                    Some(expected) => format!("got a string; expected {expected}"),
-                    None => "unexpected string".into(),
-                }
-            } else {
-                detail
-            };
-            let path = err.path().to_string();
-            let message = if path != "." {
-                format!("parameter `{path}`: {detail}")
-            } else if let Some(parameter) = parameter {
-                format!("parameter `{parameter}`: {detail}")
-            } else {
-                detail
-            };
-            let bounded = match message.char_indices().nth(160) {
-                Some((end, _)) => format!("{}…", &message[..end]),
-                None => message,
-            };
-            ToolError::InvalidParams(bounded)
-        })?;
-        self.0.prepare_typed(params, ctx)
+        self.0.prepare_typed(parse_params(&params)?, ctx)
+    }
+
+    fn prepare_for_run<'a>(
+        &'a self,
+        params: Value,
+        ctx: &'a PrepareCtx<'_>,
+        cancel: &'a crate::turn::CancelToken,
+        deadline: Option<std::time::Instant>,
+    ) -> BoxFuture<'a, Result<PreparedCall, ToolError>> {
+        match parse_params(&params) {
+            Ok(params) => self.0.prepare_typed_for_run(params, ctx, cancel, deadline),
+            Err(error) => Box::pin(futures::future::ready(Err(error))),
+        }
     }
 
     fn execute<'a, 'io>(
@@ -1000,6 +929,58 @@ impl<T: TypedTool> Tool for Typed<T> {
     {
         Box::pin(async move { self.0.execute(call, io).await.map(ToolExecution::Complete) })
     }
+}
+
+fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, ToolError> {
+    serde_path_to_error::deserialize(params).map_err(|err| {
+        let detail = err.inner().to_string();
+        // Serde includes the entire value for a string type mismatch. The
+        // type and expected shape are useful; the string itself is not.
+        let mut parameter = None;
+        let detail = if let Some(variant) = detail.strip_prefix("unknown variant `") {
+            if let Some((value, expected)) = variant.rsplit_once("`, expected ") {
+                // Flattened enums can lose their serde path. Recover the field
+                // only when one top-level string uniquely matches the value.
+                if let Some(object) = params.as_object() {
+                    let mut matches = object
+                        .iter()
+                        .filter(|(_, item)| item.as_str() == Some(value));
+                    if let Some((name, _)) = matches.next()
+                        && matches.next().is_none()
+                    {
+                        parameter = Some(name.as_str());
+                    }
+                }
+                format!("unknown variant; expected {expected}")
+            } else {
+                "unknown variant".into()
+            }
+        } else if detail.starts_with("invalid type: string \"") {
+            match detail
+                .rsplit_once("\", expected ")
+                .map(|(_, expected)| expected)
+            {
+                Some("a sequence") => "got a string; expected an array (not JSON text)".into(),
+                Some(expected) => format!("got a string; expected {expected}"),
+                None => "unexpected string".into(),
+            }
+        } else {
+            detail
+        };
+        let path = err.path().to_string();
+        let message = if path != "." {
+            format!("parameter `{path}`: {detail}")
+        } else if let Some(parameter) = parameter {
+            format!("parameter `{parameter}`: {detail}")
+        } else {
+            detail
+        };
+        let bounded = match message.char_indices().nth(160) {
+            Some((end, _)) => format!("{}…", &message[..end]),
+            None => message,
+        };
+        ToolError::InvalidParams(bounded)
+    })
 }
 
 #[cfg(test)]
@@ -1066,5 +1047,23 @@ mod line_change_tests {
         );
         let reloaded_old: ToolResult = serde_json::from_value(older).unwrap();
         assert_eq!(reloaded_old.line_change(), None);
+    }
+}
+
+#[cfg(test)]
+mod builtin_bound_tests {
+    use super::{BUILTIN_TEXT_BYTES, ToolContentBlock};
+
+    #[test]
+    fn builtin_text_cannot_exceed_budget_or_split_a_character() {
+        let input = "é".repeat(BUILTIN_TEXT_BYTES);
+        let block = ToolContentBlock::builtin(&input);
+        assert!(block.text.len() <= BUILTIN_TEXT_BYTES);
+        let prefix = block
+            .text
+            .strip_suffix("\n[builtin text result truncated]")
+            .unwrap();
+        assert!(input.starts_with(prefix));
+        assert!(BUILTIN_TEXT_BYTES - block.text.len() < 'é'.len_utf8());
     }
 }

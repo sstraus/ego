@@ -1,8 +1,8 @@
 //! contract for Story 053 user-config publication and OS credentials.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex};
 
 use ego_core::config::{
@@ -22,66 +22,7 @@ use ego_core::turn::{
 };
 use ego_tools::config::OsUserConfigStore;
 use ego_tools::credentials::OsGenerationPolicyCaptureStore;
-use ego_tools::store::{AtomicReplacePublication, OsIo, StoreIo};
 use sha2::{Digest, Sha256};
-
-struct FakeIo {
-    inner: OsIo,
-    bytes: Mutex<Option<Vec<u8>>>,
-    uncertain: bool,
-}
-
-impl FakeIo {
-    fn new() -> Self {
-        Self {
-            inner: OsIo,
-            bytes: Mutex::new(None),
-            uncertain: false,
-        }
-    }
-}
-
-impl StoreIo for FakeIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        *self.bytes.lock().expect("fake lock") = Some(bytes.to_vec());
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.replace_atomic(path, bytes)?;
-        if self.uncertain {
-            Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-                diagnostic: "uncertain".into(),
-            })
-        } else {
-            Ok(AtomicReplacePublication::PublishedDurably)
-        }
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
-}
 
 fn fixture(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("config.toml");
@@ -114,7 +55,7 @@ fn replacing_a_disabled_mcp_entry_keeps_it_disabled() {
         "[mcp.servers.managed]\ntransport = 'stdio'\ncommand = 'first'\nenabled = false\n",
     )
     .expect("fixture");
-    let io = FakeIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
     let name: McpServerName = "managed".parse().expect("name");
     for replacement in ["first", "second"] {
@@ -148,7 +89,7 @@ fn replacing_a_disabled_mcp_entry_keeps_it_disabled() {
 fn mcp_set_delete_and_tombstone_preserve_comments_order_and_unrelated_entries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = fixture(&dir);
-    let io = FakeIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
     let name: McpServerName = "managed".parse().expect("name");
     let set = UserConfigMutation::McpSet {
@@ -214,7 +155,7 @@ fn mcp_set_delete_and_tombstone_preserve_comments_order_and_unrelated_entries() 
 fn stale_compare_and_set_is_unpublished_and_publication_uncertainty_is_durable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = fixture(&dir);
-    let io = FakeIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
     let name: McpServerName = "managed".parse().expect("name");
     let stale = UserConfigMutation::McpDeleteUserEntry {
@@ -236,10 +177,10 @@ fn stale_compare_and_set_is_unpublished_and_publication_uncertainty_is_durable()
     };
     assert!(store.mutate(stale_set).is_err());
     assert_eq!(std::fs::read(&path).expect("read bytes"), before_stale_set);
-    let uncertain_io = FakeIo {
-        uncertain: true,
-        ..FakeIo::new()
-    };
+    let uncertain_io = FaultIo::new(|operation, _| match operation {
+        Operation::Publish => Fault::PublishUncertain("uncertain"),
+        _ => Fault::Pass,
+    });
     let uncertain_store = OsUserConfigStore::new(&uncertain_io, &path);
     let set = UserConfigMutation::McpSet {
         target: UserConfigTarget::Profile(ProfileName::parse("dev").unwrap()),
@@ -1250,7 +1191,7 @@ impl RecordingBackend {
 fn published_legacy_sse_profile_is_not_lost_on_configuration_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(&dir);
-    let io = FakeIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
     let mut http = ego_core::config::McpHttpConfig::new(
         "https://example.test/sse".parse::<url::Url>().unwrap(),

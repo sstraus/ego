@@ -5,6 +5,9 @@
 //! second parser or to manufacture a question id: the id passed to Elicitor
 //! is the persisted QuestionRequested envelope ItemId.
 
+use crate::support::fixed_clock::FixedClock;
+
+use crate::common::pending_hook_deadline;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +19,7 @@ use ego_core::cost::{Amount, CurrencyCode, MeteringRevision, Money};
 use ego_core::event::domain::{DomainEvent, EventKind, ExitReason};
 use ego_core::event::hook::{HookDecision, HookOutcome};
 use ego_core::event::id::ItemId;
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::evidence::{
     EvidenceAdmissionService, EvidenceError as AdmissionError, EvidenceKey, EvidenceRecord,
     EvidenceStore as AdmissionStore, EvidenceWrite, RunInvocationId,
@@ -230,10 +233,7 @@ impl SessionStore for MemoryStore {
         _expected_revision: Option<RunRevision>,
         _transaction: RunTransaction,
     ) -> Result<RunAppend, StoreError> {
-        Err(StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "this event-only fixture does not accept run transactions",
-        )))
+        Err(crate::support::event_only_store_error())
     }
 
     fn read(
@@ -248,13 +248,7 @@ impl SessionStore for MemoryStore {
     }
 }
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::EPOCH
-    }
-}
+const CLOCK: FixedClock = FixedClock(Timestamp::EPOCH);
 
 struct NoProcess;
 
@@ -518,7 +512,7 @@ pub(crate) fn bind_foreign_fixture<'session: 'turn, 'turn>(
 ) -> TurnLoop<'session, 'turn> {
     let state = SessionHookState::new(
         HookLifecycleDispatcher::new(
-            HookRunner::new(),
+            HookRunner::new(pending_hook_deadline),
             HookCatalogue::admit_typed(&[], &[], ego_core::config::Trust::Trusted)
                 .expect("empty hook catalogue"),
         ),
@@ -704,7 +698,7 @@ fn with_foreign_turn_request<R>(
     } else {
         MemoryStore::default()
     };
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = CollectingSink::new();
     let gate = SharedBudgetGate::new(BudgetGate::new(Money::new(
         "1000".parse::<Amount>().expect("amount"),
@@ -749,7 +743,7 @@ fn with_foreign_turn_request<R>(
             source,
             gate,
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system: None,
                 identity: None,
                 token_ceiling: None,
@@ -766,7 +760,7 @@ fn with_foreign_turn_request<R>(
     .with_elicitor(elicitor);
     let state = SessionHookState::new(
         HookLifecycleDispatcher::new(
-            HookRunner::new(),
+            HookRunner::new(pending_hook_deadline),
             HookCatalogue::admit_typed(&[], &[], ego_core::config::Trust::Trusted)
                 .expect("empty hook catalogue"),
         ),
@@ -827,7 +821,7 @@ fn unavailable_elicitor_persists_question_closes_unstarted_siblings_and_leaves_t
         AiEvent::Stop(StopReason::ToolUse),
     ]]));
     let store = MemoryStore::default();
-    let clock = FixedClock;
+    let clock = CLOCK;
     let sink = CollectingSink::new();
     let gate = SharedBudgetGate::new(BudgetGate::new(Money::new(
         "1000".parse::<Amount>().expect("amount"),
@@ -877,7 +871,7 @@ fn unavailable_elicitor_persists_question_closes_unstarted_siblings_and_leaves_t
             source,
             gate,
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system: None,
                 identity: None,
                 token_ceiling: None,
@@ -1210,7 +1204,7 @@ fn reconstructed_resume_without_captured_policy_fails_closed_before_settlement()
                 }),
                 gate,
                 config: TurnConfig {
-                    cache: ego_core::generator::capabilities::CacheRetention::Short,
+                    cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                     system: None,
                     identity: None,
                     token_ceiling: None,
@@ -1223,7 +1217,7 @@ fn reconstructed_resume_without_captured_policy_fails_closed_before_settlement()
             };
             let state = SessionHookState::new(
                 HookLifecycleDispatcher::new(
-                    HookRunner::new(),
+                    HookRunner::new(pending_hook_deadline),
                     HookCatalogue::admit_typed(&[], &[], ego_core::config::Trust::Trusted)
                         .expect("empty hook catalogue"),
                 ),
@@ -2046,4 +2040,106 @@ fn reopened_foreign_round_keeps_question_identity_and_completed_members() {
             );
         },
     );
+}
+
+#[test]
+fn opted_in_elicitor_exposes_intervention_through_the_real_turn_catalogue() {
+    // Catches: removing with_elicitor's capability propagation hides hands-on help
+    // even though the host opted in and the isolated descriptor test still passes.
+    struct Host(bool);
+    impl Elicitor for Host {
+        fn intervention_available(&self) -> bool {
+            self.0
+        }
+        fn elicit<'a>(
+            &'a self,
+            _question: ItemId,
+            _request: QuestionRequest,
+        ) -> BoxFuture<'a, Result<QuestionOutcome, ElicitorError>> {
+            Box::pin(async {
+                panic!("the model only receives the catalogue; no question is asked")
+            })
+        }
+    }
+
+    for opted_in in [false, true] {
+        let generator = Arc::new(FakeGenerator::new(vec![vec![AiEvent::Stop(
+            StopReason::Stop,
+        )]]));
+        let store = MemoryStore::default();
+        let clock = CLOCK;
+        let sink = CollectingSink::new();
+        let gate = SharedBudgetGate::new(BudgetGate::new(Money::new(
+            "1000".parse::<Amount>().expect("amount"),
+            CurrencyCode::new("USD").expect("currency"),
+        )));
+        let fs = FakeFs::default();
+        let process = NoProcess;
+        let evidence = NoEvidence;
+        let resolver = Arc::new(NoResolver);
+        let one_hop = Arc::new(NoHop);
+        let duplex = Arc::new(NoDuplex);
+        let registry = vec![RegisteredTool::HumanInput(Arc::new(AskQuestionTool))];
+        let tools = Tools::from_registry(
+            &registry,
+            ToolEffectPorts::new(
+                &fs,
+                &process,
+                &evidence,
+                resolver.clone(),
+                one_hop.clone(),
+                duplex.clone(),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let source = Arc::new(FixedSource {
+            generator: generator.clone(),
+        });
+        let mut turn = TurnLoop::new(
+            Session {
+                id: ego_core::event::id::SessionId::new(),
+                state: SessionState::default(),
+                store: &store,
+                evidence: &evidence,
+                clock: &clock,
+                sink: &sink,
+                cancel: CancelToken::new(),
+            },
+            GenerationRuntime {
+                policy_source: common::default_policy_source(),
+                source,
+                gate,
+                config: TurnConfig {
+                    cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
+                    system: None,
+                    identity: None,
+                    token_ceiling: None,
+                    retry: 0,
+                    fallbacks: Vec::new(),
+                },
+                admission: Arc::new(EvidenceAdmissionService::new()),
+                invocation: RunInvocationId::new(),
+                retry_pause: Arc::new(NoRetryPause),
+            },
+            tools,
+        )
+        .expect("budget gate is available")
+        .with_elicitor(Arc::new(Host(opted_in)));
+        let outcome = futures::executor::block_on(turn.run("Describe the available tools"))
+            .expect("turn completes");
+        assert!(outcome.ok);
+        let calls = generator.calls();
+        let descriptor = calls[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "ask_question")
+            .expect("ask_question offered to the model");
+        assert_eq!(
+            descriptor.parameters["properties"]
+                .get("intervention")
+                .is_some(),
+            opted_in,
+            "the real turn must expose intervention exactly when the attached host opts in"
+        );
+    }
 }

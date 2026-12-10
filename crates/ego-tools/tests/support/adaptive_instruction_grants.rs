@@ -4,9 +4,7 @@ use ego_core::permit::residual::ResidualWriteDesk;
 // Catches: a broad judge grant removes the native instruction-file write floor.
 #[test]
 fn adaptive_residual_directory_grant_keeps_nested_instructions_read_only() {
-    let Some(root) = isolated(
-        "adaptive_instruction_grants::adaptive_residual_directory_grant_keeps_nested_instructions_read_only",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let outside = root.join("home/Gits/other");

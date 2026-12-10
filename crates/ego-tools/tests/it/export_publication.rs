@@ -1,112 +1,13 @@
 //! contract for story 069 and story 070: sanitized artifact publication.
 
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::store_io::{Fault, FaultIo, Operation};
 
 use ego_core::run::RunId;
 use ego_core::store::run_artifact::{
     ArtifactPublication, PublishedRunArtifact, RunArtifactId, RunArtifactStore,
     RunArtifactStoreError,
 };
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, OsIo, StoreIo};
-
-struct BeforePublicationFailure;
-
-impl StoreIo for BeforePublicationFailure {
-    fn append_line(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, bytes)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, _path: &Path, _bytes: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("injected pre-publication failure"))
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        _path: &Path,
-        _bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        Err(io::Error::other("injected pre-publication failure"))
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
-}
-
-struct UncertainAfterWrite {
-    replace_calls: Arc<AtomicUsize>,
-    remove_calls: Arc<AtomicUsize>,
-}
-
-impl StoreIo for UncertainAfterWrite {
-    fn append_line(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, bytes)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.replace_calls.fetch_add(1, Ordering::SeqCst);
-        OsIo.replace_atomic(path, bytes)?;
-        Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-            diagnostic: "injected post-publication uncertainty".to_owned(),
-        })
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.remove_calls.fetch_add(1, Ordering::SeqCst);
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
-}
+use ego_tools::store::{JsonlStore, OsIo};
 
 fn run() -> RunId {
     "00000000-0000-0000-0000-000000000069.00000000-0000-0000-0000-000000000001"
@@ -147,7 +48,12 @@ fn prepublication_failure_leaves_no_sanitized_bundle_and_is_retry_safe() {
     let store = JsonlStore::new(
         root.path(),
         "/workspace",
-        Box::new(BeforePublicationFailure),
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Replace | Operation::Publish => {
+                Fault::Fail("injected pre-publication failure")
+            }
+            _ => Fault::Pass,
+        })),
     );
     assert!(matches!(
         store.publish(run(), artifact(b"bundle")),
@@ -192,24 +98,19 @@ fn identical_sanitized_bytes_are_idempotent_and_different_bytes_conflict() {
 #[test]
 fn postpublication_uncertainty_returns_typed_result_and_keeps_readable_bytes() {
     let root = tempfile::tempdir().expect("artifact root");
-    let replace_calls = Arc::new(AtomicUsize::new(0));
-    let remove_calls = Arc::new(AtomicUsize::new(0));
-    let store = JsonlStore::new(
-        root.path(),
-        "/workspace",
-        Box::new(UncertainAfterWrite {
-            replace_calls: Arc::clone(&replace_calls),
-            remove_calls: Arc::clone(&remove_calls),
-        }),
-    );
+    let io = FaultIo::new(|operation, _| match operation {
+        Operation::Publish => Fault::PublishUncertain("injected post-publication uncertainty"),
+        _ => Fault::Pass,
+    });
+    let store = JsonlStore::new(root.path(), "/workspace", Box::new(io.clone()));
     let bytes = br#"{"v":1,"records":[],"redactions":[]}"#;
     assert!(matches!(
         store.publish(run(), artifact(bytes)),
         Ok(ArtifactPublication::PublishedDurabilityUncertain { diagnostic })
             if diagnostic.contains("post-publication uncertainty")
     ));
-    assert_eq!(replace_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(remove_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(io.calls(Operation::Publish), 1);
+    assert_eq!(io.calls(Operation::Remove), 0);
     assert_eq!(
         store
             .read(run(), RunArtifactId::sanitized_bundle())

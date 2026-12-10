@@ -103,7 +103,12 @@ pub(crate) fn static_commands(argv: &[std::ffi::OsString]) -> Option<Vec<Vec<Str
                     .map(|child| {
                         if !matches!(
                             child.kind(),
-                            "command_name" | "word" | "number" | "string" | "raw_string"
+                            "command_name"
+                                | "word"
+                                | "number"
+                                | "string"
+                                | "raw_string"
+                                | "concatenation"
                         ) {
                             return None;
                         }
@@ -356,29 +361,27 @@ impl Walker<'_> {
 fn sensitive_path(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     [
-        ".env",
-        ".ssh",
-        ".aws",
-        ".netrc",
-        "keychain",
-        ".ego",
-        ".zshrc",
-        ".bashrc",
-        ".profile",
-        "agents.md",
-        "claude.md",
-        "wiz-codex",
-        "orchestration",
-        ".claude",
-        ".codex",
+        ".env", ".ssh", ".aws", ".netrc", "keychain", ".ego", ".zshrc", ".bashrc", ".profile",
     ]
     .iter()
+    .chain(crate::instruction_files::AGENT_HOMES)
     .any(|part| lower.contains(part))
+        || crate::instruction_files::NAMES
+            .iter()
+            .any(|name| lower.contains(&name.to_ascii_lowercase()))
 }
 
-// Only whole static literals qualify. Escapes, concatenation and expansion
-// require shell semantics that the read-only proof does not establish.
+// Only static literals qualify. Git format options can attach a single
+// quoted literal to an unquoted option name.
 fn proof_word(source: &str) -> Option<String> {
+    for prefix in ["--format=", "--pretty="] {
+        if let Some(value) = source.strip_prefix(prefix)
+            && value.starts_with(['\'', '"'])
+        {
+            let value = proof_word(value)?;
+            return git_format_value(&value).then(|| format!("{prefix}{value}"));
+        }
+    }
     let literal = if source.starts_with('\'') && source.ends_with('\'') && source.len() >= 2 {
         let inner = &source[1..source.len() - 1];
         (!inner.contains('\'')).then_some(inner)?
@@ -449,27 +452,14 @@ fn read_only_command(raw: &[String], relaxed: bool) -> bool {
                     .all(|word| matches!(word.as_str(), "-L" | "-P"))
         }
         "command" => words.get(1).is_some_and(|word| word == "-v") && words.len() == 3,
-        "git" => {
-            let Some(subcommand) = words.get(1) else {
-                return false;
-            };
-            match subcommand.as_str() {
-                // Repository configuration cannot be cloned in, and a write to it is
-                // refused or asked, so a helper it names is the owner's own and runs
-                // inside the sandbox.
-                "status" | "log" | "diff" | "show" if relaxed => {
-                    words[2..].iter().all(|word| git_inspect_word(word))
-                }
-                "config" if relaxed => git_config_read(&words[2..]),
-                "branch" => {
-                    words.len() == 2
-                        || words[2..].iter().all(|word| {
-                            matches!(word.as_str(), "--show-current" | "--list" | "-a" | "-r")
-                        })
-                }
-                _ => false,
-            }
-        }
+        "git" => git_read_only(
+            &words[1..],
+            if relaxed {
+                GitInspection::Sandboxed
+            } else {
+                GitInspection::Conservative
+            },
+        ),
         "sed" => print_only_sed(&words),
         "find" => words[1..].iter().all(|word| {
             !word.starts_with('-')
@@ -498,8 +488,94 @@ fn read_only_command(raw: &[String], relaxed: bool) -> bool {
     }
 }
 
-/// A `git status|log|diff|show` operand that cannot write, run a helper chosen
-/// on the command line, or change configuration. Revisions and paths pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitInspection {
+    Conservative,
+    Sandboxed,
+    Auto,
+}
+
+pub(super) fn git_development_inspection(words: &[String]) -> bool {
+    git_read_only(words, GitInspection::Auto)
+}
+
+fn git_read_only(words: &[String], scope: GitInspection) -> bool {
+    let Some((subcommand, args)) = words.split_first() else {
+        return false;
+    };
+    let auto = scope == GitInspection::Auto;
+    match subcommand.as_str() {
+        // Repository configuration cannot be cloned in, and a write to it is
+        // refused or asked, so a helper it names is the owner's own and runs
+        // inside the sandbox.
+        "status" | "log" | "diff" | "show" if scope != GitInspection::Conservative => {
+            args.iter().all(|word| {
+                git_inspect_word(word)
+                    || matches!(
+                        (subcommand.as_str(), word.as_str()),
+                        ("status", "-sb" | "-bs") | ("log", "-n")
+                    )
+            })
+        }
+        "config" if scope != GitInspection::Conservative => git_config_read(args),
+        // A branch operand can create a branch, even with -v.
+        "branch" => args.iter().all(|word| {
+            matches!(word.as_str(), "--show-current" | "--list" | "-a" | "-r")
+                || (auto && matches!(word.as_str(), "-v" | "-vv"))
+        }),
+        _ if auto => git_auto_inspection(subcommand, args),
+        _ => false,
+    }
+}
+
+/// Additional subcommands admitted for development in Auto.
+fn git_auto_inspection(subcommand: &str, args: &[String]) -> bool {
+    let flags: &[&str] = match subcommand {
+        "rev-parse" => &[
+            "--show-toplevel",
+            "--abbrev-ref",
+            "--short",
+            "--is-inside-work-tree",
+            "--git-dir",
+            "--verify",
+        ],
+        "grep" => &[
+            "-n",
+            "--line-number",
+            "-i",
+            "--ignore-case",
+            "-l",
+            "--files-with-matches",
+            "-w",
+            "--word-regexp",
+            "-e",
+            "-F",
+            "--fixed-strings",
+            "-c",
+            "--count",
+            "--cached",
+        ],
+        "blame" => &["-L", "--no-textconv"],
+        "ls-files" => &["--cached", "--others", "--exclude-standard"],
+        "ls-tree" => &["-r", "--name-only"],
+        "cat-file" => &["-t", "-e", "-p", "-s"],
+        "for-each-ref" => &[],
+        "merge-base" => &["--is-ancestor", "--all", "-a"],
+        "rev-list" => &["--count", "--all", "--merges", "--no-merges"],
+        "describe" => &["--all", "--tags", "--always"],
+        "shortlog" => &["-s", "-n", "--all"],
+        _ => return false,
+    };
+    args.iter().all(|word| {
+        !word.starts_with('-')
+            || word == "--"
+            || flags.contains(&word.as_str())
+            || (subcommand == "for-each-ref" && word.starts_with("--sort="))
+    })
+}
+
+/// A Git inspection operand that cannot write, run a helper chosen on the
+/// command line, or change configuration. Revisions and paths pass.
 fn git_inspect_word(word: &str) -> bool {
     if !word.starts_with('-') {
         return true;
@@ -535,11 +611,7 @@ fn git_inspect_word(word: &str) -> bool {
     ) || word
         .strip_prefix("--pretty=")
         .or_else(|| word.strip_prefix("--format="))
-        .is_some_and(|value| {
-            value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "%-_:".contains(c))
-        })
+        .is_some_and(git_format_value)
         || word.strip_prefix("--color=").is_some_and(|v| v == "never")
         || word
             .strip_prefix('-')
@@ -552,25 +624,26 @@ fn git_inspect_word(word: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// `git config` that only reads: `--get`, `--get-all` or `--list` over the
-/// local, global, system or worktree scope. Any other flag (`--file`, `--add`,
-/// `--unset`, `--edit`) or a bare `key value` pair is a write.
+fn git_format_value(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "%-_: ".contains(c))
+}
+
+/// Git config queries over the standard scopes. Alternate files, editor
+/// invocation, and writes are outside the proof.
 fn git_config_read(rest: &[String]) -> bool {
-    let reads = rest
-        .iter()
-        .any(|word| matches!(word.as_str(), "--get" | "--get-all" | "--list" | "-l"));
+    let actions = ["--get", "--get-all", "--get-regexp", "--list", "-l"];
+    let reads = rest.iter().any(|word| actions.contains(&word.as_str()));
     let keys = rest.iter().filter(|word| !word.starts_with('-')).count();
     reads
         && keys <= 1
         && rest.iter().all(|word| {
             !word.starts_with('-')
+                || actions.contains(&word.as_str())
                 || matches!(
                     word.as_str(),
-                    "--get"
-                        | "--get-all"
-                        | "--list"
-                        | "-l"
-                        | "--local"
+                    "--local"
                         | "--global"
                         | "--system"
                         | "--worktree"
@@ -1142,10 +1215,7 @@ pub fn redact_text(text: &str) -> String {
 
 fn bounded(mut text: String) -> String {
     if text.len() > MAX_DISPLAY_BYTES {
-        let mut end = MAX_DISPLAY_BYTES - "…[truncated]".len();
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = crate::text_bound::prefix(&text, MAX_DISPLAY_BYTES - "…[truncated]".len());
         text.truncate(end);
         text.push_str("…[truncated]");
     }
@@ -1290,6 +1360,28 @@ mod tests {
             assert_eq!(redact_atom(value), expected);
         }
     }
+    // A name added to ambient discovery must immediately participate in the shell and file-tool floors.
+    #[test]
+    fn shared_instruction_names_reach_discovery_shell_and_write_floor() {
+        let root = std::path::Path::new("/workspace");
+        let candidates =
+            crate::config::plan(root, root, &crate::config::Selection::Ambient).unwrap();
+        for name in crate::instruction_files::NAMES {
+            let path = root.join(name);
+            assert!(candidates.contains(&path), "{name}");
+            assert!(super::sensitive_path(&format!("./{name}")), "{name}");
+            assert!(
+                super::super::write_floor::is_control_path(&crate::permit::CanonPath::new(path)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_orchestration_source_path_keeps_read_only_proof() {
+        assert!(shell("cat src/orchestration/x.rs").read_only);
+    }
+
     #[test]
     fn read_only_shell_proof_does_not_allow_write_flags_or_secret_reads() {
         for source in [

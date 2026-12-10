@@ -128,8 +128,8 @@ fn plain_resume_after_a_provider_switch_continues_on_the_new_provider_account() 
     assert!(!header_values(&anthropic[0]).contains(OPENAI_ONE));
 }
 
-/// Catches: the advertised `--account N` retry is rejected or ignored for a provider change,
-/// or selects an account that is not the numbered one.
+/// Catches: the `--account N` choice is rejected or ignored for a provider change, selects an
+/// account that is not the numbered one, or the unselected default is not account 1.
 #[test]
 fn the_account_retry_in_the_refusal_selects_the_numbered_account() {
     let places = Places::new();
@@ -151,13 +151,23 @@ fn the_account_retry_in_the_refusal_selects_the_numbered_account() {
     for session in sessions {
         seed(&places, &stub, session);
     }
-    let before = stub.requests().len();
-    let refused = ego(&places, &stub)
+    // Without --account, the provider change uses numbered account 1.
+    let unselected = ego(&places, &stub)
         .subcommand("resume")
         .args([sessions[0], "--model", MODEL, "Retry."])
         .run();
-    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
-    assert_eq!(stub.requests().len(), before, "refusal reached HTTP");
+    assert!(
+        unselected.stderr.contains("the provider returned HTTP 400"),
+        "{}",
+        unselected.stderr
+    );
+    assert_eq!(
+        requests_to(&stub, "/responses")
+            .last()
+            .and_then(|request| request.headers.get("authorization"))
+            .map(String::as_str),
+        Some(format!("Bearer {OPENAI_ONE}").as_str())
+    );
 
     let mut keys = Vec::new();
     for (session, number) in sessions.iter().zip(["1", "2"]) {

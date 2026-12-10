@@ -175,7 +175,7 @@ pub fn render(request: &CodeIntelRequest, answer: &Answer) -> String {
         Answer::Diagnostics { published, items } => {
             if !published {
                 return format!(
-                    "the language server published no diagnostics for {} before the wait ended; this does not mean the file has no problems",
+                    "the language server published no diagnostics with a matching document version for {} before the wait ended; this does not mean the file has no problems",
                     request.path
                 );
             }

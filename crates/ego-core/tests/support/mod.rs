@@ -1,5 +1,4 @@
 //! Shared advisory request fixture; execution evidence stays with each scenario.
-#![allow(dead_code)]
 
 use ego_core::config::{Mode, ModelRef};
 use ego_core::generator::types::GenRequest;
@@ -65,4 +64,32 @@ pub fn judge_request(call: &PreparedCall, context: &JudgeTaskContext) -> GenRequ
         context,
         None,
     )
+}
+
+pub use ego_test_support::fixed_clock;
+pub mod hook_journal;
+
+use ego_core::run::RunRevision;
+use ego_core::store::session_store::StoreError;
+
+pub fn event_only_store_error() -> StoreError {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this event-only fixture does not accept run transactions",
+    )
+    .into()
+}
+
+pub fn last_run_revision(
+    entries: &[ego_core::store::session_store::SessionEntry],
+) -> Option<RunRevision> {
+    use ego_core::store::session_store::SessionEntry;
+
+    entries.iter().rev().find_map(|entry| match entry {
+        SessionEntry::RunTransaction(transaction) => Some(transaction.revision()),
+        SessionEntry::Event(_)
+        | SessionEntry::Evidence(_)
+        | SessionEntry::NoticeDelivered(_)
+        | SessionEntry::ModelSelected(_) => None,
+    })
 }

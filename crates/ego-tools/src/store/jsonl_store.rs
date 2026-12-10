@@ -1,5 +1,5 @@
 //! `JsonlStore`: the filesystem `SessionStore` — a JSONL event log plus a
-//! JSON manifest, per session directory (`ARCHITECTURE.md` §5).
+//! JSON manifest, per session directory (`ARCHITECTURE.md` ).
 //!
 //! ```text
 //! <root>/<session-id>/
@@ -37,7 +37,8 @@ use ego_core::session_lifecycle::{
 use ego_core::state::{PauseState, SessionState};
 use ego_core::store::blob::{BlobError, BlobRef, BlobStore};
 use ego_core::store::codec::{
-    CODEC_VERSION, CodecError, Header, StoreLine, decode_line, encode_header, encode_record,
+    CodecError, Header, StoreLine, StoreRecord, decode_line, encode_header, encode_record,
+    is_readable_codec,
 };
 use ego_core::store::session_store::{
     SessionEntry, SessionMeta, SessionProfiles, SessionStore, StoreError,
@@ -49,7 +50,11 @@ use super::blob::SessionBlobStore;
 use super::catalogue::{SessionTable, discard_if_corrupt};
 use super::io::{AtomicReplacePublication, SessionLogWriter, StoreIo, tmp_path_for};
 use super::lease::Lease;
-use super::snapshot::{SNAPSHOT_VERSION, Snapshot, SnapshotRejection, validate};
+use super::snapshot::{self, LogPrefix, SnapshotRejection};
+use super::writer::OpenError;
+
+// Bound replay work by applied event count, independently of session activity.
+const SNAPSHOT_EVERY: usize = 500;
 
 /// Filesystem-private cache projection. The public store port exposes only
 /// [`SessionMeta`]; execution and admitted-hook evidence remain internal log
@@ -139,7 +144,7 @@ impl RunManifest {
             evidence.run_contexts().iter().any(|context| {
                 matches!(
                     context.config(),
-                    ConfigProvenance::Resolved { profile: Some(profile) } if profile.name == "ci"
+                    ConfigProvenance::Resolved { profile: Some(profile) } if ego_core::config::is_ci(Some(&profile.name))
                 )
             })
         }
@@ -263,10 +268,6 @@ struct RunLogState {
 /// the overwhelmingly common path where nothing was wrong.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Repair {
-    /// Whether the session image was migrated between codec versions. This is
-    /// distinct from tail repair: a clean migration changes the header and
-    /// physical positions, but drops no bytes or lines.
-    pub migrated: bool,
     /// Bytes cut from a torn tail.
     pub truncated_bytes: u64,
     /// Lines those bytes contained — a torn final line counts as one.
@@ -291,7 +292,7 @@ impl Repair {
 /// line at index 0 has established a valid prefix of zero bytes, and a
 /// caller that then truncates to that length deletes the entire session —
 /// which is what this store did, reporting it as an ordinary `Repair`. See
-/// `docs/internals/decisions/2026-08-21-a-header-the-repair-must-not-delete.md` §1.
+/// `ARCHITECTURE.md`.
 ///
 /// So the header is answered here, before anything is allowed to remove a
 /// byte. `read` and `recover` both come through this function so the two
@@ -320,7 +321,7 @@ fn decoded_header(bytes: &[u8]) -> Result<Option<(Header, usize)>, StoreError> {
 
 fn header_end(bytes: &[u8]) -> Result<Option<usize>, StoreError> {
     match decoded_header(bytes)? {
-        Some((header, end)) if header.v == CODEC_VERSION => Ok(Some(end)),
+        Some((header, end)) if is_readable_codec(header.v) => Ok(Some(end)),
         // ADR §3. Nothing compared `v` before, so a log written by a later
         // build was read as though it were this version's.
         Some((header, _)) => Err(StoreError::UnsupportedLog { found: header.v }),
@@ -347,16 +348,11 @@ fn header_end(bytes: &[u8]) -> Result<Option<usize>, StoreError> {
 /// bytes that happened to parse.
 fn valid_prefix(bytes: &[u8], start: usize) -> (usize, usize) {
     let mut end = start;
-
-    while end < bytes.len() {
-        let Some(offset) = bytes[end..].iter().position(|&b| b == b'\n') else {
-            break; // torn final line: no terminating newline
-        };
-        match decode_line(&bytes[end..end + offset]) {
-            Ok(StoreLine::Record(_) | StoreLine::Unknown(_)) => {}
-            _ => break,
+    for (range, record) in records(bytes, start, UnknownPolicy::Preserve) {
+        if record.is_err() {
+            break;
         }
-        end += offset + 1;
+        end = range.end;
     }
 
     // Count what is being discarded, in lines rather than just bytes, so a
@@ -396,38 +392,102 @@ fn lifecycle_publication(
     }
 }
 
-fn accept_physical_position(current: &mut Seq, actual: Seq) -> Result<(), StoreError> {
-    let expected = current.next();
-    if actual != expected {
-        return Err(invalid_log(format!(
-            "session record position is not contiguous: expected {expected:?}, found {actual:?}"
-        )));
-    }
-    Ok(())
+enum RecordError {
+    Codec(CodecError),
+    Torn,
+    Header,
+    Position { expected: Seq, actual: Seq },
+    Unknown(String),
 }
 
-/// Validate the positions this codec can see. An unknown current record is kept
-/// verbatim by recovery; because its position is opaque to this build, later
-/// records cannot be ordered relative to it and validation stops there.
-fn validate_physical_positions<'a>(
-    lines: impl Iterator<Item = &'a [u8]>,
-) -> Result<(), StoreError> {
-    let mut current = Seq::ZERO;
-    for line in lines {
-        match decode_line(line) {
-            Ok(StoreLine::Record(record)) => {
-                accept_physical_position(&mut current, record.seq)?;
-            }
-            Ok(StoreLine::Unknown(_)) => break,
-            Ok(StoreLine::Header(_)) => {
-                return Err(invalid_log(
-                    "unexpected header record past the log's first line",
-                ));
-            }
-            Err(error) => return Err(error.into()),
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Codec(error) => error.fmt(f),
+            Self::Torn => f.write_str("session log has a torn tail"),
+            Self::Header => f.write_str("session log contains a second header"),
+            Self::Position { expected, actual } => write!(
+                f,
+                "session record position is not contiguous: expected {expected:?}, found {actual:?}"
+            ),
+            Self::Unknown(reason) => write!(f, "unknown session record: {reason}"),
         }
     }
-    Ok(())
+}
+
+impl From<RecordError> for StoreError {
+    fn from(error: RecordError) -> Self {
+        match error {
+            RecordError::Codec(error) => Self::Codec(error),
+            error => invalid_log(error.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnknownPolicy {
+    /// Recovery must not truncate an opaque complete physical record. It
+    /// cannot replay it, but can distinguish it from a torn write.
+    Preserve,
+    Reject,
+}
+
+fn records(
+    bytes: &[u8],
+    start: usize,
+    unknown: UnknownPolicy,
+) -> impl Iterator<
+    Item = (
+        std::ops::Range<usize>,
+        Result<Option<StoreRecord>, RecordError>,
+    ),
+> + '_ {
+    let mut end = start;
+    bytes[start..]
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(move |line| {
+            let at = end;
+            end += line.len();
+            let record = match line.strip_suffix(b"\n") {
+                None => Err(RecordError::Torn),
+                Some(line) => match decode_line(line) {
+                    Ok(StoreLine::Record(record)) => Ok(Some(record)),
+                    Ok(StoreLine::Unknown(_)) if matches!(unknown, UnknownPolicy::Preserve) => {
+                        Ok(None)
+                    }
+                    Ok(StoreLine::Unknown(_)) => {
+                        Err(RecordError::Unknown("unrecognized record shape".to_owned()))
+                    }
+                    Ok(StoreLine::Header(_)) => Err(RecordError::Header),
+                    Err(error) => Err(RecordError::Codec(error)),
+                },
+            };
+            (at..end, record)
+        })
+}
+
+fn entries(
+    bytes: &[u8],
+    start: usize,
+    mut position: Seq,
+) -> impl Iterator<Item = (usize, Seq, Result<SessionEntry, RecordError>)> + '_ {
+    records(bytes, start, UnknownPolicy::Reject).map(move |(range, record)| {
+        // The streaming reader can report one corrupt line and decode the
+        // next physical slot. Strict projections stop at the first error.
+        let expected = position.next();
+        let entry = record.and_then(|record| {
+            let record = record.expect("strict records reject opaque lines");
+            if record.seq != expected {
+                return Err(RecordError::Position {
+                    expected,
+                    actual: record.seq,
+                });
+            }
+            serde_json::from_str(record.payload.get())
+                .map_err(|error| RecordError::Unknown(error.to_string()))
+        });
+        (range.start, expected, entry)
+    })
 }
 
 /// A `SessionId`'s value, as a plain hyphenated UUID string.
@@ -443,21 +503,6 @@ fn session_dir_name(id: &SessionId) -> String {
         serde_json::Value::String(s) => s,
         other => unreachable!("SessionId did not serialise as a JSON string: {other}"),
     }
-}
-
-/// Split a whole log's bytes into lines (each without its trailing
-/// newline), tolerating one trailing newline at end-of-file.
-///
-/// Mirrors `ego_core::store::codec::decode_log`'s own splitting, duplicated
-/// rather than called because that function stops at the first line that
-/// fails to decode; `JsonlStore::read` must not — see `SessionStore::read`'s
-/// doc comment on why a per-line failure cannot abort the stream.
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    if lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines
 }
 
 /// Full session snapshots can clear an account; sparse run choices inherit it.
@@ -517,13 +562,15 @@ impl ManifestProjection {
         }
     }
 
-    fn apply(&mut self, entry: SessionEntry) {
+    fn apply(&mut self, entry: SessionEntry, reduce_event: bool) {
         apply_connection_selection(&mut self.facts.connection, &entry);
         match entry {
             SessionEntry::Event(event) => {
                 self.reachable_blobs.extend(event.kind.blob_references());
                 self.facts.last_ts = Some(event.env.ts);
-                self.state.apply(&event);
+                if reduce_event {
+                    self.state.apply(&event);
+                }
                 match event.kind {
                     EventKind::SessionDeleted => self.facts.deleted = true,
                     EventKind::CompactionSeeded {
@@ -579,13 +626,17 @@ impl ManifestProjection {
     }
 
     fn facts(&self) -> Result<LogManifestFacts, StoreError> {
+        self.facts_for(&self.state)
+    }
+
+    fn facts_for(&self, state: &SessionState) -> Result<LogManifestFacts, StoreError> {
         let mut facts = self.facts.clone();
         facts.evidence = ManifestEvidence::from_records(&self.evidence_records)
             .map_err(|error| invalid_log(error.to_string()))?;
-        facts.title = self.state.title.clone();
-        facts.summary = self.state.summary.clone();
-        facts.summary_failures = self.state.summary_failures;
-        facts.pause = self.state.pause;
+        facts.title = state.title.clone();
+        facts.summary = state.summary.clone();
+        facts.summary_failures = state.summary_failures;
+        facts.pause = state.pause;
         Ok(facts)
     }
 }
@@ -598,42 +649,25 @@ fn log_manifest_facts_and_messages(
     log: &[u8],
     mut markers: Option<&mut CatalogueMarkers>,
 ) -> Result<Option<LogManifestFacts>, StoreError> {
-    let mut lines = split_lines(log).into_iter();
-    let Some(header_line) = lines.next() else {
+    let Some((header, start)) = decoded_header(log)? else {
         return Ok(None);
-    };
-    let header = match decode_line(header_line) {
-        Ok(StoreLine::Header(header)) => header,
-        _ => return Ok(None),
     };
     let mut projection = ManifestProjection::new(&header);
     let mut sequence = Seq::ZERO;
-    for line in lines {
-        let record = match decode_line(line)? {
-            StoreLine::Record(record) => record,
-            StoreLine::Unknown(_) => {
-                return Err(invalid_log("unknown record in the valid session prefix"));
-            }
-            StoreLine::Header(_) => {
-                return Err(invalid_log(
-                    "unexpected header record past the log's first line",
-                ));
-            }
-        };
-        let entry = serde_json::from_str::<SessionEntry>(record.payload.get()).map_err(|error| {
-            invalid_log(format!(
-                "session {} has an unknown payload in the valid session prefix at record {}: {error}",
-                header.session, record.seq
-            ))
+    for (_, position, entry) in entries(log, start, Seq::ZERO) {
+        let entry = entry.map_err(|error| match error {
+            RecordError::Unknown(reason) => invalid_log(format!(
+                "session {} has an unknown payload at physical record {position}: {reason}",
+                header.session,
+            )),
+            error => error.into(),
         })?;
         if let Some(markers) = markers.as_deref_mut() {
             match &entry {
                 SessionEntry::Event(event) => {
                     sequence = sequence.max(event.env.seq);
                     match &event.kind {
-                        EventKind::UserPrompt { .. }
-                        | EventKind::AssistantDelta { .. }
-                        | EventKind::AssistantMessage { .. } => {
+                        EventKind::UserPrompt { .. } | EventKind::AssistantMessage { .. } => {
                             if let Some(item) = event.env.item {
                                 markers.messages.push((event.env.seq, item));
                             }
@@ -677,7 +711,7 @@ fn log_manifest_facts_and_messages(
                 _ => {}
             }
         }
-        projection.apply(entry);
+        projection.apply(entry, true);
     }
     projection.facts().map(Some)
 }
@@ -694,37 +728,39 @@ struct RunCursor {
 
 impl RunCursor {
     fn reduce_suffix(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-            return Err(invalid_log("session log has a torn tail"));
-        }
-        for line in split_lines(bytes) {
-            let record = match decode_line(line)? {
-                StoreLine::Record(record) => record,
-                _ => {
-                    return Err(invalid_log(
-                        "cannot compare a run revision across an unknown record",
-                    ));
-                }
-            };
-            accept_physical_position(&mut self.run.last_position, record.seq)?;
-            let entry: SessionEntry = serde_json::from_str(record.payload.get())
-                .map_err(|error| invalid_log(error.to_string()))?;
-            if let SessionEntry::RunTransaction(transaction) = &entry {
-                let expected = self
-                    .run
-                    .revision
-                    .map(RunRevision::next)
-                    .unwrap_or(RunRevision::new(1));
-                if transaction.revision() != expected {
-                    return Err(invalid_log("run transaction revisions are not contiguous"));
-                }
-                self.run.revision = Some(transaction.revision());
-            }
-            self.projection.apply(entry);
-        }
+        reduce_run_records(bytes, &mut self.run, &mut self.projection, 0)?;
         self.offset += bytes.len() as u64;
         Ok(())
     }
+}
+
+fn reduce_run_records(
+    bytes: &[u8],
+    run: &mut RunLogState,
+    projection: &mut ManifestProjection,
+    skip_bytes: usize,
+) -> Result<usize, StoreError> {
+    let mut applied = 0;
+    for (offset, position, entry) in entries(bytes, 0, run.last_position) {
+        let entry = entry?;
+        run.last_position = position;
+        let reduce_event = offset >= skip_bytes;
+        if let SessionEntry::RunTransaction(transaction) = &entry {
+            let expected = run
+                .revision
+                .map(RunRevision::next)
+                .unwrap_or(RunRevision::new(1));
+            if transaction.revision() != expected {
+                return Err(invalid_log("run transaction revisions are not contiguous"));
+            }
+            run.revision = Some(transaction.revision());
+        }
+        if reduce_event && matches!(entry, SessionEntry::Event(_)) {
+            applied += 1;
+        }
+        projection.apply(entry, reduce_event);
+    }
+    Ok(applied)
 }
 
 /// Exists only while the session writer lease is held. The mutex orders local
@@ -738,8 +774,6 @@ pub(super) struct AppendState {
 struct CachedWriter {
     id: SessionId,
     cursor: AppendCursor,
-    snapshot_revision: Option<super::FileRevision>,
-    snapshot: Option<SnapshotRejection>,
     reachable_blobs: Vec<BlobRef>,
 }
 
@@ -765,6 +799,32 @@ struct AppendCursor {
     // Derived by the existing reducer, never an authority separate from the log.
     // This avoids replaying the growing log for every turn-boundary synopsis.
     state: Option<SessionState>,
+    events_since_snapshot: usize,
+    log_prefix: LogPrefix,
+    snapshot_revision: Option<super::FileRevision>,
+    snapshot_rejection: Option<SnapshotRejection>,
+}
+
+struct SnapshotReplay {
+    state: SessionState,
+    rejection: Option<SnapshotRejection>,
+    applied: usize,
+    prefix: Option<LogPrefix>,
+}
+
+impl AppendCursor {
+    fn record_appended(&mut self, position: Seq, line: &[u8], entry: SessionEntry) {
+        if let Some(run) = &mut self.run
+            && run.offset == self.log_prefix.end as u64
+        {
+            // The leased reducer is already current. Advance the other facts
+            // alongside it so a warm reopen does not read or reduce these records.
+            run.projection.apply(entry, false);
+            run.run.last_position = position;
+            run.offset += line.len() as u64 + 1;
+        }
+        self.log_prefix.append_line(line);
+    }
 }
 
 /// The filesystem `SessionStore`. Real I/O goes through the injected
@@ -1068,44 +1128,28 @@ impl JsonlStore {
         &self,
         id: &SessionId,
     ) -> Result<RwLock<std::fs::File>, StoreError> {
-        let lock_path = self.events_lock_path(id);
-        let open = || {
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-        };
-        let file = match open() {
-            Ok(file) => file,
+        match self.open_events_lock_in_session(id) {
+            Ok(lock) => Ok(lock),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = lock_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                open()?
+                fs::create_dir_all(self.session_dir(id))?;
+                Ok(self.open_events_lock_in_session(id)?)
             }
-            Err(error) => return Err(error.into()),
-        };
-        Ok(RwLock::new(file))
+            Err(error) => Err(error.into()),
+        }
     }
 
-    pub(super) fn retain_appender(
+    /// Open the events lock without creating a missing session directory.
+    pub(super) fn open_events_lock_in_session(
         &self,
         id: &SessionId,
-        replayed: &SessionState,
-    ) -> Result<Arc<Mutex<AppendState>>, StoreError> {
-        let mut lock = self.open_events_lock(id)?;
-        let guard = lock.write()?;
-        let cursor = AppendCursor {
-            state: Some(replayed.clone()),
-            // Indexing is an optimization. Keep the established open behavior
-            // for adapters or logs that cannot supply a validated run index.
-            run: self.read_run_cursor(id).ok().flatten(),
-            ..AppendCursor::default()
-        };
-        drop(guard);
-        self.register_appender(id, lock, cursor)
+    ) -> std::io::Result<RwLock<std::fs::File>> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.events_lock_path(id))?;
+        Ok(RwLock::new(file))
     }
 
     fn retain_cursor(
@@ -1141,14 +1185,31 @@ impl JsonlStore {
             .and_then(Weak::upgrade))
     }
 
-    fn read_run_cursor(&self, id: &SessionId) -> Result<Option<RunCursor>, StoreError> {
+    /// A cursor rebuilt from a replay hashes the whole log into its prefix, so a torn
+    /// last line would be bound to a snapshot that full replay does not reproduce.
+    /// `recover` repairs the tail; a cursor never rebuilds over it.
+    fn require_complete_tail(log: &[u8]) -> Result<(), StoreError> {
+        if log.last().is_some_and(|byte| *byte != b'\n') {
+            return Err(invalid_log(
+                "session log ends in a torn line; recover it before appending",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_run_cursor(
+        &self,
+        id: &SessionId,
+        prefix: &mut LogPrefix,
+    ) -> Result<Option<RunCursor>, StoreError> {
         let path = self.log_path(id);
         let Some(signature) = self.io.file_revision(&path).ok().flatten() else {
             return Ok(None);
         };
         let bytes = self.io.read(&path)?.ok_or(StoreError::NotFound)?;
+        Self::require_complete_tail(&bytes)?;
         let (header, offset) = decoded_header(&bytes)?.ok_or(StoreError::MissingHeader)?;
-        if header.v != CODEC_VERSION {
+        if !is_readable_codec(header.v) {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
         if header.session != *id {
@@ -1168,6 +1229,7 @@ impl JsonlStore {
             },
         };
         run.reduce_suffix(&bytes[offset..])?;
+        *prefix = LogPrefix::from_bytes(&bytes);
         Ok(Some(run))
     }
 
@@ -1186,8 +1248,6 @@ impl JsonlStore {
         &self,
         id: SessionId,
         appender: &Mutex<AppendState>,
-        snapshot_revision: Option<super::FileRevision>,
-        snapshot: Option<SnapshotRejection>,
         reachable_blobs: Vec<BlobRef>,
     ) {
         let Ok(mut state) = appender.lock() else {
@@ -1203,8 +1263,6 @@ impl JsonlStore {
             *cache = Some(CachedWriter {
                 id,
                 cursor,
-                snapshot_revision,
-                snapshot,
                 reachable_blobs,
             });
         }
@@ -1232,7 +1290,7 @@ impl JsonlStore {
             return Ok(None);
         };
         match self.io.file_revision(&self.snapshot_path(id)) {
-            Ok(revision) if revision == cached.snapshot_revision => {}
+            Ok(revision) if revision == cached.cursor.snapshot_revision => {}
             _ => return Ok(None),
         }
         // A failed evidence append may have left a torn suffix. A cache miss
@@ -1246,13 +1304,14 @@ impl JsonlStore {
             self.io.remove_file(&tmp)?;
             repair.removed_tmp = true;
         }
-        repair.manifest_rebuilt = self.rebuild_manifest_from_facts(id, run.projection.facts()?)?;
         let state = cached
             .cursor
             .state
             .as_ref()
             .expect("cached writer state")
             .clone();
+        repair.manifest_rebuilt =
+            self.rebuild_manifest_from_facts(id, run.projection.facts_for(&state)?, None)?;
         let evidence_index =
             EvidenceIndex::from_records(*id, run.projection.evidence_records.clone())?;
         cached
@@ -1265,15 +1324,123 @@ impl JsonlStore {
             .retain(|reference| seen.insert(reference.clone()));
         let mut position = run.run.last_position;
         cached.cursor.next = Some(position.next());
+        let snapshot = cached.cursor.snapshot_rejection.clone();
         let appender = self.retain_cursor(id, cached.cursor)?;
         Ok(Some(IndexedOpen {
             state,
             repair,
-            snapshot: cached.snapshot,
+            snapshot,
             appender,
             reachable_blobs: cached.reachable_blobs,
             evidence_index,
         }))
+    }
+
+    pub(super) fn rebuild_writer(&self, id: &SessionId) -> Result<IndexedOpen, OpenError> {
+        let mut lock = self.open_events_lock(id).map_err(OpenError::Recover)?;
+        let guard = lock
+            .write()
+            .map_err(|error| OpenError::Recover(error.into()))?;
+        let mut repair = Repair::default();
+        let snapshot_revision = self
+            .io
+            .file_revision(&self.snapshot_path(id))
+            .ok()
+            .flatten();
+        let Some(bytes) = self
+            .repair_log(id, &mut repair)
+            .map_err(OpenError::Recover)?
+        else {
+            drop(guard);
+            let state = SessionState::default();
+            let appender = self
+                .register_appender(
+                    id,
+                    lock,
+                    AppendCursor {
+                        state: Some(state.clone()),
+                        snapshot_revision,
+                        ..AppendCursor::default()
+                    },
+                )
+                .map_err(|source| OpenError::Resume { source, repair })?;
+            return Ok(IndexedOpen {
+                state,
+                repair,
+                snapshot: None,
+                appender,
+                reachable_blobs: Vec::new(),
+                evidence_index: EvidenceIndex::default(),
+            });
+        };
+        let resume_error = |source| OpenError::Resume { source, repair };
+        let (header, start) = decoded_header(&bytes)
+            .and_then(|header| header.ok_or(StoreError::MissingHeader))
+            .map_err(resume_error)?;
+        if header.session != *id {
+            return Err(resume_error(StoreError::WrongSession {
+                expected: header.session,
+                asked: *id,
+            }));
+        }
+        let mut projection = ManifestProjection::new(&header);
+        let (skip, rejection, prefix) =
+            match snapshot::read_seed(&self.snapshot_path(id), id, &bytes, start) {
+                Ok(seed) => {
+                    projection.state = seed.state;
+                    (seed.prefix.end - start, None, Some(seed.prefix))
+                }
+                Err(rejection) => (0, Some(rejection), None),
+            };
+        let mut run = RunLogState {
+            revision: None,
+            last_position: Seq::ZERO,
+        };
+        let events_since_snapshot =
+            reduce_run_records(&bytes[start..], &mut run, &mut projection, skip)
+                .map_err(resume_error)?;
+        repair.manifest_rebuilt = self
+            .rebuild_manifest_from_facts(id, projection.facts().map_err(resume_error)?, None)
+            .map_err(resume_error)?;
+        let resume_error = |source| OpenError::Resume { source, repair };
+        let evidence_index = EvidenceIndex::from_records(*id, projection.evidence_records.clone())
+            .map_err(resume_error)?;
+        let state = projection.state.clone();
+        let mut reachable_blobs = projection.reachable_blobs.clone();
+        reachable_blobs.extend(state.blob_references());
+        let mut next = run.last_position;
+        let next = next.next();
+        let signature = self.io.file_revision(&self.log_path(id)).ok().flatten();
+        let mut log_prefix = prefix.unwrap_or_default();
+        log_prefix.extend_to(&bytes);
+        let cursor = AppendCursor {
+            next: Some(next),
+            events_since_snapshot,
+            state: Some(state.clone()),
+            log_prefix,
+            snapshot_revision,
+            snapshot_rejection: rejection.clone(),
+            run: signature.map(|signature| RunCursor {
+                signature,
+                offset: bytes.len() as u64,
+                header,
+                run,
+                projection,
+            }),
+            ..AppendCursor::default()
+        };
+        drop(guard);
+        let appender = self
+            .register_appender(id, lock, cursor)
+            .map_err(resume_error)?;
+        Ok(IndexedOpen {
+            state,
+            repair,
+            snapshot: rejection,
+            appender,
+            reachable_blobs,
+            evidence_index,
+        })
     }
 
     pub(super) fn indexed_reachable_blobs(
@@ -1349,6 +1516,15 @@ impl JsonlStore {
         projection: ProjectionInvalidation,
         operation: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.with_events_cursor(id, projection, |_| operation())
+    }
+
+    fn with_events_cursor<T>(
+        &self,
+        id: &SessionId,
+        projection: ProjectionInvalidation,
+        operation: impl FnOnce(Option<&mut AppendCursor>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         if let Some(state) = self.appender(id)? {
             let mut state = state
                 .lock()
@@ -1356,52 +1532,48 @@ impl JsonlStore {
             let AppendState { lock, cursor } = &mut *state;
             let _guard = lock.write()?;
             self.validate_run_cursor(id, cursor);
-            // Every mutation can change the inode or physical position. Only
-            // evidence-only writes are known to leave the domain reducer intact.
+            // Any mutation can change the inode or physical position.
             cursor.next = None;
             cursor.log = None;
             if matches!(projection, ProjectionInvalidation::Discard) {
-                cursor.state = None;
-                cursor.run = None;
+                *cursor = AppendCursor::default();
             }
-            let result = operation();
+            let result = operation(Some(cursor));
             if result.is_ok() {
                 self.advance_run_signature(id, cursor);
             } else {
-                cursor.run = None;
+                *cursor = AppendCursor::default();
             }
             result
         } else {
             let mut lock = self.open_events_lock(id)?;
             let _guard = lock.write()?;
-            operation()
+            operation(None)
         }
     }
 
-    fn run_log_state_from_lines<'a>(
-        &self,
-        lines: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<RunLogState, StoreError> {
+    /// Retain the index from the first record without rereading the new log.
+    fn index_new_log(&self, id: &SessionId, cursor: &mut AppendCursor, header: Header, end: usize) {
+        cursor.run = self
+            .appended_revision(id, cursor)
+            .map(|signature| RunCursor {
+                signature,
+                offset: end as u64,
+                projection: ManifestProjection::new(&header),
+                header,
+                run: RunLogState {
+                    revision: None,
+                    last_position: Seq::ZERO,
+                },
+            });
+    }
+
+    fn run_log_state(&self, bytes: &[u8], start: usize) -> Result<RunLogState, StoreError> {
         let mut revision = None;
         let mut last_position = Seq::ZERO;
-        for line in lines {
-            let record = match decode_line(line) {
-                Ok(StoreLine::Record(record)) => record,
-                Ok(StoreLine::Header(_)) => {
-                    return Err(StoreError::Codec(CodecError::Malformed(
-                        "unexpected header record past the log's first line".to_string(),
-                    )));
-                }
-                Ok(StoreLine::Unknown(_)) => {
-                    return Err(StoreError::Codec(CodecError::Malformed(
-                        "cannot compare a run revision across an unknown record".to_string(),
-                    )));
-                }
-                Err(error) => return Err(error.into()),
-            };
-            accept_physical_position(&mut last_position, record.seq)?;
-            let entry = serde_json::from_str::<SessionEntry>(record.payload.get())
-                .map_err(|error| StoreError::Codec(CodecError::Malformed(error.to_string())))?;
+        for (_, position, entry) in entries(bytes, start, Seq::ZERO) {
+            let entry = entry?;
+            last_position = position;
             let transaction = match entry {
                 SessionEntry::RunTransaction(transaction) => transaction,
                 SessionEntry::Event(_) => continue,
@@ -1529,6 +1701,17 @@ impl JsonlStore {
             .take_while(|event| matches!(event.kind, EventKind::SessionRootGranted { .. }))
             .count();
         let metadata_trailing = &metadata_trailing[root_count..];
+        // Only compaction hands live background execs to its successor,
+        // directly after the session roots that authorised them.
+        let exec_count = if matches!(event.kind, EventKind::CompactionSeeded { .. }) {
+            metadata_trailing
+                .iter()
+                .take_while(|event| matches!(event.kind, EventKind::DetachedExecStarted { .. }))
+                .count()
+        } else {
+            0
+        };
+        let metadata_trailing = &metadata_trailing[exec_count..];
         let is_title = |event: &&DomainEvent| {
             matches!(
                 &event.kind,
@@ -1665,7 +1848,7 @@ impl JsonlStore {
         };
 
         let manifest_diagnostic = self
-            .rebuild_manifest_from_log(id, &log)
+            .rebuild_manifest_from_log(id, &log, Some(event.env.ts))
             .err()
             .map(|error| format!("manifest cache update failed: {error}"));
         match publication {
@@ -1743,132 +1926,102 @@ impl JsonlStore {
         self.session_dir(id).join("snapshot.json")
     }
 
-    /// Write `state` as `id`'s snapshot, as of `source_seq`.
-    ///
-    /// Replaced atomically and durably, like the manifest: a half-written
-    /// snapshot must never be readable, and one that survives a crash must
-    /// be complete. Unlike the manifest, a torn snapshot would be *safe*
-    /// anyway — [`JsonlStore::resume`] discards anything it cannot parse —
-    /// but leaving a corrupt file on disk to be silently ignored on every
-    /// later resume would turn a bounded replay into a full one forever,
-    /// with nothing to show why.
-    pub fn write_snapshot(
+    fn publish_snapshot(
         &self,
         id: &SessionId,
-        source_seq: Seq,
         state: &SessionState,
+        prefix: &LogPrefix,
     ) -> Result<(), StoreError> {
-        let snapshot = Snapshot::new(*id, source_seq, state.clone());
-        let bytes = serde_json::to_vec(&snapshot).expect("Snapshot always serialises");
-        self.io.replace_atomic(&self.snapshot_path(id), &bytes)?;
+        let bytes =
+            snapshot::encode(*id, state, prefix).map_err(|error| invalid_log(error.to_string()))?;
+        let path = self.snapshot_path(id);
+        // The lease (or the events lock for an explicit snapshot) excludes
+        // another publisher, so an orphan from a crashed write is disposable.
+        self.io.remove_file(&tmp_path_for(&path))?;
+        self.io.replace_atomic_private(&path, &bytes)?;
         Ok(())
     }
 
-    /// Reduce `id`'s log to a [`SessionState`], using its snapshot when one
-    /// can be trusted and replaying the whole log when it cannot.
-    ///
-    /// Returns the state and, when a snapshot was *not* used, the reason —
-    /// so a caller can tell a bounded resume from a full replay, and log or
-    /// act on a snapshot that keeps being rejected. A rejected snapshot is
-    /// never an error: see this module's `snapshot` sibling for why the
-    /// snapshot is a cache and the log is the authority.
+    /// Rebuild the state from a verified checkpoint and the later log events.
     pub fn resume(
         &self,
         id: &SessionId,
     ) -> Result<(SessionState, Option<SnapshotRejection>), StoreError> {
-        let events = self.read_events(id)?;
+        let log = self
+            .io
+            .read(&self.log_path(id))?
+            .ok_or(StoreError::NotFound)?;
+        let replay = self.replay_for_resume(id, &log)?;
+        Ok((replay.state, replay.rejection))
+    }
 
-        let rejection = match self.read_snapshot(id) {
-            Err(rejection) => Some(rejection),
-            Ok(snapshot) => {
-                match (events.first(), events.last()) {
-                    // An empty log cannot corroborate any snapshot, and has
-                    // nothing to replay either.
-                    (None, _) | (_, None) => Some(SnapshotRejection::Absent),
-                    (Some(first), Some(last)) => {
-                        match validate(&snapshot, id, first.env.seq, last.env.seq) {
-                            Err(rejection) => Some(rejection),
-                            Ok(()) => {
-                                let mut state = snapshot.state;
-                                for ev in events.iter().filter(|e| e.env.seq > snapshot.source_seq)
-                                {
-                                    state.apply(ev);
-                                }
-                                return Ok((state, None));
-                            }
-                        }
-                    }
+    fn replay_for_resume(&self, id: &SessionId, log: &[u8]) -> Result<SnapshotReplay, StoreError> {
+        let start = header_end(log)?.ok_or(StoreError::MissingHeader)?;
+        let (mut state, offset, rejection, prefix) =
+            match snapshot::read_seed(&self.snapshot_path(id), id, log, start) {
+                Ok(seed) => (seed.state, seed.prefix.end, None, Some(seed.prefix)),
+                Err(rejection) => (SessionState::default(), start, Some(rejection), None),
+            };
+        let mut applied = 0;
+        // A verified snapshot pins its exact prefix bytes. Recover the
+        // physical position from the last frame without re-decoding old events.
+        let after = if offset == start {
+            Seq::ZERO
+        } else {
+            let tail = log[start..offset - 1]
+                .rsplit(|&byte| byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            match decode_line(tail)? {
+                StoreLine::Record(record) => record.seq,
+                _ => {
+                    return Err(invalid_log(
+                        "snapshot prefix ends in an unrecognized record",
+                    ));
                 }
             }
         };
-
-        let mut state = SessionState::default();
-        for ev in &events {
-            state.apply(ev);
+        for (_, _, entry) in entries(log, offset, after) {
+            match entry {
+                Ok(SessionEntry::Event(event)) => {
+                    state.apply(&event);
+                    applied += 1;
+                }
+                Ok(_) => {}
+                Err(RecordError::Torn) => break,
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok((state, rejection))
+        Ok(SnapshotReplay {
+            state,
+            rejection,
+            applied,
+            prefix,
+        })
     }
 
-    /// `id`'s snapshot, or why it cannot be used. Errors are rejections,
-    /// not failures — every one of them means "replay the log instead".
-    fn read_snapshot(&self, id: &SessionId) -> Result<Snapshot, SnapshotRejection> {
-        let bytes = match self.io.read(&self.snapshot_path(id)) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err(SnapshotRejection::Absent),
-            Err(e) => return Err(SnapshotRejection::Unreadable(e.to_string())),
-        };
-        #[derive(serde::Deserialize)]
-        struct SnapshotVersion {
-            v: u32,
-        }
-
-        let version: SnapshotVersion = serde_json::from_slice(&bytes)
-            .map_err(|error| SnapshotRejection::Unreadable(error.to_string()))?;
-        if version.v != SNAPSHOT_VERSION {
-            return Err(SnapshotRejection::Version { found: version.v });
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|error| SnapshotRejection::Unreadable(error.to_string()))
-    }
-
-    /// Every event in `id`'s log, in order, skipping any line that does not
-    /// decode.
-    ///
-    /// Skipping is the **opposite** of `SessionStore::read`'s contract, which
-    /// is explicit that "a corrupt or truncated line must never be silently
-    /// skipped" (`session_store.rs`) — and this doc comment used to claim it
-    /// mirrored that contract, which was backwards.
-    ///
-    /// What makes the skip safe is not the port, it is the caller: `recover`
-    /// is what removes bad lines, and `JsonlStore::open_writer` runs it before
-    /// `resume` for exactly this reason. A caller that reaches `resume` on an
-    /// unrepaired log gets a state quietly missing its tail. That is the price
-    /// of totality here, and it is stated rather than dressed up: replay must
-    /// not abort on one bad byte, but the honest report of *which* lines
-    /// failed lives on `read`, where the contract puts it.
+    /// Every event in `id`'s log. A failed record makes the reachable-blob
+    /// set incomplete, so garbage collection must stop rather than guess.
     pub(super) fn read_events(&self, id: &SessionId) -> Result<Vec<DomainEvent>, StoreError> {
         let stream = SessionStore::read(self, id)?;
-        Ok(futures::executor::block_on(async {
-            use futures::StreamExt;
+        futures::executor::block_on(async {
+            use futures::{TryStreamExt, future::ready};
             stream
-                .filter_map(|result| async move {
-                    match result.ok()? {
+                .try_filter_map(|entry| {
+                    ready(Ok(match entry {
                         SessionEntry::Event(event) => Some(event),
-                        SessionEntry::RunTransaction(_)
-                        | SessionEntry::Evidence(_)
-                        | SessionEntry::NoticeDelivered(_)
-                        | SessionEntry::ModelSelected(_) => None,
-                    }
+                        _ => None,
+                    }))
                 })
-                .collect()
+                .try_collect()
                 .await
-        }))
+        })
     }
 
     /// Bring `id`'s on-disk state back to something every later read can
     /// trust, and report what had to change.
     ///
-    /// This is the recovery half of `ARCHITECTURE.md` §5 and
+    /// This is the recovery half of `ARCHITECTURE.md`  and
     /// `plans/m0a-contracts.md` Step 6, and it must be run before a session
     /// is read or appended to after a crash. It is idempotent: running it on
     /// an already-clean session returns a clean [`Repair`] and touches
@@ -1907,7 +2060,17 @@ impl JsonlStore {
 
     fn recover_already_locked(&self, id: &SessionId) -> Result<Repair, StoreError> {
         let mut repair = Repair::default();
+        if let Some(bytes) = self.repair_log(id, &mut repair)? {
+            repair.manifest_rebuilt = self.rebuild_manifest_from_log(id, &bytes, None)?;
+        }
+        Ok(repair)
+    }
 
+    fn repair_log(
+        &self,
+        id: &SessionId,
+        repair: &mut Repair,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let manifest_path = self.manifest_path(id);
         let tmp_path = tmp_path_for(&manifest_path);
         if self.io.exists(&tmp_path)? {
@@ -1916,11 +2079,11 @@ impl JsonlStore {
         }
 
         let log_path = self.log_path(id);
-        let Some(bytes) = self.io.read(&log_path)? else {
+        let Some(mut bytes) = self.io.read(&log_path)? else {
             // No log at all: nothing to repair, and nothing to rebuild a
             // manifest from. Not an error — `recover` is safe to call on a
             // session id that was never written.
-            return Ok(repair);
+            return Ok(None);
         };
 
         // Before any truncation, and it must stay before: this is the one
@@ -1932,17 +2095,17 @@ impl JsonlStore {
         let start = decoded.as_ref().map(|(_, end)| *end).unwrap_or(0);
 
         if let Some((header, _)) = decoded.as_ref()
-            && header.v != CODEC_VERSION
+            && !is_readable_codec(header.v)
         {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
 
         let (valid_len, dropped_lines) = valid_prefix(&bytes, start);
-        validate_physical_positions(
-            bytes[start..valid_len]
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.is_empty()),
-        )?;
+        // Reject unrecognized complete records before making a repair. An
+        // older reader must not rewrite a log that it cannot safely replay.
+        for (_, _, entry) in entries(&bytes[..valid_len], start, Seq::ZERO) {
+            entry?;
+        }
         if valid_len < bytes.len() {
             repair.truncated_bytes = (bytes.len() - valid_len) as u64;
             repair.dropped_lines = dropped_lines;
@@ -1955,41 +2118,45 @@ impl JsonlStore {
             self.io.truncate(&log_path, valid_len as u64)?;
         }
 
-        if self.rebuild_manifest_from_log(id, &bytes[..valid_len])? {
-            repair.manifest_rebuilt = true;
-        }
-
-        Ok(repair)
+        bytes.truncate(valid_len);
+        Ok(Some(bytes))
     }
 
     /// Project the authoritative valid log prefix back into the private
     /// manifest. The comparison covers the observation as well as metadata:
     /// repair may remove an `ExecutionObserved` event without changing the
     /// surviving last event's timestamp relative to the cached manifest.
-    fn rebuild_manifest_from_log(&self, id: &SessionId, log: &[u8]) -> Result<bool, StoreError> {
+    fn rebuild_manifest_from_log(
+        &self,
+        id: &SessionId,
+        log: &[u8],
+        opened: Option<Timestamp>,
+    ) -> Result<bool, StoreError> {
         let Some(facts) = self.catalogue_facts(log)? else {
             return Ok(false);
         };
 
-        self.rebuild_manifest_from_facts(id, facts)
+        self.rebuild_manifest_from_facts(id, facts, opened)
     }
 
     fn rebuild_manifest_from_facts(
         &self,
         id: &SessionId,
         mut facts: LogManifestFacts,
+        opened: Option<Timestamp>,
     ) -> Result<bool, StoreError> {
         if facts.model.is_none() {
             facts.model = self.inherited_model(facts.lineage)?;
         }
 
-        self.write_manifest_from_facts(id, facts)
+        self.write_manifest_from_facts(id, facts, opened)
     }
 
     fn write_manifest_from_facts(
         &self,
         id: &SessionId,
         facts: LogManifestFacts,
+        opened: Option<Timestamp>,
     ) -> Result<bool, StoreError> {
         // A manifest that fails to parse is treated exactly like a missing
         // one — it is a derived cache, and the log can regenerate it — but
@@ -2028,8 +2195,7 @@ impl JsonlStore {
             // (`codec.rs:186-190`) and the checksum covers `StoreRecord`
             // only, which makes the header the *least* protected line in the
             // file. The conclusion survives on the write-once clause alone;
-            // the deleted clause was never checked. ADR §2 of
-            // `docs/internals/decisions/2026-08-21-a-header-the-repair-must-not-delete.md`.
+            // the deleted clause was never checked.
             created: projected_meta.created,
             updated: projected_meta.updated,
             title: projected_meta.title,
@@ -2078,7 +2244,7 @@ impl JsonlStore {
         }
         let bytes = serde_json::to_vec(&manifest).expect("RunManifest always serialises");
         self.io.replace_atomic(&self.manifest_path(id), &bytes)?;
-        self.note_catalogue(&manifest.meta, manifest.deleted);
+        self.note_catalogue(&manifest.meta, manifest.deleted, opened);
         Ok(!only_updated_trails)
     }
 
@@ -2278,7 +2444,11 @@ impl JsonlStore {
         manifest.omit_ci_prose(log_facts.as_ref().map(|facts| &facts.evidence));
         let bytes = serde_json::to_vec(&manifest).expect("RunManifest always serialises");
         self.io.replace_atomic(&self.manifest_path(id), &bytes)?;
-        self.note_catalogue(&manifest.meta, manifest.deleted);
+        self.note_catalogue(
+            &manifest.meta,
+            manifest.deleted,
+            is_new_session.then_some(ev.env.ts),
+        );
         Ok(())
     }
 
@@ -2297,7 +2467,7 @@ impl JsonlStore {
                 return Err(StoreError::MissingHeader);
             }
         };
-        if header.v != CODEC_VERSION {
+        if !is_readable_codec(header.v) {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
         if header.session != *id {
@@ -2332,7 +2502,7 @@ impl JsonlStore {
         bytes: &[u8],
     ) -> Result<(Vec<EvidenceRecord>, Seq), StoreError> {
         let (header, start) = decoded_header(bytes)?.ok_or(StoreError::MissingHeader)?;
-        if header.v != CODEC_VERSION {
+        if !is_readable_codec(header.v) {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
         if header.session != *id {
@@ -2344,34 +2514,13 @@ impl JsonlStore {
 
         let mut evidence = Vec::new();
         let mut last_position = Seq::ZERO;
-        for line in split_lines(&bytes[start..]) {
-            let record = match decode_line(line)? {
-                StoreLine::Record(record) => record,
-                StoreLine::Header(_) => {
-                    return Err(invalid_log(
-                        "unexpected header record past the log's first line",
-                    ));
-                }
-                StoreLine::Unknown(_) => {
-                    return Err(invalid_log("unknown record in the valid session prefix"));
-                }
-            };
-            accept_physical_position(&mut last_position, record.seq)?;
-            let entry = serde_json::from_str::<SessionEntry>(record.payload.get())
-                .map_err(|_| invalid_log("unknown payload in the valid session prefix"))?;
-            if let SessionEntry::Evidence(record) = entry {
+        for (_, position, entry) in entries(bytes, start, Seq::ZERO) {
+            if let SessionEntry::Evidence(record) = entry? {
                 evidence.push(record);
             }
+            last_position = position;
         }
         Ok((evidence, last_position))
-    }
-
-    pub(super) fn evidence_index(&self, id: &SessionId) -> Result<EvidenceIndex, StoreError> {
-        let Some(bytes) = self.io.read(&self.log_path(id))? else {
-            return Ok(EvidenceIndex::default());
-        };
-        let (records, _) = self.inspect_evidence_log(id, &bytes)?;
-        EvidenceIndex::from_records(*id, records)
     }
 
     pub(super) fn write_evidence(
@@ -2385,11 +2534,11 @@ impl JsonlStore {
             key: key.clone(),
             diagnostic: error.to_string(),
         };
-        self.with_events_lock(id, ProjectionInvalidation::Retain, || {
+        self.with_events_cursor(id, ProjectionInvalidation::Retain, |cursor| {
             let mut index = index
                 .lock()
                 .map_err(|_| invalid_log("lease-local evidence index lock is poisoned"))?;
-            Ok(self.write_evidence_already_locked(id, &mut index, key.clone(), record))
+            Ok(self.write_evidence_already_locked(id, &mut index, key.clone(), record, cursor))
         })
         .map_err(map_store)?
     }
@@ -2400,6 +2549,7 @@ impl JsonlStore {
         index: &mut EvidenceIndex,
         key: EvidenceKey,
         record: EvidenceRecord,
+        cursor: Option<&mut AppendCursor>,
     ) -> Result<EvidenceWrite, EvidenceError> {
         if key != record.key() || key.session() != *id {
             return Err(EvidenceError::Store {
@@ -2475,21 +2625,25 @@ impl JsonlStore {
                     diagnostic: error.to_string(),
                 })?
         };
-        let line =
-            encode_record(position, &SessionEntry::Evidence(record.clone())).map_err(|error| {
-                EvidenceError::Store {
-                    key: key.clone(),
-                    diagnostic: error.to_string(),
-                }
-            })?;
+        let entry = SessionEntry::Evidence(record.clone());
+        let line = encode_record(position, &entry).map_err(|error| EvidenceError::Store {
+            key: key.clone(),
+            diagnostic: error.to_string(),
+        })?;
 
         let publication = if !is_new_session {
-            self.io
-                .append_line(&log_path, &line)
-                .map_err(|error| EvidenceError::Store {
-                    key: key.clone(),
+            if let Err(error) = self.io.append_line(&log_path, &line) {
+                if let Some(cursor) = cursor {
+                    *cursor = AppendCursor::default();
+                }
+                return Err(EvidenceError::Store {
+                    key,
                     diagnostic: error.to_string(),
-                })?;
+                });
+            }
+            if let Some(cursor) = cursor {
+                cursor.record_appended(position, &line, entry);
+            }
             index.records.insert(key.clone(), record.clone());
             if let EvidenceKey::GenerationAdmission {
                 invocation,
@@ -2512,6 +2666,7 @@ impl JsonlStore {
             let header = Header::new(*id, Timestamp::EPOCH, self.workspace.clone());
             let mut image = encode_header(&header);
             image.push(b'\n');
+            let header_end = image.len();
             image.extend_from_slice(&line);
             image.push(b'\n');
             let publication = self
@@ -2521,6 +2676,11 @@ impl JsonlStore {
                     key: key.clone(),
                     diagnostic: error.to_string(),
                 })?;
+            if let Some(cursor) = cursor {
+                cursor.log_prefix = LogPrefix::from_bytes(&image[..header_end]);
+                self.index_new_log(id, cursor, header, header_end);
+                cursor.record_appended(position, &line, entry);
+            }
             index.records.insert(key.clone(), record.clone());
             if let EvidenceKey::GenerationAdmission {
                 invocation,
@@ -2625,7 +2785,10 @@ impl JsonlStore {
             }
             None => self.next_physical_position(&log_path, id)?,
         };
-        let record_line = encode_record(position, &SessionEntry::Event(ev.clone()))?;
+        let entry = SessionEntry::Event(ev.clone());
+        let record_line = encode_record(position, &entry)?;
+        let header = is_new_session.then(|| Header::new(*id, ev.env.ts, self.workspace.clone()));
+        let header_line = header.as_ref().map(encode_header);
         let is_root_authority = matches!(
             ev.kind,
             EventKind::SandboxOwnerGranted { .. }
@@ -2638,8 +2801,8 @@ impl JsonlStore {
             // A crash must expose either the old complete receipt set or the new one.
             // Close the retained descriptor so subsequent appends cannot target the old inode.
             cursor.log = None;
-            let mut image = if is_new_session {
-                let mut image = encode_header(&Header::new(*id, ev.env.ts, self.workspace.clone()));
+            let mut image = if let Some(header) = &header_line {
+                let mut image = header.clone();
                 image.push(b'\n');
                 image
             } else {
@@ -2660,11 +2823,17 @@ impl JsonlStore {
                 }
                 Ok(())
             };
-            if is_new_session {
-                let header = Header::new(*id, ev.env.ts, self.workspace.clone());
-                append_line(&encode_header(&header))?;
+            if let Some(header) = &header_line {
+                append_line(header)?;
             }
             append_line(&record_line)?;
+        }
+        if cursor.state.is_some() {
+            if let Some((header, line)) = header.zip(header_line) {
+                cursor.log_prefix.append_line(&line);
+                self.index_new_log(id, cursor, header, cursor.log_prefix.end);
+            }
+            cursor.record_appended(position, &record_line, entry);
         }
         if let Some(state) = cursor.state.as_mut() {
             state.apply(ev);
@@ -2691,7 +2860,10 @@ impl JsonlStore {
         let is_queue_boundary = matches!(
             ev.kind,
             EventKind::PromptQueued { .. }
+                | EventKind::HostCommandQueued { .. }
+                | EventKind::QueuedHostCommandRemoved { .. }
                 | EventKind::PromptDeliveryExpedited { .. }
+                | EventKind::QueuedSkillStarted { .. }
                 | EventKind::PromptRetracted { .. }
                 | EventKind::UserPrompt {
                     queued_prompt: Some(_),
@@ -2700,15 +2872,15 @@ impl JsonlStore {
         );
         let is_connection_selection =
             matches!(ev.kind, EventKind::SessionSelectionsSelected { .. });
-        if is_turn_boundary
+        let requires_sync = is_turn_boundary
             || is_connection_selection
             || is_execution_observation
             || is_execution_measurement
             || is_hook_admission
             || is_hook_invocation
             || is_skill_admission
-            || is_queue_boundary
-        {
+            || is_queue_boundary;
+        if requires_sync {
             match cursor.log.as_ref() {
                 Some(log) => log.fsync()?,
                 None => self.io.fsync(&log_path)?,
@@ -2729,6 +2901,35 @@ impl JsonlStore {
             || is_hook_admission
         {
             self.write_manifest(id, ev, is_new_session, cursor.state.as_ref())?;
+        }
+
+        if let Some(state) = cursor.state.as_ref() {
+            cursor.events_since_snapshot += 1;
+            if cursor.events_since_snapshot >= SNAPSHOT_EVERY {
+                cursor.events_since_snapshot = 0;
+                let result = (|| {
+                    if !is_root_authority && !requires_sync {
+                        match cursor.log.as_ref() {
+                            Some(log) => log.fsync()?,
+                            None => self.io.fsync(&log_path)?,
+                        }
+                    }
+                    self.publish_snapshot(id, state, &cursor.log_prefix)
+                })();
+                match result {
+                    Ok(()) => {
+                        cursor.snapshot_revision = self
+                            .io
+                            .file_revision(&self.snapshot_path(id))
+                            .ok()
+                            .flatten();
+                        cursor.snapshot_rejection = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(session = %id, %error, "session snapshot could not be published");
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -2773,7 +2974,9 @@ impl JsonlStore {
 
         match self.io.replace_atomic_publication(log_path, &image)? {
             AtomicReplacePublication::PublishedDurably => {
-                if let Err(error) = self.rebuild_manifest_from_log(session, &image) {
+                if let Err(error) =
+                    self.rebuild_manifest_from_log(session, &image, Some(header.created))
+                {
                     tracing::warn!(
                         session = %session_dir_name(session),
                         error = %error,
@@ -2785,7 +2988,9 @@ impl JsonlStore {
                 })
             }
             AtomicReplacePublication::PublishedDurabilityUncertain { diagnostic } => {
-                if let Err(error) = self.rebuild_manifest_from_log(session, &image) {
+                if let Err(error) =
+                    self.rebuild_manifest_from_log(session, &image, Some(header.created))
+                {
                     tracing::warn!(
                         session = %session_dir_name(session),
                         error = %error,
@@ -2908,9 +3113,7 @@ impl JsonlStore {
         let path = self.log_path(session);
         if cursor.run.is_none() && self.io.file_revision(&path).ok().flatten().is_none() {
             // Non-filesystem adapters and an initial publication keep the original path.
-            cursor.run = None;
-            cursor.next = None;
-            cursor.log = None;
+            *cursor = AppendCursor::default();
             return self.compare_and_append_run_already_locked(
                 session,
                 expected_revision,
@@ -2922,7 +3125,16 @@ impl JsonlStore {
                 self.sync_run_cursor(session, &mut run)?;
                 run
             }
-            None => self.read_run_cursor(session)?.ok_or(StoreError::NotFound)?,
+            None => {
+                let run = self
+                    .read_run_cursor(session, &mut cursor.log_prefix)?
+                    .ok_or(StoreError::NotFound)?;
+                // The prefix now covers the whole log, so the reducer state must
+                // cover it too: a retained state could miss an event appended
+                // by another process since the cursor was reset.
+                cursor.state = Some(run.projection.state.clone());
+                run
+            }
         };
         if run.header.session != *session {
             return Err(StoreError::WrongSession {
@@ -2951,8 +3163,9 @@ impl JsonlStore {
             Some(log) => log.append_line(&line)?,
             None => self.io.append_line(&path, &line)?,
         }
+        cursor.log_prefix.append_line(&line);
         run.run.revision = Some(transaction.revision());
-        run.projection.apply(entry);
+        run.projection.apply(entry, true);
         run.offset += line.len() as u64 + 1;
         let mut next = position;
         cursor.next = Some(next.next());
@@ -2965,10 +3178,14 @@ impl JsonlStore {
             Some(log) => log.fsync(),
             None => self.io.fsync(&path),
         };
+        let state = cursor
+            .state
+            .as_ref()
+            .expect("run append has a reducer state");
         let projection = run
             .projection
-            .facts()
-            .and_then(|facts| self.rebuild_manifest_from_facts(session, facts));
+            .facts_for(state)
+            .and_then(|facts| self.rebuild_manifest_from_facts(session, facts, None));
         if let Err(error) = projection {
             tracing::warn!(session = %session_dir_name(session), error = %error,
                 "run transaction committed but its manifest projection failed");
@@ -3007,14 +3224,11 @@ impl JsonlStore {
         }
 
         let bytes = existing.expect("checked above");
-        let mut lines = split_lines(&bytes).into_iter();
-        let header = match lines.next().and_then(|line| decode_line(line).ok()) {
-            Some(StoreLine::Header(header)) if header.v == CODEC_VERSION => header,
-            _ => {
-                header_end(&bytes)?;
-                return Err(StoreError::MissingHeader);
-            }
-        };
+        Self::require_complete_tail(&bytes)?;
+        let (header, start) = decoded_header(&bytes)?.ok_or(StoreError::MissingHeader)?;
+        if !is_readable_codec(header.v) {
+            return Err(StoreError::UnsupportedLog { found: header.v });
+        }
         if header.session != *session {
             return Err(StoreError::WrongSession {
                 expected: header.session,
@@ -3026,7 +3240,7 @@ impl JsonlStore {
                 "run transaction root does not match the session header",
             ));
         }
-        let state = self.run_log_state_from_lines(lines)?;
+        let state = self.run_log_state(&bytes, start)?;
         if let std::ops::ControlFlow::Break(outcome) =
             Self::run_successor(&state, expected_revision, &transaction)?
         {
@@ -3044,7 +3258,7 @@ impl JsonlStore {
         published.extend_from_slice(&line);
         published.push(b'\n');
         if let Err(error) = self.io.fsync(&log_path) {
-            if let Err(manifest_error) = self.rebuild_manifest_from_log(session, &published) {
+            if let Err(manifest_error) = self.rebuild_manifest_from_log(session, &published, None) {
                 tracing::warn!(
                     session = %session_dir_name(session),
                     error = %manifest_error,
@@ -3056,7 +3270,7 @@ impl JsonlStore {
             });
         }
 
-        if let Err(error) = self.rebuild_manifest_from_log(session, &published) {
+        if let Err(error) = self.rebuild_manifest_from_log(session, &published, None) {
             tracing::warn!(
                 session = %session_dir_name(session),
                 error = %error,
@@ -3125,11 +3339,16 @@ impl SessionStore for JsonlStore {
             let _guard = lock.write()?;
             self.validate_run_cursor(id, cursor);
             if cursor.state.is_none() {
-                cursor.state = Some(match self.resume(id) {
-                    Ok((state, _)) => state,
-                    Err(StoreError::NotFound) => SessionState::default(),
-                    Err(error) => return Err(error),
-                });
+                if let Some(log) = self.io.read(&self.log_path(id))? {
+                    Self::require_complete_tail(&log)?;
+                    let replay = self.replay_for_resume(id, &log)?;
+                    cursor.log_prefix = replay.prefix.unwrap_or_default();
+                    cursor.log_prefix.extend_to(&log);
+                    cursor.state = Some(replay.state);
+                    cursor.events_since_snapshot = replay.applied;
+                } else {
+                    cursor.state = Some(SessionState::default());
+                }
             }
             let result = self.append_already_locked(id, ev, cursor);
             if result.is_err() {
@@ -3160,33 +3379,9 @@ impl SessionStore for JsonlStore {
         // unterminated first line is `None` there because it costs nothing to
         // discard; here it is simply not a header, which is what it always
         // was to a reader.
-        if header_end(&bytes)?.is_none() {
-            return Err(StoreError::MissingHeader);
-        }
-        let mut lines = split_lines(&bytes).into_iter();
-        lines.next();
-
-        // Read eagerly into an owned `Vec` rather than streaming
-        // incrementally off disk: this store already reads the whole log
-        // into memory to validate the header above, so a second, lazy pass
-        // would buy nothing this milestone needs while entangling the
-        // stream's lifetime with `&self`. Owning the decoded results makes
-        // the stream `'static`, so a caller does not have to keep this
-        // `JsonlStore` borrowed for as long as it holds the stream.
-        let entries: Vec<Result<SessionEntry, StoreError>> = lines
-            .map(|line| match decode_line(line) {
-                Ok(StoreLine::Record(record)) => {
-                    serde_json::from_str::<SessionEntry>(record.payload.get())
-                        .map_err(|e| StoreError::Codec(CodecError::Malformed(e.to_string())))
-                }
-                Ok(StoreLine::Header(_)) => Err(StoreError::Codec(CodecError::Malformed(
-                    "unexpected header record past the log's first line".to_string(),
-                ))),
-                Ok(StoreLine::Unknown(_)) => Err(StoreError::Codec(CodecError::Malformed(
-                    "record line is neither a header nor a recognised record".to_string(),
-                ))),
-                Err(e) => Err(StoreError::Codec(e)),
-            })
+        let start = header_end(&bytes)?.ok_or(StoreError::MissingHeader)?;
+        let entries: Vec<_> = entries(&bytes, start, Seq::ZERO)
+            .map(|(_, _, entry)| entry.map_err(StoreError::from))
             .collect();
 
         Ok(Box::pin(stream::iter(entries)))
@@ -3344,9 +3539,10 @@ impl JsonlStore {
 
     /// Keep the session table current after a manifest write. The table is
     /// derived: a failed write leaves a stale row that a listing corrects.
-    fn note_catalogue(&self, meta: &SessionMeta, deleted: bool) {
+    fn note_catalogue(&self, meta: &SessionMeta, deleted: bool, opened: Option<Timestamp>) {
         let path = self.session_table_path();
-        if let Err(error) = SessionTable::open(&path).and_then(|table| table.upsert(meta, deleted))
+        if let Err(error) =
+            SessionTable::open(&path).and_then(|table| table.upsert(meta, deleted, opened))
         {
             discard_if_corrupt(&path, &error);
             tracing::debug!(session = %meta.id, %error, "session table not updated");
@@ -3380,8 +3576,7 @@ impl JsonlStore {
         Ok(())
     }
 
-    /// One page from the table. Each row is read again from its manifest, so
-    /// a stale row is corrected and skipped, never returned.
+    /// One page from the table, with visible metadata checked against the manifest.
     fn catalogue_page_from_table(
         &self,
         table: &mut SessionTable,
@@ -3391,6 +3586,14 @@ impl JsonlStore {
         limit: usize,
     ) -> Result<Vec<SessionMeta>, PageError> {
         self.reconcile_catalogue(table)?;
+        if order == CatalogueOrder::Updated {
+            if let Some((at, id)) = after {
+                // Both the scan and its continuation use the published key.
+                after = Some((table.recent_key(id)?.unwrap_or(at), id));
+            } else {
+                table.apply_recent_repairs()?;
+            }
+        }
         let mut items = Vec::new();
         while items.len() < limit {
             let wanted = limit - items.len();
@@ -3412,18 +3615,13 @@ impl JsonlStore {
                 if !matches {
                     // Created is immutable; a different value means a replaced
                     // directory. Its corrected row is listed in its own place.
-                    table.upsert(&meta, deleted)?;
+                    table.upsert(&meta, deleted, None)?;
                     continue;
                 }
                 if order == CatalogueOrder::Updated && meta.updated != at {
-                    // A row whose manifest write missed the table. Corrected
-                    // older, it is listed later in its own place; corrected
-                    // newer, its place is already behind this scan, so it is
-                    // listed now rather than never.
-                    table.upsert(&meta, deleted)?;
-                    if meta.updated < at {
-                        continue;
-                    }
+                    // Moving even a lookahead row can cross a returned cursor.
+                    // Publish the correction when a fresh traversal starts.
+                    table.defer_recent_repair(id, at, meta.updated)?;
                 }
                 if self.io.exists(&self.quarantine_path(&id))? {
                     continue;
@@ -3543,17 +3741,7 @@ impl JsonlStore {
         session: &SessionId,
         model: ego_core::config::ModelRef,
     ) -> Result<(), StoreError> {
-        self.with_events_lock(session, ProjectionInvalidation::Discard, || {
-            let log = self.log_path(session);
-            if !self.io.exists(&log)? {
-                return Err(StoreError::NotFound);
-            }
-            let position = self.next_physical_position(&log, session)?;
-            let line = encode_record(position, &SessionEntry::ModelSelected(model))?;
-            self.io.append_line(&log, &line)?;
-            self.io.fsync(&log)?;
-            Ok(())
-        })
+        self.append_non_event_record(session, SessionEntry::ModelSelected(model))
     }
 
     /// Persist ACP transport acceptance under the same short append lock as turns.
@@ -3563,15 +3751,26 @@ impl JsonlStore {
         session: &SessionId,
         notice: ego_core::store::session_store::NoticeDelivery,
     ) -> Result<(), StoreError> {
-        self.with_events_lock(session, ProjectionInvalidation::Discard, || {
-            let log = self.log_path(session);
-            if !self.io.exists(&log)? {
+        self.append_non_event_record(session, SessionEntry::NoticeDelivered(notice))
+    }
+
+    fn append_non_event_record(
+        &self,
+        session: &SessionId,
+        entry: SessionEntry,
+    ) -> Result<(), StoreError> {
+        self.with_events_cursor(session, ProjectionInvalidation::Retain, |cursor| {
+            let path = self.log_path(session);
+            if !self.io.exists(&path)? {
                 return Err(StoreError::NotFound);
             }
-            let position = self.next_physical_position(&log, session)?;
-            let line = encode_record(position, &SessionEntry::NoticeDelivered(notice))?;
-            self.io.append_line(&log, &line)?;
-            self.io.fsync(&log)?;
+            let position = self.next_physical_position(&path, session)?;
+            let line = encode_record(position, &entry)?;
+            self.io.append_line(&path, &line)?;
+            if let Some(cursor) = cursor {
+                cursor.record_appended(position, &line, entry);
+            }
+            self.io.fsync(&path)?;
             Ok(())
         })
     }
@@ -3662,7 +3861,7 @@ impl JsonlStore {
             return Ok(None);
         };
         let (header, start) = decoded_header(&bytes)?.ok_or(StoreError::MissingHeader)?;
-        if header.v != CODEC_VERSION {
+        if !is_readable_codec(header.v) {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
         if header.session != id {
@@ -3735,7 +3934,7 @@ impl JsonlStore {
             return Ok(None);
         };
         let (header, start) = decoded_header(&bytes)?.ok_or(StoreError::MissingHeader)?;
-        if header.v != CODEC_VERSION {
+        if !is_readable_codec(header.v) {
             return Err(StoreError::UnsupportedLog { found: header.v });
         }
         if header.session != id {
@@ -3861,17 +4060,17 @@ impl JsonlStore {
             let mut image = encode_header(&header);
             image.push(b'\n');
             let publication = self.io.replace_atomic_publication(&log_path, &image)?;
-            let manifest_diagnostic =
-                self.rebuild_manifest_from_log(&id, &image)
-                    .err()
-                    .map(|error| {
-                        tracing::warn!(
-                            session = %session_dir_name(&id),
-                            error = %error,
-                            "created session is visible but its manifest projection failed"
-                        );
-                        format!("manifest cache update failed: {error}")
-                    });
+            let manifest_diagnostic = self
+                .rebuild_manifest_from_log(&id, &image, Some(created))
+                .err()
+                .map(|error| {
+                    tracing::warn!(
+                        session = %session_dir_name(&id),
+                        error = %error,
+                        "created session is visible but its manifest projection failed"
+                    );
+                    format!("manifest cache update failed: {error}")
+                });
             Ok(lifecycle_publication(publication, manifest_diagnostic))
         })
     }
@@ -3888,7 +4087,7 @@ impl JsonlStore {
             let log_path = self.log_path(&id);
             let bytes = self.io.read(&log_path)?.ok_or(StoreError::NotFound)?;
             let (header, start) = decoded_header(&bytes)?.ok_or(StoreError::MissingHeader)?;
-            if header.v != CODEC_VERSION {
+            if !is_readable_codec(header.v) {
                 return Err(StoreError::UnsupportedLog { found: header.v });
             }
             if header.session != id {
@@ -3902,23 +4101,11 @@ impl JsonlStore {
                 return Err(invalid_log("session log has a corrupt or torn tail"));
             }
 
-            let mut physical = Seq::ZERO;
             let mut semantic = Seq::ZERO;
-            for line in split_lines(&bytes[start..]) {
-                let record = match decode_line(line)? {
-                    StoreLine::Record(record) => record,
-                    StoreLine::Header(_) => {
-                        return Err(invalid_log(
-                            "unexpected header record past the log's first line",
-                        ));
-                    }
-                    StoreLine::Unknown(_) => {
-                        return Err(invalid_log("unknown record in the valid session prefix"));
-                    }
-                };
-                accept_physical_position(&mut physical, record.seq)?;
-                let entry = serde_json::from_str::<SessionEntry>(record.payload.get())
-                    .map_err(|_| invalid_log("unknown payload in the valid session prefix"))?;
+            let mut physical = Seq::ZERO;
+            for (_, position, entry) in entries(&bytes, start, Seq::ZERO) {
+                let entry = entry?;
+                physical = position;
                 if let SessionEntry::Event(previous) = entry {
                     let wanted = semantic.next();
                     if previous.env.seq != wanted {
@@ -3960,7 +4147,7 @@ impl JsonlStore {
             image.push(b'\n');
             let publication = self.io.replace_atomic_publication(&log_path, &image)?;
             let manifest_diagnostic =
-                self.rebuild_manifest_from_log(&id, &image)
+                self.rebuild_manifest_from_log(&id, &image, None)
                     .err()
                     .map(|error| {
                         tracing::warn!(
@@ -4072,11 +4259,11 @@ impl SessionLifecycleStore for JsonlStore {
         }
         let (pause, deleted) = (facts.pause, facts.deleted);
         let rebuilt = if previous.is_some() {
-            self.write_manifest_from_facts(&id, facts)
+            self.write_manifest_from_facts(&id, facts, None)
         } else {
             // With no usable metadata, recovery must still derive the inherited
             // model rather than persist an incomplete catalogue projection.
-            self.rebuild_manifest_from_facts(&id, facts)
+            self.rebuild_manifest_from_facts(&id, facts, None)
         };
         if let Err(error) = rebuilt {
             tracing::warn!(session = %session_dir_name(&id), %error, "listing could not persist the derived manifest facts");
@@ -4117,12 +4304,14 @@ impl SessionLifecycleStore for JsonlStore {
         }
     }
 
-    fn note_opened(&self, id: SessionId, at: Timestamp) {
+    fn note_opened(&self, id: SessionId, at: Timestamp) -> Result<(), StoreError> {
+        self.record_opened(id, at)?;
         let path = self.session_table_path();
         if let Err(error) = SessionTable::open(&path).and_then(|table| table.note_opened(id, at)) {
             discard_if_corrupt(&path, &error);
-            tracing::debug!(session = %id, %error, "session open time not recorded");
+            tracing::debug!(session = %id, %error, "session table could not cache the recorded open time");
         }
+        Ok(())
     }
 
     fn listed_meta(&self, id: SessionId) -> Result<Option<SessionMeta>, StoreError> {
@@ -4239,37 +4428,121 @@ impl ReplaySource for JsonlStore {
     }
 
     fn entries(&self, session: &SessionId) -> Result<Option<Vec<SessionEntry>>, ReplaySourceError> {
-        if !self.io.exists(&self.log_path(session)).map_err(|error| {
-            ReplaySourceError::Unavailable {
-                session: *session,
-                reason: error.to_string(),
-            }
-        })? {
-            return Ok(None);
-        }
-        // Share the short append lock, never the long-lived source writer lease.
-        let lock =
-            self.open_events_lock(session)
-                .map_err(|error| ReplaySourceError::Unavailable {
-                    session: *session,
-                    reason: error.to_string(),
-                })?;
-        let _guard = lock
-            .read()
-            .map_err(|error| ReplaySourceError::Unavailable {
-                session: *session,
-                reason: error.to_string(),
-            })?;
-        let bytes = self.io.read(&self.log_path(session)).map_err(|error| {
-            ReplaySourceError::Unavailable {
-                session: *session,
-                reason: error.to_string(),
-            }
-        })?;
-        let Some(bytes) = bytes else {
+        let Some(bytes) = self.read_log_bytes(session, 0)? else {
             return Ok(None);
         };
         decode_session_entries(session, &bytes).map(Some)
+    }
+}
+
+impl JsonlStore {
+    /// Read the committed log from `offset` under the short append lock and
+    /// release the lock before any decoding, so a long decode never blocks an
+    /// appender.
+    fn read_log_bytes(
+        &self,
+        session: &SessionId,
+        offset: u64,
+    ) -> Result<Option<Vec<u8>>, ReplaySourceError> {
+        let unavailable = |reason: String| ReplaySourceError::Unavailable {
+            session: *session,
+            reason,
+        };
+        if !self
+            .io
+            .exists(&self.log_path(session))
+            .map_err(|error| unavailable(error.to_string()))?
+        {
+            return Ok(None);
+        }
+        // Share the short append lock, never the long-lived source writer lease.
+        let lock = self
+            .open_events_lock(session)
+            .map_err(|error| unavailable(error.to_string()))?;
+        let _guard = lock
+            .read()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let path = self.log_path(session);
+        if offset == 0 {
+            self.io.read(&path)
+        } else {
+            self.io.read_from(&path, offset)
+        }
+        .map_err(|error| unavailable(error.to_string()))
+    }
+
+    /// The entries committed after `cursor`, with the cursor to resume from.
+    /// If this revision cannot be an append to the cursor's file, validate
+    /// the entire log again.
+    pub fn entries_after(
+        &self,
+        session: &SessionId,
+        cursor: Option<EntryCursor>,
+    ) -> Result<Option<(Vec<SessionEntry>, EntryCursor)>, ReplaySourceError> {
+        let unavailable = |reason: String| ReplaySourceError::Unavailable {
+            session: *session,
+            reason,
+        };
+        let lock = match self.open_events_lock_in_session(session) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unavailable(error.to_string())),
+        };
+        let guard = lock
+            .read()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let Some(revision) = self
+            .log_revision(session)
+            .map_err(|error| unavailable(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let usable = cursor.filter(|cursor| {
+            revision.length >= cursor.offset && revision.may_append_to(&cursor.revision)
+        });
+        let path = self.log_path(session);
+        let bytes = match &usable {
+            Some(cursor) => self.io.read_from(&path, cursor.offset),
+            None => self.io.read(&path),
+        }
+        .map_err(|error| unavailable(error.to_string()))?;
+        drop(guard);
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let Some(cursor) = usable else {
+            let entries = decode_session_entries(session, &bytes)?;
+            let position = (0..entries.len()).fold(Seq::ZERO, |mut position, _| {
+                position.next();
+                position
+            });
+            let offset = bytes.len() as u64;
+            return Ok(Some((
+                entries,
+                EntryCursor {
+                    offset,
+                    position,
+                    revision,
+                },
+            )));
+        };
+        let (valid_len, _) = valid_prefix(&bytes, 0);
+        if valid_len != bytes.len() {
+            return Err(ReplaySourceError::CorruptSession {
+                session: *session,
+                reason: "session log has a corrupt or torn tail".to_owned(),
+            });
+        }
+        let (entries, position) = decode_entry_lines(session, &bytes, cursor.position)?;
+        let offset = cursor.offset + bytes.len() as u64;
+        Ok(Some((
+            entries,
+            EntryCursor {
+                offset,
+                position,
+                revision,
+            },
+        )))
     }
 }
 
@@ -4286,7 +4559,7 @@ fn decode_session_entries(
             session: *session,
             reason: "session log has no complete header".to_string(),
         })?;
-    if header.v != CODEC_VERSION || header.session != *session {
+    if !is_readable_codec(header.v) || header.session != *session {
         return Err(ReplaySourceError::CorruptSession {
             session: *session,
             reason: "session log header has the wrong codec or identity".to_string(),
@@ -4300,53 +4573,42 @@ fn decode_session_entries(
         });
     }
 
-    let mut entries = Vec::new();
-    let mut expected = Seq::ZERO;
-    for line in split_lines(&bytes[start..]) {
-        let position = expected.next();
-        let record = match decode_line(line) {
-            Ok(StoreLine::Record(record)) if record.seq == position => record,
-            Ok(StoreLine::Record(record)) => {
-                return Err(ReplaySourceError::CorruptSession {
-                    session: *session,
-                    reason: format!(
-                        "physical position {} followed {}, so the session \
-                             file is out of order",
-                        record.seq, expected
-                    ),
-                });
-            }
-            Ok(StoreLine::Unknown(_)) => {
-                return Err(ReplaySourceError::UnknownEntry {
-                    session: *session,
-                    position,
-                    reason: "unrecognized record shape".to_owned(),
-                });
-            }
-            Ok(StoreLine::Header(_)) => {
-                return Err(ReplaySourceError::CorruptSession {
-                    session: *session,
-                    reason: "session log contains a second header".to_string(),
-                });
-            }
-            Err(error) => {
-                return Err(ReplaySourceError::CorruptSession {
-                    session: *session,
-                    reason: error.to_string(),
-                });
-            }
-        };
-        let entry =
-            serde_json::from_str::<SessionEntry>(record.payload.get()).map_err(|error| {
-                ReplaySourceError::UnknownEntry {
-                    session: *session,
-                    position: record.seq,
-                    reason: error.to_string(),
-                }
-            })?;
-        entries.push(entry);
+    decode_entry_lines(session, &bytes[start..], Seq::ZERO).map(|(entries, _)| entries)
+}
+
+/// Where a reader stopped: the byte after its last complete record and that
+/// record's physical position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryCursor {
+    offset: u64,
+    position: Seq,
+    revision: super::FileRevision,
+}
+
+/// Decode complete record lines that follow position `after`. The last
+/// position decoded comes back with them.
+fn decode_entry_lines(
+    session: &SessionId,
+    bytes: &[u8],
+    after: Seq,
+) -> Result<(Vec<SessionEntry>, Seq), ReplaySourceError> {
+    let mut decoded = Vec::new();
+    let mut last = after;
+    for (_, position, entry) in entries(bytes, 0, after) {
+        decoded.push(entry.map_err(|error| match error {
+            RecordError::Unknown(reason) => ReplaySourceError::UnknownEntry {
+                session: *session,
+                position,
+                reason,
+            },
+            error => ReplaySourceError::CorruptSession {
+                session: *session,
+                reason: error.to_string(),
+            },
+        })?);
+        last = position;
     }
-    Ok(entries)
+    Ok((decoded, last))
 }
 
 impl CompactionTargetPort for JsonlStore {
@@ -4392,7 +4654,7 @@ impl CompactionTargetPort for JsonlStore {
                 .read(&log_path)?
                 .ok_or_else(|| invalid_log("the deterministic compaction target is missing"))?;
             let manifest_diagnostic = self
-                .rebuild_manifest_from_log(&target, &bytes)
+                .rebuild_manifest_from_log(&target, &bytes, None)
                 .err()
                 .map(|error| format!("manifest cache update failed: {error}"));
 
@@ -4504,7 +4766,7 @@ impl EvidenceLogSource for JsonlStore {
             .inspect_evidence_log(session, &bytes)
             .map_err(|error| ManifestEvidenceError::Store(error.to_string()))?;
         ManifestEvidence::from_records(&records)?;
-        self.rebuild_manifest_from_log(session, &bytes)
+        self.rebuild_manifest_from_log(session, &bytes, None)
             .map_err(|error| ManifestEvidenceError::Store(error.to_string()))?;
         Ok(records)
     }
@@ -4525,3 +4787,10 @@ impl SessionBlobSource for JsonlStore {
         BlobStore::read(&blobs, reference)
     }
 }
+
+#[cfg(test)]
+mod run_cursor_tests;
+
+#[cfg(test)]
+#[path = "jsonl_snapshot_tests.rs"]
+mod snapshot_tests;

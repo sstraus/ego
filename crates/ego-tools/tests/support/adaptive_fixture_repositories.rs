@@ -3,9 +3,7 @@ use super::*;
 // Catches: global .git floors prevent fixture repositories and their own hooks.
 #[test]
 fn adaptive_allows_fixture_hooks_without_reopening_workspace_or_common_hooks() {
-    let Some(root) = isolated(
-        "fixture_repositories::adaptive_allows_fixture_hooks_without_reopening_workspace_or_common_hooks",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");
@@ -28,7 +26,7 @@ fn adaptive_allows_fixture_hooks_without_reopening_workspace_or_common_hooks() {
             policy.clone(),
             &root,
             vec![
-                "git".into(),
+                git_binary(),
                 "init".into(),
                 "-q".into(),
                 "--template=".into(),
@@ -43,7 +41,7 @@ fn adaptive_allows_fixture_hooks_without_reopening_workspace_or_common_hooks() {
             policy.clone(),
             &root,
             vec![
-                "git".into(),
+                git_binary(),
                 "-C".into(),
                 fixture.clone().into_os_string(),
                 "-c".into(),

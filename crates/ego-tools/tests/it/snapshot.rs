@@ -1,7 +1,7 @@
 //! Snapshots: bounded replay, and the cases where a snapshot must be
 //! thrown away rather than trusted.
 //!
-//! See `plans/m0a-contracts.md` Step 7 and `ARCHITECTURE.md` §5.
+//! See `plans/m0a-contracts.md` Step 7 and `ARCHITECTURE.md` .
 //!
 //! The load-bearing assertion in this file is *state equality*:
 //! `resume(snapshot + suffix)` must equal `resume(full log)`. It is worth
@@ -12,8 +12,6 @@
 //! snapshot path that dropped, duplicated or reordered a single event
 //! changes at least one of them. Nothing here compares a summary or a
 //! digest that could agree by luck.
-
-use std::num::NonZeroUsize;
 
 use ego_core::cost::{
     Amount, CostAttribution, CostDelta, CumulativeCost, CurrencyCode, Money, PricingRevision,
@@ -35,10 +33,46 @@ use ego_core::run::{RunId, RunSelections};
 use ego_core::state::{SessionState, Usage};
 use ego_core::store::blob::{BlobId, BlobRef};
 use ego_core::store::session_store::SessionStore;
-use ego_tools::store::{
-    JsonlStore, OsIo, SNAPSHOT_VERSION, Snapshot, SnapshotPolicy, SnapshotRejection, validate,
-};
+use ego_tools::store::{JsonlStore, OsIo, SNAPSHOT_VERSION, SnapshotRejection, StoreIo};
 use tempfile::{TempDir, tempdir};
+
+/// Exercise the production checkpoint cadence at a chosen semantic cut, then append its tail.
+pub(super) fn append_checkpointed(
+    store: &JsonlStore,
+    id: &SessionId,
+    events: Vec<DomainEvent>,
+    prefix: usize,
+) -> Vec<DomainEvent> {
+    assert!((1..=events.len()).contains(&prefix));
+    let mut seq = Seq::ZERO;
+    let template = &events[0];
+    let mut padded = Vec::new();
+    for _ in prefix..500 {
+        padded.push(DomainEvent {
+            env: Envelope {
+                seq: seq.next(),
+                id: EventId::new(),
+                turn: template.env.turn,
+                item: None,
+                parent: None,
+                ts: template.env.ts,
+                producer: Producer::Main,
+            },
+            kind: EventKind::SessionTitleChanged {
+                title: Some("checkpoint padding".into()),
+            },
+        });
+    }
+    for mut event in events {
+        event.env.seq = seq.next();
+        padded.push(event);
+    }
+    let opened = store.open_writer(id, snapshot::lease()).unwrap();
+    for event in &padded {
+        opened.writer.append(id, event).unwrap();
+    }
+    padded
+}
 
 // Wrapped in a module named `snapshot` so `cargo test -p ego-tools
 // snapshot` (the story's VERIFY command) matches these tests by substring:
@@ -48,6 +82,14 @@ use tempfile::{TempDir, tempdir};
 #[allow(clippy::module_inception)]
 mod snapshot {
     use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct SnapshotFields {
+        v: u32,
+        session: SessionId,
+        source_seq: Seq,
+        state: SessionState,
+    }
 
     fn blob_ref(bytes: u64) -> BlobRef {
         BlobRef::new(
@@ -131,6 +173,10 @@ mod snapshot {
     /// errors and compactions, and it carries a causal `parent` so
     /// `known_events` and `unresolved_parents` are exercised too.
     fn session_with_events() -> Fixture {
+        session_with_checkpoint(None)
+    }
+
+    fn session_with_checkpoint(prefix: Option<usize>) -> Fixture {
         let dir = tempdir().unwrap();
         let store = JsonlStore::new(dir.path(), "/ws", Box::new(OsIo));
         let id = SessionId::new();
@@ -179,9 +225,7 @@ mod snapshot {
             seq.next(),
             turn1,
             Some(item_msg),
-            EventKind::AssistantDelta {
-                text: "Sure".to_string(),
-            },
+            EventKind::AssistantMessageStarted,
             Some(first_id),
             EventId::new(),
         );
@@ -208,6 +252,23 @@ mod snapshot {
             None,
             EventId::new(),
         );
+        let attempt = ego_core::generator::attempt::AttemptRef::first(
+            ego_core::event::id::GenerationId::new(),
+        );
+        push(
+            seq.next(),
+            turn1,
+            None,
+            EventKind::GenerationStarted {
+                profile: None,
+                attempt,
+                role: ego_core::event::domain::GenerationRole::Main,
+                cache: None,
+                snapshot: None,
+            },
+            None,
+            EventId::new(),
+        );
         push(
             seq.next(),
             turn1,
@@ -215,7 +276,7 @@ mod snapshot {
             EventKind::UsageUpdated {
                 usage: tokens(120, 45),
                 cost_delta: priced("0.001035"),
-                attempt: None,
+                attempt,
             },
             None,
             EventId::new(),
@@ -348,6 +409,23 @@ mod snapshot {
             None,
             EventId::new(),
         );
+        let attempt = ego_core::generator::attempt::AttemptRef::first(
+            ego_core::event::id::GenerationId::new(),
+        );
+        push(
+            seq.next(),
+            turn2,
+            None,
+            EventKind::GenerationStarted {
+                profile: None,
+                attempt,
+                role: ego_core::event::domain::GenerationRole::Main,
+                cache: None,
+                snapshot: None,
+            },
+            None,
+            EventId::new(),
+        );
         push(
             seq.next(),
             turn2,
@@ -355,7 +433,7 @@ mod snapshot {
             EventKind::UsageUpdated {
                 usage: tokens(10, 5),
                 cost_delta: priced("0.000105"),
-                attempt: None,
+                attempt,
             },
             None,
             EventId::new(),
@@ -372,9 +450,14 @@ mod snapshot {
             EventId::new(),
         );
 
-        for ev in &events {
-            store.append(&id, ev).unwrap();
-        }
+        let events = if let Some(prefix) = prefix {
+            append_checkpointed(&store, &id, events, prefix)
+        } else {
+            for ev in &events {
+                store.append(&id, ev).unwrap();
+            }
+            events
+        };
 
         Fixture {
             _dir: dir,
@@ -421,11 +504,8 @@ mod snapshot {
         assert!(!expected.known_events.is_empty());
 
         for n in 1..=fx.events.len() {
-            let (source_seq, prefix_state) = fx.replay_prefix(n);
-            fx.store
-                .write_snapshot(&fx.id, source_seq, &prefix_state)
-                .unwrap();
-
+            let fx = session_with_checkpoint(Some(n));
+            let expected = fx.full_replay();
             let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
             assert_eq!(rejection, None, "cut {n}: snapshot should have been used");
@@ -449,14 +529,10 @@ mod snapshot {
     /// through the file unchanged.
     #[test]
     fn snapshot_records_its_source_seq_and_round_trips() {
-        let fx = session_with_events();
-        let (source_seq, prefix_state) = fx.replay_prefix(4);
+        let fx = session_with_checkpoint(Some(4));
+        let (source_seq, prefix_state) = fx.replay_prefix(500);
 
-        fx.store
-            .write_snapshot(&fx.id, source_seq, &prefix_state)
-            .unwrap();
-
-        let written: Snapshot =
+        let written: SnapshotFields =
             serde_json::from_slice(&std::fs::read(fx.snapshot_path()).unwrap()).unwrap();
         assert_eq!(written.v, SNAPSHOT_VERSION);
         assert_eq!(written.session, fx.id);
@@ -472,14 +548,12 @@ mod snapshot {
     /// the repair deliberately discarded.
     #[test]
     fn snapshot_ahead_of_a_repaired_log_is_rejected_and_does_not_resurrect_events() {
-        let fx = session_with_events();
+        let count = session_with_events().events.len();
+        let fx = session_with_checkpoint(Some(count));
+        let source_seq = fx.events.last().unwrap().env.seq;
+        let full_state = fx.full_replay();
 
-        // Snapshot the whole session, then damage and repair the log so it
-        // ends earlier than the snapshot does.
-        let (source_seq, full_state) = fx.replay_prefix(fx.events.len());
-        fx.store
-            .write_snapshot(&fx.id, source_seq, &full_state)
-            .unwrap();
+        // Damage and repair the log so it ends earlier than the checkpoint.
 
         let log_path = fx
             ._dir
@@ -494,15 +568,20 @@ mod snapshot {
             .map(|(i, _)| i + 1)
             .nth(5)
             .unwrap();
-        std::fs::write(&log_path, &bytes[..keep]).unwrap();
-        fx.store.recover(&fx.id).unwrap();
+        let torn = &bytes[..keep + 1];
+        std::fs::write(&log_path, torn).unwrap();
 
-        let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
-
-        assert!(
-            matches!(rejection, Some(SnapshotRejection::AheadOfLog { .. })),
-            "expected AheadOfLog, got {rejection:?}"
+        let opened = fx.store.open_writer(&fx.id, lease()).unwrap();
+        assert_eq!(opened.repair.truncated_bytes, 1);
+        assert_eq!(std::fs::read(&log_path).unwrap(), bytes[..keep]);
+        assert_eq!(
+            opened.snapshot,
+            Some(SnapshotRejection::AheadOfLog {
+                snapshot: source_seq,
+                log: fx.events[4].env.seq,
+            })
         );
+        let resumed = opened.state;
 
         // The decisive assertion: the resumed state matches the *repaired*
         // log, not the snapshot. If the snapshot had been trusted, the
@@ -521,8 +600,12 @@ mod snapshot {
     fn snapshot_from_a_different_session_is_rejected() {
         let fx = session_with_events();
         let (source_seq, prefix_state) = fx.replay_prefix(4);
-        let foreign = Snapshot::new(SessionId::new(), source_seq, prefix_state);
-        std::fs::write(fx.snapshot_path(), serde_json::to_vec(&foreign).unwrap()).unwrap();
+        let foreign = serde_json::json!({
+            "v": SNAPSHOT_VERSION, "session": SessionId::new(),
+            "source_seq": source_seq, "state": prefix_state,
+        });
+        OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&foreign).unwrap())
+            .unwrap();
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -536,9 +619,12 @@ mod snapshot {
     fn snapshot_with_an_unknown_version_is_rejected() {
         let fx = session_with_events();
         let (source_seq, prefix_state) = fx.replay_prefix(4);
-        let mut future = Snapshot::new(fx.id, source_seq, prefix_state);
-        future.v = SNAPSHOT_VERSION + 1;
-        std::fs::write(fx.snapshot_path(), serde_json::to_vec(&future).unwrap()).unwrap();
+        let future = serde_json::json!({
+            "v": SNAPSHOT_VERSION + 1, "session": fx.id,
+            "source_seq": source_seq, "state": prefix_state,
+        });
+        OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&future).unwrap())
+            .unwrap();
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -553,12 +639,13 @@ mod snapshot {
 
     #[test]
     fn version_seven_snapshot_is_a_cache_miss_after_the_codec_bump() {
-        assert_eq!(SNAPSHOT_VERSION, 15);
         let fx = session_with_events();
         let (source_seq, prefix_state) = fx.replay_prefix(4);
-        let mut legacy = Snapshot::new(fx.id, source_seq, prefix_state);
-        legacy.v = 7;
-        std::fs::write(fx.snapshot_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "v": 7, "session": fx.id, "source_seq": source_seq, "state": prefix_state,
+        });
+        OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&legacy).unwrap())
+            .unwrap();
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -568,15 +655,10 @@ mod snapshot {
 
     #[test]
     fn current_snapshot_replays_the_same_state_as_the_full_log() {
-        assert_eq!(SNAPSHOT_VERSION, 15);
-        let fx = session_with_events();
-        let (source_seq, prefix_state) = fx.replay_prefix(4);
-        fx.store
-            .write_snapshot(&fx.id, source_seq, &prefix_state)
-            .unwrap();
-        let written: Snapshot =
+        let fx = session_with_checkpoint(Some(4));
+        let written: SnapshotFields =
             serde_json::from_slice(&std::fs::read(fx.snapshot_path()).unwrap()).unwrap();
-        assert_eq!(written.v, 15, "current snapshots are written as v15");
+        assert_eq!(written.v, SNAPSHOT_VERSION);
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -587,7 +669,7 @@ mod snapshot {
     /// A snapshot a *previous build of this binary* wrote, byte for byte, not
     /// a synthetic one with its version field poked. `ItemState` gained four
     /// required fields in
-    /// `docs/internals/decisions/2026-08-21-tool-use-history.md`, so a v2 snapshot no
+    /// `docs/guides/sessions.md`, so a v2 snapshot no
     /// longer even parses — and the point of this test is that it does not
     /// have to. Whichever rejection fires, resume produces the same state a
     /// full replay does, which is what makes "a snapshot is a cache" true
@@ -630,7 +712,8 @@ mod snapshot {
                 "forks": []
             }
         });
-        std::fs::write(fx.snapshot_path(), serde_json::to_vec(&v2).unwrap()).unwrap();
+        OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&v2).unwrap())
+            .unwrap();
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -646,7 +729,8 @@ mod snapshot {
     #[test]
     fn snapshot_that_does_not_parse_degrades_to_full_replay() {
         let fx = session_with_events();
-        std::fs::write(fx.snapshot_path(), b"{not json").unwrap();
+        OsIo.replace_atomic_private(&fx.snapshot_path(), b"{not json")
+            .unwrap();
 
         let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
@@ -657,87 +741,31 @@ mod snapshot {
         assert_eq!(resumed, fx.full_replay());
     }
 
-    /// `validate` is the whole trust decision as a pure function, so the
-    /// gap case can be stated directly rather than manufactured on disk.
     #[test]
-    fn snapshot_validate_accepts_an_adjacent_log_and_rejects_a_gapped_one() {
-        let id = SessionId::new();
-        let mut seq = Seq::default();
-        let (s3, s4, s5, s6) = (seq.next(), seq.next(), seq.next(), seq.next());
-        let snapshot = Snapshot::new(id, s4, SessionState::default());
+    fn snapshot_rejects_a_log_trimmed_to_its_suffix() {
+        let fx = session_with_checkpoint(Some(4));
+        let path = fx.snapshot_path().with_file_name("events.jsonl");
+        let bytes = std::fs::read(&path).unwrap();
+        let mut lines = bytes.split_inclusive(|byte| *byte == b'\n');
+        let mut trimmed = lines.next().unwrap().to_vec();
+        trimmed.extend(lines.skip(4).flatten());
+        std::fs::write(path, trimmed).unwrap();
 
-        // A log trimmed to exactly the snapshot's suffix is adjacent, not
-        // gapped: nothing is missing between them.
-        assert_eq!(validate(&snapshot, &id, s5, s6), Ok(()));
-
-        // A log that still contains the snapshotted events is fine too.
-        assert_eq!(validate(&snapshot, &id, s3, s6), Ok(()));
-
-        // A log starting past the adjacency point leaves a hole.
-        assert_eq!(
-            validate(&snapshot, &id, s6, s6),
-            Err(SnapshotRejection::Gap {
-                snapshot: s4,
-                next_in_log: s6
-            })
+        let error = fx.store.resume(&fx.id).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "session record position is not contiguous: expected Seq(1), found Seq(5)"
+            ),
+            "trimmed log must not recover from the stale cache or replay only the suffix: {error}"
         );
     }
 
-    // -- AC2: configurable event-count interval ---------------------------
-
-    /// The interval is a count of applied events, and is configurable.
-    #[test]
-    fn snapshot_policy_fires_on_the_configured_event_count() {
-        let policy = SnapshotPolicy::every(NonZeroUsize::new(3).unwrap());
-
-        assert_eq!(policy.interval(), 3);
-        assert!(!policy.is_due(0));
-        assert!(!policy.is_due(2));
-        assert!(policy.is_due(3));
-        // Past the interval it stays due: a caller that missed the exact
-        // tick must still snapshot rather than wait a whole interval more.
-        assert!(policy.is_due(4));
-
-        let rarer = SnapshotPolicy::every(NonZeroUsize::new(500).unwrap());
-        assert!(!rarer.is_due(3));
-        assert_eq!(rarer.interval(), 500);
-    }
-
-    /// Driving the policy over a log must snapshot at the configured
-    /// cadence, and each snapshot it writes must still resume correctly —
-    /// the interval must not be able to produce a snapshot that is right
-    /// about *when* and wrong about *what*.
-    #[test]
-    fn snapshot_policy_driven_over_a_log_writes_usable_snapshots() {
-        let fx = session_with_events();
-        let policy = SnapshotPolicy::every(NonZeroUsize::new(3).unwrap());
-        let expected = fx.full_replay();
-
-        let mut state = SessionState::default();
-        let mut since_last = 0usize;
-        let mut written = 0usize;
-
-        for ev in &fx.events {
-            state.apply(ev);
-            since_last += 1;
-            if policy.is_due(since_last) {
-                fx.store.write_snapshot(&fx.id, ev.env.seq, &state).unwrap();
-                since_last = 0;
-                written += 1;
-
-                let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
-                assert_eq!(rejection, None);
-                assert_eq!(
-                    resumed, expected,
-                    "snapshot {written} did not resume cleanly"
-                );
-            }
+    pub(super) fn lease() -> ego_tools::store::LeaseInputs<'static> {
+        ego_tools::store::LeaseInputs {
+            pid: std::process::id(),
+            now: Timestamp::from_millis(10_000),
+            stale_after: std::time::Duration::from_secs(30),
+            is_alive: &|_| true,
         }
-
-        assert_eq!(
-            written,
-            fx.events.len() / 3,
-            "11 events, every 3 => 3 snapshots"
-        );
     }
 }

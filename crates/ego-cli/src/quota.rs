@@ -100,48 +100,30 @@ impl RateLimitsReader for CurrentQuotaReader {
             return Vec::new();
         };
         // Unreadable configuration cannot authorize account attribution.
-        let config = crate::auth::connection_layer_at(&self.0).ok();
+        let Ok(config) = crate::auth::connection_layer_at(&self.0) else {
+            return Vec::new();
+        };
         let snapshots = QuotaStore::new(&self.0).rate_limits();
-        entries
-            .into_iter()
-            .flat_map(|(key, entry)| {
-                let crate::auth::AuthEntry::OAuth { access, .. } = entry else {
+        crate::auth::saved_oauth_accounts(&entries, &config.connections)
+            .flat_map(|account| {
+                let crate::auth::AuthEntry::OAuth { access, .. } = account.entry else {
                     return Vec::new();
                 };
-                let (route, provider, connection) =
-                    match crate::auth::connection_id_from_storage_key(&key) {
-                        Some(id) => {
-                            let Some(connection) = config
-                                .as_ref()
-                                .and_then(|config| config.connections.get(id))
-                            else {
-                                return Vec::new();
-                            };
-                            if connection.access != ego_core::config::ConnectionAccess::Oauth {
-                                return Vec::new();
-                            }
-                            (
-                                crate::auth::connection_route(connection),
-                                connection.vendor.clone(),
-                                Some(id.to_owned()),
-                            )
-                        }
-                        None => return Vec::new(),
-                    };
                 let Ok(secret) = std::str::from_utf8(access.expose_secret_bytes()) else {
                     return Vec::new();
                 };
-                let Ok(auth) = ego_ai::oauth::provider_auth(&route, secret) else {
+                let Ok(auth) = ego_ai::oauth::provider_auth(&account.route, secret) else {
                     return Vec::new();
                 };
                 let credential = ego_ai::usage_limits::credential_fingerprint(&auth.headers());
                 snapshots
                     .iter()
-                    .filter(|quota| quota.provider == route && quota.credential == credential)
+                    .filter(|quota| {
+                        quota.provider == account.route && quota.credential == credential
+                    })
                     .map(|quota| {
                         let mut quota = quota.clone();
-                        quota.provider = provider.clone();
-                        quota.connection = connection.clone();
+                        account.attribute_rate_limit(&mut quota);
                         quota
                     })
                     .collect::<Vec<_>>()

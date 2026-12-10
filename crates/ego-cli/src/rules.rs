@@ -755,26 +755,40 @@ fn render_list_text(rows: &[EffectiveRule], out: &dyn TextOutput) {
     render_rows(render_list_rows(rows), out);
 }
 
+#[derive(serde::Serialize)]
+struct RulesListView<'a> {
+    v: u8,
+    scope: &'static str,
+    profile: Option<&'a str>,
+    rules: Vec<RuleView>,
+}
+
+#[derive(serde::Serialize)]
+struct RuleView {
+    id: String,
+    effect: &'static str,
+    rule: String,
+    from: String,
+    also: Vec<String>,
+}
+
 fn render_list_json(target: &UserConfigTarget, rows: &[EffectiveRule], out: &Stdout) {
-    let rows = rows
-        .iter()
-        .map(|row| {
-            format!(
-                "{{\"id\":{},\"effect\":{},\"rule\":{},\"from\":{},\"also\":{}}}",
-                json_string(&row.id.to_string()),
-                json_string(effect_name(row.effect)),
-                json_string(&row.rule.to_string()),
-                json_string(&row.from.to_string()),
-                json_sources(row.also)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    out.line(&format!(
-        "{{\"v\":1,\"scope\":\"effective\",\"profile\":{},\"rules\":[{}]}}",
-        profile_json(target),
-        rows
-    ));
+    let view = RulesListView {
+        v: 1,
+        scope: "effective",
+        profile: target.profile().map(|profile| profile.as_str()),
+        rules: rows
+            .iter()
+            .map(|row| RuleView {
+                id: row.id.to_string(),
+                effect: effect_name(row.effect),
+                rule: row.rule.to_string(),
+                from: row.from.to_string(),
+                also: row.also.iter().map(|source| source.to_string()).collect(),
+            })
+            .collect(),
+    };
+    out.line(&serde_json::to_string(&view).expect("rules view is valid JSON"));
 }
 
 pub(crate) fn render_mutation_receipt_rows(
@@ -900,55 +914,77 @@ fn render_explanation_text(
     render_rows(render_explanation_rows(call, explanation), out);
 }
 
+#[derive(serde::Serialize)]
+struct RulesExplanationView<'a> {
+    v: u8,
+    scope: &'static str,
+    profile: Option<&'a str>,
+    tool: &'a str,
+    operations: Vec<OperationView<'a>>,
+    outcome: &'static str,
+    authorities: Vec<AuthorityView>,
+    uncovered: &'a [usize],
+    settlement: &'static str,
+    would_execute: bool,
+}
+
+#[derive(serde::Serialize)]
+struct OperationView<'a> {
+    index: usize,
+    kind: String,
+    subject: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct AuthorityView {
+    operation: usize,
+    id: String,
+    effect: &'static str,
+    from: String,
+    also: Vec<String>,
+}
+
 fn render_explanation_json(
     target: &UserConfigTarget,
     call: &PreparedCall,
     explanation: &RuleExplanation,
     out: &Stdout,
 ) {
-    let operations = explanation
-        .operations
-        .iter()
-        .map(|operation| {
-            format!(
-                "{{\"index\":{},\"kind\":{},\"subject\":{}}}",
-                operation.index,
-                json_string(&operation.kind.to_string()),
-                json_string(&operation.subject)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let authorities = explanation
-        .authorities
-        .iter()
-        .map(|authority| {
-            format!(
-                "{{\"operation\":{},\"id\":{},\"effect\":{},\"from\":{},\"also\":{}}}",
-                authority.operation,
-                json_string(&authority.id.to_string()),
-                json_string(effect_name(authority.effect)),
-                json_string(&authority.from.to_string()),
-                json_sources(authority.also)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let uncovered = explanation
-        .uncovered
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    out.line(&format!(
-        "{{\"v\":1,\"scope\":\"effective\",\"profile\":{},\"tool\":{},\"operations\":[{}],\"outcome\":{},\"authorities\":[{}],\"uncovered\":[{}],\"settlement\":\"not_run\",\"would_execute\":false}}",
-        profile_json(target),
-        json_string(call.tool()),
-        operations,
-        json_string(outcome_name(explanation.outcome)),
-        authorities,
-        uncovered
-    ));
+    let view = RulesExplanationView {
+        v: 1,
+        scope: "effective",
+        profile: target.profile().map(|profile| profile.as_str()),
+        tool: call.tool(),
+        operations: explanation
+            .operations
+            .iter()
+            .map(|operation| OperationView {
+                index: operation.index,
+                kind: operation.kind.to_string(),
+                subject: &operation.subject,
+            })
+            .collect(),
+        outcome: outcome_name(explanation.outcome),
+        authorities: explanation
+            .authorities
+            .iter()
+            .map(|authority| AuthorityView {
+                operation: authority.operation,
+                id: authority.id.to_string(),
+                effect: effect_name(authority.effect),
+                from: authority.from.to_string(),
+                also: authority
+                    .also
+                    .iter()
+                    .map(|source| source.to_string())
+                    .collect(),
+            })
+            .collect(),
+        uncovered: &explanation.uncovered,
+        settlement: "not_run",
+        would_execute: false,
+    };
+    out.line(&serde_json::to_string(&view).expect("rules explanation is valid JSON"));
 }
 
 fn render_authorities(comparisons: &[RuleMutationComparison]) -> String {
@@ -979,28 +1015,6 @@ fn render_also(origins: OriginSet) -> String {
     } else {
         sources.join(",")
     }
-}
-
-fn json_sources(origins: OriginSet) -> String {
-    format!(
-        "[{}]",
-        origins
-            .iter()
-            .map(|source| json_string(&source.to_string()))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("a string is always valid JSON")
-}
-
-fn profile_json(target: &UserConfigTarget) -> String {
-    target
-        .profile()
-        .map(|profile| json_string(profile.as_str()))
-        .unwrap_or_else(|| "null".to_owned())
 }
 
 fn publication(publication: &UserConfigPublication) -> &'static str {

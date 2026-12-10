@@ -81,10 +81,7 @@ fn terminal_bang_executes_locally_without_a_model_turn() {
 // instead of refusing it and keeping the draft for an idle submission.
 #[test]
 fn busy_bang_is_refused_and_stays_in_the_editor_until_idle() {
-    for (label, submit) in [
-        ("enter", b"\r".as_slice()),
-        ("ctrl-enter", b"\x1b[13;5u".as_slice()),
-    ] {
+    for (label, submit) in [("enter", b"\r".as_slice()), ("ctrl-enter", CTRL_ENTER)] {
         let (reply, gate) = gated_paced_line("BANG-755-BUSY");
         let stub = Stub::start(Plan {
             completions: vec![reply, Reply::Sse(text("QUEUED-755-UNEXPECTED"))],
@@ -165,7 +162,11 @@ fn terminal_bang_still_obeys_a_deny_rule() {
         "--mode",
         "plan",
         "--deny",
-        "exec(/bin/sh *)",
+        if cfg!(windows) {
+            "exec(cmd.exe *)"
+        } else {
+            "exec(/bin/sh *)"
+        },
     ]);
     let (session, mut input, reader) = PtySession::start(&ego, 24, 100, None);
     let mut output = Vec::new();

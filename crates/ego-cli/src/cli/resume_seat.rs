@@ -16,7 +16,7 @@ impl Invocation {
             && args.stdin == Stdin::Ambient
             && args.answers.is_empty()
             && args.agent_file.is_none()
-            && args.profile.as_deref() != Some("ci")
+            && !ego_core::config::is_ci(args.profile.as_deref())
             && !args.queue
             && !args.fork_for_prompt
         {

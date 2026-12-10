@@ -31,10 +31,10 @@ pub use io::{
     AtomicReplacePublication, FileRevision, OsIo, PrivateLogWriter, SessionLogWriter, StoreIo,
     tmp_path_for,
 };
-pub use jsonl_store::{JsonlStore, Repair, ResumeListing};
+pub use jsonl_store::{EntryCursor, JsonlStore, Repair, ResumeListing};
 pub use lease::{Lease, LeaseError};
 pub use retention::RetentionReport;
-pub use snapshot::{SNAPSHOT_VERSION, Snapshot, SnapshotPolicy, SnapshotRejection, validate};
+pub use snapshot::{SNAPSHOT_VERSION, SnapshotRejection};
 pub use writer::{LeaseInputs, OpenError, OpenSession, SessionWriter};
 
 /// Return the complete JSONL records, including the final newline but not a torn tail.

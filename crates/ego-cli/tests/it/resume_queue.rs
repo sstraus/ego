@@ -15,6 +15,8 @@ use ego_cli::cli::{Invocation, parse};
 
 use crate::support::{self, FIXTURE_SESSION_ID, Places, Plan, ReleaseGate, Reply, Running, Stub};
 
+mod relative_store;
+
 const CONFIG: &str = "model = \"ollama/qwen3\"\nthinking = \"off\"\nsandbox = \"off\"\n";
 
 /// A text reply whose end waits for `gate`, so its process holds the session.

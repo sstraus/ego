@@ -6,8 +6,7 @@ record native testing and integrated checks from that period. They do not
 validate the current checkout or a later release candidate.
 
 Contract freeze: 2026-09-03 (M4 complete; M5 contracts frozen). Status: **architecture ratified** —
-`ARCHITECTURE.md` and `CLI.md`, revised after adversarial review (`docs/08`,
-triage `docs/10`). M0a, M0b, M1, M2, M3, and M4 are complete. M4's accepted
+`ARCHITECTURE.md` and `CLI.md`, revised after adversarial review and triage. M0a, M0b, M1, M2, M3, and M4 are complete. M4's accepted
 post-green review findings are corrected and its closure sources are
 reconciled. `ego mcp-server` negotiates its explicit
 2025-03-26, 2025-06-18, and 2025-11-25 handshake set while outbound HTTP defaults to stateless 2026-07-28. An explicitly selected
@@ -80,13 +79,15 @@ plan:
 - ego already needs an ACP server for editor integration. This makes it one
   surface serving two consumers rather than two integrations.
 
-The M5 contract audit resolves the former coverage caveat. ego serves stable
-ACP v1 only while v2 remains Draft, completes the selected durable session,
-model/config, metadata, usage/cost, streaming, question, image, and permission
-surface, and uses namespaced session-bound `_ego/pause` and `_ego/resume` for
-the one required host control ACP does not standardize. Every capability is
-negotiated per connection with an explicit fallback. Unrelated schema methods
-are not product requirements. `docs/internals/06-acp.md` is the dated truth source.
+Ego serves both ACP versions. The
+[accepted ACP version decision](docs/decisions/acp-version-policy.md)
+makes v2 the canonical interface and limits v1 changes to defect fixes. M5
+covers durable sessions, model and configuration control, metadata, usage
+and cost, streaming, questions, images, and permissions through the selected
+ACP surface. New behavior uses the standard v2 form where available. Host
+controls such as `_it.straus.ego/pause` and `_it.straus.ego/resume` use ACP
+extensions. The [ACP integration guide](docs/integrations/acp-extensions.md)
+defines the wire contract and per-connection capability negotiation.
 
 Crate extraction from tuicommander is therefore **dropped**, not deferred.
 
@@ -108,7 +109,7 @@ without reusing the private subscription contract, and stable Gemini v1
 Interactions without retaining `v1beta`. Published mappings become selectable
 after deterministic conformance; live acceptance remains separately reported
 evidence. The accepted amendment is
-`docs/internals/decisions/2026-09-07-a-published-contract-is-enough-to-offer-a-row.md`,
+the engineering decision “a published contract is enough to offer a row”,
 which supersedes the live-recording selectability gate of 2026-09-03.
 
 The provider catalogue validates trusted deployment instances before host
@@ -151,8 +152,7 @@ Rationale: the core library makes the product embeddable without a WASM runtime.
    generation retains one immutable captured catalogue. Resources and prompts enter the
    final `ContextSource`, while the inbound stdio server adapts the rooted
    shared `RunController` for run/continue/cancel/status and sanitized
-   resources. The exact released `rmcp` and injected-transport gate is in
-   `docs/internals/19-current-mcp-and-collapsed-tools.md`.
+   resources. See the [crate design](docs/crate-design.md#1-mcp--rmcp-314-selected) for the `rmcp` transport boundary.
 
    Registration, runtime credentials and refresh are code-landed in
    `crates/ego-cli/src/mcp.rs`, `crates/ego-mcp/src/oauth.rs`, and
@@ -184,8 +184,7 @@ Rationale: the core library makes the product embeddable without a WASM runtime.
    Their admitted source/digest and typed start/settlement evidence are durable.
    Skills reuse the one permission/sandbox/budget path, never self-grant or
    execute dynamic shell context, and persist rendered content/digests for
-   resume and compaction. See `docs/internals/20-agent-skills.md` and
-   the hook compatibility analysis. External memory integrations use generic hooks; ego does not embed a vendor bridge.
+   resume and compaction. External memory integrations use generic hooks; ego does not embed a vendor bridge.
 
 This is a large v1. Sequencing does not defer any of the
 four to "v2" as a matter of design — the architecture must have a
@@ -250,7 +249,7 @@ interactive actions, generated reference/completions from the ratified parser,
 durable config/rules, session display metadata and one persistent-goal
 lifecycle, a unified non-mutating redacted doctor, delivery-safe retry/fallback,
 one zeroizing provider-credential lifetime, the two current public provider
-contracts in §2.2, and the selected ACP v1 surface in §2.1. Its phases order
+contracts in §2.2, and the ACP surface in §2.1. Its phases order
 implementation and validation only.
 
 `--retry N` permits at most N additional attempts on the same resolved model
@@ -274,7 +273,7 @@ See `CLI.md` §3 for delay bounds, force controls, and delivery-safety details.
 
 Display names and goals are ordered session events. Their slash spellings and
 metadata-only `ego resume` projections are fixed in
-`docs/internals/decisions/2026-09-03-session-metadata-and-goals-are-durable-state.md`.
+the engineering decision “session metadata and goals are durable state”.
 Native `/goal stop` and admitted model cancellation use a durable `cancelled`
 state, distinct from achievement and blocking. Stop is serviced while generation
 or automatic continuation is busy, without killing admitted tools, children or the session.
@@ -303,7 +302,7 @@ reported as currently available before its implementation story lands.
 - Image generation. Image input through the shipped `--attach` path, and
   through the interactive seat's `Ctrl+V`/bracketed-path pasteboard staging
   onto that same durable path, remains in scope
-  (`docs/internals/decisions/2026-09-29-interactive-image-paste.md`).
+  (the engineering decision “interactive image paste”).
 - A first-party GUI. The separate-repository TUICommander is a required M5 ACP
   host, not a shared-code frontend.
 - Backward compatibility with other agents’ session files or config.
@@ -312,7 +311,7 @@ reported as currently available before its implementation story lands.
 
 **All eight resolved on 2026-08-19** — decisions and rationale in
 `ARCHITECTURE.md` (§2 crates, §4 async, §3.2 tools, §3.4 sandbox, §5 storage,
-§6 terminal, §7 + `docs/internals/06-acp.md` ACP coverage, §8 sequencing). Kept below as
+§6 terminal, §7 ACP coverage, §8 sequencing). Kept below as
 the original problem statement:
 
 1. **Crate boundaries.** How many crates, and where the seams go.
@@ -330,8 +329,8 @@ the original problem statement:
    to shell output rather than a full-screen interface.
 7. **ACP coverage for the tuicommander host.** Which of tuicommander's needs —
    session catalogue and switching, model selection, config, usage and cost —
-   are expressible in ACP v1, which need extension methods, and which stay
-   outside the protocol. Requires reading the ACP schema, not the README.
+   are expressible in ACP, which need extensions, and which stay outside the
+   protocol. The current contract is in §2.1.
 8. **Sequencing.** Which of the four v1 blocks lands first, and what the first
    demonstrable milestone is.
 
@@ -346,10 +345,7 @@ the original problem statement:
 ## 6. Grok as a provider
 
 Added 2026-08-21 and superseded by the current-contract amendment completed in
-story `037-db12`. The historical API-key investigation remains in
-`docs/internals/11-grok-subscription.md` and
-`docs/internals/decisions/2026-08-21-grok-as-a-provider.md`; the current wire audit is
-`docs/internals/15-provider-contract-audit.md` §8.
+story `037-db12`.
 
 ### 6.1 Protocol — current xAI Responses, not legacy Chat Completions
 
@@ -376,8 +372,7 @@ fixtures.
 
 `CredentialStrategy::OAuth { provider: "xai-oauth" }` reads the admitted token
 from the ordinary subscription-login store. Login, refresh, revocation, and
-tier failures use the shared credential lifecycle described in
-`docs/internals/16-subscription-login.md`; provider-specific code does not read another
+tier failures use the shared credential lifecycle; provider-specific code does not read another
 application's token file or add a legacy API-key fallback.
 
 The final build has no `XAI_API_KEY` strategy or API-key xAI profile.
@@ -400,19 +395,19 @@ current Responses decoder for post-response cost telemetry.
 ## Conversation fork cache prefix
 
 The accepted decision in
-`docs/internals/decisions/2026-09-30-conversation-fork-cache-prefix.md` defines a durable
+the engineering decision “conversation fork cache prefix” defines a durable
 system-only prompt snapshot per epoch, inherited by resume and fork. Compaction
 or explicit refresh opens a new epoch; tool/MCP admission stays current on each
 generation. Volatile host data belongs before current user text and is never
 persisted. Provider cache hits require usage evidence.
 
 CLI `ego fork ID --at ITEM_ID` and REPL `/fork [message-id]` already select a
-successful completed-turn boundary. The durable ACP adapter serves standard tip
-fork and lifecycle operations, plus the negotiated `_meta.ego.atMessageId`
-selector, lineage metadata, and inherited-message projection. Sources:
-`crates/ego-acp/src/serve.rs`, `crates/ego-acp/src/project.rs`, and
-`crates/ego-acp/tests/it/session_lifecycle.rs`. System snapshots are captured in existing generation events and inherited in
-fork seeds. `/refresh` reloads instructions for the next admitted generation.
+successful completed-turn boundary. The durable ACP adapter serves the opt-in
+`session/fork` on v1 and v2, with a negotiated
+`_meta["it.straus.ego/atMessageId"]` selector, lineage metadata, and inherited
+message projection. See the [fork integration contract](docs/integrations/acp-extensions.md#session-and-history-metadata).
+Generation events capture system snapshots, and fork seeds inherit them.
+`/refresh` reloads instructions for the next admitted generation.
 Subscription transport continuation is shipped in
 the session transport; it does not prove provider cache parity
 or latency improvement. See [providers](docs/guides/providers.md#subscription-transport).

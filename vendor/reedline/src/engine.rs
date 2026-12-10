@@ -951,6 +951,12 @@ impl Reedline {
         self.editor.insertion_point()
     }
 
+    /// Returns the last editor-owned prompt row, not the insertion cursor row.
+    /// Use while the editor owns the terminal; external output can make it stale.
+    pub fn prompt_start_row(&self) -> u16 {
+        self.painter.prompt_start_row()
+    }
+
     /// Returns the current contents of the input buffer.
     pub fn current_buffer_contents(&self) -> &str {
         self.editor.get_buffer()

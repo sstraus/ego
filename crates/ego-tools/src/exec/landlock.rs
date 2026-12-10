@@ -12,12 +12,15 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ego_core::permit::{CanonPath, Confinement, ExecCaps, ProcessError, RunConfinement};
+use sha2::{Digest as _, Sha256};
+
+use super::dev_roots::DevRoots;
+
 use landlock::{
     AccessFs, BitFlags, CompatLevel, Compatible as _, LandlockStatus, PathBeneath, PathFd,
     PathFdError, RestrictionStatus, Ruleset, RulesetAttr as _, RulesetCreated,
@@ -45,7 +48,7 @@ const HELPER_ENVELOPE: [&str; 5] = ["--ignored", "--exact", HELPER_TOKEN, "--noc
 
 const HELPER_FAILURE: u8 = 125;
 const MAX_RUNTIME_ROOTS: usize = 128;
-const BACKEND_REVISION: &str = "landlock-safe-reexec-v5-config-enumeration";
+const BACKEND_REVISION: &str = "landlock-safe-reexec-v6-dev-roots";
 
 /// One immutable Linux confinement mechanism prepared for an effective run.
 /// Its capability value is only an upper bound; common production probes must
@@ -56,7 +59,8 @@ pub(crate) struct LandlockBackend {
     workspace: PathBuf,
     private_scratch: PathBuf,
     runtime_roots: Vec<PathBuf>,
-    roots: Vec<ego_core::permit::ProfileRoot>,
+    roots: Vec<(PathBuf, Access)>,
+    revision: String,
     /// Operator configuration paths. Landlock grants are additive, so a writable
     /// root that contains one is granted entry by entry around it.
     protected: Vec<PathBuf>,
@@ -68,6 +72,7 @@ impl LandlockBackend {
         policy: &RunConfinement,
         private_scratch: &CanonPath,
         derived_runtime_roots: &[CanonPath],
+        dev: &DevRoots,
     ) -> Result<Self, ProcessError> {
         let level = match policy.level() {
             Confinement::Ro => Level::Ro,
@@ -79,11 +84,10 @@ impl LandlockBackend {
                 ));
             }
         };
-        validate_private_directory(private_scratch.as_path())?;
-        let protected = super::user_config::capture_for(&super::user_config::writable_roots(
-            policy,
-            private_scratch.as_path(),
-        ))?;
+        super::validate_private_scratch("Landlock", private_scratch.as_path())?;
+        let mut writable = super::user_config::writable_roots(policy, private_scratch.as_path());
+        writable.extend(dev.write.iter().map(PathBuf::as_path));
+        let protected = super::user_config::capture_for(&writable)?;
         let runtime_roots = derived_runtime_roots
             .iter()
             .map(CanonPath::as_path)
@@ -131,7 +135,7 @@ impl LandlockBackend {
                 helper.display()
             ))
         })?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        if !metadata.is_file() || !super::has_execute_permission(&metadata) {
             return Err(ProcessError::Backend(format!(
                 "Landlock helper is not an executable file: {}",
                 helper.display()
@@ -142,19 +146,38 @@ impl LandlockBackend {
             Level::Ro => ExecCaps::READ_SCOPED.union(ExecCaps::WRITE_DENIED),
             Level::Workspace => ExecCaps::READ_SCOPED.union(ExecCaps::WRITE_SCOPED),
         };
+        let mut identity = Sha256::new();
+        dev.bind_identity(&mut identity)?;
+        let revision = format!("{BACKEND_REVISION}:{:x}", identity.finalize());
+        // Landlock cannot bind missing files without granting their parent.
+        // Built-in policy retains read restrictions and exact terminal grants.
+        let roots = policy.roots().iter().filter(|root| {
+            !((root.terminal_write() || root.access() == ego_core::permit::RootAccess::Read)
+                && matches!(fs::symlink_metadata(root.path().as_path()), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+        }).map(|root| {
+            let access = match root.access() {
+                ego_core::permit::RootAccess::Read => Access::Read,
+                ego_core::permit::RootAccess::ReadWrite => Access::ReadWrite,
+            };
+            (root.path().as_path().to_path_buf(), access)
+        })
+        .chain(dev.read.iter().cloned().map(|path| (path, Access::Read)))
+        .chain(dev.write.iter().cloned().map(|path| (path, Access::WriteData)))
+        .collect::<Vec<_>>();
+        if roots.len() > MAX_RUNTIME_ROOTS {
+            return Err(ProcessError::Backend(format!(
+                "too many Landlock perimeter roots: {}",
+                roots.len()
+            )));
+        }
         Ok(Self {
             helper,
             level,
             workspace: policy.workspace().as_path().to_path_buf(),
             private_scratch: private_scratch.as_path().to_path_buf(),
             runtime_roots,
-            // Landlock cannot grant a not-yet-existing file without granting
-            // its parent. Keep that exact terminal grant in builtin policy,
-            // but omit it from the child sandbox until the file exists.
-            roots: policy.roots().iter().filter(|root| {
-                !(root.terminal_write()
-                    && matches!(fs::symlink_metadata(root.path().as_path()), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
-            }).cloned().collect(),
+            roots,
+            revision,
             protected,
             maximum_caps,
         })
@@ -164,8 +187,8 @@ impl LandlockBackend {
         "landlock"
     }
 
-    pub(crate) const fn revision(&self) -> &'static str {
-        BACKEND_REVISION
+    pub(crate) fn revision(&self) -> &str {
+        &self.revision
     }
 
     pub(crate) const fn maximum_demonstrable_caps(&self) -> ExecCaps {
@@ -186,15 +209,9 @@ impl LandlockBackend {
                 .map(|root| root.as_os_str().to_owned()),
         );
         arguments.push(OsString::from(self.roots.len().to_string()));
-        for root in &self.roots {
-            arguments.push(OsString::from(
-                if root.access() == ego_core::permit::RootAccess::ReadWrite {
-                    "rw"
-                } else {
-                    "r"
-                },
-            ));
-            arguments.push(root.path().as_path().as_os_str().to_owned());
+        for (root, access) in &self.roots {
+            arguments.push(OsString::from(access.marker()));
+            arguments.push(root.as_os_str().to_owned());
         }
         arguments.push(OsString::from(self.protected.len().to_string()));
         arguments.extend(
@@ -251,34 +268,6 @@ pub(crate) fn derived_runtime_roots() -> Result<Vec<CanonPath>, ProcessError> {
     Ok(roots.into_iter().map(CanonPath::new).collect())
 }
 
-fn validate_private_directory(path: &Path) -> Result<(), ProcessError> {
-    if !path.is_absolute() {
-        return Err(ProcessError::Backend(format!(
-            "Landlock private scratch is not absolute: {}",
-            path.display()
-        )));
-    }
-    let metadata = fs::metadata(path).map_err(|error| {
-        ProcessError::Backend(format!(
-            "Landlock private scratch {} is unavailable: {error}",
-            path.display()
-        ))
-    })?;
-    if !metadata.is_dir() {
-        return Err(ProcessError::Backend(format!(
-            "Landlock private scratch is not a directory: {}",
-            path.display()
-        )));
-    }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(ProcessError::Backend(format!(
-            "Landlock private scratch is not private: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Ro,
@@ -301,6 +290,36 @@ impl Level {
                 "the Landlock level must be ro or workspace".into(),
             )),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    ReadWrite,
+    WriteData,
+}
+
+impl Access {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Read => "r",
+            Self::ReadWrite => "rw",
+            Self::WriteData => "rw-data",
+        }
+    }
+
+    fn parse(value: &OsStr) -> Result<Self, HelperError> {
+        match value.to_str() {
+            Some("r") => Ok(Self::Read),
+            Some("rw") => Ok(Self::ReadWrite),
+            Some("rw-data") => Ok(Self::WriteData),
+            _ => Err(HelperError::Protocol("invalid perimeter access".into())),
+        }
+    }
+
+    fn executable(self) -> bool {
+        self == Self::ReadWrite
     }
 }
 
@@ -348,15 +367,10 @@ fn run_helper(mut arguments: impl Iterator<Item = OsString>) -> Result<ExitCode,
         .ok_or_else(|| HelperError::Protocol("invalid perimeter root count".into()))?;
     let mut roots = Vec::new();
     for _ in 0..count {
-        let access = required_argument(&mut arguments, "perimeter access")?;
-        let writable = match access.to_str() {
-            Some("rw") => true,
-            Some("r") => false,
-            _ => return Err(HelperError::Protocol("invalid perimeter access".into())),
-        };
+        let access = Access::parse(&required_argument(&mut arguments, "perimeter access")?)?;
         let path = PathBuf::from(required_argument(&mut arguments, "perimeter root")?);
         validate_absolute_existing("perimeter root", &path)?;
-        roots.push((path, writable));
+        roots.push((path, access));
     }
     let protected_count = required_argument(&mut arguments, "protected path count")?
         .to_str()
@@ -437,7 +451,7 @@ fn install_ruleset(
     workspace: &Path,
     private_scratch: &Path,
     runtime_roots: &[PathBuf],
-    roots: &[(PathBuf, bool)],
+    roots: &[(PathBuf, Access)],
     protected: &[PathBuf],
 ) -> Result<(), HelperError> {
     let required = required_v3_access();
@@ -457,18 +471,16 @@ fn install_ruleset(
     for root in readable_roots {
         ruleset = add_read_rule(ruleset, &root, true)?;
     }
-    for (root, writable) in roots {
-        ruleset = add_read_rule(ruleset, root, *writable)?;
+    for (root, access) in roots {
+        ruleset = add_read_rule(ruleset, root, access.executable())?;
     }
 
     if level == Level::Workspace {
-        for root in [workspace, private_scratch].into_iter().chain(
-            roots
-                .iter()
-                .filter(|(_, writable)| *writable)
-                .map(|(path, _)| path.as_path()),
-        ) {
-            ruleset = add_write_rules_around(ruleset, root, protected)?;
+        for root in [workspace, private_scratch] {
+            ruleset = add_write_rules_around(ruleset, root, protected, true)?;
+        }
+        for (root, access) in roots.iter().filter(|(_, access)| *access != Access::Read) {
+            ruleset = add_write_rules_around(ruleset, root, protected, access.executable())?;
         }
     }
 
@@ -506,6 +518,7 @@ fn add_write_rules_around(
     ruleset: RulesetCreated,
     root: &Path,
     protected: &[PathBuf],
+    executable: bool,
 ) -> Result<RulesetCreated, HelperError> {
     if protected.iter().any(|path| root.starts_with(path)) {
         return Ok(ruleset);
@@ -515,7 +528,7 @@ fn add_write_rules_around(
         .filter(|path| path.starts_with(root))
         .collect::<Vec<_>>();
     if inside.is_empty() {
-        return add_write_rules(ruleset, root);
+        return add_write_rules(ruleset, root, executable);
     }
     let entries = fs::read_dir(root).map_err(|error| HelperError::Root {
         path: root.to_path_buf(),
@@ -537,26 +550,34 @@ fn add_write_rules_around(
             continue;
         }
         ruleset = if metadata.is_dir() && inside.iter().any(|p| p.starts_with(&path)) {
-            add_write_rules_around(ruleset, &path, protected)?
+            add_write_rules_around(ruleset, &path, protected, executable)?
         } else {
-            add_write_rules(ruleset, &path)?
+            add_write_rules(ruleset, &path, executable)?
         };
     }
     Ok(ruleset)
 }
 
-fn add_write_rules(ruleset: RulesetCreated, root: &Path) -> Result<RulesetCreated, HelperError> {
-    if !root.is_dir() {
-        let required = PathBeneath::new(
-            PathFd::new(root)?,
-            make_bitflags!(AccessFs::{Execute | ReadFile | WriteFile | Truncate}),
-        )
-        .set_compatibility(CompatLevel::HardRequirement);
-        return Ok(ruleset.add_rule(required)?);
+fn add_write_rules(
+    ruleset: RulesetCreated,
+    root: &Path,
+    executable: bool,
+) -> Result<RulesetCreated, HelperError> {
+    let directory = root.is_dir();
+    let mut access = if directory {
+        required_v3_access()
+    } else {
+        make_bitflags!(AccessFs::{Execute | ReadFile | WriteFile | Truncate})
+    };
+    if !executable {
+        access &= !make_bitflags!(AccessFs::{Execute});
     }
-    let required = PathBeneath::new(PathFd::new(root)?, required_v3_access())
+    let required = PathBeneath::new(PathFd::new(root)?, access)
         .set_compatibility(CompatLevel::HardRequirement);
     let ruleset = ruleset.add_rule(required)?;
+    if !directory {
+        return Ok(ruleset);
+    }
     let optional = PathBeneath::new(PathFd::new(root)?, optional_known_access())
         .set_compatibility(CompatLevel::BestEffort);
     Ok(ruleset.add_rule(optional)?)
@@ -703,6 +724,31 @@ mod tests {
 
     use super::{LandlockBackend, Level, dispatch_helper};
 
+    // Catches: preparing Landlock with a symlink as the private scratch root.
+    #[test]
+    fn landlock_refuses_symlink_scratch() {
+        use ego_core::permit::{CanonPath, Confinement, ProcessError, RunConfinement};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let scratch = path.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = path.join("alias");
+        std::os::unix::fs::symlink(&scratch, &alias).unwrap();
+        let policy = RunConfinement::new(Confinement::Ro, false, CanonPath::new(&path)).unwrap();
+        let result = LandlockBackend::prepare(
+            &policy,
+            &CanonPath::new(alias),
+            &[],
+            &super::DevRoots::default(),
+        );
+        assert!(
+            matches!(result, Err(ProcessError::Backend(message)) if message.contains("Landlock private scratch"))
+        );
+    }
+
     // Catches: a root that contains or sits inside the ego config refuses the
     // whole session, or is granted whole and so lets a child rewrite the config.
     #[test]
@@ -729,7 +775,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let prepare = |policy: &RunConfinement| {
-            LandlockBackend::prepare(policy, &CanonPath::new(scratch.path()), &[])
+            LandlockBackend::prepare(
+                policy,
+                &CanonPath::new(scratch.path()),
+                &[],
+                &super::DevRoots::default(),
+            )
         };
         let policy =
             RunConfinement::new(Confinement::Workspace, false, CanonPath::new(&workspace)).unwrap();
@@ -763,6 +814,17 @@ mod tests {
         assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
     }
 
+    // Catches: a dev write root such as the Cargo registry granted Execute, so a
+    // downloaded build script could run from it without the runtime-root grant.
+    #[test]
+    fn dev_write_roots_are_data_only() {
+        use super::Access;
+        assert!(!Access::WriteData.executable());
+        assert!(Access::ReadWrite.executable());
+        let marker = OsString::from(Access::WriteData.marker());
+        assert!(Access::parse(&marker).unwrap() == Access::WriteData);
+    }
+
     /// The prefix the backend emits is the envelope the dispatcher accepts, and
     /// every guard word is load-bearing: drop one and a libtest host either
     /// skips the helper test or swallows the protocol as test-name filters.
@@ -775,6 +837,7 @@ mod tests {
             private_scratch: PathBuf::from("/scratch"),
             runtime_roots: vec![PathBuf::from("/usr")],
             roots: Vec::new(),
+            revision: super::BACKEND_REVISION.to_owned(),
             protected: Vec::new(),
             maximum_caps: ExecCaps::empty(),
         };

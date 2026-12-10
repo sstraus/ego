@@ -927,7 +927,9 @@ impl ActiveSkillScope {
         self.effort.as_deref()
     }
     pub(crate) fn thinking(&self) -> Option<crate::generator::types::ThinkingLevel> {
-        self.effort.as_deref().and_then(parse_skill_effort)
+        self.effort
+            .as_deref()
+            .and_then(crate::generator::types::ThinkingLevel::parse_name)
     }
     pub fn effect_tools(&self) -> Vec<&str> {
         self.effect_tools.iter().map(String::as_str).collect()
@@ -1374,50 +1376,39 @@ impl SkillInvocation {
         blobs: &dyn BlobStore,
         journal: &SharedJournal<'_>,
     ) -> Result<Self, SkillError> {
-        Self::resume_durable(invocation, blobs, journal)
-    }
-
-    pub(crate) fn resume_durable(
-        invocation: SkillInvocationId,
-        blobs: &dyn BlobStore,
-        journal: &SharedJournal<'_>,
-    ) -> Result<Self, SkillError> {
-        let event = journal
+        let receipt = journal
             .inspect(|state| {
                 state.skill_events().iter().find_map(|event| match event {
-                    crate::state::SkillEvent::Instruction(admitted)
-                        if admitted.invocation == invocation =>
+                    crate::state::SkillEvent::Instruction(receipt)
+                        if receipt.invocation == invocation =>
                     {
-                        Some((
-                            admitted.admission.clone(),
-                            admitted.rendered.clone(),
-                            admitted.skill,
-                            admitted.catalogue_generation,
-                            admitted.source,
-                            admitted.location.clone(),
-                            admitted.source_digest,
-                            admitted.model.clone(),
-                            admitted.effort.clone(),
-                        ))
+                        Some(receipt.as_ref().clone())
                     }
                     _ => None,
                 })
             })
             .map_err(|error| SkillError::new(error.to_string()))?
             .ok_or_else(|| SkillError::new("skill invocation is not present in durable state"))?;
+        Self::from_receipt(&receipt, blobs)
+    }
+
+    pub(crate) fn from_receipt(
+        receipt: &crate::state::SkillInstructionEvent,
+        blobs: &dyn BlobStore,
+    ) -> Result<Self, SkillError> {
         let bytes = blobs
-            .read(&event.0)
+            .read(&receipt.admission)
             .map_err(|error| SkillError::new(error.to_string()))?;
         let admission = decode_admission(&bytes)?;
         if admission.version != 1
-            || admission.invocation != invocation
-            || admission.descriptor.id != event.2
-            || admission.catalogue_generation != event.3
-            || admission.descriptor.source != event.4
-            || admission.descriptor.location != event.5
-            || admission.descriptor.source_digest != event.6
-            || admission.model != event.7
-            || admission.effort != event.8
+            || admission.invocation != receipt.invocation
+            || admission.descriptor.id != receipt.skill
+            || admission.catalogue_generation != receipt.catalogue_generation
+            || admission.descriptor.source != receipt.source
+            || admission.descriptor.location != receipt.location
+            || admission.descriptor.source_digest != receipt.source_digest
+            || admission.model != receipt.model
+            || admission.effort != receipt.effort
         {
             return Err(SkillError::new(
                 "skill admission blob does not match its durable instruction fact",
@@ -1425,15 +1416,15 @@ impl SkillInvocation {
         }
         admission.hook_source()?;
         let rendered_bytes = blobs
-            .read(&event.1)
+            .read(&receipt.rendered)
             .map_err(|error| SkillError::new(error.to_string()))?;
         let rendered = String::from_utf8(rendered_bytes)
             .map_err(|_| SkillError::new("rendered skill blob is not valid UTF-8"))?;
         Ok(Self {
-            id: invocation,
+            id: receipt.invocation,
             admission,
-            admission_ref: Some(event.0),
-            rendered_ref: Some(event.1),
+            admission_ref: Some(receipt.admission.clone()),
+            rendered_ref: Some(receipt.rendered.clone()),
             rendered: rendered.into(),
         })
     }
@@ -1755,18 +1746,4 @@ pub trait SkillInvocationPort: Send + Sync {
         parent_event: EventId,
         effect_tools: BTreeSet<String>,
     ) -> BoxFuture<'a, Result<SkillInvocationOutcome, SkillError>>;
-}
-
-pub fn parse_skill_effort(value: &str) -> Option<crate::generator::types::ThinkingLevel> {
-    use crate::generator::types::ThinkingLevel;
-    match value {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" | "balanced" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::XHigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
 }

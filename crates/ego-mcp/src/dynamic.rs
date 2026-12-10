@@ -202,66 +202,39 @@ impl McpCollapsedCatalogue {
     ) -> Result<Self, McpError> {
         let response: CollapsedSchemaResponse = serde_json::from_value(result)
             .map_err(|error| invalid(format!("invalid collapsed schema response: {error}")))?;
-        Self::reconcile_definition(None, requested, response.structured_content)
-    }
-
-    pub(crate) fn reconcile_structured_content(
-        previous: Option<&Self>,
-        requested: &str,
-        structured_content: Value,
-    ) -> Result<Self, McpError> {
-        let definition: CollapsedSchemaDefinition = serde_json::from_value(structured_content)
-            .map_err(|error| invalid(format!("invalid collapsed tool schema: {error}")))?;
-        Self::reconcile_definition(previous, requested, definition)
-    }
-
-    fn reconcile_definition(
-        previous: Option<&Self>,
-        requested: &str,
-        definition: CollapsedSchemaDefinition,
-    ) -> Result<Self, McpError> {
-        let annotations = definition.annotations.clone();
-        let mut catalogue = Self::reconcile(previous, requested, definition.into_descriptor())?;
-        let inner = Arc::make_mut(&mut catalogue.inner);
-        let schema = inner.get_mut(requested).expect("reconciled tool");
-        Arc::get_mut(schema)
-            .expect("fresh compiled schema")
-            .annotations = annotations;
+        let mut catalogue = Self::bootstrap();
+        catalogue.insert_definition(requested, response.structured_content)?;
         Ok(catalogue)
     }
 
-    pub(crate) fn reconcile(
-        previous: Option<&Self>,
+    pub(crate) fn insert_structured_content(
+        &mut self,
         requested: &str,
-        tool: GeneratorToolDescriptor,
-    ) -> Result<Self, McpError> {
-        let management = COLLAPSED_MANAGEMENT_TOOLS
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
+        structured_content: Value,
+    ) -> Result<(), McpError> {
+        let definition: CollapsedSchemaDefinition = serde_json::from_value(structured_content)
+            .map_err(|error| invalid(format!("invalid collapsed tool schema: {error}")))?;
+        self.insert_definition(requested, definition)
+    }
+
+    fn insert_definition(
+        &mut self,
+        requested: &str,
+        definition: CollapsedSchemaDefinition,
+    ) -> Result<(), McpError> {
         if requested.trim().is_empty()
-            || management.contains(requested)
-            || tool.name != requested
-            || !tool.parameters.is_object()
+            || COLLAPSED_MANAGEMENT_TOOLS.contains(&requested)
+            || definition.name != requested
+            || !definition.input_schema.is_object()
         {
             return Err(invalid(
                 "collapsed schema definition does not match its request",
             ));
         }
-        let mut inner = previous
-            .map(|catalogue| catalogue.inner.as_ref().clone())
-            .unwrap_or_default();
-        let compiled = Arc::new(CompiledSchema::new(
-            tool.parameters,
-            "collapsed inner tool",
-        )?);
-        inner.insert(tool.name, compiled);
-        if inner.is_empty() {
-            return Err(protocol("collapsed MCP catalogue is empty"));
-        }
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
+        let mut compiled = CompiledSchema::new(definition.input_schema, "collapsed inner tool")?;
+        compiled.annotations = definition.annotations;
+        Arc::make_mut(&mut self.inner).insert(definition.name, Arc::new(compiled));
+        Ok(())
     }
 }
 
@@ -275,7 +248,8 @@ struct CollapsedSchemaResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CollapsedSchemaDefinition {
     name: String,
-    description: String,
+    #[serde(rename = "description")]
+    _description: String,
     input_schema: Value,
     // Metadata does not participate in the generator descriptor or admission policy.
     #[serde(default, rename = "title")]
@@ -286,16 +260,6 @@ struct CollapsedSchemaDefinition {
     annotations: Value,
     #[serde(default, rename = "_meta")]
     _meta: serde::de::IgnoredAny,
-}
-
-impl CollapsedSchemaDefinition {
-    fn into_descriptor(self) -> GeneratorToolDescriptor {
-        GeneratorToolDescriptor {
-            name: self.name,
-            description: self.description,
-            parameters: self.input_schema,
-        }
-    }
 }
 
 /// One semantic operation, built by a captured tool after schema validation.
@@ -681,7 +645,14 @@ fn explain_failure(label: &str, error: ToolError) -> ToolError {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCHEMA_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compile_schema(schema: &Value, subject: &str) -> Result<Validator, McpError> {
+    #[cfg(test)]
+    SCHEMA_COMPILES.with(|count| count.set(count.get() + 1));
     jsonschema::validator_for(schema)
         .map_err(|error| invalid(format!("invalid {subject} schema: {error}")))
 }

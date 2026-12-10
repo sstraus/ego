@@ -288,3 +288,98 @@ fn history_tools_open_late_anchored_evidence_without_prefix_dump() {
             .all(|record| record["source"].is_string() && record["event"].is_string())
     );
 }
+
+// Catches: history.open given the invocation id that the task tool returned says
+// "history source is missing" because only the child's own session id opened the
+// child journal (1262-71ee). The parent journal is real: a background child ran
+// and settled; the second run opens history with its invocation id through the tool.
+#[test]
+fn history_open_by_the_task_invocation_id_returns_the_first_page_of_the_child() {
+    const OPEN: &str = "__ego_499a3ed2db8204841d4cae8578f638ac459d83325d9d2723233e010bf9";
+    let child_prompt = "Report CHILD-1262";
+    let places = support::Places::new();
+    let first = Stub::start_concurrent(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "spawn",
+                "task",
+                &serde_json::json!({"name": "Report", "prompt": child_prompt, "background": true})
+                    .to_string(),
+            )),
+            Reply::Sse(text("PARENT-DONE-1262")),
+        ],
+        prompt_completions: vec![(
+            child_prompt.into(),
+            vec![Reply::Sse(text("CHILD-ANSWER-1262"))],
+        )],
+        ..Plan::default()
+    });
+    let spawned = places
+        .ego(&first)
+        .args([
+            "--model",
+            "ollama/qwen3",
+            "--sandbox",
+            "off",
+            "--session-id",
+            support::FIXTURE_SESSION_ID,
+            "--retry",
+            "0",
+            "Delegate the report",
+        ])
+        .run();
+    assert_eq!(spawned.code, Some(0), "{}", spawned.stderr);
+    let generations = first.generations();
+    let receipt_id: ego_core::event::id::SessionId = generations
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .find_map(|text| text.strip_prefix("background agent "))
+        .expect("the task receipt reached the parent provider")
+        .parse()
+        .expect("the receipt advertises an invocation ID");
+
+    let second = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "open",
+                OPEN,
+                &format!(r#"{{"session":"{receipt_id}"}}"#),
+            )),
+            Reply::Sse(text("Opened.")),
+        ],
+        ..Plan::default()
+    });
+    let finished = places
+        .ego(&second)
+        .subcommand("resume")
+        .args([
+            support::FIXTURE_SESSION_ID,
+            "--model",
+            "ollama/qwen3",
+            "--sandbox",
+            "off",
+            "--tools",
+            "history.open",
+            "--retry",
+            "0",
+            "Open the child history",
+        ])
+        .run();
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    let requests = second.generations();
+    let opened = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .next_back()
+        .expect("the open result reached the model");
+    assert!(
+        opened.contains("user: Report CHILD-1262")
+            && opened.contains("assistant: CHILD-ANSWER-1262"),
+        "history did not open the child by its task id: {opened}"
+    );
+}

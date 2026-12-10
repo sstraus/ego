@@ -106,16 +106,24 @@ where
                 // A v2 idempotency key outlives the connection: after a
                 // restart the run's retained receipt is what names the
                 // command a retry repeats.
+                // The in-memory window answers a repeat without reading the
+                // run. A store error is not absence: starting the command
+                // again could repeat its effect.
                 if let PromptReply::V2(reply) = &responder
                     && reply.key().is_some()
+                    && !sessions.has_answered(&id, &command, digest.as_str())
                 {
                     match controller.retained_request(durable_session, &digest).await {
                         Ok(Some(known)) => sessions.remember(&id, &command, digest.as_str(), known),
                         Ok(None) => {}
-                        Err(error) => tracing::warn!(
-                            %error,
-                            "the run's retained receipts could not be read for a v2 idempotency key"
-                        ),
+                        Err(error) => {
+                            return responder.respond_with_error(Error::internal_error().data(
+                                format!(
+                                    "the run's retained receipts could not be read for a v2 \
+                                     idempotency key: {error}"
+                                ),
+                            ));
+                        }
                     }
                 }
                 let correlation = match sessions
@@ -124,7 +132,6 @@ where
                         ids.as_ref(),
                         &command,
                         digest.as_str(),
-                        responder.is_resume(),
                         match &responder {
                             PromptReply::V2(reply) => Some(reply.ticket()),
                             _ => None,
@@ -164,7 +171,10 @@ where
                             return responder.respond_with_error(custom(
                                 SESSION_HELD,
                                 KIND_SESSION_HELD,
-                                "the session is paused; continue it with '_it.straus.ego/resume'",
+                                format!(
+                                    "the session is paused; continue it with '{}'",
+                                    ego_acp::ns::RESUME
+                                ),
                                 None,
                             ));
                         }
@@ -562,7 +572,8 @@ where
                                     let exit = *exit.lock().expect("v1 exit reason lock poisoned");
                                     responder.respond_with_error(custom(
                                         TURN_FAILED,
-                                        turn_failure_kind_v1(snapshot.settlement(), exit),
+                                        crate::project::failure_kind(snapshot.settlement(), exit)
+                                            .unwrap_or("internal"),
                                         message,
                                         diagnostic,
                                     ))

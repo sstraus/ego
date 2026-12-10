@@ -4,6 +4,8 @@
 //! pin the core-owned grammar, durable event, reducer/history boundary and
 //! public projection that every host must share.
 
+use crate::support::fixed_clock::FixedClock;
+
 use ego_core::budget::{BudgetGate, Metering, SharedBudgetGate};
 use ego_core::ceiling::Ceilings;
 use ego_core::compact::{
@@ -104,25 +106,16 @@ impl DuplexSpawner for NoDuplex {
 const SOURCE: &str = "00000000-0000-0000-0000-000000000001";
 
 fn checkpoint() -> String {
-    [
-        "# Objective",
+    crate::common::valid_checkpoint([
         "Continue the release task.",
-        "# Binding constraints and preferences",
         "No pinned user constraints.",
-        "# Completed work and evidence",
         "The reducer test is green.",
-        "# Work in progress",
         "The target session is not yet opened.",
-        "# Decisions and rationale",
         "The checkpoint is a user-authority context block.",
-        "# Blockers and uncertainty",
         "Provider fit remains to be checked.",
-        "# Ordered next steps",
         "Run the focused gate.",
-        "# Critical references",
-        "docs/internals/decisions/2026-08-24-compaction-seeds-a-clean-session.md",
-    ]
-    .join("\n")
+        "docs/guides/sessions.md",
+    ])
 }
 
 fn context_checkpoint_frame(text: &str) -> String {
@@ -197,25 +190,17 @@ fn seeded_event(kind: EventKind) -> DomainEvent {
     event
 }
 
+// Catches: the heading list shown to the model drifts from the checkpoint parser.
 #[test]
-fn canonical_prompt_is_versioned_and_contains_the_eight_ratified_headings() {
-    assert_eq!(COMPACTION_PROMPT_REVISION, 4);
-    assert!(COMPACTION_PROMPT.contains("Produce one self-contained context checkpoint"));
-    assert!(COMPACTION_PROMPT.contains("do not continue the task"));
-    assert!(COMPACTION_PROMPT.contains("# Objective"));
-    assert!(COMPACTION_PROMPT.contains("# Binding constraints and preferences"));
-    assert!(COMPACTION_PROMPT.contains("# Completed work and evidence"));
-    assert!(COMPACTION_PROMPT.contains("# Work in progress"));
-    assert!(COMPACTION_PROMPT.contains("# Decisions and rationale"));
-    assert!(COMPACTION_PROMPT.contains("# Blockers and uncertainty"));
-    assert!(COMPACTION_PROMPT.contains("# Ordered next steps"));
-    assert!(COMPACTION_PROMPT.contains("# Critical references"));
-    assert!(COMPACTION_PROMPT.contains("Return only the checkpoint"));
-    // Catches: copied source headings (including fenced shell comments) are
-    // requested verbatim even though the strict parser rejects them.
-    assert!(COMPACTION_PROMPT.contains("even inside fenced code"));
-    assert!(COMPACTION_PROMPT.contains("indent the line by four spaces"));
-    assert!(COMPACTION_PROMPT.contains("each once, in this order"));
+fn the_checkpoint_parser_accepts_the_model_prompts_heading_list() {
+    let reply = COMPACTION_PROMPT
+        .lines()
+        .filter(|line| line.starts_with("# "))
+        .map(|heading| format!("{heading}\nA fact to keep for the next turn."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = Checkpoint::parse(reply.as_str()).expect("prompt-compliant checkpoint");
+    assert_eq!(parsed.text(), reply);
 }
 
 // Catches: a filtered compaction being refused because its private generation
@@ -461,7 +446,7 @@ fn filtered_compacted_successor_uses_local_turns_and_fresh_variables() {
         let replayed = SessionState::replay(seed_events.iter().cloned().chain(store.events()));
         let (read, reply) = FilterStateExchange::read(namespace.clone());
         let sink = CollectingSink::new();
-        let clock = CompactionClock;
+        let clock = COMPACTION_CLOCK;
         let resumed = ego_core::turn::SharedJournal::new(ego_core::turn::Journal::new(
             saved.session_id,
             store,
@@ -1200,7 +1185,7 @@ fn compaction_attempts_settle_in_the_source_ledger_for_every_terminal_boundary()
         state.apply(&event(EventKind::UsageUpdated {
             usage,
             cost_delta: CostDelta::Unknown(UnknownCost::ProviderReportedNoUsage),
-            attempt: Some(attempt),
+            attempt,
         }));
         state.apply(&event(EventKind::AttemptSettled {
             attempt,
@@ -1366,10 +1351,7 @@ impl SessionStore for CompactionMemoryStore {
         _expected_revision: Option<RunRevision>,
         _transaction: RunTransaction,
     ) -> Result<RunAppend, StoreError> {
-        Err(StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "this event-only fixture does not accept run transactions",
-        )))
+        Err(crate::support::event_only_store_error())
     }
 
     fn read(
@@ -1388,13 +1370,7 @@ impl SessionStore for CompactionMemoryStore {
     }
 }
 
-struct CompactionClock;
-
-impl ego_core::event::time::Clock for CompactionClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(9_000)
-    }
-}
+const COMPACTION_CLOCK: FixedClock = FixedClock::at_millis(9_000);
 
 struct CompactionNoProcess;
 
@@ -1583,7 +1559,7 @@ fn compaction_turn_with_registry(
     CancelToken,
 ) {
     let store = Box::leak(Box::new(CompactionMemoryStore::default()));
-    let clock = Box::leak(Box::new(CompactionClock));
+    let clock = Box::leak(Box::new(COMPACTION_CLOCK));
     let sink = Box::leak(Box::new(CollectingSink::new()));
     let gate = SharedBudgetGate::new(BudgetGate::new(Money::new(
         Amount::new(1_000, 0).expect("budget amount"),
@@ -1620,7 +1596,7 @@ fn compaction_turn_with_registry(
             source,
             gate,
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system,
                 identity: None,
                 token_ceiling: None,
@@ -1670,6 +1646,7 @@ fn busy_state(busy: &CompactionBusy) -> SessionState {
                 id: ego_core::event::id::QueuedPromptId::new(),
                 text: "queued".to_string(),
                 images: Vec::new(),
+                skill: None,
             },
         ),
         CompactionBusy::PendingQuestion => event(
@@ -1875,7 +1852,11 @@ fn prepare_compaction_captures_prefix_and_keeps_compaction_text_private() {
 
     assert_eq!(prepared.source_seq(), Seq::ZERO);
     assert_ne!(prepared.source(), SessionId::default());
-    assert_eq!(prepared.prompt_revision(), COMPACTION_PROMPT_REVISION);
+    assert_eq!(
+        prepared.prompt_revision(),
+        4,
+        "revision carried into the successor"
+    );
     assert_eq!(prepared.checkpoint().text(), checkpoint());
     assert_eq!(
         source.roles(),
@@ -1890,8 +1871,7 @@ fn prepare_compaction_captures_prefix_and_keeps_compaction_text_private() {
     assert!(store.events().iter().all(|event| {
         !matches!(
             event.kind,
-            EventKind::AssistantDelta { .. }
-                | EventKind::AssistantMessage { .. }
+            EventKind::AssistantMessage { .. }
                 | EventKind::ReasoningDelta { .. }
                 | EventKind::ToolCallStarted { .. }
                 | EventKind::ContextWindowUpdated { .. }
@@ -2235,12 +2215,50 @@ fn crash_424_compaction_recovers_inherited_attempt_before_checkpoint() {
         (GenerationRole::Compaction, Ok(profile)),
         (GenerationRole::Main, Ok(main)),
     ]);
-    let (mut turn, store, _) =
-        compaction_turn_with_state(source, busy_state(&CompactionBusy::LiveAttempt));
+    let state = busy_state(&CompactionBusy::LiveAttempt);
+    let (inherited_id, inherited) = state
+        .live_attempts
+        .iter()
+        .next()
+        .expect("inherited attempt");
+    let (inherited_id, inherited_generation) = (*inherited_id, inherited.generation);
+    let (mut turn, store, _) = compaction_turn_with_state(source, state);
     futures::executor::block_on(turn.prepare_compaction(None, Vec::new()))
         .expect("inherited attempt must not block compaction");
-    assert!(store.events().iter().any(|event| matches!(event.kind,
-        EventKind::AttemptSettled { outcome, .. } if outcome.stop() == StopReason::Aborted)));
+    let events = store.events();
+    let checkpoint_start = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event.kind,
+                EventKind::GenerationStarted {
+                    role: GenerationRole::Compaction,
+                    ..
+                }
+            )
+        })
+        .expect("checkpoint generation started");
+    let inherited_settlements: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match &event.kind {
+            EventKind::AttemptSettled { attempt, outcome }
+                if attempt.attempt() == inherited_id
+                    && attempt.generation() == inherited_generation =>
+            {
+                Some((index, outcome.stop()))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(settled_at, stop)] = inherited_settlements.as_slice() else {
+        panic!("expected exactly one inherited settlement: {inherited_settlements:?}");
+    };
+    assert_eq!(*stop, StopReason::Aborted);
+    assert!(
+        *settled_at < checkpoint_start,
+        "recovery must precede checkpoint generation"
+    );
 }
 
 #[test]
@@ -2960,6 +2978,63 @@ fn model_clear_preserves_the_spent_goal_continuation_allowance() {
     }
 }
 
+// Catches: compaction hands the successor an exec the operator already stopped, so
+// the stopped command's output wakes a generation nobody asked for (1257-b351).
+// Only the exec that is still running and not stopped crosses into the seed.
+#[test]
+fn compaction_hands_over_a_running_exec_and_leaves_a_stopped_one_behind() {
+    use ego_core::event::id::DetachedExecId;
+    let (compact, _) = compaction_profile(
+        "compact",
+        ThinkingLevel::Low,
+        32_000,
+        4096,
+        false,
+        vec![
+            AiEvent::TextDelta { text: checkpoint() },
+            AiEvent::Stop(StopReason::Stop),
+        ],
+    );
+    let (main, _) = compaction_profile("main", ThinkingLevel::Low, 32_000, 4096, false, Vec::new());
+    let source = CompactionSource::new([
+        (GenerationRole::Compaction, Ok(compact)),
+        (GenerationRole::Main, Ok(main)),
+    ]);
+    let (running, stopped) = (DetachedExecId::new(), DetachedExecId::new());
+    let (running_turn, stopped_turn) = (TurnId::new(), TurnId::new());
+    let mut state = SessionState::default();
+    for (turn, kind) in [
+        (running_turn, EventKind::DetachedExecStarted { id: running }),
+        (stopped_turn, EventKind::DetachedExecStarted { id: stopped }),
+        (
+            stopped_turn,
+            EventKind::TurnCompleted {
+                ok: false,
+                exit_reason: ego_core::event::domain::ExitReason::Cancelled(CancelCause::User),
+            },
+        ),
+    ] {
+        let mut ev = event(kind);
+        ev.env.turn = turn;
+        state.apply(&ev);
+    }
+    assert!(state.stopped_background_execs.contains(&stopped));
+    assert!(!state.stopped_background_execs.contains(&running));
+    let (turn, _, _) = compaction_turn_with_state(source, state);
+    let mut turn = turn.with_detached_exec_handover(true);
+    let prepared = futures::executor::block_on(turn.prepare_compaction(None, Vec::new())).unwrap();
+    let target = SessionState::replay(
+        prepared
+            .target_seed(Timestamp::from_millis(0))
+            .events()
+            .cloned(),
+    );
+    assert_eq!(
+        target.detached_execs.keys().copied().collect::<Vec<_>>(),
+        vec![running]
+    );
+}
+
 // Catches: measured exhaustion prevents both explicit and automatic hosts from
 // preparing the very checkpoint needed to recover; a huge first prompt must fit.
 #[test]
@@ -3200,7 +3275,7 @@ fn pin_command(state: &mut SessionState, command: PinCommand) -> Result<String, 
     let journal = ego_core::turn::SharedJournal::new(ego_core::turn::Journal::new(
         SessionId::new(),
         &store,
-        &CompactionClock,
+        &COMPACTION_CLOCK,
         &sink,
         Producer::Main,
         state.clone(),
@@ -4722,6 +4797,7 @@ mod idle_cache_expiry {
                     id: ego_core::event::id::QueuedPromptId::new(),
                     text: "queued".to_string(),
                     images: Vec::new(),
+                    skill: None,
                 },
             ),
             (
@@ -4812,12 +4888,11 @@ mod idle_cache_expiry {
         ));
     }
 
-    // Catches: an automatic idle compaction that moves to a new session while a
-    // Ctrl+B background command still runs. The successor seed does not carry the
-    // detached exec, so its result never reaches the model; the model-requested
-    // compaction already refuses in this state.
+    // Catches: an idle compaction held by a running background command. The
+    // interactive host hands the live exec to the successor, so the running
+    // command must not keep the prompt cache from being compacted.
     #[test]
-    fn idle_compaction_waits_for_an_unsettled_background_command() {
+    fn idle_compaction_does_not_wait_for_an_unsettled_background_command() {
         let mut session = session(Some(300), 150_000);
         session.apply(
             2_000,
@@ -4826,7 +4901,10 @@ mod idle_cache_expiry {
                 id: ego_core::event::id::DetachedExecId::new(),
             },
         );
-        assert_eq!(decide(&session, None, 271_000), IdleCompaction::Never);
+        assert!(matches!(
+            decide(&session, None, 271_000),
+            IdleCompaction::Now { .. }
+        ));
     }
 
     // Catches: an automatic idle compaction that moves to a new session while a

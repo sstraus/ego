@@ -6,42 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The ACP protocol kernel: negotiation, wire types, the `AcpBackend` port and
-# handler registration. It must not depend on `ego-core` (checked by
-# `tests/it/kernel_boundary.rs`), so a gateway can reuse it without ego's
-# session semantics. ego's own backend is `ego-acp-durable`.
 [dependencies]
-agent-client-protocol = { version = "5.6.1", features = ["unstable_mcp_over_acp", "unstable_protocol_v2", "unstable_session_fork"] }
-agent-client-protocol-schema = { version = "=1.22.0", features = ["unstable_mcp_over_acp", "unstable_protocol_v2", "unstable_session_fork"] }
-# The version floor reads the first frame before the SDK router does.
-futures = "0.3.34"
+agent-client-protocol.workspace = true
+agent-client-protocol-schema.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json.workspace = true
 
 [lints]
 workspace = true
-
-# The integration tests exercise the kernel through ego's durable backend as
-# well as through a fake one; dev-dependencies are outside the boundary the
-# kernel test checks (`cargo tree -e normal`).
-[dev-dependencies]
-agent-client-protocol-http = { version = "=5.6.1", features = ["server"] }
-# The official ACP HTTP adapter uses this maintained WebSocket implementation;
-# the test client needs request-header access to exercise bearer authentication.
-async-tungstenite = { version = "=0.34.1", default-features = false, features = ["tokio-rustls-webpki-roots"] }
-base64 = "0.22.1"
-ego-acp-durable = { path = "../ego-acp-durable" }
-ego-core.workspace = true
-ego-listen.workspace = true
-futures = "0.3.34"
-tracing = "0.1.44"
-# The `initialize` test drives the real SDK router over a pair of in-memory
-# line channels, which is the only way to ask what the router actually answers.
-uuid = "1.24.1"
-# `sync` for `Notify`: the admission tests in `prompt.rs` need a turn that is
-# still running when the next request arrives, which means the test host must
-# park until the test releases it. `time` so that a request which is *never*
-# answered fails the test with what its silence meant, rather than hanging the
-# suite — which is precisely how the admission defect presents.
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["compat"] }

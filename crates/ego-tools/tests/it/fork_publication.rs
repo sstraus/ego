@@ -1,14 +1,14 @@
 //! contract for story 065's generalized atomic fork publication.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
 use ego_core::event::time::Timestamp;
 use ego_core::session::{TargetPublication, TargetSeed, TargetStore};
 use ego_core::store::session_store::{SessionEntry, SessionStore};
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, LeaseInputs, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, LeaseInputs, OsIo};
 use futures::executor::block_on;
 use futures::stream::StreamExt;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -62,89 +62,6 @@ fn read_entries(store: &JsonlStore, id: &SessionId) -> Vec<SessionEntry> {
         .into_iter()
         .map(|entry| entry.unwrap())
         .collect()
-}
-
-struct AppendFailure;
-
-impl StoreIo for AppendFailure {
-    fn append_line(&self, _path: &Path, _line: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("injected target append failure"))
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
-}
-
-struct UncertainReplace;
-
-impl StoreIo for UncertainReplace {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, line)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        OsIo.replace_atomic(path, bytes)?;
-        Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-            diagnostic: "injected parent-directory durability failure".to_owned(),
-        })
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
 }
 
 #[test]
@@ -203,7 +120,14 @@ fn publication_failure_leaves_no_target_and_durable_success_is_not_retryable() {
     let root = tempdir().unwrap();
     let source = SessionId::new();
     let target = SessionId::new();
-    let store = JsonlStore::new(root.path(), "/workspace", Box::new(AppendFailure));
+    let store = JsonlStore::new(
+        root.path(),
+        "/workspace",
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => Fault::Fail("injected target publication failure"),
+            _ => Fault::Pass,
+        })),
+    );
     let opened = store.open_writer(&target, lease()).unwrap();
     let publication = opened.writer.publish_target(&seed(source));
     assert!(matches!(
@@ -233,7 +157,16 @@ fn uncertain_publication_is_visible_but_retry_is_unsafe_and_collision_is_no_effe
     let root = tempdir().unwrap();
     let source = SessionId::new();
     let target = SessionId::new();
-    let store = JsonlStore::new(root.path(), "/workspace", Box::new(UncertainReplace));
+    let store = JsonlStore::new(
+        root.path(),
+        "/workspace",
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => {
+                Fault::PublishUncertain("injected parent-directory durability failure")
+            }
+            _ => Fault::Pass,
+        })),
+    );
     let opened = store.open_writer(&target, lease()).unwrap();
     let publication = opened.writer.publish_target(&seed(source));
     assert!(matches!(

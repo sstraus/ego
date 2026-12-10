@@ -25,6 +25,8 @@
 - [ACP and TUICommander](integrations/acp.md)
 - [Standard ACP clients](integrations/acp-clients.md)
 - [ACP extensions](integrations/acp-extensions.md)
+  - [Deviation register](integrations/acp-deviation-register.md)
+  - [Version policy](decisions/acp-version-policy.md)
 - [MCP](integrations/mcp.md)
 - [A2A discovery](integrations/a2a.md)
 - [Skills and custom commands](integrations/skills.md)
@@ -45,6 +47,7 @@
 # About this guide
 
 - [Architecture overview](architecture.md)
+  - [Crate design](crate-design.md)
 - [Open-source licenses](THIRD_PARTY_LICENSES.md)
 - [Changelog](changelog.md)
   - [Release notes archive: 0.4.3](release-notes/0.4.3.md)

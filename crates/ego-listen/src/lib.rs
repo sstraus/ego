@@ -1,6 +1,6 @@
 //! The one inbound listener: bind, accept, and establish who connected.
 //!
-//! `docs/internals/decisions/2026-09-07-one-inbound-endpoint-serves-every-host-protocol.md`
+//! `docs/integrations/acp.md`
 //! separates the endpoint from the protocol. [`ego_core::endpoint`] decides
 //! which endpoint kinds exist and which authentication each compels; this crate
 //! is the thin impure half that opens one and answers *who is on the other
@@ -33,9 +33,11 @@ use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
+mod bearer;
 mod limits;
 mod serve;
 
+pub use bearer::{BEARER_SCHEME, BearerCredential, BearerCredentialError};
 pub use limits::{
     ConnectionGate, ConnectionGateError, ConnectionLimits, ConnectionLimitsError, GuardedStream,
 };

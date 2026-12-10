@@ -4,7 +4,7 @@
 //! Resolve tests use real persisted session logs. Formatting and ordering use
 //! literal metadata so their expected policy remains independent of the store.
 //!
-//! `docs/internals/decisions/2026-08-21-the-two-commands-the-header-unblocked.md`.
+//! `ARCHITECTURE.md`.
 
 use std::path::{Path, PathBuf};
 
@@ -146,7 +146,7 @@ fn here() -> &'static Path {
 
 // --- which sessions belong here ---
 
-/// The default is this workspace, which is `CLI.md` §2 line 39. A session
+/// The default is this workspace, which is `CLI.md`  line 39. A session
 /// created somewhere else is not this workspace's business, and the comparison
 /// is on the root the header recorded rather than on anything derived.
 #[test]

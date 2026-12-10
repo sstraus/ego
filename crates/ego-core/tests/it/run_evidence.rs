@@ -1,5 +1,7 @@
 //! contracts for story 066: authoritative run and generation evidence.
 
+use crate::support::fixed_clock::FixedClock;
+
 use ego_core::config::ModelRef;
 use ego_core::event::domain::GenerationRole;
 use ego_core::event::id::{GenerationId, SessionId};
@@ -282,13 +284,7 @@ impl SessionStore for FakeSessionStore {
         transaction: RunTransaction,
     ) -> Result<RunAppend, StoreError> {
         let mut entries = self.entries.lock().unwrap();
-        let current = entries.iter().rev().find_map(|entry| match entry {
-            SessionEntry::RunTransaction(transaction) => Some(transaction.revision()),
-            SessionEntry::Event(_)
-            | SessionEntry::Evidence(_)
-            | SessionEntry::NoticeDelivered(_)
-            | SessionEntry::ModelSelected(_) => None,
-        });
+        let current = crate::support::last_run_revision(&entries);
         if expected_revision != current {
             return Ok(current.map_or(
                 RunAppend::Conflict {
@@ -457,14 +453,7 @@ impl RunExecutor for FakeRunExecutor {
     }
 }
 
-#[derive(Default)]
-struct FixedClock;
-
-impl ego_core::event::time::Clock for FixedClock {
-    fn now(&self) -> ego_core::event::time::Timestamp {
-        ego_core::event::time::Timestamp::EPOCH
-    }
-}
+const CLOCK: FixedClock = FixedClock(ego_core::event::time::Timestamp::EPOCH);
 
 #[derive(Default)]
 struct FixedIds;
@@ -814,8 +803,6 @@ fn manifest_evidence_rebuilds_from_ordered_records_and_refuses_unknown_prefix() 
 
 #[test]
 fn persisted_evidence_read_rejects_old_outer_and_inner_schema_versions() {
-    assert_eq!(EVIDENCE_SCHEMA_VERSION, 3);
-    assert_eq!(ModelCapabilities::SCHEMA_VERSION, 6);
     let session = SessionId::new();
     let id = invocation();
     let record = EvidenceRecord::GenerationAdmission(generation(
@@ -859,8 +846,6 @@ fn generation_evidence_version_and_manifest_rebuild_use_current_authorities() {
 
 #[test]
 fn manifest_projection_refuses_typed_old_outer_and_inner_versions() {
-    assert_eq!(EVIDENCE_SCHEMA_VERSION, 3);
-    assert_eq!(ModelCapabilities::SCHEMA_VERSION, 6);
     let session = SessionId::new();
     let id = invocation();
     let attempt = attempt();
@@ -909,7 +894,7 @@ fn test_controller(store: Arc<FakeSessionStore>, executor: Arc<FakeRunExecutor>)
     RunController::new(
         store,
         executor,
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
         Arc::new(FixedIds),
         RunRetention::new(std::num::NonZeroUsize::new(2).unwrap()).unwrap(),
     )

@@ -10,7 +10,7 @@ pub(crate) fn summary(provider: &str, effective: &Effective) -> String {
     summary_at(
         provider,
         effective,
-        super::optional_ego_home()
+        ego_tools::paths::ego_home()
             .as_deref()
             .map(AuthStore::new)
             .as_ref(),
@@ -33,6 +33,7 @@ fn summary_at(
     };
     let selected = ego_core::config::select_connection(
         &effective.connections,
+        &effective.account_numbers,
         effective.connection.as_deref(),
         Some(super::connection_vendor(provider)),
     );

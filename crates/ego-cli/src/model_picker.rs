@@ -681,7 +681,8 @@ impl ModelPicker {
                 let key = selector_key(input).ok_or(PickerError::NoSelection)?;
                 selector.key(key);
                 if let Some(commit) = commit {
-                    let Some(thinking) = selected_id(&selector).and_then(|id| parse_thinking(&id))
+                    let Some(thinking) =
+                        selected_id(&selector).and_then(|id| ThinkingLevel::parse_name(&id))
                     else {
                         self.modal = Some(ModalState::Reasoning { model, selector });
                         return Err(PickerError::NoSelection);
@@ -887,21 +888,11 @@ fn reasoning_configuration(
         ReasoningEffortSupport::Unknown => Err(PickerError::UnknownReasoningSupport {
             slug: slug.to_string(),
         }),
-        ReasoningEffortSupport::Any => Ok(ALL_THINKING.to_vec()),
+        ReasoningEffortSupport::Any => Ok(ThinkingLevel::ALL.to_vec()),
         ReasoningEffortSupport::Only(levels) => Ok(levels.iter().copied().collect()),
     }?;
     Ok((levels, row.capabilities.default_reasoning_effort))
 }
-
-const ALL_THINKING: [ThinkingLevel; 7] = [
-    ThinkingLevel::Off,
-    ThinkingLevel::Minimal,
-    ThinkingLevel::Low,
-    ThinkingLevel::Medium,
-    ThinkingLevel::High,
-    ThinkingLevel::XHigh,
-    ThinkingLevel::Max,
-];
 
 /// The rows whose slug contains every whitespace-separated word of `filter`,
 /// ignoring case, in the order the picker lists them.
@@ -975,7 +966,7 @@ fn availability_order(availability: &ModelAvailability) -> u8 {
 fn reasoning_selector(levels: &[ThinkingLevel], selected: Option<ThinkingLevel>) -> Selector {
     let options = || {
         levels.iter().map(|level| {
-            let id = thinking_id(*level);
+            let id = level.as_str();
             SelectorOption::new(id, id)
         })
     };
@@ -1004,23 +995,4 @@ fn selected_id(selector: &Selector) -> Option<String> {
         SelectorValue::Single(id) => Some(id.clone()),
         SelectorValue::Multiple(_) | SelectorValue::FreeText(_) => None,
     }
-}
-
-fn thinking_id(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    }
-}
-
-fn parse_thinking(value: &str) -> Option<ThinkingLevel> {
-    ALL_THINKING
-        .iter()
-        .copied()
-        .find(|level| thinking_id(*level) == value)
 }

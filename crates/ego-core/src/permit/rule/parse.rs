@@ -1,6 +1,6 @@
 //! Splitting `head(pattern)` apart, and every way that can fail.
 //!
-//! `docs/internals/decisions/2026-08-21-a-rule-that-means-exactly-one-thing.md` §1, §2
+//! `docs/guides/permissions.md`
 //! and §"Failure semantics". There is exactly one entry point —
 //! [`Rule::parse`](super::Rule::parse) — because a second one is how the
 //! flags path and the frontmatter path start disagreeing about what a rule
@@ -27,7 +27,7 @@ pub enum Head {
 impl Head {
     /// Every head the grammar publishes, in the order the documents list them.
     ///
-    /// Public for one reason: `CLI.md` §4.5, `docs/18`'s existing-surfaces
+    /// Public for one reason: `CLI.md` , `docs/18`'s existing-surfaces
     /// table and this module's own header all describe *which* heads enforce,
     /// and prose cannot be held to a private table. All three had fallen
     /// behind — two of them said `exec` could not match and one said `net` and
@@ -172,7 +172,7 @@ pub enum HeadHint {
 /// Not an alias table — nothing here parses. It exists so the refusal can
 /// name the right head instead of leaving the operator to guess, at the exact
 /// moment they are thinking about the boundary they wanted.
-const TOOLS: &[(&str, Head)] = &[
+const COMMON_TOOL_NAMES: &[(&str, Head)] = &[
     ("bash", Head::Exec),
     ("sh", Head::Exec),
     ("zsh", Head::Exec),
@@ -186,11 +186,7 @@ const TOOLS: &[(&str, Head)] = &[
     ("web", Head::Net),
     ("http", Head::Net),
     ("cat", Head::Read),
-    ("edit", Head::Write),
-    ("notebook_edit", Head::Write),
-    ("glob", Head::List),
     ("ls", Head::List),
-    ("grep", Head::Search),
     ("rg", Head::Search),
     ("ripgrep", Head::Search),
 ];
@@ -206,7 +202,16 @@ const HEADS: &[Head] = &[
 ];
 
 fn hint(name: &str) -> Option<HeadHint> {
-    if let Some((_, head)) = TOOLS.iter().find(|(tool, _)| *tool == name) {
+    use crate::tool_catalogue::{RuleEffect, by_name};
+
+    if let Some(effect) = by_name(name).and_then(|tool| tool.rule_effect) {
+        return Some(HeadHint::Effect(match effect {
+            RuleEffect::List => Head::List,
+            RuleEffect::Search => Head::Search,
+            RuleEffect::Write => Head::Write,
+        }));
+    }
+    if let Some((_, head)) = COMMON_TOOL_NAMES.iter().find(|(tool, _)| *tool == name) {
         return Some(HeadHint::Effect(*head));
     }
     HEADS

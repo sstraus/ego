@@ -1,6 +1,6 @@
 //! The resolved ruleset: rules paired with the layers that carry them.
 //!
-//! `docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md` decision 2.
+//! `docs/guides/permissions.md` decision 2.
 //! [`PermCfg`](super::PermCfg) stays the *layer* schema — what one file
 //! deserialises into. This is the *resolved* form, and the difference is the
 //! whole point: by the time `resolve` has merged six layers, the question
@@ -244,7 +244,7 @@ impl SourcedRule {
     /// **Authority order differs from merge precedence.**
     /// [`Source::rank`] orders layers for *merging*, lowest first, so `flags`
     /// beats everything and wins a value. Authority over a deny runs the
-    /// other way: `system` is the layer nothing above can lift (`CLI.md` §7,
+    /// other way: `system` is the layer nothing above can lift (`CLI.md` ,
     /// "non-relaxable deny/budget ceilings — the only source of ceilings"), so
     /// the most authoritative origin is the lowest-ranked one.
     ///

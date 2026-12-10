@@ -82,7 +82,6 @@ fn assert_restart(phase: &str, crash_after_publication: bool) {
 }
 
 fn drive_phase(phase: &str) {
-    super::headless_driver::TEST_MCP_BATCH.store(true, Ordering::SeqCst);
     let mut args = vec!["ego".to_owned()];
     if matches!(phase, "resume" | "resume_crash" | "recover_publication") {
         let command: (String, String) =

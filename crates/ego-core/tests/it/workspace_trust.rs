@@ -5,7 +5,7 @@
 //! `$EGO_HOME` belong to the binary; what an inventory *is*, when two of them
 //! are the same, and whether a stored answer still applies are decisions, and
 //! decisions live in core. See
-//! `docs/internals/decisions/2026-09-05-a-trust-answer-is-remembered-per-root.md`.
+//! `docs/guides/permissions.md`.
 
 use ego_core::config::{
     ExecutableDeclaration, ExecutableSurface, ProgramEvidence, Trust, TrustInventory, TrustLedger,
@@ -151,20 +151,6 @@ fn the_ledger_round_trips_through_its_versioned_document() {
 }
 
 #[test]
-fn legacy_digest_only_records_keep_their_decision() {
-    let ledger: TrustLedger = serde_json::from_value(serde_json::json!({
-        "v": 1,
-        "workspaces": {"/ws": {"decision": "trusted", "digest": "old-inventory"}}
-    }))
-    .expect("old ledger");
-
-    assert_eq!(
-        ledger.remembered("/ws", &surface("current-executable")),
-        Some(Trust::Trusted)
-    );
-}
-
-#[test]
 fn executable_change_summary_names_only_changed_entries_without_environment_values() {
     let mut before = ExecutableSurface::default();
     let old = ExecutableDeclaration {
@@ -249,37 +235,5 @@ fn external_instruction_consent_is_bound_to_target_and_content() {
     assert_eq!(
         ledger.remembered("/workspace", &offered),
         Some(Trust::Untrusted)
-    );
-}
-
-/// Catches legacy approval authorizing external disclosure or a record with no digest.
-#[test]
-fn legacy_trust_requires_a_digest_and_no_external_instruction_disclosure() {
-    let ledger: TrustLedger = serde_json::from_value(serde_json::json!({
-        "v": 1,
-        "workspaces": {
-            "/approved": {"decision": "trusted", "digest": "old-inventory"},
-            "/incomplete": {"decision": "trusted"}
-        }
-    }))
-    .expect("legacy ledger documents deserialize through the public contract");
-    let mut offered = ExecutableSurface::default();
-    assert_eq!(
-        ledger.remembered("/approved", &offered),
-        Some(Trust::Trusted)
-    );
-    assert_eq!(
-        ledger.remembered("/incomplete", &offered),
-        None,
-        "absence of external instructions cannot replace a missing legacy digest"
-    );
-    offered.external_instructions.insert(
-        "/shared/AGENTS.md".into(),
-        TrustInventory::new([file("AGENTS.md", b"hello")]).digest(),
-    );
-    assert_eq!(
-        ledger.remembered("/approved", &offered),
-        None,
-        "a legacy digest never approves disclosure of external instruction bytes"
     );
 }

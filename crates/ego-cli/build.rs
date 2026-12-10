@@ -8,10 +8,14 @@ fn main() {
         return;
     }
 
-    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
-        Ok("msvc") => println!("cargo::rustc-link-arg-bin=ego=/STACK:8388608"),
-        Ok("gnu") => println!("cargo::rustc-link-arg-bin=ego=-Wl,--stack,8388608"),
-        _ => {}
+    let stack = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => "/STACK:8388608",
+        Ok("gnu") => "-Wl,--stack,8388608",
+        _ => return,
+    };
+    // The OAuth fixture calls the production main and needs the same process stack.
+    for binary in ["ego", "ego-oauth-pty-fixture"] {
+        println!("cargo::rustc-link-arg-bin={binary}={stack}");
     }
 }
 
@@ -26,25 +30,33 @@ fn stamp() {
     let commit = std::env::var("EGO_BUILD_COMMIT")
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(|| git(&manifest, &["rev-parse", "--short=9", "HEAD"]))
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| git_commit(&manifest));
     println!("cargo::rustc-env=EGO_BUILD_COMMIT={commit}");
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_owned());
     println!("cargo::rustc-env=EGO_BUILD_PROFILE={profile}");
+}
 
-    // A new commit moves HEAD or the branch it names. The index is left out on
-    // purpose: staging a file would otherwise rebuild this crate.
-    let mut watched = vec![git(&manifest, &["rev-parse", "--git-path", "HEAD"])];
-    if let Some(reference) = git(&manifest, &["symbolic-ref", "-q", "HEAD"]) {
-        watched.push(git(&manifest, &["rev-parse", "--git-path", &reference]));
-    }
-    watched.push(git(&manifest, &["rev-parse", "--git-path", "packed-refs"]));
-    for path in watched.into_iter().flatten() {
+fn git_commit(manifest: &Path) -> String {
+    // HEAD records checkout changes. Its private reflog also records commits
+    // on the checked-out branch, even when HEAD itself does not change.
+    // Watching the shared packed-refs file would rebuild on unrelated updates.
+    if let Some(path) = git(manifest, &["rev-parse", "--git-path", "HEAD"]) {
         let path = manifest.join(path);
-        if path.exists() {
-            println!("cargo::rerun-if-changed={}", path.display());
-        }
+        println!("cargo::rerun-if-changed={}", path.display());
     }
+    let reflog = git(manifest, &["rev-parse", "--git-path", "logs/HEAD"])
+        .map(|path| manifest.join(path))
+        .filter(|path| path.is_file());
+    // When the reflog is absent, use the exact branch ref. Cargo treats a
+    // missing loose ref as dirty, so packed branches still get a fresh stamp.
+    let changed = reflog.or_else(|| {
+        let reference = git(manifest, &["symbolic-ref", "-q", "HEAD"])?;
+        git(manifest, &["rev-parse", "--git-path", &reference]).map(|path| manifest.join(path))
+    });
+    if let Some(path) = changed {
+        println!("cargo::rerun-if-changed={}", path.display());
+    }
+    git(manifest, &["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn git(directory: &Path, arguments: &[&str]) -> Option<String> {

@@ -1,5 +1,7 @@
 //! `read`: named files, through the guarded seam.
 
+use std::sync::LazyLock;
+
 use ego_core::generator::types::{Image, ImageMediaType, ImageRef, MAX_TOTAL_IMAGE_BYTES};
 use ego_core::permit::{GuardedIo, Op, PrepareCtx, PreparedCall, ToolError, ToolResult, TypedTool};
 use futures::future::BoxFuture;
@@ -10,18 +12,21 @@ use serde_json::{Value, json};
 use super::read_pdf;
 use super::{resolve, wrong_op};
 
+/// Maximum named files in a read request.
+const MAX_FILES: usize = 16;
 const LIMIT: usize = 32 * 1024;
 const MAX_LINES: usize = 2_000;
+const MAX_IMAGE_MIB: u64 = MAX_TOTAL_IMAGE_BYTES / (1024 * 1024);
 const ERROR_RESERVE: usize = 512;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadParams {
     /// One to sixteen named files, in result order.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_FILES))]
     pub files: Vec<ReadFile>,
     /// Maximum text lines per file in this page. Images are returned whole.
-    #[schemars(range(min = 1, max = 2000))]
+    #[schemars(range(min = 1, max = MAX_LINES))]
     pub max_lines: Option<usize>,
 }
 
@@ -41,11 +46,17 @@ impl TypedTool for ReadTool {
     type Params = ReadParams;
 
     fn name(&self) -> &str {
-        "read"
+        ego_core::tool_catalogue::READ.name
     }
 
     fn description(&self) -> &str {
-        "Read 1 to 16 named files. Results are ordered JSON, bounded to 32 KiB in total. Use max_lines for smaller text pages (default 2000 lines per file). Continue with next_offset; PDF offsets count extracted-text bytes. Images require offset zero and return whole PNG or JPEG blocks, up to 64 MiB total."
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "Read 1 to {MAX_FILES} named files. Results are ordered JSON, bounded to {} KiB in total. Use max_lines for smaller text pages (default {MAX_LINES} lines per file). Continue with next_offset; PDF offsets count extracted-text bytes. Images require offset zero and return whole PNG or JPEG blocks, up to {MAX_IMAGE_MIB} MiB total.",
+                LIMIT / 1024
+            )
+        });
+        &DESCRIPTION
     }
 
     fn prepare_typed(
@@ -53,10 +64,10 @@ impl TypedTool for ReadTool {
         params: ReadParams,
         ctx: &PrepareCtx<'_>,
     ) -> Result<PreparedCall, ToolError> {
-        if !(1..=16).contains(&params.files.len()) {
-            return Err(ToolError::InvalidParams(
-                "files must contain 1 to 16 entries".into(),
-            ));
+        if !(1..=MAX_FILES).contains(&params.files.len()) {
+            return Err(ToolError::InvalidParams(format!(
+                "files must contain 1 to {MAX_FILES} entries"
+            )));
         }
         let max_lines = params.max_lines.unwrap_or(MAX_LINES);
         if !(1..=MAX_LINES).contains(&max_lines) {
@@ -133,7 +144,7 @@ impl TypedTool for ReadTool {
                         }
                         if bytes.len() as u64 > MAX_TOTAL_IMAGE_BYTES - image_bytes {
                             return Err(ToolError::InvalidParams(
-                                "images exceed the 64 MiB read result budget".into(),
+                                format!("images exceed the {MAX_IMAGE_MIB} MiB read result budget"),
                             ));
                         }
                         let image = Image::new(bytes, media_type)
@@ -159,10 +170,8 @@ impl TypedTool for ReadTool {
                     Err(err) => {
                         let message = err.to_string();
                         let detail = if message.len() > ERROR_RESERVE / 6 {
-                            let mut start = message.len() - ERROR_RESERVE / 6;
-                            while !message.is_char_boundary(start) {
-                                start += 1;
-                            }
+                            let (_, start) =
+                                ego_core::text_bound::head_tail(&message, 0, ERROR_RESERVE / 6);
                             format!("…{}", &message[start..])
                         } else {
                             message

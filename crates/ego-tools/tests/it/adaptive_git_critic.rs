@@ -15,47 +15,35 @@ use ego_tools::exec::{
     admit_confinement,
 };
 
-use crate::reexec;
+use crate::macos_fixture_git::binary as git_binary;
 
 /// Runs `name` again in a child test process with a task-owned operator
 /// environment. Returns the root inside that child, `None` in the parent.
 fn isolated(name: &str) -> Option<PathBuf> {
-    if std::env::var("EGO_GIT_CRITIC_CASE").as_deref() == Ok(name) {
-        return Some(PathBuf::from(
-            std::env::var_os("EGO_GIT_CRITIC_ROOT").unwrap(),
-        ));
-    }
-    let root = tempfile::Builder::new()
-        .prefix(".ego-git-critic-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    for dir in ["home", "workspace", "tmp", "cargo", "rustup", "ego"] {
-        std::fs::create_dir(root.path().join(dir)).unwrap();
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("adaptive_git_critic::{name}"),
-            "--nocapture",
-        ])
-        .env("EGO_GIT_CRITIC_CASE", name)
-        .env("EGO_GIT_CRITIC_ROOT", root.path())
-        .env("HOME", root.path().join("home"))
-        .env("TMPDIR", root.path().join("tmp"))
-        .env("CARGO_HOME", root.path().join("cargo"))
-        .env("RUSTUP_HOME", root.path().join("rustup"))
-        .env("EGO_HOME", root.path().join("ego"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .unwrap();
-    reexec::assert_one_child_test(&output);
-    None
+    crate::reexec::run_isolated(
+        name,
+        ("EGO_GIT_CRITIC_CASE", "EGO_GIT_CRITIC_ROOT"),
+        || {
+            tempfile::Builder::new()
+                .prefix(".ego-git-critic-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap()
+        },
+        &["home", "workspace", "tmp", "cargo", "rustup", "ego"],
+        "ego",
+        |command, root| {
+            command
+                .env("CARGO_HOME", root.join("cargo"))
+                .env("RUSTUP_HOME", root.join("rustup"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("CARGO_TARGET_DIR");
+        },
+    )
 }
 
 /// Host-side Git, outside the sandbox.
 fn git(workspace: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = Command::new(git_binary())
         .arg("-C")
         .arg(workspace)
         .args(args)
@@ -75,7 +63,8 @@ fn commit(workspace: &Path, file: &str) {
     git(workspace, &["commit", "-q", "-m", file]);
 }
 
-/// One confined spawn of a production Adaptive run.
+/// One confined spawn of a production Adaptive run. The script uses `$1`
+/// for the direct Git binary resolved outside confinement.
 fn confined(workspace: &Path, root: &Path, script: &str) -> String {
     let policy = admit_confinement(
         Confinement::Adaptive,
@@ -90,6 +79,8 @@ fn confined(workspace: &Path, root: &Path, script: &str) -> String {
             OsString::from("/bin/sh"),
             OsString::from("-c"),
             OsString::from(script),
+            OsString::from("adaptive-git-critic"),
+            git_binary(),
         ],
         Some(policy.workspace().clone()),
         Some(Duration::from_secs(10)),
@@ -134,8 +125,7 @@ fn repository(root: &Path) -> PathBuf {
 // the human's repository stays in "rebase in progress".
 #[test]
 fn adaptive_confined_git_rebase_finishes_and_leaves_no_rebase_state() {
-    let Some(root) = isolated("adaptive_confined_git_rebase_finishes_and_leaves_no_rebase_state")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = repository(&root);
@@ -145,7 +135,7 @@ fn adaptive_confined_git_rebase_finishes_and_leaves_no_rebase_state() {
     commit(&workspace, "upstream");
     git(&workspace, &["switch", "-q", "topic"]);
 
-    let result = confined(&workspace, &root, "git rebase --merge main");
+    let result = confined(&workspace, &root, r#""$1" rebase --merge main"#);
 
     assert!(
         !workspace.join(".git/rebase-merge").exists(),
@@ -162,8 +152,7 @@ fn adaptive_confined_git_rebase_finishes_and_leaves_no_rebase_state() {
 // feat/hooks, and mistake a worktree named config for a config file.
 #[test]
 fn adaptive_confined_git_allows_control_named_branches_and_worktrees() {
-    let Some(root) = isolated("adaptive_confined_git_allows_control_named_branches_and_worktrees")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = repository(&root);
@@ -172,7 +161,7 @@ fn adaptive_confined_git_allows_control_named_branches_and_worktrees() {
     let result = confined(
         &workspace,
         &root,
-        "git switch -c feat/hooks && git branch feat/config && git branch feat/gitdir && git -C config add tracked",
+        r#""$1" switch -c feat/hooks && "$1" branch feat/config && "$1" branch feat/gitdir && "$1" -C config add tracked"#,
     );
     for branch in ["feat/hooks", "feat/config", "feat/gitdir"] {
         assert_eq!(
@@ -195,8 +184,7 @@ fn adaptive_confined_git_allows_control_named_branches_and_worktrees() {
 // empty object/ref fan-out directories even though those are operational data.
 #[test]
 fn adaptive_confined_git_can_remove_transient_metadata_directories() {
-    let Some(root) = isolated("adaptive_confined_git_can_remove_transient_metadata_directories")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = repository(&root);
@@ -224,27 +212,3 @@ fn adaptive_confined_git_can_remove_transient_metadata_directories() {
 
 #[path = "../support/adaptive_git_critic_r2.rs"]
 mod r2;
-
-// Catches: a renamed child test silently succeeds without running any tests.
-#[test]
-#[should_panic(expected = "child must pass exactly one test")]
-fn reexec_rejects_missing_child_test() {
-    isolated("missing_child_test_359");
-}
-
-// Catches: a stricter child oracle rejects a real single-test run.
-#[test]
-fn reexec_accepts_one_successful_child_test() {
-    isolated("reexec_accepts_one_successful_child_test");
-}
-
-// Catches: child process failure is accepted based on its output alone.
-#[test]
-#[should_panic(expected = "child must pass exactly one test")]
-fn reexec_rejects_failed_child_process() {
-    let output = Command::new(std::env::current_exe().unwrap())
-        .arg("--invalid-libtest-option-359")
-        .output()
-        .unwrap();
-    reexec::assert_one_child_test(&output);
-}

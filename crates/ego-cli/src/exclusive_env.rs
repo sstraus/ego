@@ -195,7 +195,7 @@ fn restart(kept: Vec<(OsString, OsString)>) -> ExitCode {
     #[cfg(not(unix))]
     {
         match command.status() {
-            Ok(status) => ExitCode::from(status.code().map_or(1, |code| code as u8)),
+            Ok(status) => ExitCode::from(restarted_child_exit_code(status.code())),
             Err(error) => {
                 eprintln!("ego: the cleared environment could not be installed: {error}");
                 ExitCode::from(1)
@@ -204,9 +204,33 @@ fn restart(kept: Vec<(OsString, OsString)>) -> ExitCode {
     }
 }
 
+#[cfg_attr(
+    all(unix, not(test)),
+    expect(dead_code, reason = "Unix replaces the process")
+)]
+fn restarted_child_exit_code(code: Option<i32>) -> u8 {
+    code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: narrowing a Windows child status can turn a failure into success.
+    #[test]
+    fn restarted_child_exit_code_preserves_success_and_failure() {
+        for code in u8::MIN..=u8::MAX {
+            assert_eq!(restarted_child_exit_code(Some(i32::from(code))), code);
+        }
+        for code in [256, 257, 512, -1, -256, i32::MIN, i32::MAX] {
+            assert_eq!(
+                restarted_child_exit_code(Some(code)),
+                1,
+                "child code {code}"
+            );
+        }
+        assert_eq!(restarted_child_exit_code(None), 1);
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs
