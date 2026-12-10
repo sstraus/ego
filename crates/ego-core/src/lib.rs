@@ -17,6 +17,7 @@ pub mod compact;
 pub mod config;
 pub mod context;
 pub mod control;
+mod control_vocabulary;
 pub mod cost;
 pub mod credentials;
 pub mod digest;
@@ -32,6 +33,7 @@ pub mod goal;
 pub mod health;
 pub mod history;
 pub mod hook;
+pub mod instruction_files;
 pub mod mcp;
 mod mcp_task;
 pub mod memory;
@@ -53,6 +55,9 @@ pub mod state;
 pub mod store;
 pub mod subagent;
 pub mod suspension;
+pub mod text_bound;
+pub mod tool_catalogue;
+
 pub mod turn;
 pub mod usage;
 

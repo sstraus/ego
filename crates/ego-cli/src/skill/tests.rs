@@ -68,6 +68,33 @@ fn valid_for(name: &str, frontmatter: &str) -> String {
     format!("name: {name}\ndescription: Explain a failing check.\n{frontmatter}")
 }
 
+// Catches: the catalogue accepting the retired spelling or rejecting the canonical one.
+#[test]
+fn skill_catalogue_admits_medium_and_diagnoses_balanced_effort() {
+    let roots = Roots::new();
+    roots.write(
+        &roots.user,
+        "normal",
+        &valid_for("normal", "effort: medium"),
+        "body",
+    );
+    roots.write(
+        &roots.user,
+        "legacy",
+        &valid_for("legacy", "effort: balanced"),
+        "body",
+    );
+
+    let captured = capture(&roots.catalogue(false));
+    assert!(captured.descriptor("normal").is_some());
+    assert!(captured.descriptor("legacy").is_none());
+    assert!(
+        captured
+            .render_diagnostics()
+            .contains("field `effort` has unsupported value `balanced`")
+    );
+}
+
 // Catches: the default /skills listing leaves the user without commands to inspect or run skills.
 #[test]
 fn skill_summary_names_available_controls() {

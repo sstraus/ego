@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "ego-a2a"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "a2a-lf",
  "ego-core",
@@ -1383,17 +1383,31 @@ dependencies = [
 
 [[package]]
 name = "ego-acp"
-version = "0.5.0"
+version = "0.5.2"
+dependencies = [
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ego-acp-durable"
+version = "0.5.2"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
  "agent-client-protocol-schema",
  "async-tungstenite",
+ "axum",
  "base64 0.22.1",
- "ego-acp-durable",
+ "ego-acp",
  "ego-core",
  "ego-listen",
+ "ego-test-support",
  "futures",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "tokio",
@@ -1403,53 +1417,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "ego-acp-durable"
-version = "0.5.0"
-dependencies = [
- "agent-client-protocol",
- "agent-client-protocol-http",
- "agent-client-protocol-schema",
- "axum",
- "base64 0.22.1",
- "ego-acp",
- "ego-core",
- "ego-listen",
- "futures",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "ego-ai"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
- "async-io",
  "aws-credential-types",
  "aws-sigv4",
  "base64 0.22.1",
  "bytes",
  "ego-core",
+ "ego-test-support",
  "futures",
  "httpdate",
+ "jiff",
  "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "time",
  "tokio",
+ "toml",
  "tracing",
  "url",
 ]
 
 [[package]]
 name = "ego-cli"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1467,9 +1460,11 @@ dependencies = [
  "ego-acp-durable",
  "ego-ai",
  "ego-cli",
+ "ego-cli-test-support",
  "ego-core",
  "ego-listen",
  "ego-mcp",
+ "ego-test-support",
  "ego-tools",
  "fd-lock",
  "futures",
@@ -1508,13 +1503,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ego-cli-test-support"
+version = "0.5.2"
+dependencies = [
+ "portable-pty",
+ "serde_json",
+ "tempfile",
+ "vt100",
+]
+
+[[package]]
 name = "ego-core"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "ego-ai",
+ "ego-core",
+ "ego-test-support",
  "ego-tools",
+ "event-listener",
  "futures",
  "idna",
  "jsonschema",
@@ -1539,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "ego-listen"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "ego-core",
  "fd-lock",
@@ -1554,10 +1562,11 @@ dependencies = [
 
 [[package]]
 name = "ego-mcp"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "ego-core",
+ "ego-test-support",
  "futures",
  "getrandom 0.3.4",
  "http",
@@ -1575,13 +1584,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ego-test-support"
+version = "0.5.2"
+dependencies = [
+ "ego-ai",
+ "ego-core",
+ "futures",
+ "toml",
+]
+
+[[package]]
 name = "ego-tools"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "async-tungstenite",
  "base64 0.22.1",
  "ego-core",
  "ego-mcp",
+ "ego-test-support",
  "ego-tools",
  "fd-lock",
  "futures",
@@ -4098,9 +4118,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap 2.14.2",

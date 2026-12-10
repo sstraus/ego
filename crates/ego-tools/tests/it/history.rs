@@ -47,7 +47,7 @@ impl Fixture {
             ),
             (
                 Some(assistant),
-                EventKind::AssistantDelta {
+                EventKind::AssistantMessage {
                     text: "deltaneedle".into(),
                 },
             ),

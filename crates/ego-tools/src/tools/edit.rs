@@ -1,25 +1,33 @@
 //! `edit`: exact text replacement through the guarded seam.
 //!
 //! Exact replacement needs both read and write authority for one call. See
-//! `docs/internals/decisions/2026-08-23-an-edit-is-two-authorities-and-a-conditional-write.md`.
+//! `docs/guides/permissions.md`.
+
+use std::sync::LazyLock;
 
 use ego_core::permit::{
-    BEFORE_IMAGE_LIMIT, BeforeImage, Change, GuardedIo, LineChange, Op, PrepareCtx, PreparedCall,
-    ToolError, ToolResult, TypedTool,
+    Change, GuardedIo, Op, PrepareCtx, PreparedCall, ToolError, ToolResult, TypedTool,
 };
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::batch_write::{
+    ADMISSION, BatchWriteResult, MAX_FILES, WriteCount, diff_summary, prepare_batch, write_evidence,
+};
 use super::{resolve, wrong_op};
 
-const MAX_REPLACE_ALL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum exact replacements against one file's original text.
+const MAX_CHUNKS: usize = 16;
+/// Input and output limit for replace_all, in MiB.
+const MAX_REPLACE_ALL_MIB: usize = 16;
+const MAX_REPLACE_ALL_BYTES: usize = MAX_REPLACE_ALL_MIB * 1024 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditParams {
     /// One to sixteen existing files.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_FILES))]
     pub files: Vec<EditFile>,
 }
 
@@ -29,7 +37,7 @@ pub struct EditFile {
     /// Original requested path.
     pub path: String,
     /// Exact replacements against the original file.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_CHUNKS))]
     pub chunks: Vec<EditChunk>,
     /// Replace all original non-overlapping matches of the single chunk.
     #[serde(default)]
@@ -48,31 +56,28 @@ pub struct EditTool;
 impl TypedTool for EditTool {
     type Params = EditParams;
     fn name(&self) -> &str {
-        "edit"
+        ego_core::tool_catalogue::EDIT.name
     }
     fn description(&self) -> &str {
-        "Edit 1 to 16 existing UTF-8 files in order using exact original-text chunks. All operations require admission before writing; execution stops on the first error. replace_all=true requires one chunk, replaces original non-overlapping matches, and limits input and output to 16 MiB."
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "Edit 1 to {MAX_FILES} existing UTF-8 files in order using exact original-text chunks. {ADMISSION} replace_all=true requires one chunk, replaces original non-overlapping matches, and limits input and output to {MAX_REPLACE_ALL_MIB} MiB."
+            )
+        });
+        &DESCRIPTION
     }
     fn prepare_typed(
         &self,
         params: EditParams,
         ctx: &PrepareCtx<'_>,
     ) -> Result<PreparedCall, ToolError> {
-        if !(1..=16).contains(&params.files.len()) {
-            return Err(ToolError::InvalidParams(
-                "files must contain 1 to 16 entries".into(),
-            ));
-        }
-        let mut paths = Vec::new();
-        let mut names = Vec::new();
-        let mut ops = Vec::new();
-        for file in params.files {
-            if !(1..=16).contains(&file.chunks.len())
+        prepare_batch(self.name(), params.files, true, |file| {
+            if !(1..=MAX_CHUNKS).contains(&file.chunks.len())
                 || (file.replace_all && file.chunks.len() != 1)
             {
-                return Err(ToolError::InvalidParams(
-                    "chunks must contain 1 to 16 entries; replace_all requires exactly one".into(),
-                ));
+                return Err(ToolError::InvalidParams(format!(
+                    "chunks must contain 1 to {MAX_CHUNKS} entries; replace_all requires exactly one"
+                )));
             }
             let mut chunks = Vec::new();
             for chunk in file.chunks {
@@ -87,28 +92,15 @@ impl TypedTool for EditTool {
                 });
             }
             let path = resolve(ctx, &file.path)?;
-            if paths.contains(&path) {
-                return Err(ToolError::InvalidParams(
-                    "duplicate resolved edit target".into(),
-                ));
-            }
-            paths.push(path.clone());
-            names.push(file.path);
-            ops.push(Op::Read { path: path.clone() });
-            ops.push(Op::Write {
+            Ok((
+                file.path,
                 path,
-                change: Change::Replace {
+                Change::Replace {
                     chunks,
                     replace_all: file.replace_all,
                 },
-            });
-        }
-        let mut ops = ops.into_iter();
-        let mut call = PreparedCall::new(self.name(), ops.next().expect("nonempty"));
-        for op in ops {
-            call = call.with_op(op);
-        }
-        Ok(call.with_write_items(names))
+            ))
+        })
     }
     fn execute<'a, 'io>(
         &'a self,
@@ -146,15 +138,9 @@ impl TypedTool for EditTool {
                 }
                 decoded.push((path, chunks, replace_all));
             }
-            let mut items = Vec::new();
-            let mut evidence = Vec::new();
-            let mut failed = false;
-            for (index, (path, chunks, replace_all)) in decoded.into_iter().enumerate() {
-                let name = &names[index];
-                if failed {
-                    items.push(
-                        serde_json::json!({"index": index, "path": name, "status": "unattempted"}),
-                    );
+            let mut result = BatchWriteResult::default();
+            for ((path, chunks, replace_all), name) in decoded.into_iter().zip(names) {
+                if result.skip_if_failed(&name) {
                     continue;
                 }
                 let replacement = (|| -> Result<_, ToolError> {
@@ -173,51 +159,16 @@ impl TypedTool for EditTool {
                 let (before, after, occurrences) = match replacement {
                     Ok(value) => value,
                     Err(error) => {
-                        failed = true;
-                        items.push(serde_json::json!({"index": index, "path": name, "status": "failed", "error": error.to_string(), "possibly_modified": false}));
+                        result.rejected_edit(&name, error);
                         continue;
                     }
                 };
-                let summary = diff_summary(&diff_lines(&before, &after));
+                let summary = diff_summary(&before, &after);
                 let attempt = io.write_attempt(&path, after.as_bytes());
-                let notice = if attempt.result.is_ok() || attempt.checkpoint.is_some() {
-                    io.write_notice(&path)
-                } else {
-                    None
-                };
-                match &attempt.result {
-                    Ok(()) => items.push(serde_json::json!({"index": index, "path": name, "status": "completed", "occurrences": occurrences, "summary": summary, "notice": notice})),
-                    Err(error) => { failed = true; items.push(serde_json::json!({"index": index, "path": name, "status": "failed", "error": error.to_string(), "possibly_modified": attempt.possibly_modified, "summary": summary, "notice": notice})); }
-                }
-                let after_image = if attempt.result.is_ok()
-                    && matches!(
-                        attempt.before_image,
-                        Some(BeforeImage::New | BeforeImage::Text(_))
-                    )
-                    && after.len() <= BEFORE_IMAGE_LIMIT
-                {
-                    Some(after)
-                } else {
-                    None
-                };
-                evidence.push(ego_core::permit::FileWriteEvidence {
-                    path: path.to_string(),
-                    completed: attempt.result.is_ok(),
-                    before_image: attempt.before_image,
-                    after_image,
-                    checkpoint: attempt.checkpoint,
-                    possibly_modified: attempt.possibly_modified,
-                    summary,
-                    notice,
-                });
+                let receipt = write_evidence(io, &path, attempt, Some(after.into_bytes()), summary);
+                result.record_attempt(&name, receipt, WriteCount::Occurrences(occurrences));
             }
-            let result = ToolResult::builtin(serde_json::json!({"files": items}).to_string())
-                .with_file_writes(evidence);
-            if failed {
-                Err(ToolError::WriteFailed(Box::new(result)))
-            } else {
-                Ok(result)
-            }
+            result.finish()
         })
     }
 }
@@ -242,9 +193,9 @@ fn apply_chunks(
             .and_then(|n| retained.checked_add(n))
             .is_none_or(|n| n > MAX_REPLACE_ALL_BYTES)
         {
-            return Err(ToolError::InvalidParams(
-                "replace_all output exceeds 16 MiB; use a smaller substitution".into(),
-            ));
+            return Err(ToolError::InvalidParams(format!(
+                "replace_all output exceeds {MAX_REPLACE_ALL_MIB} MiB; use a smaller substitution"
+            )));
         }
         return Ok((before.replace(&chunk.old_string, &chunk.new_string), count));
     }
@@ -281,25 +232,4 @@ fn apply_chunks(
     }
     after.push_str(&before[end..]);
     Ok((after, chunks.len()))
-}
-
-/// Count changed lines once even when several substitutions touch the same line.
-pub(super) fn diff_lines(before: &str, after: &str) -> LineChange {
-    let mut change = LineChange {
-        added: 0,
-        removed: 0,
-    };
-    for line in similar::TextDiff::from_lines(before, after).iter_all_changes() {
-        match line.tag() {
-            similar::ChangeTag::Insert => change.added += 1,
-            similar::ChangeTag::Delete => change.removed += 1,
-            similar::ChangeTag::Equal => {}
-        }
-    }
-    change
-}
-
-/// ` (+A -R lines)`, the receipt tail the terminal row reads its counts from.
-pub(super) fn diff_summary(change: &LineChange) -> String {
-    format!(" (+{} -{} lines)", change.added, change.removed)
 }

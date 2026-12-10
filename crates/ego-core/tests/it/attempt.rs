@@ -1,7 +1,7 @@
 //! Generation attempts: the identity a retry keeps, the identity it does not,
 //! and the delivery certainty that decides whether a retry is safe at all.
 //!
-//! See `docs/internals/decisions/2026-08-20-generation-attempt-contract.md` and
+//! See `ARCHITECTURE.md` and
 //! `plans/m0b-vertical-slice.md` Steps 1-2.
 //!
 //! What these tests defend is one claim: **a generation and a wire attempt are
@@ -146,7 +146,7 @@ mod attempt {
 /// gate, or quietly abandoned — and that real response spend is recorded
 /// exactly once, against the gate that admitted it.
 mod lifecycle {
-    use std::sync::{Arc, Mutex};
+    use crate::common::capture_logs;
 
     use ego_core::budget::{BudgetGate, Metering, PricingQuote, SettlementSource};
     use ego_core::cost::{Amount, CostDelta, CurrencyCode, Money, PricingRevision};
@@ -488,7 +488,7 @@ mod lifecycle {
     /// This replaces `pending_is_not_a_terminal_state`. That test proved
     /// `Outcome::new` rejected `StopReason::Pending` and that a `Stop(Pending)`
     /// frame folded to `Aborted`; the variant was removed in
-    /// `docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`, so the guard
+    /// `ARCHITECTURE.md`, so the guard
     /// it exercised no longer exists — "not finished yet" is now the absence
     /// of a `StopReason`, which is what this asserts. The round-trip below
     /// is the other half: every variant that *can* be decoded is terminal, so
@@ -774,54 +774,5 @@ mod lifecycle {
         ]);
         assert_eq!(outcome.delivery(), DeliveryCertainty::PossiblySent);
         assert!(!outcome.retry_is_safe());
-    }
-
-    // --- test-local tracing capture ----------------------------------------
-
-    /// Collect the `tracing` events emitted while `body` runs, as
-    /// `"LEVEL field=value …"` lines.
-    ///
-    /// Hand-rolled rather than pulling in `tracing-subscriber`: `ego-core`'s
-    /// manifest is deliberate about what it depends on, and the whole need
-    /// here is "did an ERROR come out, and did it name the ids".
-    fn capture_logs(body: impl FnOnce()) -> Vec<String> {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Capture {
-            lines: Arc::clone(&lines),
-        };
-        tracing::subscriber::with_default(subscriber, body);
-        let captured = lines.lock().expect("capture poisoned");
-        captured.clone()
-    }
-
-    struct Capture {
-        lines: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut rendered = format!("{} ", event.metadata().level());
-            event.record(&mut Fields(&mut rendered));
-            self.lines.lock().expect("capture poisoned").push(rendered);
-        }
-    }
-
-    struct Fields<'a>(&'a mut String);
-
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!("{}={:?} ", field.name(), value));
-        }
     }
 }

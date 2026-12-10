@@ -122,11 +122,17 @@ impl<'session, 'turn> SideQuestionPort<'session, 'turn> {
         if let Some(model) = self.model.as_ref() {
             selection = selection.with_model(model.clone());
         }
-        let profile = self
-            .source
-            .resolve(selection)
-            .await
-            .map_err(|error| SideQuestionFailure::unsent(error.to_string()))?;
+        // No provider attempt has started. Drop pending resolution rather than
+        // making the finishing turn wait for the auxiliary profile.
+        use futures::FutureExt;
+        let profile = futures::select_biased! {
+            _ = cancel.cancelled().fuse() => {
+                return Err(SideQuestionFailure::unsent("the side question was cancelled"));
+            }
+            result = self.source.resolve(selection).fuse() => {
+                result.map_err(|error| SideQuestionFailure::unsent(error.to_string()))?
+            }
+        };
         if profile.request_model != request.model {
             return Err(SideQuestionFailure::unsent(
                 "the model changed during the turn; ask again after the next request",
@@ -150,6 +156,7 @@ impl<'session, 'turn> SideQuestionPort<'session, 'turn> {
                 turn,
                 cancel,
                 &mut None::<&mut InteractiveControl>,
+                super::FilterStateScope::Session(GenerationRole::Main),
             )
             .await
             .map_err(|error| SideQuestionFailure {

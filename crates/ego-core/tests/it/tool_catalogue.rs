@@ -3,6 +3,8 @@
 //! The loop in these tests is the production `TurnLoop`; only the generator,
 //! store, effect ports, and admitted source are test-owned ports.
 
+use crate::support::fixed_clock::FixedClock;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -164,13 +166,7 @@ impl TypedTool for TaggedTool {
     }
 }
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(1_787_000_000_000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(1_787_000_000_000);
 
 #[derive(Default)]
 struct MemoryStore {
@@ -401,7 +397,7 @@ fn loop_with_session_state(
         system,
         identity,
         state,
-        Box::leak(Box::new(FixedClock)),
+        Box::leak(Box::new(CLOCK)),
     )
 }
 
@@ -469,7 +465,7 @@ fn loop_with_catalogue_options(
         }),
         gate,
         config: TurnConfig {
-            cache: ego_core::generator::capabilities::CacheRetention::Short,
+            cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
             system,
             identity,
             token_ceiling: None,
@@ -699,7 +695,7 @@ fn provider_catalogue_respects_reserved_names_and_tool_budget() {
             None,
             None,
             SessionState::default(),
-            Box::leak(Box::new(FixedClock)),
+            Box::leak(Box::new(CLOCK)),
             max_tools,
             true,
         )
@@ -1163,6 +1159,83 @@ fn discovery_loads_one_schema_and_dispatch_refuses_the_replaced_definition() {
     assert_eq!(executions.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+// Catches: a search hit without its schema forces a second schema round trip, and a call that
+// only lacks the schema field is told to search again instead of to fetch that tool's schema.
+#[test]
+fn search_hits_carry_their_schema_and_a_missing_token_points_to_the_schema_action() {
+    let members = ["fixture-alpha", "fixture-beta"];
+    let admitted = CapturedToolCatalogue::new_mcp(
+        "capture",
+        members
+            .iter()
+            .map(|name| RegisteredTool::from(TaggedTool::new(name)))
+            .collect(),
+        InstructingPin {
+            instructions: Vec::new(),
+            servers: vec!["fixture".into()],
+        },
+    )
+    .expect("MCP capture");
+    let mcp_call = |id: &str, arguments: serde_json::Value| {
+        vec![
+            AiEvent::ToolCall {
+                call_id: id.to_owned(),
+                name: "mcp".into(),
+                args: arguments.to_string(),
+            },
+            AiEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+    let generator = Arc::new(FakeGenerator::new([
+        mcp_call(
+            "search",
+            serde_json::json!({"action":"search","query":"fixture"}),
+        ),
+        mcp_call(
+            "bare",
+            serde_json::json!({"action":"call","tool_name":"fixture-alpha","arguments":{}}),
+        ),
+        vec![AiEvent::Stop(StopReason::Stop)],
+    ]));
+    let (mut turn, store) = loop_with_yolo(
+        generator,
+        &[],
+        Arc::new(SequencedSource {
+            state: Arc::new(Mutex::new(SourceState {
+                catalogues: vec![admitted.clone(), admitted.clone(), admitted].into(),
+                ..SourceState::default()
+            })),
+        }),
+    )
+    .expect("turn");
+    futures::executor::block_on(turn.run("discover")).expect("run");
+    let results: Vec<_> = store
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCallCompleted { ok, result } => Some((*ok, result.model_text())),
+            _ => None,
+        })
+        .collect();
+    let found: serde_json::Value = serde_json::from_str(&results[0].1).expect("search result");
+    assert_eq!(found["tools"].as_array().unwrap().len(), 2, "{found}");
+    for hit in found["tools"].as_array().unwrap() {
+        assert!(
+            hit["schema"].is_string() && hit["arguments_schema"].is_object(),
+            "{hit}"
+        );
+    }
+    assert!(!results[1].0);
+    assert!(
+        results[1].1.contains(r#""action":"schema""#),
+        "{}",
+        results[1].1
+    );
+    assert!(results[1].1.contains("fixture-alpha"), "{}", results[1].1);
+}
+
 // Distinct failures cannot exhaust the facade; successful discovery cannot
 // reset the failure streak for one admitted member.
 #[test]
@@ -1276,7 +1349,7 @@ fn mcp_failure_budget_is_per_admitted_member_and_preserves_wire_history() {
 /// admitted — including a server that said nothing about itself, which the
 /// instruction blocks alone would leave invisible.
 #[test]
-fn the_runtime_identity_names_the_model_workspace_posture_and_every_mcp_server() {
+fn runtime_facts_state_single_call_route_and_wake() {
     let pin = InstructingPin {
         instructions: vec![McpServerInstructions::new("alpha", "Prefer alpha_tool.")],
         servers: vec!["alpha".to_owned(), "silent".to_owned()],
@@ -1310,6 +1383,7 @@ fn the_runtime_identity_names_the_model_workspace_posture_and_every_mcp_server()
                 name: "tuicommander".to_owned(),
                 version: "1.7.7".to_owned(),
             }),
+            background_completion_wakes: false,
             config_notes: Vec::new(),
         }),
     )
@@ -1336,6 +1410,8 @@ fn the_runtime_identity_names_the_model_workspace_posture_and_every_mcp_server()
         "- Workspace root: /workspace",
         "- Posture: permission mode: plan; sandbox: ro; network: offline",
         "- Host: tuicommander 1.7.7 over ACP",
+        "- Tool calls per response: one",
+        "- Background completion wakes this session: no",
         "- MCP servers: `alpha`, `silent`",
     ] {
         assert!(identity.contains(line), "missing {line:?} in:\n{identity}");
@@ -1382,6 +1458,7 @@ fn permission_recovery_guidance_reaches_the_stable_system_context() {
             sandbox: Confinement::Workspace,
             offline: false,
             host: None,
+            background_completion_wakes: false,
             config_notes: Vec::new(),
         }),
     )
@@ -1467,6 +1544,7 @@ fn working_rules_sit_in_the_stable_first_system_message_on_every_step() {
             sandbox: Confinement::Workspace,
             offline: false,
             host: None,
+            background_completion_wakes: false,
             config_notes: Vec::new(),
         }),
     )
@@ -1810,7 +1888,16 @@ fn live_compaction_preserves_the_captured_mcp_and_host_prefix() {
         )
         .unwrap()]),
     }));
-    let checkpoint = "# Objective\nContinue source\n# Binding constraints and preferences\nRead only\n# Completed work and evidence\nSource answered\n# Work in progress\nNone\n# Decisions and rationale\nRetain prefix\n# Blockers and uncertainty\nNone\n# Ordered next steps\nContinue\n# Critical references\nSource";
+    let checkpoint = common::valid_checkpoint([
+        "Continue source",
+        "Read only",
+        "Source answered",
+        "None",
+        "Retain prefix",
+        "None",
+        "Continue",
+        "Source",
+    ]);
     let generator = Arc::new(FakeGenerator::new([
         vec![
             AiEvent::TextDelta {
@@ -1819,9 +1906,7 @@ fn live_compaction_preserves_the_captured_mcp_and_host_prefix() {
             AiEvent::Stop(StopReason::Stop),
         ],
         vec![
-            AiEvent::TextDelta {
-                text: checkpoint.into(),
-            },
+            AiEvent::TextDelta { text: checkpoint },
             AiEvent::Stop(StopReason::Stop),
         ],
     ]));
@@ -1915,15 +2000,9 @@ fn host_context_deltas_append_after_history_and_survive_replay() {
 // Catches: changing only the runtime clock retains another 57-repository snapshot.
 #[test]
 fn host_context_timestamp_refresh_does_not_duplicate_captured_inventory() {
-    struct AdvancingClock(std::sync::atomic::AtomicU64);
-    impl Clock for AdvancingClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(self.0.load(std::sync::atomic::Ordering::Relaxed))
-        }
-    }
-    let clock = Box::leak(Box::new(AdvancingClock(std::sync::atomic::AtomicU64::new(
-        1_787_000_000_000,
-    ))));
+    use ego_test_support::fixed_clock::AdvancingClock;
+
+    let clock = Box::leak(Box::new(AdvancingClock::at_millis(1_787_000_000_000)));
     let notes: Vec<String> =
         serde_json::from_str(include_str!("../fixtures/host-context-9476afd9.json")).unwrap();
     let generator = Arc::new(FakeGenerator::new([
@@ -1942,6 +2021,7 @@ fn host_context_timestamp_refresh_does_not_duplicate_captured_inventory() {
             sandbox: Confinement::Off,
             offline: false,
             host: None,
+            background_completion_wakes: false,
             config_notes: Vec::new(),
         }),
         SessionState::default(),
@@ -1949,9 +2029,7 @@ fn host_context_timestamp_refresh_does_not_duplicate_captured_inventory() {
     )
     .unwrap();
     for prompt in ["one", "two", "three"] {
-        clock
-            .0
-            .fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        clock.advance_millis(1_000);
         futures::executor::block_on(turn.run(prompt)).unwrap();
     }
     let blocks: Vec<_> = store

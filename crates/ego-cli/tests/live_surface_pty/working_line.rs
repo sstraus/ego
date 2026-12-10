@@ -45,23 +45,7 @@ fn working_line_contract(rows: u16, cols: u16, streaming: bool) {
         ])
         .env("TERM", "xterm-256color");
     ego.file("AGENTS.md", "# live surface fixture\n");
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(ego.pty_command()).expect("spawn");
-    let (input, dsr_responder, writer_join) =
-        writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream_with_screen(
-        pair.master.try_clone_reader().expect("reader"),
-        dsr_responder,
-        Some((rows, cols)),
-    );
-    let mut input = input;
+    let (session, mut input, reader) = PtySession::start(&ego, rows, cols, Some((rows, cols)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     input.write_all(b"yes\r").expect("trust answer");
@@ -79,7 +63,7 @@ fn working_line_contract(rows: u16, cols: u16, streaming: bool) {
             "Working"
         },
     );
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut screen = vt100::Parser::new(rows, cols, 0);
     screen.process(&output);
     let visible = screen.screen().contents();
@@ -123,9 +107,5 @@ fn working_line_contract(rows: u16, cols: u16, streaming: bool) {
     until_prompt_from(&reader, &mut output, finish_start);
     input.write_all(b"/quit\r").expect("quit");
     input.flush().expect("quit flush");
-    assert!(bounded_exit(child).success());
-    drop(input);
-    drop(pair);
-    reader_join.join().expect("reader thread");
-    writer_join.join().expect("writer thread");
+    assert!(session.quit(input).success());
 }

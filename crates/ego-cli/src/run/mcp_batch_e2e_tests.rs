@@ -4,7 +4,6 @@
 //! the comparison. No hosted provider or external credentials are used.
 use super::*;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::test_support as support;
@@ -323,9 +322,11 @@ fn serial_and_batched_lookups_match_with_two_provider_requests_instead_of_four()
                                  "projected": record(&projected) });
             std::fs::write(out, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         }
+        // Production always offers the tool; the serial baseline is a model
+        // that chooses individual calls, so it dispatches without mcp_batch.
         assert!(
-            !serial.batch_offered,
-            "the baseline offered mcp_batch: {serial:?}"
+            serial.batch_offered,
+            "the production configuration did not offer mcp_batch: {serial:?}"
         );
         assert!(
             batched.batch_offered,
@@ -366,12 +367,13 @@ fn serial_and_batched_lookups_match_with_two_provider_requests_instead_of_four()
         }
         return;
     }
-    let enable_batch = match std::env::var(CHILD).as_deref() {
-        Ok("serial") => false,
-        Ok("batch" | "projected") => true,
-        other => panic!("unknown measurement arm: {other:?}"),
-    };
-    super::headless_driver::TEST_MCP_BATCH.store(enable_batch, Ordering::SeqCst);
+    assert!(
+        matches!(
+            std::env::var(CHILD).as_deref(),
+            Ok("serial" | "batch" | "projected")
+        ),
+        "unknown measurement arm"
+    );
     runtime().block_on(async {
         let crate::cli::Invocation::Interactive(args) = crate::cli::parse(
             [

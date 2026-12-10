@@ -653,46 +653,109 @@ fn same_attempt_ref_across_invocations_is_rejected_without_bundle_or_source_muta
     assert_eq!(source_bytes(&fixture), before);
 }
 
-/// The redaction gate is *field*-exhaustive, not just variant-exhaustive.
-///
-/// `docs/internals/decisions/2026-08-29-export-proves-redaction-and-ci-consumes-it.md`
-/// claims "exhaustive matching is the gate that makes a future event field
-/// fail compilation instead of leaking by default". A rest pattern silently
-/// weakens that to a *variant* gate: `EventKind::Error { kind, .. }` keeps
-/// compiling when a third field is added, and a sensitive one would then be
-/// dropped without ever being classified or counted.
-///
-/// The compiler cannot state this rule, so the source does. Reading the file
-/// is the whole test — it costs no fixture and no bundle, and it fails the
-/// moment someone reaches for `..` to make a new field compile.
+// Catches: sanitized export drops public outcome fields or fails to account for
+// private command text, process output, answers, or provider diagnostics.
 #[test]
-fn no_sanitizer_drops_a_field_without_naming_it() {
-    const SOURCE: &str = include_str!("../../src/export.rs");
-    // Only the two disclosure boundaries. Evidence validation reads fields to
-    // build keys and discloses nothing, so a rest pattern there is ordinary
-    // Rust rather than an unclassified redaction.
-    for function in [
-        "fn project_event(",
-        "fn project_run_command(",
-        "fn project_detached_exec(",
-        "fn project_question_outcome(",
-    ] {
-        let start = SOURCE
-            .find(function)
-            .unwrap_or_else(|| panic!("{function} still exists"));
-        let body = &SOURCE[start..];
-        let end = body
-            .find("\n}\n")
-            .unwrap_or_else(|| panic!("{function} has a terminated body"));
-        let offending: Vec<_> = body[..end]
-            .lines()
-            .filter(|line| line.contains(".."))
-            .collect();
-        assert!(
-            offending.is_empty(),
-            "{function} drops a field without naming it: {offending:?}"
-        );
-    }
+fn export_projects_public_outcomes_and_counts_private_material() {
+    use ego_core::event::id::DetachedExecId;
+    use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot};
+    use ego_core::question::{QuestionAnswer, QuestionOutcome};
+    use serde_json::json;
+
+    let (mut fixture, target, _) = fixture();
+    let invocation = RunInvocationId::new();
+    let process = DetachedExecId::new();
+    let mut seq = Seq::ZERO;
+    fixture.entries.insert(
+        target,
+        Ok(vec![
+            admitted_command(target, invocation),
+            context_for(target, invocation),
+            event(
+                &mut seq,
+                EventKind::DetachedExecSettled {
+                    snapshot: DetachedExecSnapshot {
+                        id: process,
+                        outcome: Some(DetachedExecOutcome::Exited {
+                            code: 23,
+                            result: ToolResult::builtin("private-result"),
+                        }),
+                        stdout_tail: b"private-stdout".to_vec(),
+                        stderr_tail: b"private-stderr".to_vec(),
+                        stdout_omitted: 5,
+                        stderr_omitted: 7,
+                    },
+                },
+            ),
+            event(
+                &mut seq,
+                EventKind::QuestionSettled {
+                    outcome: QuestionOutcome::Answered(QuestionAnswer::multiple([
+                        "private-answer-a",
+                        "private-answer-b",
+                    ])),
+                },
+            ),
+            event(
+                &mut seq,
+                EventKind::Error {
+                    message: "private-diagnostic".to_owned(),
+                    kind: ErrorKind::Transient,
+                },
+            ),
+        ]),
+    );
+    let bundle = Exporter::new(&fixture)
+        .sanitized(target)
+        .expect("sanitized export");
+    let value = serde_json::to_value(bundle).unwrap();
+    let records = value["records"].as_array().unwrap();
+    let command = records
+        .iter()
+        .find(|row| row["kind"] == "run_transaction")
+        .expect("exported admission");
+    assert_eq!(
+        command["command"],
+        json!({
+            "kind": "command_admitted",
+            "request_id": invocation.uuid(),
+            "digest": "export-order",
+            "expected_revision": null,
+            "lease": "00000000-0000-7000-8000-000000000056",
+            "executor_id": invocation.uuid(),
+            "model": "model/test",
+            "start": true
+        })
+    );
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter(|row| row["session"] == target.to_string() && row["kind"] == "event")
+        .map(|row| row["event"].clone())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            json!({
+                "kind": "detached_exec_settled", "id": process, "state": "exited",
+                "exit_code": 23, "stdout_omitted": 5, "stderr_omitted": 7
+            }),
+            json!({"kind": "question_settled", "outcome": "answered"}),
+            json!({"kind": "error", "error_kind": "transient"}),
+        ]
+    );
+    // The exported ancestors contribute the original prompt, assistant prose,
+    // and one blob. The target adds one command prompt, two answers, three
+    // process payloads and one diagnostic.
+    assert_eq!(
+        value["redactions"],
+        json!([
+            {"category": "opaque_prose", "count": 5},
+            {"category": "tool_material", "count": 3},
+            {"category": "raw_error", "count": 1},
+            {"category": "blob_payload", "count": 1},
+        ])
+    );
+    assert!(!value.to_string().contains("private-"));
 }
 
 // Catches: export dropping an explicit model choice from an otherwise complete session stream.
@@ -736,7 +799,16 @@ fn raw_judge_response_stays_private_in_projection_and_export() {
             attempt: AttemptRef::first(ego_core::event::id::GenerationId::new()),
             text: raw.into(),
             truncated: false,
-            input: None,
+            input: Some(ego_core::event::domain::JudgeInputRecord {
+                facts: raw.into(),
+                instructions: Some(raw.into()),
+                instructions_sha256: "0".repeat(64),
+                model: "ollama/judge".into(),
+                task_bytes: 0,
+                agent_reason_bytes: 0,
+                recent_calls: 0,
+                roots: 0,
+            }),
         },
     );
     let SessionEntry::Event(domain) = &response else {
@@ -884,7 +956,7 @@ fn exporter_redacts_goal_fallback_and_permission_material_but_keeps_decisions() 
                 dialects: vec!["opaque".into()],
             },
         },
-        EventKind::AssistantDelta {
+        EventKind::AssistantMessage {
             text: secret.into(),
         },
         EventKind::HostContextAppended {

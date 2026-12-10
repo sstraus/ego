@@ -127,7 +127,7 @@ still have returned `end_turn`. For a cancelled run, agent → host:
   `audio/wav` with valid base64 WAV bytes, at most four clips and 10 MiB total.
   Mixed audio/image prompts are refused; the selected model must support audio.
   Existing attachment fixtures are in
-  [prompt tests](../../crates/ego-acp/tests/it/prompt.rs).
+  [prompt tests](../../crates/ego-acp-durable/tests/it/prompt.rs).
 - Keep one prompt in flight per session. Wait for its response before the next
   ordinary prompt; do not treat write completion as turn completion. Dispatch
   cancellation and permission responses independently while a prompt runs.
@@ -169,29 +169,33 @@ session/user rule authority; unsupported or malformed replies refuse with eviden
 Session-wide allowance is transient and still cannot raise system ceilings.
 
 Model, effort, mode, confinement, queue/steering, pause/resume, and compaction are
-capability-negotiated controls. εgo extensions are versioned under `_ego`; read
-what initialization advertises rather than guessing from a product version.
+capability-negotiated controls. εgo advertises namespaced extensions during
+initialization. See the [extension contract](acp-extensions.md) for wire names
+and capabilities.
 `ego doctor --json` reports the local ACP surface without opening a hosted run.
 
-The `_it.straus.ego/compact` extension identifies the successor and makes it available to
-the next standard session prompt. Standard tip forks and εgo's CLI completed-message
+`_it.straus.ego/compact` identifies the successor for later prompts on v1.
+On v2 the session keeps its client-visible ID and reports compaction through
+`compaction_update`. Standard tip forks and εgo's CLI completed-message
 fork selector have different surfaces; do not assume all CLI flags are ACP fields.
 Subscription usage is reported without pretending that an unknown monetary rate
 is USD 0.
 
 ## Prompt settlement and recovery
 
-The response to `session/prompt`, not a streamed text chunk or a successful pipe
-write, is the turn settlement. A completed run returns `end_turn`; cancellation
-returns `cancelled`. A known execution/provider failure or uncertain result
-returns a correlated JSON-RPC error rather than pretending the host cancelled.
-A held or newly paused prompt uses error code `1011`; resume it through the
-advertised `_it.straus.ego/resume` control. Context overflow reports an error with
-`_it.straus.ego/compact` guidance, not a fabricated normal completion.
+On v2, `session/prompt` acknowledges insertion with `messageId`. The final
+idle `state_update` reports completion, cancellation, failure, or a pause.
+On v1, the `session/prompt` response settles the turn. It returns `end_turn`,
+`cancelled`, or a correlated JSON-RPC error.
+
+A prompt sent to a held session is refused with `1011`. Release the hold using
+the advertised `_it.straus.ego/resume` control. For context overflow, v2
+reports its automatic recovery with `compaction_update`. V1 can report an
+error with `_it.straus.ego/compact` guidance.
 
 Source owners: [prompt dispatch](../../crates/ego-acp-durable/src/serve/prompt_turn.rs),
 [durable settlement mapping](../../crates/ego-acp-durable/src/serve/run.rs), and
-[ACP stop-reason projection](../../crates/ego-acp-durable/src/project/v1_projection.rs).
+[v2 stop-reason projection](../../crates/ego-acp-durable/src/project/v2_projection.rs).
 [Packaged stdio tests](../../crates/ego-cli/tests/it/acp_settlement.rs) cover
 cancellation during a permission wait or stream, durable holds after reconnect,
 a known HTTP 400 followed by another prompt, and restart after a killed
@@ -206,7 +210,7 @@ and deterministic adapter tests document behavior, but this documentation task
 does not complete the outstanding final host/product proof.
 
 Sources: [ACP composition](../../crates/ego-cli/src/acp.rs),
-[ACP adapter crate](../../crates/ego-acp/src/),
+[ACP adapter crate](../../crates/ego-acp-durable/src/),
 [permission adapter](../../crates/ego-cli/src/acp_permission.rs),
 and [host proof tests](../../crates/ego-cli/tests/tuicommander_host_094.rs).
 

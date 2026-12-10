@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use ego_cli::repl::actions::{ActionId, ActionKind, ActionRegistry, Dispatch, InputOrigin};
 use ego_cli::repl::policy_controls::{
     FrozenPolicyResolver, GenerationPolicySelection, PermissionInput, PolicyApplicationOwner,
-    PolicyControlController, PolicyControlError, PolicyControlRequest, PreflightPort,
-    RememberPreview, RememberRequest, RuleMutationReceipt,
+    PolicyControlError, PolicyControlRequest, PreflightPort, RememberPreview, RememberRequest,
+    RuleMutationReceipt,
 };
 use ego_core::config::{
     ManagedConfigKey, Mode, RuleMutation, RuleSnapshot, Ruleset, Source, UserConfigError,
@@ -232,10 +232,9 @@ fn owner(
 }
 
 #[test]
-fn presenter_mode_selector_has_exact_values_and_emits_plan_each_time() {
-    let mut presenter = PolicyControlController::new();
+fn presenter_mode_selector_has_exact_values() {
     assert_eq!(
-        presenter.mode_options(),
+        Mode::SELECTABLE,
         [
             Mode::Plan,
             Mode::Default,
@@ -243,23 +242,6 @@ fn presenter_mode_selector_has_exact_values_and_emits_plan_each_time() {
             Mode::Edits,
             Mode::Yolo
         ]
-    );
-    assert_eq!(
-        presenter.select_mode(Mode::Plan),
-        Some(PolicyControlRequest::SetMode(Mode::Plan))
-    );
-    assert_eq!(
-        presenter.select_mode(Mode::Plan),
-        Some(PolicyControlRequest::SetMode(Mode::Plan))
-    );
-}
-
-#[test]
-fn presenter_yolo_stages_directly_without_a_confirmation_state() {
-    let mut presenter = PolicyControlController::new();
-    assert_eq!(
-        presenter.select_mode(Mode::Yolo),
-        Some(PolicyControlRequest::SetMode(Mode::Yolo))
     );
 }
 

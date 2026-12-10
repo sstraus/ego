@@ -1,7 +1,7 @@
 //! What "and similar" means, as four checks a provider either passes or does
 //! not.
 //!
-//! `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §9.
+//! `ARCHITECTURE.md`.
 //! The rule it encodes is Boss's: **no compatibility declared by commercial
 //! similarity.** A vendor's `openai-compatible` badge is not evidence, a URL
 //! ending in `/v1/chat/completions` is not evidence. A provider must pass

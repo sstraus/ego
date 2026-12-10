@@ -39,12 +39,7 @@ fn missing_first_cursor_reply_recovers_an_interactive_startup() {
         dropped: Arc::clone(&dropped),
     };
     let (reader, reader_join) = stream_with_screen(Box::new(terminal), responder, Some((24, 120)));
-    let mut session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
+    let mut session = PtySession::from_parts(child, pair, reader_join, writer_join);
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
     assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
@@ -115,25 +110,20 @@ fn late_startup_cursor_reply_keeps_the_composer_empty_and_usable() {
         responder,
         Some((24, 120)),
     );
-    let session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
+    let session = PtySession::from_parts(child, pair, reader_join, writer_join);
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
     assert!(
         matches!(delivery.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "fallback must render before the delayed CPR arrives"
     );
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut before_reply = vt100::Parser::new(24, 120, 100);
     before_reply.process(&output);
     let before_reply = before_reply.screen().contents();
     let reply = delivery.recv_timeout(PROGRESS_DEADLINE).unwrap();
     let late = output.len();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut terminal = vt100::Parser::new(24, 120, 100);
     terminal.process(&output);
     assert_eq!(
@@ -166,8 +156,7 @@ fn late_startup_cursor_reply_keeps_the_composer_empty_and_usable() {
     let draft = "LATE-813-UNSENT-DRAFT";
     input.write_all(draft.as_bytes()).unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, help, draft);
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (24, 120), draft);
     let mut terminal = vt100::Parser::new(24, 120, 100);
     terminal.process(&output);
     assert!(terminal.screen().contents().contains(draft));

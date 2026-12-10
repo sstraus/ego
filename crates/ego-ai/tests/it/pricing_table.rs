@@ -85,8 +85,8 @@ fn a_prefixed_key_resolves_from_the_same_two_halves() {
 
 /// An absent rate decodes as **absent**, never as zero.
 ///
-/// `gpt-5` states no cache-write rate. `docs/internals/decisions/2026-08-21-how-a-model-is-metered.md`
-/// §9 requires an absent figure to decode as absent, and `cost.rs:335-339`
+/// `gpt-5` states no cache-write rate. `docs/guides/providers.md`
+///  requires an absent figure to decode as absent, and `cost.rs:335-339`
 /// says why: a price list saying zero per token and a row that has no
 /// per-token price at all are different facts, and once they share a spelling
 /// nothing downstream can tell them apart.

@@ -1,6 +1,6 @@
 //! The out-of-band half: what ego tells the host that is not text on a screen.
 //!
-//! `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §4 sets
+//! `CLI.md` sets
 //! the rule: an unknown OSC is discarded by every emulator in the matrix, so
 //! the risk of emitting one is not garbage on screen — it is a capability
 //! claimed and never delivered. Every sequence here appears in that matrix,
@@ -49,8 +49,6 @@ pub enum Progress {
     /// A run whose end cannot be predicted, which is every generation: the
     /// number of turns is not known in advance.
     Indeterminate,
-    /// A run with a budget, where the fraction spent is meaningful.
-    At(u8),
     Failed,
 }
 
@@ -111,19 +109,6 @@ impl Osc {
         format!("{OSC}0;{TITLE_PREFIX}{}{END}", sanitise(text))
     }
 
-    /// OSC 7 — the working directory, as a `file://` URL.
-    ///
-    /// TUIC reassigns a pane to a different worktree when this changes
-    /// (`tuicommander/docs/frontend/terminal-features.md`), so ego reporting
-    /// its workspace root is what makes an `ego -C …` run appear under the
-    /// right branch instead of the one the shell was in.
-    pub fn cwd(&self, path: &str) -> String {
-        if !self.on() {
-            return String::new();
-        }
-        format!("{OSC}7;file://{}{END}", sanitise(path))
-    }
-
     /// OSC 8 — a hyperlink around `text`.
     ///
     /// The empty middle field is the (optional) `id=` parameter list. It is
@@ -141,31 +126,17 @@ impl Osc {
         )
     }
 
-    /// A `file://` link to a path, optionally at a line.
-    ///
-    /// The `#line` fragment is what iTerm2 and the editors that register a
-    /// `file://` handler read. A terminal that does not understand the
-    /// fragment opens the file, which is the correct degradation.
-    pub fn file_link(&self, path: &str, line: Option<usize>, text: &str) -> String {
-        let uri = match line {
-            Some(line) => format!("file://{path}#{line}"),
-            None => format!("file://{path}"),
-        };
-        self.hyperlink(&uri, text)
-    }
-
     /// OSC 9;4 — the taskbar/tab progress indicator.
     pub fn progress(&self, progress: Progress) -> String {
         if !self.progress {
             return String::new();
         }
-        let (state, value) = match progress {
-            Progress::Cleared => (0, 0),
-            Progress::At(percent) => (1, percent.min(100)),
-            Progress::Failed => (2, 0),
-            Progress::Indeterminate => (3, 0),
+        let state = match progress {
+            Progress::Cleared => 0,
+            Progress::Failed => 2,
+            Progress::Indeterminate => 3,
         };
-        format!("{OSC}9;4;{state};{value}{END}")
+        format!("{OSC}9;4;{state};0{END}")
     }
 
     /// A desktop notification, spelled the way this host understands.
@@ -209,17 +180,12 @@ impl Osc {
         [self.state(State::Awaiting), notification].concat()
     }
 
-    /// OSC 133 A — a prompt is about to be drawn.
-    pub fn prompt_start(&self) -> String {
-        self.osc133("A", None)
-    }
-
     /// OSC 133 C — the command has been submitted and output begins.
     ///
     /// This is the mark that earns its keep: TUIC segments a pane into command
     /// blocks from 133 A/C/D, and falls back to pattern-matching tool-call
     /// headers for agents that emit neither
-    /// (`tuicommander/docs/FEATURES.md:187`). Three writes replace a heuristic.
+    /// (`tuicommander/docs/FEATURES.md:187`). These marks replace a heuristic.
     pub fn output_start(&self) -> String {
         self.osc133("C", None)
     }
@@ -364,15 +330,13 @@ mod tests {
     fn a_pipe_receives_no_sequence_at_all() {
         let osc = off();
         assert_eq!(osc.title("εgo"), "");
-        assert_eq!(osc.cwd("/ws"), "");
         assert_eq!(osc.progress(Progress::Indeterminate), "");
         assert_eq!(osc.notify("εgo", "done"), "");
-        assert_eq!(osc.prompt_start(), "");
         assert_eq!(osc.output_end(0), "");
         assert_eq!(osc.state(State::Busy), "");
         // A hyperlink degrades to its text rather than to nothing: the link
         // was carrying a word, and dropping the word would delete content.
-        assert_eq!(osc.file_link("/ws/a.rs", Some(4), "a.rs:4"), "a.rs:4");
+        assert_eq!(osc.hyperlink("file:///ws/a.rs#4", "a.rs:4"), "a.rs:4");
     }
 
     #[test]
@@ -472,22 +436,9 @@ mod tests {
     }
 
     #[test]
-    fn a_file_link_names_the_line_when_there_is_one() {
-        assert_eq!(
-            standard().file_link("/ws/src/run.rs", Some(42), "run.rs:42"),
-            "\x1b]8;;file:///ws/src/run.rs#42\x07run.rs:42\x1b]8;;\x07"
-        );
-        assert_eq!(
-            standard().file_link("/ws/src/run.rs", None, "run.rs"),
-            "\x1b]8;;file:///ws/src/run.rs\x07run.rs\x1b]8;;\x07"
-        );
-    }
-
-    #[test]
     fn progress_states_are_the_documented_ones() {
         let osc = standard();
         assert_eq!(osc.progress(Progress::Cleared), "\x1b]9;4;0;0\x07");
-        assert_eq!(osc.progress(Progress::At(37)), "\x1b]9;4;1;37\x07");
         assert_eq!(osc.progress(Progress::Failed), "\x1b]9;4;2;0\x07");
         assert_eq!(osc.progress(Progress::Indeterminate), "\x1b]9;4;3;0\x07");
     }
@@ -505,7 +456,7 @@ mod tests {
             progress: false,
             ..capable(OscProfile::Standard)
         });
-        assert_eq!(hostile.file_link("/ws/a.rs", Some(4), "a.rs:4"), "a.rs:4");
+        assert_eq!(hostile.hyperlink("file:///ws/a.rs#4", "a.rs:4"), "a.rs:4");
         assert_eq!(hostile.progress(Progress::Indeterminate), "");
         // Everything else still goes: the two exceptions are two sequences,
         // not a downgrade of the whole surface.
@@ -514,18 +465,9 @@ mod tests {
         assert_eq!(hostile.notify("εgo", "done"), "\x1b]9;εgo: done\x07");
     }
 
-    /// A percentage above 100 is a budget computed from a figure that grew.
-    /// Clamped rather than asserted: the ADR's failure semantics say a
-    /// rendering defect must not be able to take a run with it.
     #[test]
-    fn a_percentage_over_a_hundred_is_clamped_not_panicked() {
-        assert_eq!(standard().progress(Progress::At(240)), "\x1b]9;4;1;100\x07");
-    }
-
-    #[test]
-    fn the_three_shell_integration_marks_are_what_tuic_parses() {
+    fn the_output_integration_marks_are_what_tuic_parses() {
         let osc = standard();
-        assert_eq!(osc.prompt_start(), "\x1b]133;A\x07");
         assert_eq!(osc.output_start(), "\x1b]133;C\x07");
         assert_eq!(osc.output_end(0), "\x1b]133;D;0\x07");
         assert_eq!(osc.output_end(3), "\x1b]133;D;3\x07");

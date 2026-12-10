@@ -213,31 +213,51 @@ pub(super) fn configured_targets(
     home: Option<&std::path::Path>,
     environment: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, Url)>, String> {
-    let rows = crate::model::rows(&Default::default()).map_err(|error| error.to_string())?;
+    use ego_core::config::{ConnectionAccess, Trust, resolve};
+
+    let layers = crate::config::base_layers_in(std::path::Path::new("."), Trust::Untrusted, home)
+        .map_err(|error| error.to_string())?;
+    let effective = resolve(&layers, Trust::Untrusted, None).map_err(|error| error.to_string())?;
+    let (_, rows) = crate::models::configured_catalogue_rows(
+        &effective.auth,
+        &effective.providers,
+        &effective.connections,
+    )?;
     let stored = home
         .and_then(|home| AuthStore::new(home).read_observed().ok())
         .unwrap_or_default();
-    let connections = home
-        .and_then(|home| crate::auth::connection_layer_at(home).ok())
-        .map(|config| config.connections)
-        .unwrap_or_default();
     let set = |name: &str| environment(name).is_some_and(|value| !value.trim().is_empty());
+    let configured = |id: &str, connection: &ego_core::config::ConnectionConfig| match connection
+        .key_env
+        .as_deref()
+    {
+        Some(name) => set(name),
+        None => stored
+            .get(&crate::auth::connection_storage_key(id))
+            .is_some_and(|entry| match connection.access {
+                ConnectionAccess::Key => entry.has_api_key(),
+                ConnectionAccess::Oauth => matches!(entry, crate::auth::AuthEntry::OAuth { .. }),
+            }),
+    };
     Ok(rows
         .into_iter()
         .filter(|row| {
-            connections.iter().any(|(id, connection)| {
-                crate::auth::connection_route(connection) == row.id()
-                    && match connection.key_env.as_deref() {
-                        Some(name) => set(name),
-                        None => stored
-                            .get(&crate::auth::connection_storage_key(id))
-                            .is_some_and(|entry| match connection.access {
-                                ego_core::config::ConnectionAccess::Key => entry.has_api_key(),
-                                ego_core::config::ConnectionAccess::Oauth => {
-                                    matches!(entry, crate::auth::AuthEntry::OAuth { .. })
-                                }
-                            }),
-                    }
+            if let Some((_, instance)) = effective
+                .providers
+                .instances
+                .iter()
+                .find(|(id, _)| id.as_str() == row.id())
+            {
+                return match &instance.value.credential_ref {
+                    None => true,
+                    Some(id) => effective
+                        .connections
+                        .get(id.as_str())
+                        .is_some_and(|connection| configured(id.as_str(), connection)),
+                };
+            }
+            effective.connections.iter().any(|(id, connection)| {
+                crate::auth::connection_route(connection) == row.id() && configured(id, connection)
             }) || row.credential.environment_var().is_some_and(set)
                 || (row.id() == "ollama" && set(crate::model::OLLAMA_HOST))
         })

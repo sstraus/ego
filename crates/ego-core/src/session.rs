@@ -252,11 +252,22 @@ pub(crate) fn read_verified_blob<B: SessionBlobSource + ?Sized>(
     Ok(bytes)
 }
 
-/// Exact stable system bytes and instruction provenance for one durable epoch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptRole {
+    #[default]
+    Plain,
+    Root,
+    Worker,
+}
+
+/// Stable system prompt inputs and instruction provenance for one durable epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSnapshot {
     pub epoch: EventId,
-    pub identity: Option<String>,
+    pub base_identity: Option<String>,
+    #[serde(default)]
+    pub role: PromptRole,
     pub system: Option<crate::config::SystemPrompt>,
     /// The skill announcement in the `skill` tool description of this epoch.
     /// A resume or fork sends these entries again, so a later change of the
@@ -682,6 +693,15 @@ impl TargetSeed {
                 completed: completed.clone(),
                 text: String::new(),
             });
+        }
+        self
+    }
+
+    /// Register background execs whose live process the host carries into
+    /// this successor, so their settlement reaches its journal and model.
+    pub(crate) fn with_detached_execs(mut self, ids: &[crate::event::id::DetachedExecId]) -> Self {
+        for id in ids {
+            self.push_trailing(EventKind::DetachedExecStarted { id: *id });
         }
         self
     }

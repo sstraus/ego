@@ -1,4 +1,4 @@
-//! The one integration-test binary of `ego-cli`.
+//! The default integration-test binary of `ego-cli`.
 //!
 //! Every file in `tests/` used to be its own binary, and each one linked the
 //! whole dependency graph. One binary links it once. Each former binary is a
@@ -7,12 +7,13 @@
 //!
 //! `protocol_filter` and `live_surface_pty` stay separate binaries: their
 //! wall-clock budgets must not compete with this whole binary under `cargo test`.
+//! `session_confinement` owns the Linux re-exec helper entry point, and
+//! `tuicommander_host_094` is a separately invoked packaged-host gate.
+//! The editor's wake tests run from the vendored Reedline crate.
 
-#[path = "../support/mod.rs"]
-mod support;
+ego_cli_test_support::cli_fixture!();
 
 mod acp_audio_commands;
-mod acp_ceiling_critic;
 mod acp_compaction;
 mod acp_controls;
 mod acp_exclusive_read_only;
@@ -23,14 +24,11 @@ mod acp_mcp_admission;
 mod acp_mcp_channel;
 mod acp_mcp_http;
 mod acp_mcp_retry;
-mod acp_mcp_scope_critic;
 mod acp_model_load;
 mod acp_policy_readmission;
-mod acp_preflight_cancel_critic;
 mod acp_profile_ceiling;
 mod acp_remembered_permissions;
 mod acp_sandbox_grants;
-mod acp_sandbox_grants_critic;
 mod acp_settlement;
 mod acp_sigterm;
 mod acp_skill_commands;
@@ -40,6 +38,7 @@ mod acp_synopsis;
 mod acp_system_prompt;
 mod acp_trust_persistence;
 mod acp_v2_tool_cancel;
+mod acp_v2_tool_replay;
 mod action_registry;
 mod adaptive_startup;
 mod agent_file;
@@ -72,7 +71,6 @@ mod ephemeral;
 mod error_no_color;
 mod export;
 mod flags_before_subcommand;
-mod fork_at_critic;
 mod fork_cache_prefix;
 mod fork_metadata;
 mod fork_pending_tool;
@@ -83,6 +81,7 @@ mod headless_jsonl;
 mod history;
 mod hook_lifecycle;
 mod hook_prompt;
+mod incompatible_sessions;
 mod instruction_path_errors;
 mod interactive_compaction;
 mod interactive_metadata;
@@ -106,8 +105,7 @@ mod models_command;
 mod named_connections;
 mod non_effect_tool_timing;
 mod onboarding;
-mod perimeter_critic;
-mod permission_diff_critic;
+mod permission_diff;
 mod persistent_memory;
 mod persistent_stdio;
 mod plan_recap;
@@ -138,7 +136,7 @@ mod rules_management;
 mod run;
 mod run_evidence;
 mod runtime_identity;
-mod sandbox_grants_store_critic;
+mod sandbox_grants_store;
 mod sandbox_help;
 mod sandbox_read_perimeter;
 mod selected_http_mcp_pty;

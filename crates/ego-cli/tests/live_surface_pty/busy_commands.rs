@@ -48,18 +48,16 @@ fn busy_tasks_contract(interrupt: bool) {
         &stub,
         1,
     );
-    drain_until_quiet(&reader, &mut output);
-    record_slash_capture(&output, 24, 80);
     let during_turn = normalized(&output[start..]);
     if interrupt {
         input.write_all(b"\x1b").expect("interrupt");
         input.flush().expect("flush");
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
     }
     gate.release();
     until_normalized(&reader, &mut output, start, "background tasks: none");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let settled = normalized(&output[start..]);
     input.write_all(b"/quit\r").expect("quit");
     input.flush().expect("flush");
@@ -95,10 +93,11 @@ fn busy_compact_names_automatic_compaction_in_a_real_pty() {
         context_length: Some(272000),
         ..Plan::default()
     });
-    let ego =
-        Ego::against(&stub)
-            .conversing()
-            .args(["--model", "ollama/qwen3", "--sandbox", "off"]);
+    let ego = Ego::against(&stub)
+        .conversing()
+        .args(["--model", "ollama/qwen3", "--sandbox", "off"])
+        .env("TERM", "xterm-256color")
+        .env("TUIC_SOCKET", "/nonexistent/tuic.sock");
     ego.file("AGENTS.md", "# Busy compaction fixture\n");
     let (session, mut input, reader) = PtySession::start(&ego, 24, 100, None);
     let mut output = Vec::new();
@@ -120,6 +119,34 @@ fn busy_compact_names_automatic_compaction_in_a_real_pty() {
     }
     // Catches: an actual in-flight compaction still paints the generic model row.
     until_normalized_without_new_generation(&reader, &mut output, start, "Compacting ", &stub, 2);
+    // Catches: a native host reads ego idle during actual provider-held compaction.
+    let frames = |bytes: &[u8]| {
+        use base64::Engine;
+        String::from_utf8_lossy(bytes)
+            .split("\x1b]7770;agent-event=")
+            .skip(1)
+            .map(|part| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(part.split("\x1b\\").next().unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        frames(&output)
+            .iter()
+            .any(|frame| frame["event"] == "compaction_start"),
+        "producer never announced the in-flight compaction"
+    );
+    assert!(
+        !frames(&output)
+            .iter()
+            .any(|frame| frame["event"] == "compaction_end"),
+        "compaction ended while its provider request was still held"
+    );
     let start = output.len();
     input.write_all(b"/compact\r").unwrap();
     input.flush().unwrap();
@@ -131,12 +158,26 @@ fn busy_compact_names_automatic_compaction_in_a_real_pty() {
         &stub,
         2,
     );
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let busy_output = normalized(&output[start..]);
-    record_slash_capture(&output, 24, 100);
     gate.release();
     until_normalized(&reader, &mut output, start, "RECOVERED-580");
     until_mcp_composer_is_idle(&reader, &mut output);
+    let native = frames(&output);
+    assert_eq!(
+        native
+            .iter()
+            .filter(|frame| frame["event"] == "compaction_start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        native
+            .iter()
+            .filter(|frame| frame["event"] == "compaction_end")
+            .count(),
+        1
+    );
     let mut terminal = vt100::Parser::new(24, 100, 0);
     terminal.process(&output);
     assert!(

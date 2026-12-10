@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ego_core::config::{McpHttpAuth, McpHttpConfig, McpServerName};
 use ego_core::credentials::{CredentialKey, CredentialStore, CredentialTarget, SecretMaterial};
-use ego_core::permit::HttpRequest;
+use ego_core::permit::{HttpHeader, HttpRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -790,7 +792,7 @@ pub async fn login<'a>(
     } = discovery;
     let state = opaque_nonce()?;
     let verifier = opaque_nonce()?;
-    let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut authorization_url = metadata.authorization_endpoint.clone();
     {
         let mut query = authorization_url.query_pairs_mut();
@@ -906,7 +908,33 @@ pub async fn refresh_token(
         .get(&request.credential_key)
         .map_err(|error| McpError::new(McpFailure::Credential, error.to_string()))?
         .ok_or_else(|| McpError::new(McpFailure::Credential, "MCP credential was not found"))?;
-    let previous = McpCredentialBundle::decode(stored)?;
+    match refresh_stored_token(
+        request,
+        effects,
+        credentials,
+        McpCredentialBundle::decode(stored)?,
+    )
+    .await?
+    {
+        Refresh::Updated(result) => Ok(*result),
+        Refresh::GrantRejected => Err(McpError::new(
+            McpFailure::Credential,
+            "OAuth token endpoint rejected the refresh grant",
+        )),
+    }
+}
+
+enum Refresh {
+    Updated(Box<McpTokenRefreshResult>),
+    GrantRejected,
+}
+
+async fn refresh_stored_token(
+    request: McpTokenRefreshRequest,
+    effects: Arc<dyn McpHttpEffects>,
+    credentials: Arc<dyn CredentialStore>,
+    previous: McpCredentialBundle,
+) -> Result<Refresh, McpError> {
     if previous.token_type != "Bearer" {
         return Err(McpError::new(
             McpFailure::Credential,
@@ -995,6 +1023,19 @@ pub async fn refresh_token(
         &effects,
     )
     .await?;
+    let status = response.status();
+    if status == 400 {
+        let body = response.into_bytes(MAX_OAUTH_RESPONSE_BYTES).await?;
+        if serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|value| value["error"].as_str() == Some("invalid_grant"))
+        {
+            return Ok(Refresh::GrantRejected);
+        }
+        return Err(refresh_status_error(status));
+    }
+    if !(200..300).contains(&status) {
+        return Err(refresh_status_error(status));
+    }
     let token: TokenResponse = decode_json_response(response).await?;
     if token.token_type != "Bearer" || token.access_token.is_empty() {
         return Err(McpError::new(
@@ -1046,12 +1087,24 @@ pub async fn refresh_token(
     credentials
         .put(&request.credential_key, bundle.encode()?)
         .map_err(|error| McpError::new(McpFailure::Credential, error.to_string()))?;
-    Ok(McpTokenRefreshResult {
+    Ok(Refresh::Updated(Box::new(McpTokenRefreshResult {
         credential_key: request.credential_key,
         issuer: discovery.issuer,
         resource: discovery.resource,
         scopes: granted,
-    })
+    })))
+}
+
+fn refresh_status_error(status: u16) -> McpError {
+    let failure = if status == 429 || status >= 500 {
+        McpFailure::Transport
+    } else {
+        McpFailure::Authorization
+    };
+    McpError::new(
+        failure,
+        format!("OAuth token endpoint answered HTTP {status}"),
+    )
 }
 
 async fn execute(
@@ -1200,26 +1253,7 @@ fn opaque_nonce() -> Result<String, McpError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| McpError::new(McpFailure::Credential, "OAuth entropy unavailable"))?;
-    Ok(base64url(&bytes))
-}
-
-fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(char::from(ALPHABET[((bits >> 18) & 63) as usize]));
-        out.push(char::from(ALPHABET[((bits >> 12) & 63) as usize]));
-        if chunk.len() > 1 {
-            out.push(char::from(ALPHABET[((bits >> 6) & 63) as usize]));
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(ALPHABET[(bits & 63) as usize]));
-        }
-    }
-    out
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn validated_identity(url: &Url) -> Result<Url, McpError> {
@@ -1335,23 +1369,38 @@ impl McpOAuthSession {
     fn load(&self) -> Result<McpCredentialBundle, McpError> {
         self.credentials
             .get(&self.key)
-            .map_err(|_| self.hint())?
+            .map_err(|error| McpError::new(McpFailure::Credential, error.to_string()))?
             .ok_or_else(|| self.hint())
             .and_then(McpCredentialBundle::decode)
     }
 
     async fn refresh(
         &self,
-        effects: Arc<dyn McpHttpEffects>,
+        effects: Option<Arc<dyn McpHttpEffects>>,
         deadline: Instant,
-    ) -> Result<(), McpError> {
+        rejected: Option<&[u8]>,
+    ) -> Result<bool, McpError> {
         let _lease = self
             .refresh_lock
             .as_ref()
             .map(|lock| lock.acquire())
             .transpose()?;
         let bundle = self.load()?;
-        let id = bundle.client_id.ok_or_else(|| self.hint())?;
+        if rejected.is_some_and(|token| token != bundle.access_token.expose_secret_bytes()) {
+            self.credential_required
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Ok(false);
+        }
+        let id = bundle.client_id.clone().ok_or_else(|| self.hint())?;
+        if bundle.refresh_token.is_none() {
+            return Err(self.hint());
+        }
+        let effects = effects.ok_or_else(|| {
+            McpError::new(
+                McpFailure::Transport,
+                "MCP OAuth refresh transport is unavailable",
+            )
+        })?;
         let metadata = McpClientMetadata::registered(
             id,
             "http://127.0.0.1/callback".parse().expect("static URL"),
@@ -1363,10 +1412,11 @@ impl McpOAuthSession {
             self.key.clone(),
             deadline,
         )?;
-        refresh_token(request, effects, Arc::clone(&self.credentials))
-            .await
-            .map_err(|_| self.hint())?;
-        Ok(())
+        match refresh_stored_token(request, effects, Arc::clone(&self.credentials), bundle).await? {
+            Refresh::Updated(_) => {}
+            Refresh::GrantRejected => return Err(self.hint()),
+        }
+        Ok(true)
     }
 
     pub(crate) async fn headers(
@@ -1383,8 +1433,7 @@ impl McpOAuthSession {
             .expires_at
             .is_some_and(|expiry| expiry <= unix_now().unwrap_or(u64::MAX).saturating_add(30))
         {
-            self.refresh(state.clone().ok_or_else(|| self.hint())?, deadline)
-                .await?;
+            self.refresh(state.clone(), deadline, None).await?;
         }
         let bundle = self.load()?;
         let mut value = SecretMaterial::new(b"Bearer ".to_vec());
@@ -1392,24 +1441,45 @@ impl McpOAuthSession {
         self.credential_required
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(vec![
-            ego_core::permit::HttpHeader::secret("authorization", value)
-                .map_err(|_| self.hint())?,
+            HttpHeader::secret("authorization", value).map_err(|_| self.hint())?,
         ])
     }
 
-    pub(crate) async fn unauthorized(&self, deadline: Instant) -> McpError {
+    pub(crate) async fn unauthorized(
+        &self,
+        sent_headers: &[HttpHeader],
+        deadline: Instant,
+    ) -> McpError {
         // A selected operation's one-shot authority is never replayed. Refresh
         // the next attempt instead, even if this 401 was returned for tools/call.
         let state = self.state.lock().await;
-        match state.clone() {
-            Some(effects) if self.refresh(Arc::clone(&effects), deadline).await.is_ok() => {
-                McpError::new(
+        let rejected = sent_headers
+            .iter()
+            .find(|header| header.name() == "authorization")
+            .and_then(|header| header.value().strip_prefix(b"Bearer "));
+        let (failure, message) = match rejected {
+            Some(token) => match self.refresh(state.clone(), deadline, Some(token)).await {
+                Ok(refreshed) => (
                     McpFailure::Authorization,
-                    "MCP credential refreshed after HTTP 401; retry the operation",
-                )
-            }
-            _ => self.hint(),
-        }
+                    format!(
+                        "MCP HTTP request returned 401; {}. If it is safe to repeat, retry the operation with a fresh call.",
+                        if refreshed { "the credential was refreshed" } else { "a newer credential is available" }
+                    ),
+                ),
+                Err(error) => {
+                    let mut message = format!("MCP HTTP request returned 401; OAuth recovery failed: {error}");
+                    if !self.credential_required() && error.failure() != McpFailure::Cancelled {
+                        message.push_str(". Retry the operation after resolving the cause if it is safe to repeat.");
+                    }
+                    (error.failure(), message)
+                }
+            },
+            None => (
+                McpFailure::Authorization,
+                "MCP HTTP request returned 401 without a managed bearer credential. Check the server's authentication setup before retrying.".into(),
+            ),
+        };
+        McpError::with_delivery(failure, message, crate::DeliveryCertainty::PossiblySent)
     }
 }
 
@@ -1434,7 +1504,7 @@ impl McpHttpEffects for AuthorizedMcpHttpEffects {
             if response.status() == 401
                 && let Some(session) = admission.oauth_session()
             {
-                return Err(session.unauthorized(deadline).await);
+                return Err(session.unauthorized(&headers, deadline).await);
             }
             Ok(response)
         })
@@ -1520,12 +1590,17 @@ mod runtime_tests {
     struct Http {
         responses: Mutex<VecDeque<McpHttpResponse>>,
         authorization: Mutex<Vec<Vec<u8>>>,
+        hold_response: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        token_requests: Mutex<usize>,
     }
     impl McpHttpEffects for Http {
         fn execute(
             &self,
             call: PreparedMcpHttpCall,
         ) -> McpFuture<'static, Result<McpHttpResponse, McpError>> {
+            if call.purpose() == McpHttpPurpose::TokenRefresh {
+                *self.token_requests.lock().unwrap() += 1;
+            }
             for header in call.request().headers() {
                 if header.name() == "authorization" {
                     self.authorization
@@ -1540,7 +1615,13 @@ mod runtime_tests {
                 .unwrap()
                 .pop_front()
                 .expect("bounded response contract");
-            Box::pin(async move { Ok(response) })
+            let hold_response = self.hold_response.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(hold_response) = hold_response {
+                    hold_response.await.unwrap();
+                }
+                Ok(response)
+            })
         }
         fn cancel(
             &self,
@@ -1604,8 +1685,83 @@ mod runtime_tests {
             Arc::new(Http {
                 responses: Mutex::new(responses.into()),
                 authorization: Mutex::new(Vec::new()),
+                hold_response: Mutex::new(None),
+                token_requests: Mutex::new(0),
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn late_401_retries_with_replaced_credential_without_refresh() {
+        // Catches refreshing a successor credential after the server rejected an older bearer.
+        let mut responses = vec![McpHttpResponse::json(401, b"{}")];
+        responses.extend(refresh_responses(400));
+        let (session, store, http) = setup(None, responses);
+        let effects = authorized_effects(&session, http.clone());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let url = session.config.url.as_url();
+        let profile = AdmittedMcpHttpProfile::initial(&session.server, url).unwrap();
+        let prepare_call = || {
+            profile
+                .prepare(
+                    &session.server,
+                    McpHttpPurpose::Protocol,
+                    url,
+                    oauth_request(url, "POST", b"{}".to_vec()).unwrap(),
+                    deadline,
+                )
+                .unwrap()
+        };
+        let (release, hold) = tokio::sync::oneshot::channel();
+        *http.hold_response.lock().unwrap() = Some(hold);
+        let mut pending = effects.execute(prepare_call());
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(
+            *http.authorization.lock().unwrap(),
+            [b"Bearer old-access".to_vec()]
+        );
+
+        let mut replacement =
+            McpCredentialBundle::decode(store.get(&session.key).unwrap().unwrap()).unwrap();
+        replacement.access_token = "replacement-access".into();
+        store
+            .put(&session.key, replacement.encode().unwrap())
+            .unwrap();
+        release.send(()).unwrap();
+
+        let error = pending.await.err().expect("401 requires a fresh operation");
+        assert_eq!(*http.token_requests.lock().unwrap(), 0);
+        assert_eq!(error.failure(), McpFailure::Authorization);
+        assert!(error.to_string().contains("retry the operation"));
+        assert!(!session.credential_required());
+
+        http.responses
+            .lock()
+            .unwrap()
+            .push_front(McpHttpResponse::json(200, b"{}"));
+        assert_eq!(effects.execute(prepare_call()).await.unwrap().status(), 200);
+        assert_eq!(
+            *http.authorization.lock().unwrap(),
+            [
+                b"Bearer old-access".to_vec(),
+                b"Bearer replacement-access".to_vec()
+            ]
+        );
+        assert_eq!(*http.token_requests.lock().unwrap(), 0);
+    }
+    fn authorized_effects(
+        session: &Arc<McpOAuthSession>,
+        inner: Arc<Http>,
+    ) -> AuthorizedMcpHttpEffects {
+        let admission = Arc::new(
+            crate::McpServerAdmission::new(
+                session.server.clone(),
+                ego_core::config::McpServerConfig::Http(session.config.clone()),
+                crate::McpTransportMaterial::oauth(session.clone()),
+            )
+            .unwrap(),
+        );
+        AuthorizedMcpHttpEffects { admission, inner }
     }
     fn refresh_responses(status: u16) -> Vec<McpHttpResponse> {
         let fixture: serde_json::Value =
@@ -1621,27 +1777,51 @@ mod runtime_tests {
             ),
             McpHttpResponse::json(
                 status,
-                br#"{"access_token":"new-access","token_type":"Bearer","expires_in":3600}"#,
+                if status == 400 {
+                    &br#"{"error":"invalid_grant"}"#[..]
+                } else {
+                    br#"{"access_token":"new-access","token_type":"Bearer","expires_in":3600}"#
+                },
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn oauth_discovery_401_preserves_transient_refresh_failure() {
+        // Catches turning a token endpoint outage into a re-login prompt.
+        let mut responses = vec![McpHttpResponse::json(401, b"{}")];
+        responses.extend(refresh_responses(503));
+        let (session, _, http) = setup(None, responses);
+        let effects = Arc::new(authorized_effects(&session, http.clone()));
+        let options = crate::McpClientOptions::new(
+            1024 * 1024,
+            Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut client = crate::McpClient::connect_http(
+            session.server.clone(),
+            session.config.clone(),
+            options,
+            effects,
+        )
+        .unwrap();
+        let error = client.discover().await.expect_err("discovery received 401");
+        assert_eq!(error.failure(), McpFailure::Transport);
+        assert!(
+            error
+                .to_string()
+                .contains("OAuth token endpoint answered HTTP 503")
+        );
+        assert!(!error.to_string().contains("/mcp login"));
+        assert!(!session.credential_required());
+        assert_eq!(*http.token_requests.lock().unwrap(), 1);
     }
     #[tokio::test]
     async fn stored_oauth_credential_authenticates_current_protocol_discovery() {
         // Catches management admission ignoring retained authorization material.
         let (session, _, http) = setup(None, vec![McpHttpResponse::json(200,
             br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"remote","version":"1"}}}}"#)]);
-        let admission = Arc::new(
-            crate::McpServerAdmission::new(
-                session.server.clone(),
-                ego_core::config::McpServerConfig::Http(session.config.clone()),
-                crate::McpTransportMaterial::oauth(session.clone()),
-            )
-            .unwrap(),
-        );
-        let effects = Arc::new(AuthorizedMcpHttpEffects {
-            admission,
-            inner: http.clone(),
-        });
+        let effects = Arc::new(authorized_effects(&session, http.clone()));
         let options = crate::McpClientOptions::new(
             1024 * 1024,
             Instant::now() + std::time::Duration::from_secs(10),
@@ -1685,18 +1865,7 @@ mod runtime_tests {
         let mut responses = vec![McpHttpResponse::json(401, b"{}")];
         responses.extend(refresh_responses(200));
         let (session, _, http) = setup(None, responses);
-        let admission = Arc::new(
-            crate::McpServerAdmission::new(
-                session.server.clone(),
-                ego_core::config::McpServerConfig::Http(session.config.clone()),
-                crate::McpTransportMaterial::oauth(session.clone()),
-            )
-            .unwrap(),
-        );
-        let effects = AuthorizedMcpHttpEffects {
-            admission,
-            inner: http.clone(),
-        };
+        let effects = authorized_effects(&session, http.clone());
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         let url = session.config.url.as_url();
         let profile = AdmittedMcpHttpProfile::initial(&session.server, url).unwrap();

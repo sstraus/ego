@@ -31,8 +31,8 @@ use crate::dynamic::{McpCapturedTool, McpOperation, McpToolDefinition};
 use crate::hook::McpHookPort;
 use crate::operation::{McpCaptureResolver, McpForeignQuestionPort};
 use crate::{
-    McpCollapsedBootstrap, McpCollapsedCatalogue, McpContinuationOwner, McpDuplexEffectsFactory,
-    McpError, McpFailure, McpFuture, McpHttpEffects, McpOperationFactory,
+    McpAcpEffects, McpCollapsedBootstrap, McpCollapsedCatalogue, McpContinuationOwner,
+    McpDuplexEffectsFactory, McpError, McpFailure, McpFuture, McpHttpEffects, McpOperationFactory,
     McpRuntimeCandidateAdmission, McpServerAdmission,
 };
 
@@ -228,131 +228,7 @@ pub trait McpCandidateAdmission: Send + Sync {
     fn admit(
         &self,
         request: McpCandidateRequest,
-    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>>;
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum McpCandidateError {
-    TimedOut,
-    CredentialRequired,
-    ExecutableDenied {
-        denial: ego_core::permit::ExecutableDenial,
-    },
-    Invalid {
-        cause: String,
-    },
-    /// The server does not implement the required `server/discover` protocol version.
-    ProtocolVersion {
-        cause: String,
-    },
-    /// The server failed the MCP exchange, for example with a JSON-RPC error on
-    /// `server/discover`. Its configuration can be correct.
-    Protocol {
-        cause: String,
-    },
-    /// The server answered with a message that is not a valid MCP answer.
-    InvalidResponse {
-        cause: String,
-    },
-    /// The connection to the server could not be made or closed early, for example
-    /// a stdio server that exits at once.
-    Transport {
-        cause: String,
-    },
-    AuthorizationRequired {
-        issuer: String,
-        protected_resource: String,
-        scopes: Vec<String>,
-    },
-}
-
-impl McpCandidateError {
-    pub fn failure(&self) -> McpFailure {
-        match self {
-            Self::TimedOut => McpFailure::Timeout,
-            Self::CredentialRequired => McpFailure::Credential,
-            Self::Invalid { .. } => McpFailure::InvalidValue,
-            Self::ProtocolVersion { .. } => McpFailure::ProtocolVersion,
-            Self::Protocol { .. } => McpFailure::Protocol,
-            Self::InvalidResponse { .. } => McpFailure::InvalidResponse,
-            Self::Transport { .. } => McpFailure::Transport,
-            Self::ExecutableDenied { .. } => McpFailure::Authority,
-            Self::AuthorizationRequired { .. } => McpFailure::Authorization,
-        }
-    }
-}
-
-struct CandidateFailure {
-    failure: McpFailure,
-    authorization: Option<CandidateAuthorizationFailure>,
-    detail: Option<String>,
-    denied_executable: Option<ego_core::permit::ExecutableDenial>,
-}
-
-struct CandidateAuthorizationFailure {
-    issuer: String,
-    protected_resource: String,
-    scopes: Vec<String>,
-}
-
-impl CandidateFailure {
-    fn materialization(failure: McpFailure) -> Self {
-        Self {
-            failure,
-            authorization: None,
-            detail: None,
-            denied_executable: None,
-        }
-    }
-
-    /// The registry class is `McpCandidateError::failure`; this adds only the typed payload.
-    fn admission(error: McpCandidateError) -> Self {
-        let failure = Self::materialization(error.failure());
-        match error {
-            McpCandidateError::TimedOut | McpCandidateError::CredentialRequired => failure,
-            McpCandidateError::ExecutableDenied { denial } => Self {
-                denied_executable: Some(denial),
-                ..failure
-            },
-            McpCandidateError::Invalid { cause }
-            | McpCandidateError::ProtocolVersion { cause }
-            | McpCandidateError::Protocol { cause }
-            | McpCandidateError::InvalidResponse { cause }
-            | McpCandidateError::Transport { cause } => Self {
-                detail: Some(cause),
-                ..failure
-            },
-            McpCandidateError::AuthorizationRequired {
-                issuer,
-                protected_resource,
-                scopes,
-            } => Self {
-                authorization: Some(CandidateAuthorizationFailure {
-                    issuer,
-                    protected_resource,
-                    scopes,
-                }),
-                ..failure
-            },
-        }
-    }
-
-    fn sanitized_cause(&self) -> &'static str {
-        failure_message(self.failure)
-    }
-
-    /// Public diagnostics contain a fixed classification or a typed host path.
-    fn diagnostic_message(&self) -> String {
-        if let Some(denial) = &self.denied_executable {
-            // Only host-observed image and policy root paths are public. Never publish child
-            // stderr, command arguments, environment values or raw causes.
-            return ego_core::permit::TransportError::definitely_unsent(
-                ego_core::permit::TransportFailure::ExecutableDenied(denial.clone()),
-            )
-            .to_string();
-        }
-        self.sanitized_cause().to_owned()
-    }
+    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -486,8 +362,16 @@ impl McpCandidateInventory {
 }
 
 #[derive(Clone)]
+struct AcpCandidateContext {
+    id: String,
+    effects: Arc<dyn McpAcpEffects>,
+    resources: Vec<(&'static str, String)>,
+}
+
+#[derive(Clone)]
 pub struct McpAdmittedCandidate {
     admission: Arc<McpServerAdmission>,
+    acp_context: Option<AcpCandidateContext>,
     identity: McpCandidateIdentity,
     capabilities: McpCapabilities,
     instructions: Option<String>,
@@ -503,6 +387,20 @@ pub struct McpAdmittedCandidate {
 }
 
 impl McpAdmittedCandidate {
+    pub(crate) fn with_acp_context(
+        mut self,
+        id: String,
+        effects: Arc<dyn McpAcpEffects>,
+        resources: Vec<(&'static str, String)>,
+    ) -> Self {
+        self.acp_context = Some(AcpCandidateContext {
+            id,
+            effects,
+            resources,
+        });
+        self
+    }
+
     pub fn new(
         admission: Arc<McpServerAdmission>,
         identity: McpCandidateIdentity,
@@ -561,6 +459,7 @@ impl McpAdmittedCandidate {
         }
         Ok(Self {
             admission,
+            acp_context: None,
             identity,
             capabilities,
             instructions,
@@ -1267,7 +1166,6 @@ impl AdmittedRegistrySnapshot {
 pub enum McpServerState {
     Admitted,
     Degraded,
-    AuthorizationRequired,
     Absent,
 }
 
@@ -1276,32 +1174,6 @@ pub enum McpCacheFreshness {
     Uncached,
     Fresh,
     Expired,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpAuthorizationStatus {
-    issuer: String,
-    protected_resource: String,
-    scopes: Arc<[String]>,
-    request_correlation: Arc<str>,
-}
-
-impl McpAuthorizationStatus {
-    pub fn issuer(&self) -> &str {
-        &self.issuer
-    }
-
-    pub fn protected_resource(&self) -> &str {
-        &self.protected_resource
-    }
-
-    pub fn scopes(&self) -> &[String] {
-        &self.scopes
-    }
-
-    pub fn request_correlation(&self) -> &str {
-        &self.request_correlation
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1329,7 +1201,6 @@ pub struct McpServerStatus {
     cache_source_revision: Option<Arc<str>>,
     cache_expires_at: Option<Instant>,
     cache_freshness: McpCacheFreshness,
-    authorization: Option<McpAuthorizationStatus>,
     diagnostic: Option<McpServerDiagnostic>,
 }
 
@@ -1356,10 +1227,6 @@ impl McpServerStatus {
 
     pub fn cache_source_revision(&self) -> Option<&str> {
         self.cache_source_revision.as_deref()
-    }
-
-    pub fn authorization(&self) -> Option<&McpAuthorizationStatus> {
-        self.authorization.as_ref()
     }
 
     pub fn diagnostic(&self) -> Option<&McpServerDiagnostic> {
@@ -1457,7 +1324,6 @@ fn status_from_snapshot(
                         server.cache.expires_at,
                         now,
                     ),
-                    authorization: None,
                     diagnostic: None,
                 },
             )
@@ -1471,30 +1337,16 @@ fn status_from_snapshot(
 
 fn failed_server_status(
     name: &McpServerName,
-    failure: &CandidateFailure,
-    request_id: &str,
+    error: &McpError,
     predecessor: &AdmittedRegistrySnapshot,
     now: Instant,
 ) -> McpServerStatus {
     let retained = predecessor.servers.get(name);
-    let authorization = failure.authorization.as_ref().map(|authorization| {
-        let mut scopes = authorization.scopes.clone();
-        scopes.sort();
-        scopes.dedup();
-        McpAuthorizationStatus {
-            issuer: authorization.issuer.clone(),
-            protected_resource: authorization.protected_resource.clone(),
-            scopes: scopes.into(),
-            request_correlation: Arc::from(request_id),
-        }
-    });
     let cache_source_revision = retained.and_then(|server| server.cache.source_revision.clone());
     let cache_expires_at = retained.and_then(|server| server.cache.expires_at);
     McpServerStatus {
         name: name.clone(),
-        state: if authorization.is_some() {
-            McpServerState::AuthorizationRequired
-        } else if retained.is_some() {
+        state: if retained.is_some() {
             McpServerState::Degraded
         } else {
             McpServerState::Absent
@@ -1504,10 +1356,14 @@ fn failed_server_status(
         cache_freshness: cache_freshness(cache_source_revision.as_deref(), cache_expires_at, now),
         cache_source_revision,
         cache_expires_at,
-        authorization,
         diagnostic: Some(McpServerDiagnostic {
-            failure: failure.failure,
-            message: Arc::from(failure.diagnostic_message().replace("NAME", name.as_str())),
+            failure: error.failure(),
+            // The operator can see canonical host paths. Model context and replay use
+            // the allowlisted class text below, so private details never cross over.
+            message: error.denied_executable().map_or_else(
+                || Arc::from(failure_message(error.failure()).replace("NAME", name.as_str())),
+                |denial| Arc::from(denial.to_string()),
+            ),
         }),
     }
 }
@@ -1557,7 +1413,6 @@ fn failed_publication_status(
                     server.cache.expires_at,
                     now,
                 ),
-                authorization: None,
                 diagnostic: Some(McpServerDiagnostic {
                     failure: McpFailure::Protocol,
                     message: Arc::from(message),
@@ -1574,7 +1429,6 @@ fn failed_publication_status(
             cache_source_revision: None,
             cache_expires_at: None,
             cache_freshness: McpCacheFreshness::Uncached,
-            authorization: None,
             diagnostic: Some(McpServerDiagnostic {
                 failure: McpFailure::Protocol,
                 message: Arc::from(message),
@@ -1602,10 +1456,12 @@ fn failure_message(failure: McpFailure) -> &'static str {
         McpFailure::ProtocolVersion => {
             "protocol-version mismatch: the server does not answer 'server/discover' (MCP 2026-07-28 required); update the server"
         }
-        McpFailure::Authorization => "authorization is required; run '/mcp login NAME'",
+        McpFailure::Authorization => {
+            "server authorization was refused; ask the operator to check the server credentials and access before retrying"
+        }
         McpFailure::Credential => "server credential is unavailable; run '/mcp login NAME'",
         McpFailure::Cancelled => {
-            "connecting to the server was cancelled; inspect with 'ego mcp ls'"
+            "connecting to the server was cancelled; inspect with 'ego mcp ls' before retrying discovery"
         }
     }
 }
@@ -1726,8 +1582,26 @@ impl AdmittedToolSource for RegistryToolSource {
                 let name = server.name();
                 // Project the typed cause, not remote response bytes or private host details.
                 let cause = failure_message(failure).replace("NAME", name.as_str());
+                let recovery = match failure {
+                    McpFailure::Authority => {
+                        " Ask the operator to resolve the policy refusal before retrying."
+                    }
+                    McpFailure::InvalidValue => {
+                        " Ask the operator to correct the configuration before retrying."
+                    }
+                    McpFailure::ProtocolVersion => " Retry discovery once the server is updated.",
+                    McpFailure::Credential => " Retry discovery after the operator signs in.",
+                    McpFailure::Absent => " Restore the server before retrying discovery.",
+                    McpFailure::Timeout | McpFailure::Transport => {
+                        " Check server availability before retrying discovery."
+                    }
+                    McpFailure::Protocol | McpFailure::InvalidResponse => {
+                        " Investigate the server response before retrying discovery."
+                    }
+                    McpFailure::Cancelled | McpFailure::Authorization => "",
+                };
                 Some(format!(
-                    "MCP server '{name}' could not complete connection and discovery: {cause}. \
+                    "MCP server '{name}' could not complete connection and discovery: {cause}.{recovery} \
                      No tool call was attempted by this check. Do not use tools from this server \
                      until it connects successfully."
                 ))
@@ -1831,6 +1705,7 @@ impl McpRegistryRuntime {
             McpRegistryController {
                 journal: registry_journal,
                 admission,
+                refresh: tokio::sync::Mutex::new(()),
                 reconcile: tokio::sync::Mutex::new(()),
                 state,
                 next_request: AtomicU64::new(1),
@@ -1910,6 +1785,7 @@ impl McpRuntimeBinding for McpRegistryRuntime {
 pub struct McpRegistryController {
     journal: Arc<dyn McpRegistryJournal>,
     admission: Arc<dyn McpCandidateAdmission>,
+    refresh: tokio::sync::Mutex<()>,
     reconcile: tokio::sync::Mutex<()>,
     state: Arc<RwLock<PublishedState>>,
     next_request: AtomicU64,
@@ -1924,6 +1800,7 @@ impl McpRegistryController {
         Ok(Arc::new(Self {
             journal,
             admission,
+            refresh: tokio::sync::Mutex::new(()),
             reconcile: tokio::sync::Mutex::new(()),
             state: Arc::new(RwLock::new(PublishedState::empty())),
             next_request: AtomicU64::new(1),
@@ -1934,7 +1811,7 @@ impl McpRegistryController {
         &self,
         refresh: McpRegistryRefresh,
     ) -> Result<McpRegistryPublication, McpRegistryError> {
-        let _serial = self.reconcile.lock().await;
+        let _refresh = self.refresh.lock().await;
         let request_id = format!(
             "request-{}",
             self.next_request.fetch_add(1, Ordering::Relaxed)
@@ -1944,6 +1821,38 @@ impl McpRegistryController {
             refresh.trigger.as_str().to_owned(),
             refresh.scope.journal_value(),
         )?;
+        // Serialize configuration refreshes without blocking independent schema commits.
+        let mut outcomes = Vec::new();
+        for candidate in refresh
+            .candidates()
+            .iter()
+            .filter(|c| refresh.scope.includes(c.name()))
+        {
+            let outcome = match &candidate.materialization {
+                CandidateMaterialization::Rejected { failure, .. } => {
+                    Err(McpError::without_detail(*failure))
+                }
+                CandidateMaterialization::Ready(admission) => {
+                    let request = McpCandidateRequest {
+                        config_revision,
+                        admission: Arc::clone(admission),
+                        provenance: candidate.provenance.clone(),
+                    };
+                    self.admission.admit(request).await.and_then(|admitted| {
+                        if Arc::ptr_eq(&admitted.admission, admission) {
+                            Ok(admitted)
+                        } else {
+                            Err(McpError::new(
+                                McpFailure::InvalidValue,
+                                "candidate changed its live admission authority",
+                            ))
+                        }
+                    })
+                }
+            };
+            outcomes.push((candidate, outcome));
+        }
+        let _serial = self.reconcile.lock().await;
         let (predecessor, prior_status) = self.current_state()?;
         let mut successor = if matches!(&refresh.scope, RegistryScope::All) {
             BTreeMap::new()
@@ -1961,52 +1870,35 @@ impl McpRegistryController {
                 .collect(),
         };
 
-        for candidate in refresh.candidates() {
+        let mut contexts = Vec::new();
+        for (candidate, outcome) in outcomes {
             let name = candidate.name();
-            if !refresh.scope.includes(name) {
-                continue;
-            }
-            let failure = match &candidate.materialization {
-                CandidateMaterialization::Rejected { failure, .. } => {
-                    Some(CandidateFailure::materialization(*failure))
-                }
-                CandidateMaterialization::Ready(admission) => {
-                    let request = McpCandidateRequest {
-                        config_revision,
-                        admission: Arc::clone(admission),
-                        provenance: candidate.provenance.clone(),
-                    };
-                    match self.admission.admit(request).await {
-                        Ok(admitted) if Arc::ptr_eq(&admitted.admission, admission) => {
-                            successor.insert(
-                                name.clone(),
-                                Arc::new(AdmittedServerSlice::from_candidate(
-                                    admitted,
-                                    candidate.provenance.clone(),
-                                    predecessor.number.saturating_add(1),
-                                )),
-                            );
-                            None
-                        }
-                        Ok(_) => Some(CandidateFailure::admission(McpCandidateError::Invalid {
-                            cause: "candidate changed its live admission authority".to_owned(),
-                        })),
-                        Err(error) => Some(CandidateFailure::admission(error)),
+            match outcome {
+                Ok(mut admitted) => {
+                    if let Some(context) = admitted.acp_context.take() {
+                        contexts.push(context);
                     }
+                    successor.insert(
+                        name.clone(),
+                        Arc::new(AdmittedServerSlice::from_candidate(
+                            admitted,
+                            candidate.provenance.clone(),
+                            predecessor.number.saturating_add(1),
+                        )),
+                    );
                 }
-            };
-
-            if let Some(failure) = failure {
-                self.record_candidate_failure(&request_id, name, &failure, &predecessor)?;
-                if let Some(retained) = predecessor.servers.get(name) {
-                    successor.insert(name.clone(), Arc::clone(retained));
-                } else {
-                    successor.remove(name);
+                Err(failure) => {
+                    self.record_candidate_failure(&request_id, name, &failure, &predecessor)?;
+                    if let Some(retained) = predecessor.servers.get(name) {
+                        successor.insert(name.clone(), Arc::clone(retained));
+                    } else {
+                        successor.remove(name);
+                    }
+                    status_overrides.insert(
+                        name.clone(),
+                        failed_server_status(name, &failure, &predecessor, Instant::now()),
+                    );
                 }
-                status_overrides.insert(
-                    name.clone(),
-                    failed_server_status(name, &failure, &request_id, &predecessor, Instant::now()),
-                );
             }
         }
 
@@ -2020,12 +1912,14 @@ impl McpRegistryController {
             status_overrides.remove(name);
         }
 
+        let revision = config_revision.max(predecessor.config_revision);
         self.publish(
             &request_id,
-            config_revision,
+            revision,
             predecessor,
             successor,
             status_overrides,
+            contexts,
         )
     }
 
@@ -2106,22 +2000,19 @@ impl McpRegistryController {
             .tools
             .iter()
             .find_map(McpToolDefinition::collapsed_catalogue);
-        let mut catalogue = previous.cloned();
-        for (requested_name, structured_content) in command.definitions {
-            catalogue = Some(
-                McpCollapsedCatalogue::reconcile_structured_content(
-                    catalogue.as_ref(),
-                    &requested_name,
-                    structured_content,
-                )
-                .map_err(|error| McpRegistryError::InvalidCandidate(error.to_string()))?,
-            );
-        }
-        let catalogue = catalogue.ok_or_else(|| {
-            McpRegistryError::InvalidCandidate(
+        if command.definitions.is_empty() {
+            return Err(McpRegistryError::InvalidCandidate(
                 "collapsed schema command contains no definitions".to_owned(),
-            )
-        })?;
+            ));
+        }
+        let mut catalogue = previous
+            .cloned()
+            .unwrap_or_else(McpCollapsedCatalogue::bootstrap);
+        for (requested_name, structured_content) in command.definitions {
+            catalogue
+                .insert_structured_content(&requested_name, structured_content)
+                .map_err(|error| McpRegistryError::InvalidCandidate(error.to_string()))?;
+        }
         let successor_server = Arc::new(server.with_collapsed_catalogue(catalogue)?);
         let request_id = format!(
             "request-{}",
@@ -2147,6 +2038,7 @@ impl McpRegistryController {
             predecessor,
             successor,
             status_overrides,
+            Vec::new(),
         )
     }
 
@@ -2201,23 +2093,13 @@ impl McpRegistryController {
         &self,
         request_id: &str,
         server: &McpServerName,
-        failure: &CandidateFailure,
+        error: &McpError,
         predecessor: &Arc<AdmittedRegistrySnapshot>,
     ) -> Result<(), McpRegistryError> {
-        if let Some(cause) = &failure.detail {
+        if let Some(cause) = error.private_admission_detail() {
             let _ = self
                 .journal
                 .record_private_diagnostic(server.as_str(), cause);
-        }
-        if let Some(authorization) = &failure.authorization {
-            self.journal
-                .append(McpRegistryEvent::AuthorizationRequired {
-                    server: server.to_string(),
-                    issuer: authorization.issuer.clone(),
-                    protected_resource: authorization.protected_resource.clone(),
-                    scopes: authorization.scopes.clone(),
-                    request_correlation: request_id.to_owned(),
-                })?;
         }
         let retained = predecessor
             .servers
@@ -2225,7 +2107,7 @@ impl McpRegistryController {
             .then(|| predecessor.generation.to_string());
         self.journal.append(McpRegistryEvent::RefreshFailed {
             request_id: request_id.to_owned(),
-            cause: failure.sanitized_cause().to_owned(),
+            cause: failure_message(error.failure()).to_owned(),
             retained_generation: retained,
         })?;
         Ok(())
@@ -2238,6 +2120,7 @@ impl McpRegistryController {
         predecessor: Arc<AdmittedRegistrySnapshot>,
         servers: BTreeMap<McpServerName, Arc<AdmittedServerSlice>>,
         status_overrides: BTreeMap<McpServerName, McpServerStatus>,
+        staged_acp_contexts: Vec<AcpCandidateContext>,
     ) -> Result<McpRegistryPublication, McpRegistryError> {
         let number = match predecessor.number.checked_add(1) {
             Some(number) => number,
@@ -2361,6 +2244,16 @@ impl McpRegistryController {
             .state
             .write()
             .map_err(|_| McpRegistryError::PublicationUnavailable)?;
+        // The journal has accepted the change. Apply the staged ACP context
+        // before any reader can capture the successor catalogue.
+        for AcpCandidateContext {
+            id,
+            effects,
+            resources,
+        } in staged_acp_contexts
+        {
+            effects.commit(&id, resources);
+        }
         state.status = status_from_snapshot(&snapshot, status_overrides, Instant::now());
         let captures = state
             .captures
@@ -3027,7 +2920,7 @@ mod collapsed_mcp_red {
         fn admit(
             &self,
             _request: McpCandidateRequest,
-        ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+        ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
             let outcome = self.outcomes.lock().expect("outcomes").pop_front();
             Box::pin(async move {
                 match outcome.expect("candidate outcome") {

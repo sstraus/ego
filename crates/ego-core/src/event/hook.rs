@@ -529,87 +529,38 @@ impl<'de> Deserialize<'de> for HookCatalogueEvidence {
     }
 }
 
-/// The twenty-two stable lifecycle points owned by the harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum HookLifecycle {
-    SessionStart,
-    InstructionsLoaded,
-    UserPromptSubmit,
-    UserPromptExpansion,
-    PreToolUse,
-    PermissionRequest,
-    PermissionDenied,
-    PostToolUse,
-    PostToolUseFailure,
-    PostToolBatch,
-    PreModelSwitch,
-    PostModelSwitch,
-    SubagentStart,
-    SubagentStop,
-    Stop,
-    StopFailure,
-    Interrupt,
-    PreCompact,
-    PostCompact,
-    Elicitation,
-    ElicitationResult,
-    SessionEnd,
+crate::control_vocabulary::control_vocabulary! {
+    /// Stable lifecycle points owned by the harness.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum HookLifecycle {
+        SessionStart => "SessionStart",
+        InstructionsLoaded => "InstructionsLoaded",
+        UserPromptSubmit => "UserPromptSubmit",
+        UserPromptExpansion => "UserPromptExpansion",
+        PreToolUse => "PreToolUse",
+        PermissionRequest => "PermissionRequest",
+        PermissionDenied => "PermissionDenied",
+        PostToolUse => "PostToolUse",
+        PostToolUseFailure => "PostToolUseFailure",
+        PostToolBatch => "PostToolBatch",
+        PreModelSwitch => "PreModelSwitch",
+        PostModelSwitch => "PostModelSwitch",
+        SubagentStart => "SubagentStart",
+        SubagentStop => "SubagentStop",
+        Stop => "Stop",
+        StopFailure => "StopFailure",
+        Interrupt => "Interrupt",
+        PreCompact => "PreCompact",
+        PostCompact => "PostCompact",
+        Elicitation => "Elicitation",
+        ElicitationResult => "ElicitationResult",
+        SessionEnd => "SessionEnd",
+    }
 }
 
 impl HookLifecycle {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SessionStart => "SessionStart",
-            Self::InstructionsLoaded => "InstructionsLoaded",
-            Self::UserPromptSubmit => "UserPromptSubmit",
-            Self::UserPromptExpansion => "UserPromptExpansion",
-            Self::PreToolUse => "PreToolUse",
-            Self::PermissionRequest => "PermissionRequest",
-            Self::PermissionDenied => "PermissionDenied",
-            Self::PostToolUse => "PostToolUse",
-            Self::PostToolUseFailure => "PostToolUseFailure",
-            Self::PostToolBatch => "PostToolBatch",
-            Self::PreModelSwitch => "PreModelSwitch",
-            Self::PostModelSwitch => "PostModelSwitch",
-            Self::SubagentStart => "SubagentStart",
-            Self::SubagentStop => "SubagentStop",
-            Self::Stop => "Stop",
-            Self::StopFailure => "StopFailure",
-            Self::Interrupt => "Interrupt",
-            Self::PreCompact => "PreCompact",
-            Self::PostCompact => "PostCompact",
-            Self::Elicitation => "Elicitation",
-            Self::ElicitationResult => "ElicitationResult",
-            Self::SessionEnd => "SessionEnd",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "SessionStart" => Some(Self::SessionStart),
-            "InstructionsLoaded" => Some(Self::InstructionsLoaded),
-            "UserPromptSubmit" => Some(Self::UserPromptSubmit),
-            "UserPromptExpansion" => Some(Self::UserPromptExpansion),
-            "PreToolUse" => Some(Self::PreToolUse),
-            "PermissionRequest" => Some(Self::PermissionRequest),
-            "PermissionDenied" => Some(Self::PermissionDenied),
-            "PostToolUse" => Some(Self::PostToolUse),
-            "PostToolUseFailure" => Some(Self::PostToolUseFailure),
-            "PostToolBatch" => Some(Self::PostToolBatch),
-            "PreModelSwitch" => Some(Self::PreModelSwitch),
-            "PostModelSwitch" => Some(Self::PostModelSwitch),
-            "SubagentStart" => Some(Self::SubagentStart),
-            "SubagentStop" => Some(Self::SubagentStop),
-            "Stop" => Some(Self::Stop),
-            "StopFailure" => Some(Self::StopFailure),
-            "Interrupt" => Some(Self::Interrupt),
-            "PreCompact" => Some(Self::PreCompact),
-            "PostCompact" => Some(Self::PostCompact),
-            "Elicitation" => Some(Self::Elicitation),
-            "ElicitationResult" => Some(Self::ElicitationResult),
-            "SessionEnd" => Some(Self::SessionEnd),
-            _ => None,
-        }
+        Self::parse_name(value)
     }
 
     pub fn phase(self) -> HookPhase {
@@ -849,14 +800,8 @@ impl HookFeedback {
         if text.len() <= MAX_FEEDBACK_BYTES {
             return Self::complete(hook, reference, text);
         }
-        let mut head_bytes = MAX_FEEDBACK_SIDE_BYTES;
-        while !text.is_char_boundary(head_bytes) {
-            head_bytes -= 1;
-        }
-        let mut tail_start = text.len() - MAX_FEEDBACK_SIDE_BYTES;
-        while !text.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
+        let (head_bytes, tail_start) =
+            crate::text_bound::head_tail(text, MAX_FEEDBACK_SIDE_BYTES, MAX_FEEDBACK_SIDE_BYTES);
         Self::truncated(
             hook,
             reference,

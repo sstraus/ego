@@ -1,8 +1,8 @@
 //! Bounded MCP image acquisition; only validated session references cross into core.
 
-use base64::Engine as _;
 use ego_core::generator::types::{
-    Image, ImageMediaType, ImageRef, MAX_IMAGE_BYTES, MAX_IMAGES_PER_PROMPT, MAX_TOTAL_IMAGE_BYTES,
+    Image, ImageBase64Error, ImageMediaType, ImageRef, MAX_IMAGE_BYTES, MAX_IMAGES_PER_PROMPT,
+    MAX_TOTAL_IMAGE_BYTES,
 };
 use ego_core::mcp::ForeignContent;
 use ego_core::permit::ToolError;
@@ -42,38 +42,36 @@ impl<'a> ImageProjection<'a> {
         if self.count > MAX_IMAGES_PER_PROMPT {
             return Err("image count limit exceeded");
         }
-        let media_type = match value.get("mimeType").and_then(Value::as_str) {
-            Some("image/png") => ImageMediaType::Png,
-            Some("image/jpeg") => ImageMediaType::Jpeg,
-            Some("image/gif") => ImageMediaType::Gif,
-            Some("image/webp") => ImageMediaType::Webp,
-            _ => return Err("unsupported media type"),
-        };
+        let media_type = value
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .and_then(ImageMediaType::from_mime)
+            .ok_or("unsupported media type")?;
         let data = value
             .get("data")
             .and_then(Value::as_str)
             .ok_or("missing base64 data")?;
         // Bound before allocating decoded bytes, including failed images. The
         // aggregate encoded allowance accounts for each image's padding.
-        let encoded_limit = MAX_IMAGE_BYTES.div_ceil(3) * 4;
         let aggregate_encoded_limit =
             MAX_TOTAL_IMAGE_BYTES.div_ceil(3) * 4 + (MAX_IMAGES_PER_PROMPT as u64) * 4;
         let encoded = u64::try_from(data.len()).map_err(|_| "encoded byte limit exceeded")?;
         self.encoded_bytes = self.encoded_bytes.saturating_add(encoded);
-        if encoded > encoded_limit || self.encoded_bytes > aggregate_encoded_limit {
+        if self.encoded_bytes > aggregate_encoded_limit {
             return Err("encoded byte limit exceeded");
         }
-        // STANDARD rejects noncanonical padding/trailing bits, not just alphabet errors.
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|_| "invalid base64")?;
-        let decoded = bytes.len() as u64;
-        self.decoded_bytes = self.decoded_bytes.saturating_add(decoded);
-        if decoded > MAX_IMAGE_BYTES || self.decoded_bytes > MAX_TOTAL_IMAGE_BYTES {
-            return Err("decoded byte limit exceeded");
-        }
-        let image = Image::new(bytes, media_type)
-            .map_err(|_| "invalid image encoding, media type, dimensions or pixels")?;
+        let image = Image::from_base64(data, media_type, |decoded| {
+            self.decoded_bytes = self.decoded_bytes.saturating_add(decoded);
+            decoded <= MAX_IMAGE_BYTES && self.decoded_bytes <= MAX_TOTAL_IMAGE_BYTES
+        })
+        .map_err(|error| match error {
+            ImageBase64Error::EncodedTooLarge => "encoded byte limit exceeded",
+            ImageBase64Error::InvalidBase64(_) => "invalid base64",
+            ImageBase64Error::DecodedBudgetExceeded => "decoded byte limit exceeded",
+            ImageBase64Error::InvalidImage(_) => {
+                "invalid image encoding, media type, dimensions or pixels"
+            }
+        })?;
         let reference = (self.publish)(image.bytes())
             .map_err(|_| "session image storage unavailable")?
             .blob_ref();

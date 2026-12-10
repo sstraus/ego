@@ -7,7 +7,6 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -35,40 +34,17 @@ use super::landlock::{LandlockBackend, derived_runtime_roots};
 #[cfg(target_os = "macos")]
 use super::seatbelt::{SeatbeltBackend, derived_runtime_roots};
 
-#[cfg(target_os = "linux")]
-pub(crate) async fn landlock(
-    policy: &RunConfinement,
-    cancel: CancelToken,
-    limits: ExecLimits,
-    log: &ProbeLog,
-) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
-    validate_probe_scope(policy)?;
-    let scratch = private_scratch()?;
-    let scratch_path = canonical_scratch(&scratch)?;
-    let mut runtime_roots = derived_runtime_roots()?;
-    runtime_roots.extend(policy.exec_paths().iter().cloned());
-    let backend = Arc::new(LandlockBackend::prepare(
-        policy,
-        &scratch_path,
-        &runtime_roots,
-    )?);
-    let measurement = measure_cached(
-        backend.clone(),
-        policy,
-        &scratch_path,
-        &runtime_roots,
-        cancel,
-        limits,
-    )
-    .await?;
-    log.extend(&measurement.records);
-    let capabilities = measurement.capabilities;
-    let selected = Arc::new(MeasuredBackend::new(backend, capabilities, Some(scratch))?);
-    Ok((selected, runtime_roots))
+pub(super) enum ProbeBackend {
+    #[cfg(target_os = "linux")]
+    Landlock,
+    #[cfg(target_os = "linux")]
+    Bwrap,
+    #[cfg(target_os = "macos")]
+    Seatbelt,
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) async fn seatbelt(
+pub(super) async fn measure_backend(
+    selected: ProbeBackend,
     policy: &RunConfinement,
     cancel: CancelToken,
     limits: ExecLimits,
@@ -77,17 +53,13 @@ pub(crate) async fn seatbelt(
     validate_probe_scope(policy)?;
     let scratch = private_scratch()?;
     let scratch_path = canonical_scratch(&scratch)?;
-    // Configured exec paths are read and exec roots like the Apple runtime: one
-    // list feeds the profile, the read probe and the policy digest, and no
-    // write grant is ever derived from it.
+    // Configured exec paths feed the backend, the read probe and the policy digest.
     let mut runtime_roots = derived_runtime_roots()?;
     runtime_roots.extend(policy.exec_paths().iter().cloned());
-    let backend = Arc::new(SeatbeltBackend::prepare(
-        policy,
-        &scratch_path,
-        &runtime_roots,
-    )?);
-    backend.prerequisite(policy)?;
+    #[cfg(target_os = "linux")]
+    let backend = prepare_backend(selected, policy, &scratch_path, &mut runtime_roots)?;
+    #[cfg(target_os = "macos")]
+    let backend = prepare_backend(selected, policy, &scratch_path, &runtime_roots)?;
     let measurement = measure_cached(
         backend.clone(),
         policy,
@@ -98,54 +70,61 @@ pub(crate) async fn seatbelt(
     )
     .await?;
     log.extend(&measurement.records);
-    let capabilities = measurement.capabilities;
-    let selected = Arc::new(MeasuredBackend::new(backend, capabilities, Some(scratch))?);
-    Ok((selected, runtime_roots))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn bwrap(
-    policy: &RunConfinement,
-    cancel: CancelToken,
-    limits: ExecLimits,
-    log: &ProbeLog,
-) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
-    validate_probe_scope(policy)?;
-    let scratch = private_scratch()?;
-    let scratch_path = canonical_scratch(&scratch)?;
-    let mut runtime_roots = derived_runtime_roots()?;
-    runtime_roots.extend(policy.exec_paths().iter().cloned());
-    if policy.offline() && policy.level() != Confinement::Off {
-        // The same controlled network child is used by the shipped binary and
-        // libtest hosts. Bind only its executable, never its parent directory.
-        let executable = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .map_err(|error| {
-                ProcessError::Backend(format!("cannot locate network probe: {error}"))
-            })?;
-        runtime_roots.push(CanonPath::new(executable));
-    }
-    let backend = Arc::new(super::bwrap::BwrapBackend::prepare(
-        policy,
-        &scratch_path,
-        &runtime_roots,
-    )?);
-    let measurement = measure_cached(
-        backend.clone(),
-        policy,
-        &scratch_path,
-        &runtime_roots,
-        cancel,
-        limits,
-    )
-    .await?;
-    log.extend(&measurement.records);
-    let selected = Arc::new(MeasuredBackend::new(
+    let measured = Arc::new(MeasuredBackend::new(
         backend,
         measurement.capabilities,
         Some(scratch),
     )?);
-    Ok((selected, runtime_roots))
+    Ok((measured, runtime_roots))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_backend(
+    selected: ProbeBackend,
+    policy: &RunConfinement,
+    scratch: &CanonPath,
+    runtime_roots: &mut Vec<CanonPath>,
+) -> Result<Arc<dyn Backend>, ProcessError> {
+    let dev = super::dev_roots::capture(policy.level());
+    runtime_roots.extend(dev.exec.iter().cloned().map(CanonPath::new));
+    match selected {
+        ProbeBackend::Landlock => Ok(Arc::new(LandlockBackend::prepare(
+            policy,
+            scratch,
+            runtime_roots,
+            &dev,
+        )?)),
+        ProbeBackend::Bwrap => {
+            if policy.offline() && policy.level() != Confinement::Off {
+                // Bind only the controlled network child's executable.
+                let executable =
+                    std::env::current_exe()
+                        .and_then(fs::canonicalize)
+                        .map_err(|error| {
+                            ProcessError::Backend(format!("cannot locate network probe: {error}"))
+                        })?;
+                runtime_roots.push(CanonPath::new(executable));
+            }
+            Ok(Arc::new(super::bwrap::BwrapBackend::prepare(
+                policy,
+                scratch,
+                runtime_roots,
+                &dev,
+            )?))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_backend(
+    _selected: ProbeBackend,
+    policy: &RunConfinement,
+    scratch: &CanonPath,
+    runtime_roots: &[CanonPath],
+) -> Result<Arc<dyn Backend>, ProcessError> {
+    let backend = SeatbeltBackend::prepare(policy, scratch, runtime_roots)?;
+    backend.prerequisite(policy)?;
+    Ok(Arc::new(backend))
 }
 
 async fn measure_cached(
@@ -457,9 +436,10 @@ fn private_scratch() -> Result<tempfile::TempDir, ProcessError> {
     let scratch = tempfile::tempdir().map_err(|error| {
         ProcessError::Backend(format!("cannot create process scratch: {error}"))
     })?;
-    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).map_err(|error| {
-        ProcessError::Backend(format!("cannot secure process scratch: {error}"))
-    })?;
+    crate::privacy::harden_private_path(scratch.path(), crate::privacy::PrivatePathKind::Directory)
+        .map_err(|error| {
+            ProcessError::Backend(format!("cannot secure process scratch: {error}"))
+        })?;
     Ok(scratch)
 }
 

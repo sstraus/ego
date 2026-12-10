@@ -1,15 +1,15 @@
 //! Which protocol version this agent agrees to speak.
 //!
-//! See `docs/internals/decisions/2026-08-21-the-version-an-agent-answers-with.md`;
-//! plan `plans/acp-v1-v2-standard.md` Step 4 supersedes its §6.2 (v2 is served).
+//! See `ARCHITECTURE.md`;
+//! plan `plans/acp-v1-v2-standard.md` Step 4 supersedes its  (v2 is served).
 //!
 //! ## The SDK routes; this module states the rule
 //!
 //! [`Agent::protocol_router`](agent_client_protocol::Agent::protocol_router)
 //! sends a request for `2` or newer to the v2 arm and everything else to the v1
 //! arm, rewriting the version before a handler sees it. [`negotiate`] is the
-//! statement of what that configuration answers, and
-//! [`AcpRouter`](crate::gate::AcpRouter) enforces the one row the SDK does not:
+//! statement of what that configuration answers, and the server's frame gate
+//! enforces the one row the SDK does not:
 //! a version below every served one is refused with `-32022`.
 //!
 //! ## It is still not an echo

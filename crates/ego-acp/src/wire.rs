@@ -4,7 +4,7 @@ use agent_client_protocol::{Error, JsonRpcMessage, JsonRpcRequest, UntypedMessag
 use agent_client_protocol_schema::v1;
 use serde::{Deserialize, Serialize};
 
-use crate::errors::refused_params;
+use crate::{errors::refused_params, ns};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -14,13 +14,17 @@ pub struct AcpCompactRequest {
     pub request_id: String,
 }
 
+impl AcpCompactRequest {
+    pub const METHOD: &'static str = ns::COMPACT;
+}
+
 impl JsonRpcMessage for AcpCompactRequest {
     fn matches_method(method: &str) -> bool {
-        method == "_it.straus.ego/compact"
+        method == Self::METHOD
     }
 
     fn method(&self) -> &str {
-        "_it.straus.ego/compact"
+        Self::METHOD
     }
 
     fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {
@@ -48,12 +52,16 @@ pub struct AcpSteerRequest {
     pub prompt: Vec<v1::ContentBlock>,
 }
 
+impl AcpSteerRequest {
+    pub const METHOD: &'static str = ns::STEER;
+}
+
 impl JsonRpcMessage for AcpSteerRequest {
     fn matches_method(method: &str) -> bool {
-        method == "_it.straus.ego/steer"
+        method == Self::METHOD
     }
     fn method(&self) -> &str {
-        "_it.straus.ego/steer"
+        Self::METHOD
     }
     fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {
         UntypedMessage::new(self.method(), self)
@@ -78,12 +86,16 @@ pub struct AcpRetryRequest {
     pub session_id: String,
 }
 
+impl AcpRetryRequest {
+    pub const METHOD: &'static str = ns::RETRY;
+}
+
 impl JsonRpcMessage for AcpRetryRequest {
     fn matches_method(method: &str) -> bool {
-        method == "_it.straus.ego/retry"
+        method == Self::METHOD
     }
     fn method(&self) -> &str {
-        "_it.straus.ego/retry"
+        Self::METHOD
     }
     fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {
         UntypedMessage::new(self.method(), self)
@@ -113,21 +125,21 @@ pub struct AcpHoldRequest<const RELEASE: bool> {
     pub request_id: String,
 }
 
+impl<const RELEASE: bool> AcpHoldRequest<RELEASE> {
+    pub const METHOD: &'static str = hold_method(RELEASE);
+}
+
 pub const fn hold_method(release: bool) -> &'static str {
-    if release {
-        "_it.straus.ego/resume"
-    } else {
-        "_it.straus.ego/pause"
-    }
+    if release { ns::RESUME } else { ns::PAUSE }
 }
 
 impl<const RELEASE: bool> JsonRpcMessage for AcpHoldRequest<RELEASE> {
     fn matches_method(method: &str) -> bool {
-        method == hold_method(RELEASE)
+        method == Self::METHOD
     }
 
     fn method(&self) -> &str {
-        hold_method(RELEASE)
+        Self::METHOD
     }
 
     fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {

@@ -1,5 +1,6 @@
 //! Explicit operator-owned repository lifecycle; never automatic exit cleanup.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -332,7 +333,15 @@ impl Repository for LocalRepository {
     }
 }
 
-pub struct TuicRepository;
+struct TuicRepository {
+    executable: PathBuf,
+}
+
+impl TuicRepository {
+    fn detect(session: Option<&OsStr>, path: Option<&OsStr>) -> Option<Self> {
+        ego_tools::exec::tuic_binary(session, path).map(|executable| Self { executable })
+    }
+}
 
 impl Repository for TuicRepository {
     fn create(
@@ -345,7 +354,7 @@ impl Repository for TuicRepository {
             "action": "worktree_create", "path": fs::canonicalize(source).map_err(error)?,
             "branch": branch, "spawn_session": false
         });
-        let output = Command::new("tuic")
+        let output = Command::new(&self.executable)
             .args(["mcp", "repo", &request.to_string()])
             .stdin(Stdio::null())
             .output()
@@ -465,33 +474,18 @@ fn error(error: impl std::fmt::Display) -> String {
 }
 
 fn home() -> Result<PathBuf, String> {
-    let path = std::env::var_os("EGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ego")))
-        .ok_or("worktree lifecycle requires EGO_HOME or HOME")?;
+    let path =
+        ego_tools::paths::ego_home().ok_or("worktree lifecycle requires EGO_HOME or HOME")?;
     fs::create_dir_all(&path).map_err(error)?;
     fs::canonicalize(path).map_err(error)
 }
 
-fn hosted() -> bool {
-    std::env::var_os("TUIC_SESSION").is_some_and(|session| !session.is_empty())
-        && std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|directory| {
-                let name = if cfg!(windows) { "tuic.exe" } else { "tuic" };
-                let Ok(metadata) = fs::metadata(directory.join(name)) else {
-                    return false;
-                };
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                }
-                #[cfg(not(unix))]
-                {
-                    metadata.is_file()
-                }
-            })
-        })
+// Managed worktrees also need the local CLI to send repository requests.
+fn tuic_repository() -> Option<TuicRepository> {
+    TuicRepository::detect(
+        ego_tools::host::session_marker().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
 /// Run before trust/config/provider admission: all subsequent consumers use
@@ -504,7 +498,7 @@ pub fn launch(args: &mut Args) -> Result<Option<WorktreeLease>, LaunchError> {
         .unwrap_or_else(std::env::current_dir)
         .map_err(error)?;
     let Some(branch) = args.worktree.take() else {
-        return if hosted() {
+        return if tuic_repository().is_some() {
             Ok(None)
         } else {
             LocalRepository::new(home()?).existing_lease(&source)
@@ -515,10 +509,9 @@ pub fn launch(args: &mut Args) -> Result<Option<WorktreeLease>, LaunchError> {
             "--worktree requires a new unnamed session".into(),
         ));
     }
-    let adapter: Box<dyn Repository> = if hosted() {
-        Box::new(TuicRepository)
-    } else {
-        Box::new(LocalRepository::new(home()?))
+    let adapter: Box<dyn Repository> = match tuic_repository() {
+        Some(repository) => Box::new(repository),
+        None => Box::new(LocalRepository::new(home()?)),
     };
     let (path, receipt, lease) = adapter.create(&source, &branch)?;
     eprintln!("Retained worktree receipt: {receipt}");
@@ -527,7 +520,7 @@ pub fn launch(args: &mut Args) -> Result<Option<WorktreeLease>, LaunchError> {
 }
 
 pub fn execute(action: &WorktreeAction) -> Result<String, String> {
-    if hosted() {
+    if tuic_repository().is_some() {
         return Err("TUIC owns hosted worktrees; use its repo lifecycle and receipts".into());
     }
     let repository = LocalRepository::new(home()?);
@@ -541,6 +534,30 @@ pub fn execute(action: &WorktreeAction) -> Result<String, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    // Catches: Seatbelt grants a non-executable tuic that worktree lookup skips.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hosted_tuic_lookups_agree_with_non_executable_first_on_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let decoy = first.path().join("tuic");
+        let runnable = second.path().join("tuic");
+        fs::write(&decoy, "").unwrap();
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&runnable, "").unwrap();
+        fs::set_permissions(&runnable, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let session = Some(OsStr::new("test-host"));
+        let selected = TuicRepository::detect(session, Some(&path)).map(|repo| repo.executable);
+        assert_eq!(selected.as_deref(), Some(runnable.as_path()));
+        assert_eq!(ego_tools::exec::tuic_binary(session, Some(&path)), selected);
+        let empty = Some(OsStr::new(""));
+        assert!(TuicRepository::detect(empty, Some(&path)).is_none());
+        assert_eq!(ego_tools::exec::tuic_binary(empty, Some(&path)), None);
+    }
 
     // Catches: a fork-inherited open file description keeps a dropped launch active.
     #[test]

@@ -50,7 +50,15 @@ fn cancelling_one_exec_ends_only_that_call_and_the_turn_ends_normally() {
     let places = Places::new();
     let stub = Stub::start(Plan {
         completions: vec![
-            Reply::Sse(tool_call("long-exec", "exec", r#"{"argv":["sleep","30"]}"#)),
+            Reply::Sse(tool_call(
+                "long-exec",
+                "exec",
+                if cfg!(windows) {
+                    r#"{"argv":["powershell.exe","-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 30"]}"#
+                } else {
+                    r#"{"argv":["sleep","30"]}"#
+                },
+            )),
             Reply::Sse(text("the user stopped it")),
         ],
         ..Plan::default()

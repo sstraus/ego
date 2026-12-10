@@ -14,8 +14,8 @@ use ego_core::permit::{CanonPath, Op, PreparedCall, ToolError};
 use ego_core::suspension::McpCapturePin;
 use ego_core::turn::{McpRegistryEvent, McpRegistryJournal, McpRegistryJournalError};
 use ego_mcp::{
-    McpAdmittedCandidate, McpCandidateAdmission, McpCandidateError, McpCandidateInventory,
-    McpCandidateRequest, McpFailure, McpOperation, McpOperationFactory, McpRegistryCandidate,
+    McpAdmittedCandidate, McpCandidateAdmission, McpCandidateInventory, McpCandidateRequest,
+    McpError, McpFailure, McpOperation, McpOperationFactory, McpRegistryCandidate,
     McpRegistryController, McpRegistryError, McpRegistryPublication, McpRegistryRefresh,
     McpServerAdmission, McpTransportMaterial, RegistryScope, RegistryTrigger,
 };
@@ -109,11 +109,7 @@ impl McpRegistryJournal for FakeJournal {
 enum Outcome {
     Candidate(CandidateFixture),
     Invalid(String),
-    AuthorizationRequired {
-        issuer: String,
-        protected_resource: String,
-        scopes: Vec<String>,
-    },
+    CredentialRequired,
 }
 
 #[derive(Clone)]
@@ -154,7 +150,7 @@ impl McpCandidateAdmission for FakeAdmission {
     fn admit(
         &self,
         request: McpCandidateRequest,
-    ) -> ego_mcp::McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> ego_mcp::McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let state = Arc::clone(&self.state);
         let gate = Arc::clone(&self.gate);
         Box::pin(async move {
@@ -185,19 +181,10 @@ impl McpCandidateAdmission for FakeAdmission {
                         fixture.instructions.as_deref(),
                     ))
                 }
-                (Outcome::Invalid(cause), _) => Err(McpCandidateError::Invalid { cause }),
-                (
-                    Outcome::AuthorizationRequired {
-                        issuer,
-                        protected_resource,
-                        scopes,
-                    },
-                    _,
-                ) => Err(McpCandidateError::AuthorizationRequired {
-                    issuer,
-                    protected_resource,
-                    scopes,
-                }),
+                (Outcome::Invalid(cause), _) => Err(McpError::new(McpFailure::InvalidValue, cause)),
+                (Outcome::CredentialRequired, _) => {
+                    Err(McpError::without_detail(McpFailure::Credential))
+                }
             }
         })
     }
@@ -569,7 +556,6 @@ async fn blocked_candidate_keeps_predecessor_until_whole_successor_publication()
         admitted_server.cache_freshness(),
         ego_mcp::McpCacheFreshness::Uncached
     );
-    assert!(admitted_server.authorization().is_none());
     assert!(admitted_server.diagnostic().is_none());
     admission.push(Outcome::Invalid("duplicate tool identity".to_owned()));
     let failed = registry
@@ -660,7 +646,7 @@ async fn old_capture_retains_exact_arc_until_capture_drop_after_removal() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn new_invalid_server_exposes_no_tool_and_typed_auth_is_sanitized() {
+async fn invalid_and_missing_credential_admission_expose_no_tool() {
     let admission = Arc::new(FakeAdmission {
         state: Arc::new(Mutex::new(AdmissionState::default())),
         gate: Arc::new(Mutex::new(None)),
@@ -690,7 +676,6 @@ async fn new_invalid_server_exposes_no_tool_and_typed_auth_is_sanitized() {
     assert!(absent_server.generation().is_none());
     assert!(absent_server.capabilities().is_none());
     assert!(absent_server.cache_source_revision().is_none());
-    assert!(absent_server.authorization().is_none());
     let diagnostic = absent_server.diagnostic().expect("diagnostic");
     assert_eq!(diagnostic.failure(), McpFailure::InvalidValue);
     assert!(!diagnostic.message().is_empty());
@@ -704,15 +689,11 @@ async fn new_invalid_server_exposes_no_tool_and_typed_auth_is_sanitized() {
         errors,
         ["MCP server 'alpha': server configuration is invalid; inspect with 'ego mcp ls'"]
     );
-    admission.push(Outcome::AuthorizationRequired {
-        issuer: "https://issuer.example".to_owned(),
-        protected_resource: "https://mcp.example".to_owned(),
-        scopes: vec!["tools".to_owned()],
-    });
+    admission.push(Outcome::CredentialRequired);
     let auth_publication = registry
         .reconcile(refresh(RegistryTrigger::Login))
         .await
-        .expect("authorization-required status publishes");
+        .expect("missing credential status publishes");
     assert_ne!(
         auth_publication.generation(),
         invalid_publication.generation()
@@ -726,9 +707,8 @@ async fn new_invalid_server_exposes_no_tool_and_typed_auth_is_sanitized() {
     let auth_server = auth_status.server(&absent_name).expect("auth status");
     assert!(matches!(
         auth_server.state(),
-        ego_mcp::McpServerState::AuthorizationRequired
+        ego_mcp::McpServerState::Absent
     ));
-    let authorization = auth_server.authorization().expect("authorization facts");
     assert_eq!(auth_server.name(), &absent_name);
     assert!(auth_server.generation().is_none());
     assert!(auth_server.capabilities().is_none());
@@ -737,25 +717,20 @@ async fn new_invalid_server_exposes_no_tool_and_typed_auth_is_sanitized() {
         auth_server.cache_freshness(),
         ego_mcp::McpCacheFreshness::Uncached
     );
-    assert_eq!(authorization.issuer(), "https://issuer.example");
-    assert_eq!(authorization.protected_resource(), "https://mcp.example");
-    assert_eq!(authorization.scopes(), ["tools".to_owned()]);
-    assert_eq!(authorization.request_correlation(), "request-2");
     assert_eq!(
         auth_server.diagnostic().expect("auth diagnostic").failure(),
-        McpFailure::Authorization
+        McpFailure::Credential
     );
     // Catches: the authorization notice sends a REPL user out to the shell or
     // leaves a placeholder instead of the configured server name.
     assert_eq!(
         auth_server.diagnostic().unwrap().message(),
-        "authorization is required; run '/mcp login alpha'"
+        "server credential is unavailable; run '/mcp login alpha'"
     );
     let events = journal.events();
     assert!(events.iter().any(|event| matches!(event,
-        McpRegistryEvent::AuthorizationRequired { server, issuer, protected_resource, scopes, request_correlation }
-            if server == SERVER && issuer == "https://issuer.example" && protected_resource == "https://mcp.example"
-                && scopes == &["tools".to_owned()] && request_correlation == "request-2"
+        McpRegistryEvent::RefreshFailed { request_id, cause, retained_generation: None }
+            if request_id == "request-2" && cause.starts_with("server credential is unavailable")
     )));
     let serialized = format!("{:?}", events);
     assert!(!serialized.contains("access_token"));
@@ -1084,7 +1059,6 @@ async fn rejected_materialization_candidate_does_not_abort_valid_admission() {
         ego_mcp::McpServerState::Absent
     ));
     assert_eq!(rejected_status.generation(), None);
-    assert!(rejected_status.authorization().is_none());
     assert_eq!(
         rejected_status
             .diagnostic()
@@ -1137,7 +1111,6 @@ async fn cold_rejected_candidates_are_absent_with_sorted_sanitized_errors() {
         let server = status.server(&name).expect("cold rejection status");
         assert!(matches!(server.state(), ego_mcp::McpServerState::Absent));
         assert!(server.generation().is_none());
-        assert!(server.authorization().is_none());
         assert!(server.diagnostic().is_some());
     }
     let errors = status.mcp_errors();
@@ -1297,7 +1270,6 @@ async fn oauth_without_cimd_is_authority_absent_without_fabricated_authorization
         .expect("OAuth status");
     assert!(matches!(server.state(), ego_mcp::McpServerState::Absent));
     assert_eq!(server.generation(), None);
-    assert!(server.authorization().is_none());
     assert_eq!(
         server.diagnostic().expect("authority diagnostic").failure(),
         McpFailure::Authority

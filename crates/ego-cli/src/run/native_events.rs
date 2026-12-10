@@ -1,4 +1,4 @@
-//! Native terminal metadata projected from the existing public event stream.
+//! Native terminal metadata from public events and owned operation lifetimes.
 
 use ego_core::event::domain::ExitReason;
 use ego_core::event::id::{SessionId, TurnId};
@@ -6,6 +6,48 @@ use ego_core::public::{ChildPhase, ItemKind, PublicEvent};
 use serde_json::json;
 
 use crate::render::osc::Osc;
+
+/// The terminal host owns activity separately from a compaction's model turns.
+/// Dropping the operation settles that activity on every exit, including a
+/// cancelled future or an error before a successor session is adopted.
+pub(in crate::run) struct NativeCompaction<'a> {
+    output: Option<&'a dyn crate::output::TextOutput>,
+    osc: Osc,
+    session: SessionId,
+}
+
+impl<'a> NativeCompaction<'a> {
+    pub(in crate::run) fn start(
+        output: Option<&'a dyn crate::output::TextOutput>,
+        capabilities: crate::render::Capabilities,
+        session: SessionId,
+    ) -> Self {
+        let owner = Self {
+            output,
+            osc: Osc::new(capabilities),
+            session,
+        };
+        owner.emit("compaction_start");
+        owner
+    }
+
+    fn emit(&self, event: &str) {
+        let frame = self
+            .osc
+            .agent_event(self.session, None, event, None, json!({}));
+        if !frame.is_empty()
+            && let Some(output) = self.output
+        {
+            output.signal(&frame);
+        }
+    }
+}
+
+impl Drop for NativeCompaction<'_> {
+    fn drop(&mut self) {
+        self.emit("compaction_end");
+    }
+}
 
 #[derive(Default)]
 pub(super) struct NativeEvents {
@@ -159,4 +201,82 @@ fn label(text: &str) -> String {
         .filter(|ch| !ch.is_control())
         .take(256)
         .collect()
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+    use crate::output::{Diagnostics, TextOutput};
+    use base64::Engine;
+    use futures::FutureExt;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<String>>);
+    impl Diagnostics for Recorded {
+        fn note(&self, _: &str) {
+            panic!("compaction control is not a diagnostic");
+        }
+    }
+    impl TextOutput for Recorded {
+        fn write(&self, text: &str) {
+            self.0.lock().unwrap().push(text.into());
+        }
+        fn line(&self, _: &str) {
+            panic!("compaction control is not a transcript row");
+        }
+    }
+
+    // Catches: an error or cancellation drops foreground compaction without its
+    // native end, or a terminal without the capability receives control bytes.
+    #[test]
+    fn native_compaction_scope_settles_success_error_and_dropped_future() {
+        let output = Recorded::default();
+        let session = SessionId::new();
+        let mut caps = crate::render::Capabilities::plain();
+        caps.osc = crate::render::OscProfile::Tuic;
+        for fail in [false, true] {
+            let result: Result<(), &str> = futures::executor::block_on(async {
+                let _scope = NativeCompaction::start(Some(&output), caps, session);
+                if fail {
+                    return Err("preparation failed");
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+        }
+        assert!(
+            async {
+                let _scope = NativeCompaction::start(Some(&output), caps, session);
+                futures::future::pending::<()>().await;
+            }
+            .now_or_never()
+            .is_none()
+        );
+        caps.osc = crate::render::OscProfile::Standard;
+        drop(NativeCompaction::start(Some(&output), caps, session));
+        let signals = output.0.lock().unwrap();
+        assert_eq!(signals.len(), 6);
+        for (index, bytes) in signals.iter().enumerate() {
+            let encoded = bytes
+                .strip_prefix("\x1b]7770;agent-event=")
+                .unwrap()
+                .strip_suffix("\x1b\\")
+                .unwrap();
+            let frame: serde_json::Value = serde_json::from_slice(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                frame,
+                json!({
+                    "version": 1, "agent": "ego", "session": session,
+                    "turn": null, "event": if index % 2 == 0 { "compaction_start" } else { "compaction_end" },
+                    "id": null, "data": {}
+                })
+            );
+        }
+    }
 }

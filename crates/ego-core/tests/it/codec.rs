@@ -1,7 +1,7 @@
 //! `StoreRecord` codec v1: header/record roundtrip, checksum integrity,
 //! forward compatibility for unrecognised lines.
 //!
-//! See `ARCHITECTURE.md` §1/§5 and `plans/m0a-contracts.md` Step 3.
+//! See `ARCHITECTURE.md` / and `plans/m0a-contracts.md` Step 3.
 
 use ego_core::cost::{Amount, CostAttribution, CostDelta, CurrencyCode, Money, PricingRevision};
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind, GenerationRole};
@@ -87,18 +87,13 @@ mod codec {
         assert_eq!(line, StoreLine::Header(h));
     }
 
-    /// The version is named in this test's own name on purpose: a bump has
-    /// to be a deliberate edit here, not a constant quietly following the
-    /// code that changed it.
     #[test]
-    fn codec_header_carries_codec_version_12() {
+    fn codec_header_round_trips_the_written_version() {
         let h = header();
-        assert_eq!(h.v, 12);
-        assert_eq!(CODEC_VERSION, 12);
 
         let bytes = encode_header(&h);
         match decode_line(&bytes).unwrap() {
-            StoreLine::Header(decoded) => assert_eq!(decoded.v, 12),
+            StoreLine::Header(decoded) => assert_eq!(decoded.v, h.v),
             other => panic!("expected Header, got {other:?}"),
         }
     }
@@ -448,7 +443,6 @@ mod codec {
     const GOLDEN_TURN: &str = "00000000-0000-0000-0000-000000000002";
     const GOLDEN_ITEM: &str = "00000000-0000-0000-0000-000000000003";
     const GOLDEN_EVENT_1: &str = "00000000-0000-0000-0000-00000000000a";
-    const GOLDEN_EVENT_2: &str = "00000000-0000-0000-0000-00000000000b";
     const GOLDEN_EVENT_3: &str = "00000000-0000-0000-0000-00000000000c";
     const GOLDEN_EVENT_4: &str = "00000000-0000-0000-0000-00000000000d";
     const GOLDEN_EVENT_5: &str = "00000000-0000-0000-0000-00000000000e";
@@ -509,47 +503,8 @@ mod codec {
                     queued_prompt: None,
                 },
             },
-            // Chosen deliberately: this is the money event. Its durable shape
-            // carries every priced token category and an exact decimal amount
-            // as a *string*, and a silent change to either would misprice
-            // every session already on disk. Its reasoning split is unknown,
-            // so this fixture also pins how *unknown* is spelled on disk:
-            // absent, exactly as in a log written before the field existed.
             DomainEvent {
-                env: envelope(GOLDEN_EVENT_2, Some(GOLDEN_EVENT_1)),
-                kind: EventKind::UsageUpdated {
-                    usage: Usage {
-                        uncached_input_tokens: 120,
-                        cache_read_tokens: 900,
-                        cache_write_tokens: 60,
-                        cache_write_extended_tokens: 0,
-                        output_tokens: 45,
-                        web_search_requests: 0,
-                        reasoning_tokens: None,
-                    },
-                    cost_delta: CostDelta::Known {
-                        amount: Money::new(
-                            "0.0027".parse::<Amount>().expect("a valid test amount"),
-                            CurrencyCode::new("USD").expect("USD is a valid code"),
-                        ),
-                        attribution: CostAttribution::Table {
-                            revision: PricingRevision("test-2026-08".to_string()),
-                        },
-                        fx: None,
-                    },
-                    // Deliberately absent, and the record above is committed
-                    // without it. This is the backward-read evidence: a
-                    // `UsageUpdated` written before attempts were attributed
-                    // still decodes, which is the whole reason the field is
-                    // optional rather than required
-                    // (`docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`).
-                    attempt: None,
-                },
-            },
-            // The attempt lifecycle, appended rather than woven in, so every
-            // record above keeps the exact bytes an earlier build wrote.
-            DomainEvent {
-                env: envelope(GOLDEN_EVENT_3, Some(GOLDEN_EVENT_2)),
+                env: envelope(GOLDEN_EVENT_3, Some(GOLDEN_EVENT_1)),
                 kind: EventKind::GenerationStarted {
                     profile: None,
                     attempt: golden_attempt(),
@@ -582,7 +537,7 @@ mod codec {
                         },
                         fx: None,
                     },
-                    attempt: Some(golden_attempt()),
+                    attempt: golden_attempt(),
                 },
             },
             DomainEvent {
@@ -669,7 +624,7 @@ mod codec {
         assert_eq!(
             actual,
             include_str!("../golden/store_log.jsonl").trim_end(),
-            "the durable wire format changed. The current v12 event shape and \
+            "the durable wire format changed. The current v13 event shape and \
              physical record positions are pinned by this committed fixture."
         );
     }
@@ -680,7 +635,7 @@ mod codec {
     /// This used to be called "written by a past build", and that name
     /// overclaimed: the fixture is regenerated whenever the durable format
     /// moves, so it has only ever proved that *this* build reads *this*
-    /// fixture. `docs/internals/decisions/2026-08-21-two-levels-of-ending.md` §3 makes
+    /// fixture. `ARCHITECTURE.md` makes
     /// the gap explicit rather than leaving it in a test name — v1 logs are
     /// not readable by a v2 build, deliberately, because none exist outside
     /// this repository. If that ever stops being true, this is the test that
@@ -712,29 +667,9 @@ mod codec {
         }
     }
 
-    /// `Usage` gained two fields in
-    /// `docs/internals/decisions/2026-08-21-a-vocabulary-settled-before-the-second-mapping.md`
-    /// — one for cache writes at an extended retention, one for the share of
-    /// the output the provider attributed to reasoning — and that ADR's
-    /// argument for leaving `CODEC_VERSION` alone is that both decode when
-    /// absent. This is the test that argument rests on, and it is written
-    /// against the bytes the *previous* build committed rather than against
-    /// anything this build can produce.
-    ///
-    /// The two fields decode to different things on purpose. Nothing ego has
-    /// ever spoken to offers an extended cache retention, so a record without
-    /// that field was written by a run that wrote nothing at one: **zero is
-    /// that run's measurement.** A reasoning split is the opposite — three of
-    /// the six wires publish one and this repository used to drop it — so an
-    /// absent field means nobody said, and `None` is the only honest reading.
-    /// A zero there would claim a turn did no reasoning on the strength of a
-    /// field that did not exist when it ran.
     #[test]
-    fn codec_a_usage_written_before_the_two_new_fields_decodes_without_inventing_them() {
-        let old = r#"{"env":{"seq":0,"id":"00000000-0000-0000-0000-00000000000b","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000003","parent":"00000000-0000-0000-0000-00000000000a","ts":1787206085400,"producer":"Main"},"kind":{"kind":"UsageUpdated","usage":{"uncached_input_tokens":120,"cache_read_tokens":900,"cache_write_tokens":60,"output_tokens":45},"cost_delta":{"cost":"known","amount":{"amount":"0.0027","currency":"USD"},"attribution":{"source":"table","revision":"test-2026-08"}}}}"#;
-
-        let decoded: DomainEvent = serde_json::from_str(old)
-            .expect("a usage payload without the new fields still decodes");
+    fn codec_usage_preserves_reported_reasoning_and_omits_an_unknown_split() {
+        let decoded = &golden_events()[2];
         let EventKind::UsageUpdated { usage, .. } = &decoded.kind else {
             panic!("the fixture is a UsageUpdated: {:?}", decoded.kind);
         };
@@ -745,12 +680,7 @@ mod codec {
              measurement this record never carried"
         );
 
-        // And it does not grow one on the way back out. Same rule as
-        // `call_id` below: an unknown has one spelling on disk, and a log
-        // round-tripped by this build stays byte-identical to the one the
-        // older build wrote — except for the field whose zero is a real
-        // measurement, which is why that one is asserted separately.
-        let round_tripped = serde_json::to_string(&decoded).expect("a DomainEvent serialises");
+        let round_tripped = serde_json::to_string(decoded).expect("a DomainEvent serialises");
         assert!(
             !round_tripped.contains("reasoning_tokens"),
             "an unknown reasoning split must not be written back at all: {round_tripped}"
@@ -763,7 +693,7 @@ mod codec {
         // The converse, so both spellings are pinned and not just the one the
         // committed fixture happens to carry: a row that *did* publish a
         // breakdown reads back as the figure it published.
-        let stated = old.replace(
+        let stated = round_tripped.replace(
             r#""output_tokens":45"#,
             r#""output_tokens":45,"reasoning_tokens":40"#,
         );
@@ -780,28 +710,14 @@ mod codec {
         );
     }
 
-    /// An `Error` written before it could be classified decodes as
-    /// `Unclassified`, which is what it proved: nobody read a provider code
-    /// for it.
-    ///
-    /// This is the additivity proof for the field, and it is the reason the
-    /// change carries no `CODEC_VERSION` bump — a new field that decodes when
-    /// absent is additive by this module's own rule, and a required one would
-    /// not be.
     #[test]
-    fn codec_an_error_written_before_it_could_be_classified_decodes_as_unclassified() {
+    fn codec_an_error_requires_its_classification() {
         let old = r#"{"env":{"seq":0,"id":"00000000-0000-0000-0000-00000000000b","turn":"00000000-0000-0000-0000-000000000002","item":null,"parent":null,"ts":1787206085400,"producer":"Main"},"kind":{"kind":"Error","message":"rate limited, retrying"}}"#;
 
-        let decoded: DomainEvent =
-            serde_json::from_str(old).expect("an error payload without the new field decodes");
-        let EventKind::Error { message, kind } = &decoded.kind else {
-            panic!("the fixture is an Error: {:?}", decoded.kind);
-        };
-        assert_eq!(message, "rate limited, retrying");
-        assert_eq!(
-            *kind,
-            ErrorKind::Unclassified,
-            "an absent classification must fail closed, not decode as retryable"
+        let error = serde_json::from_str::<DomainEvent>(old).unwrap_err();
+        assert!(
+            error.to_string().contains("missing field `error_kind`"),
+            "{error}"
         );
 
         // The wire name is `error_kind`, because the enum is internally
@@ -851,7 +767,7 @@ mod codec {
     }
 
     /// `ToolCallStarted` gained `call_id` in
-    /// `docs/internals/decisions/2026-08-21-tool-use-history.md`, as an `Option` with a
+    /// `docs/guides/sessions.md`, as an `Option` with a
     /// serde default rather than a required field plus a `CODEC_VERSION`
     /// bump. This is the claim that decision rests on: a payload written
     /// before the field existed still decodes, and decodes to the only honest
@@ -879,6 +795,42 @@ mod codec {
         assert_eq!(
             round_tripped, old,
             "an unknown call_id must not be written back as a null"
+        );
+    }
+
+    // Catches: a required v13 field or a removed v12 variant that makes the
+    // logs ego 0.5.0 shipped unreadable. Shapes taken from real 0.5.0 logs.
+    #[test]
+    fn codec_v12_legacy_records_decode_into_the_current_domain() {
+        let env = r#"{"seq":7,"id":"00000000-0000-0000-0000-00000000000a","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000003","parent":null,"ts":1787206085400,"producer":"Main"}"#;
+        let attempt = r#"{"generation":"01a1bb32-77c7-7681-a2a0-0f7edf20fc4e","attempt":"01a1bb32-77c7-7681-a2a0-0f7fc037cdb1"}"#;
+        let decode = |kind: &str| -> EventKind {
+            serde_json::from_str::<DomainEvent>(&format!(r#"{{"env":{env},"kind":{kind}}}"#))
+                .unwrap_or_else(|error| panic!("{kind}: {error}"))
+                .kind
+        };
+
+        assert_eq!(
+            decode(r#"{"kind":"AssistantDelta","text":"OK"}"#),
+            EventKind::AssistantMessageStarted
+        );
+        let EventKind::JudgeResponse { input, text, .. } = decode(&format!(
+            r#"{{"kind":"JudgeResponse","attempt":{attempt},"text":"{{}}","truncated":false}}"#
+        )) else {
+            panic!("not a judge response")
+        };
+        assert_eq!((input, text.as_str()), (None, "{}"));
+        let EventKind::JudgeResponse {
+            input: Some(input), ..
+        } = decode(&format!(
+            r#"{{"kind":"JudgeResponse","attempt":{attempt},"text":"{{}}","truncated":false,"input":{{"facts":"{{}}","instructions_sha256":"292e","model":"openai-codex/gpt-6-luna","task_bytes":460,"agent_reason_bytes":0,"recent_calls":0,"roots":24}}}}"#
+        ))
+        else {
+            panic!("the recorded input was lost")
+        };
+        assert_eq!(
+            (input.instructions, input.instructions_sha256.as_str()),
+            (None, "292e")
         );
     }
 }

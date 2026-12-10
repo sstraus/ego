@@ -8,15 +8,13 @@ use ego_core::permit::CanonPath;
 use ego_core::setup::{Observation, ProbeReader};
 
 pub struct NativeProbeReader {
-    path: Vec<PathBuf>,
+    path: Option<std::ffi::OsString>,
 }
 
 impl NativeProbeReader {
     pub fn capture() -> Self {
         Self {
-            path: std::env::var_os("PATH")
-                .map(|path| std::env::split_paths(&path).collect())
-                .unwrap_or_default(),
+            path: std::env::var_os("PATH"),
         }
     }
 }
@@ -58,138 +56,87 @@ fn observe(
     }
 }
 
+// Keep the symbolic errno and description in setup observations.
 #[cfg(unix)]
+fn setup_errno(error: rustix::io::Errno) -> String {
+    nix::errno::Errno::from_raw(error.raw_os_error()).to_string()
+}
+
 fn metadata_no_links(path: &Path) -> Result<fs::Metadata, String> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::Mode;
-    let mut directory = fs::File::open("/").map_err(|error| error.to_string())?;
-    let parts = path
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for (index, name) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
-        let mut flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    let (directory, leaf) = crate::privacy::walk_no_links(path).map_err(|e| e.to_string())?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
         #[cfg(target_os = "linux")]
-        {
-            flags |= OFlag::O_PATH;
-        }
+        let access = OFlags::PATH;
         #[cfg(target_os = "macos")]
-        {
-            flags |= OFlag::from_bits_retain(nix::libc::O_EVTONLY);
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            return Err("race-safe setup metadata is unsupported on this platform".into());
-        }
-        if !last {
-            flags |= OFlag::O_DIRECTORY;
-        }
+        let access = OFlags::from_bits_retain(nix::libc::O_EVTONLY as u32);
         let file = fs::File::from(
-            openat(&directory, Path::new(name), flags, Mode::empty())
-                .map_err(|error| format!("probe no-link metadata failed: {error}"))?,
+            openat(
+                &directory,
+                leaf,
+                access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("probe no-link metadata failed: {}", setup_errno(e)))?,
         );
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
         if metadata.file_type().is_symlink() {
             return Err("probe metadata path became a symlink".into());
         }
-        if last {
-            return Ok(metadata);
-        }
-        directory = file;
+        Ok(metadata)
     }
-    directory.metadata().map_err(|error| error.to_string())
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, leaf);
+        Err("race-safe setup metadata is unsupported on this platform".into())
+    }
 }
 
-#[cfg(not(unix))]
-fn metadata_no_links(_path: &Path) -> Result<fs::Metadata, String> {
-    Err("race-safe setup metadata is unsupported on this platform".into())
-}
-
-#[cfg(unix)]
 fn absent_no_links(path: &Path) -> Result<bool, String> {
-    use nix::fcntl::{AtFlags, OFlag, openat};
-    use nix::sys::stat::{Mode, fstatat};
-    let parent = path.parent().ok_or("absence needs an existing parent")?;
-    let name = path.file_name().ok_or("absence needs an ordinary leaf")?;
-    let mut directory = fs::File::open("/").map_err(|error| error.to_string())?;
-    for part in parent.components() {
-        if let std::path::Component::Normal(name) = part {
-            directory = fs::File::from(
-                openat(
-                    &directory,
-                    Path::new(name),
-                    OFlag::O_RDONLY
-                        | OFlag::O_DIRECTORY
-                        | OFlag::O_NOFOLLOW
-                        | OFlag::O_CLOEXEC
-                        | OFlag::O_NONBLOCK,
-                    Mode::empty(),
-                )
-                .map_err(|error| error.to_string())?,
-            );
+    let (directory, leaf) = crate::privacy::walk_no_links(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, statat};
+        if leaf == Path::new(".") {
+            return Err("absence needs an ordinary leaf".into());
+        }
+        match statat(&directory, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(setup_errno(error)),
         }
     }
-    match fstatat(&directory, Path::new(name), AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Err(nix::errno::Errno::ENOENT) => Ok(true),
-        Ok(_) => Ok(false),
-        Err(error) => Err(error.to_string()),
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, leaf);
+        unreachable!("non-Unix walk returns unsupported")
     }
 }
 
-#[cfg(not(unix))]
-fn absent_no_links(_path: &Path) -> Result<bool, String> {
-    Err("race-safe setup absence is unsupported on this platform".into())
-}
-
-#[cfg(unix)]
 fn link_target_no_links(path: &Path) -> Result<Option<PathBuf>, String> {
-    use nix::fcntl::AtFlags;
-    use nix::fcntl::{OFlag, openat, readlinkat};
-    use nix::sys::stat::{Mode, SFlag, fstatat};
-    let mut directory = fs::File::open("/").map_err(|error| error.to_string())?;
-    let parts = path
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for (index, name) in parts.iter().enumerate() {
-        let name = Path::new(name);
-        if index + 1 == parts.len() {
-            let metadata = fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
-                .map_err(|error| error.to_string())?;
-            if SFlag::from_bits_truncate(metadata.st_mode).contains(SFlag::S_IFLNK) {
-                return readlinkat(&directory, name)
-                    .map(|target| Some(PathBuf::from(target)))
-                    .map_err(|error| error.to_string());
-            }
+    let (directory, leaf) = crate::privacy::walk_no_links(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, readlinkat, statat};
+        use std::os::unix::ffi::OsStringExt as _;
+        let metadata = statat(&directory, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(setup_errno)?;
+        if FileType::from_raw_mode(metadata.st_mode) != FileType::Symlink {
             return Ok(None);
         }
-        directory = fs::File::from(
-            openat(
-                &directory,
-                name,
-                OFlag::O_RDONLY
-                    | OFlag::O_DIRECTORY
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC
-                    | OFlag::O_NONBLOCK,
-                Mode::empty(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
+        readlinkat(&directory, leaf, Vec::new())
+            .map(|target| {
+                Some(PathBuf::from(std::ffi::OsString::from_vec(
+                    target.into_bytes(),
+                )))
+            })
+            .map_err(setup_errno)
     }
-    Ok(None)
-}
-
-#[cfg(not(unix))]
-fn link_target_no_links(_path: &Path) -> Result<Option<PathBuf>, String> {
-    Err("race-safe setup metadata is unsupported on this platform".into())
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, leaf);
+        unreachable!("non-Unix walk returns unsupported")
+    }
 }
 
 fn diagnostic_path(path: &Path) -> Result<PathBuf, String> {
@@ -240,42 +187,12 @@ fn diagnostic_path(path: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-#[cfg(unix)]
 fn open_regular_no_links(path: &Path) -> Result<fs::File, String> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::Mode;
-    let mut directory = fs::File::open("/").map_err(|error| error.to_string())?;
-    let parts = path
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
+    if path == Path::new("/") {
         return Err("probe read requires a regular file".into());
     }
-    for (index, name) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
-        let mut flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        if !last {
-            flags |= OFlag::O_DIRECTORY;
-        }
-        let file = fs::File::from(
-            openat(&directory, Path::new(name), flags, Mode::empty())
-                .map_err(|error| format!("probe no-link open failed: {error}"))?,
-        );
-        if last {
-            return Ok(file);
-        }
-        directory = file;
-    }
-    Err("probe read requires a regular file".into())
-}
-
-#[cfg(not(unix))]
-fn open_regular_no_links(_path: &Path) -> Result<fs::File, String> {
-    Err("race-safe setup content reads are unsupported on this platform".into())
+    crate::privacy::open_no_links(path)
+        .map_err(|error| format!("probe no-link open failed: {error}"))
 }
 
 impl ProbeReader for NativeProbeReader {
@@ -300,13 +217,8 @@ impl ProbeReader for NativeProbeReader {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata_no_links(program.canonical.as_path())?
-                .permissions()
-                .mode()
-                & 0o111
-                == 0
-            {
+            let metadata = metadata_no_links(program.canonical.as_path())?;
+            if !crate::exec::has_execute_permission(&metadata) {
                 return Err("action executable is not executable".into());
             }
         }
@@ -402,22 +314,17 @@ impl ProbeReader for NativeProbeReader {
         if name.is_empty() || name.contains(['/', '\\']) {
             return Err("tool probe needs one PATH name".into());
         }
-        for directory in self.path.iter().take(128) {
-            let target = directory.join(name);
+        let candidates =
+            crate::exec::path_candidates(std::ffi::OsStr::new(name), self.path.as_deref(), None);
+        for target in candidates.take(128) {
             if let Ok(observation) = self.metadata(&target) {
                 if !observation.regular {
                     continue;
                 }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata_no_links(observation.canonical.as_path())
-                        .map_err(|error| error.to_string())?
-                        .permissions()
-                        .mode()
-                        & 0o111
-                        == 0
-                    {
+                    let metadata = metadata_no_links(observation.canonical.as_path())?;
+                    if !crate::exec::has_execute_permission(&metadata) {
                         continue;
                     }
                 }
@@ -644,7 +551,7 @@ pub fn inventory_report(
     }
     // Derived sources are operator-owned paths, not model-selected authority.
     // Keep the catalogue finite and inspect presence only; never create caches.
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Ok(home) = crate::paths::user_home() {
         let cargo = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cargo"));
@@ -679,7 +586,7 @@ pub fn inventory_report(
             probes.push(Probe::Metadata { path, reason });
         }
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Ok(home) = crate::paths::user_home() {
         let configured = |key: &str| {
             std::env::var_os(key)
                 .filter(|value| !value.is_empty())

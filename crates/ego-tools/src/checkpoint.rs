@@ -1,6 +1,6 @@
 //! Session-owned Git objects for builtin writes. Never use the user's index.
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -8,7 +8,11 @@ use ego_core::event::id::SessionId;
 use ego_core::permit::{CanonPath, Fs, FsError, FsWriteAttempt, PathResolver, Scan, ScanRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{OsFs, PreparedReplacement, sync_directory};
+use crate::fs::{OsFs, PreparedReplacement};
+
+mod restore;
+
+use restore::PreparedRestore;
 
 #[derive(Debug)]
 pub struct CheckpointFs {
@@ -24,31 +28,45 @@ struct Record {
     existed: bool,
     mode: u32,
     preimage_identity: Option<FileIdentity>,
-    postimage_identity: FileIdentity,
+    postimage_identity: Option<FileIdentity>,
     restoration: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restores: Option<String>,
 }
 
 /// Captured from the staged atomic replacement before the ref is published.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct FileIdentity {
     created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(any(windows, test))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_file_id: Option<(u64, u64)>,
 }
 
 impl FileIdentity {
-    fn of(metadata: &fs::Metadata) -> Self {
+    fn of(_file: &fs::File, metadata: &fs::Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        Self {
+        #[cfg(windows)]
+        let windows_file_id = {
+            let info = winapi_util::file::information(_file)?;
+            Some((info.volume_serial_number(), info.file_index()))
+        };
+        Ok(Self {
             created: metadata.created().ok(),
             #[cfg(unix)]
             device: metadata.dev(),
             #[cfg(unix)]
             inode: metadata.ino(),
-        }
+            #[cfg(windows)]
+            windows_file_id,
+            #[cfg(all(test, not(windows)))]
+            windows_file_id: None,
+        })
     }
 }
 
@@ -59,6 +77,12 @@ pub struct Preview {
     pub effect: &'static str,
     pub conflict: bool,
     pub already_original: bool,
+}
+
+/// A file's completed restores and its first pending undo, if any.
+pub struct RewindPreview {
+    pub completed: Vec<Preview>,
+    pub pending: Option<Preview>,
 }
 
 /// One checkpoint in the session's chain.
@@ -125,18 +149,14 @@ fn text(bytes: Vec<u8>) -> io::Result<String> {
         .map_err(error)
 }
 
-fn mode(path: &Path) -> io::Result<u32> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(error("checkpoint target must be a regular file"));
-    }
+fn file_mode(metadata: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        Ok(metadata.permissions().mode())
+        metadata.permissions().mode()
     }
     #[cfg(not(unix))]
-    Ok(u32::from(metadata.permissions().readonly()))
+    u32::from(metadata.permissions().readonly())
 }
 
 impl Repository {
@@ -241,38 +261,37 @@ impl Repository {
         path: &Path,
         after: &[u8],
         replacement: &PreparedReplacement,
-        restoration: bool,
     ) -> io::Result<String> {
         let relative = path.strip_prefix(&self.root).map_err(error)?;
         self.checked_path(relative)?;
-        let (before, existed) = match fs::read(path) {
-            Ok(bytes) => (bytes, true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), false),
+        let mut before = Vec::new();
+        let preimage_identity = match restore::open_target(path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                file.read_to_end(&mut before)?;
+                Some(FileIdentity::of(&file, &metadata)?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let staged = replacement.metadata()?;
-        #[cfg(unix)]
-        let permissions = {
-            use std::os::unix::fs::PermissionsExt;
-            staged.permissions().mode()
-        };
-        #[cfg(not(unix))]
-        let permissions = u32::from(staged.permissions().readonly());
+        let staged = replacement.file();
+        let metadata = staged.metadata()?;
         let record = Record {
             path: relative.to_owned(),
-            existed,
-            mode: permissions,
-            preimage_identity: if existed {
-                Some(FileIdentity::of(&fs::symlink_metadata(path)?))
-            } else {
-                None
-            },
-            postimage_identity: FileIdentity::of(&staged),
-            restoration,
+            existed: preimage_identity.is_some(),
+            mode: file_mode(&metadata),
+            preimage_identity,
+            postimage_identity: Some(FileIdentity::of(staged, &metadata)?),
+            restoration: false,
+            restores: None,
         };
-        let before = self.blob(&before)?;
+        self.save(&record, &before, after)
+    }
+
+    fn save(&self, record: &Record, before: &[u8], after: &[u8]) -> io::Result<String> {
+        let before = self.blob(before)?;
         let after = self.blob(after)?;
-        let metadata = self.blob(&serde_json::to_vec(&record)?)?;
+        let metadata = self.blob(&serde_json::to_vec(record)?)?;
         let tree = text(git(&self.root, &["mktree"], format!("100644 blob {after}\tafter\n100644 blob {before}\tbefore\n100644 blob {metadata}\trecord\n").as_bytes())?)?;
         let tip = self.tip()?;
         let mut args = vec!["commit-tree", tree.as_str()];
@@ -304,15 +323,25 @@ impl Repository {
             .collect())
     }
 
-    fn load(&self, id: &str) -> io::Result<(Record, Vec<u8>, Vec<u8>)> {
+    fn withdraw_restore(&self, intent: &str) -> io::Result<()> {
+        // A restore always follows an existing checkpoint. Only rewind the
+        // ref if this intent is still its tip.
+        git(
+            &self.root,
+            &["update-ref", &self.reference, &format!("{intent}^"), intent],
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn owned_record(&self, id: &str) -> io::Result<Record> {
         if !matches!(id.len(), 40 | 64)
             || !id.bytes().all(|b| b.is_ascii_hexdigit())
             || !self.ids()?.iter().any(|s| s == id)
         {
             return Err(error("checkpoint does not belong to this session"));
         }
-        let read = |name| git(&self.root, &["show", &format!("{id}:{name}")], &[]);
-        Ok((self.record(id)?, read("before")?, read("after")?))
+        self.record(id)
     }
 
     fn record(&self, id: &str) -> io::Result<Record> {
@@ -328,53 +357,14 @@ impl Repository {
         // the ownership evidence that lets the next older undo accept that inode.
         for id in self.ids()? {
             let record = self.record(&id)?;
-            if record.restoration && record.path == path && &record.postimage_identity == identity {
+            if record.restoration
+                && record.path == path
+                && record.postimage_identity.as_ref() == Some(identity)
+            {
                 return Ok(true);
             }
         }
         Ok(false)
-    }
-
-    fn preview(&self, id: &str) -> io::Result<Preview> {
-        let (record, before, after) = self.load(id)?;
-        let path = match self.checked_path(&record.path) {
-            Ok(path) => path,
-            Err(_) => {
-                return Ok(Preview {
-                    checkpoint: id.to_owned(),
-                    path: record.path,
-                    effect: if record.existed { "replace" } else { "delete" },
-                    conflict: true,
-                    already_original: false,
-                });
-            }
-        };
-        let current = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let original = if record.existed {
-            current.as_ref() == Some(&before) && mode(&path)? == record.mode
-        } else {
-            current.is_none()
-        };
-        let mode_matches = current.is_some() && mode(&path)? == record.mode;
-        let identity_matches = if current.is_some() {
-            let identity = FileIdentity::of(&fs::symlink_metadata(&path)?);
-            identity == record.postimage_identity
-                || self.owns_restored_identity(&record.path, &identity)?
-        } else {
-            false
-        };
-        Ok(Preview {
-            checkpoint: id.to_owned(),
-            path: record.path,
-            effect: if record.existed { "replace" } else { "delete" },
-            conflict: !original
-                && (current.as_ref() != Some(&after) || !mode_matches || !identity_matches),
-            already_original: original,
-        })
     }
 }
 
@@ -400,14 +390,7 @@ impl CheckpointFs {
             .ok_or_else(|| error("no checkpoints outside Git"))?;
         let mut lock = repo.lock()?;
         let _guard = lock.write()?;
-        repo.ids()?
-            .iter()
-            .filter_map(|id| match repo.record(id) {
-                Ok(record) if record.restoration => None,
-                Ok(_) => Some(repo.preview(id)),
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        repo.preview_chain()
     }
 
     /// Every checkpoint of the session, newest first, with its path and
@@ -453,17 +436,21 @@ impl CheckpointFs {
         Ok((blob("before")?, blob("after")?))
     }
 
-    /// The preview of one checkpoint of the session.
-    pub fn preview_one(
+    /// Preview a file's rewind, newest write first, through the first pending undo.
+    ///
+    /// A completed prefix is reported as already original when the live file
+    /// still matches its last installed restoration.
+    pub fn preview_rewind(
         directory: &Path,
         session: SessionId,
-        checkpoint: &str,
-    ) -> io::Result<Preview> {
+        checkpoints: &[&str],
+        history: &[HistoryEntry],
+    ) -> io::Result<RewindPreview> {
         let repo = Repository::discover(directory, session)?
             .ok_or_else(|| error("no checkpoints outside Git"))?;
         let mut lock = repo.lock()?;
         let _guard = lock.write()?;
-        repo.preview(checkpoint)
+        repo.preview_rewind(checkpoints, history)
     }
 
     /// Restore exactly one selected file. Resolve conflicts outside this API, then preview again.
@@ -472,23 +459,9 @@ impl CheckpointFs {
             .ok_or_else(|| error("no checkpoints outside Git"))?;
         let mut lock = repo.lock()?;
         let _guard = lock.write()?;
-        let preview = repo.preview(checkpoint)?;
-        if preview.conflict {
-            return Err(error(
-                "external change conflicts with checkpoint; preserve or resolve it explicitly before restoring",
-            ));
-        }
-        if !preview.already_original {
-            let (record, before, _) = repo.load(checkpoint)?;
-            let path = repo.checked_path(&record.path)?;
-            if record.existed {
-                let replacement = PreparedReplacement::new(&path, &before)?;
-                repo.capture(&path, &before, &replacement, true)?;
-                replacement.commit()?;
-            } else {
-                fs::remove_file(&path)?;
-                sync_directory(path.parent().expect("checked parent"))?;
-            }
+        let (preview, prepared) = PreparedRestore::prepare(&repo, checkpoint)?;
+        if let Some(prepared) = prepared {
+            prepared.commit(&repo)?;
         }
         Ok(preview)
     }
@@ -532,7 +505,7 @@ impl CheckpointFs {
                 let mut lock = repo.lock()?;
                 let _guard = lock.write()?;
                 let replacement = PreparedReplacement::new(path.as_path(), bytes)?;
-                checkpoint = Some(repo.capture(path.as_path(), bytes, &replacement, false)?);
+                checkpoint = Some(repo.capture(path.as_path(), bytes, &replacement)?);
                 if create_only {
                     replacement.commit_new()?;
                 } else {
@@ -653,7 +626,7 @@ mod tests {
         let target = root.join("generated.png");
         let replacement = PreparedReplacement::new(&target, b"generated bytes").unwrap();
         let checkpoint = repo
-            .capture(&target, b"generated bytes", &replacement, false)
+            .capture(&target, b"generated bytes", &replacement)
             .unwrap();
         fs::write(&target, b"generated bytes").unwrap();
         assert!(replacement.commit_new().is_err());
@@ -706,7 +679,7 @@ mod tests {
         let path = root.join("target");
         fs::write(&path, b"before").unwrap();
         let replacement = PreparedReplacement::new(&path, b"after").unwrap();
-        let id = repo.capture(&path, b"after", &replacement, false).unwrap();
+        let id = repo.capture(&path, b"after", &replacement).unwrap();
         // Crash after update-ref, before write: no mutation is needed.
         assert!(
             CheckpointFs::restore(&root, session, &id)

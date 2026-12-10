@@ -8,8 +8,7 @@
 #[path = "../profiles/mod.rs"]
 mod profiles;
 
-#[path = "../support/mod.rs"]
-mod support;
+use ego_test_support::provider as support;
 
 mod anthropic_messages;
 mod audio_profiles;

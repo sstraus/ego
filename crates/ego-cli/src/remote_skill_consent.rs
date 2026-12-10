@@ -5,13 +5,14 @@
 //! added or removed one, or a server label pointed at another transport no
 //! longer matches, so ego asks again. "Always" consents live in
 //! `$EGO_HOME/mcp-skill-consent.json`, outside every skill discovery root,
-//! written under a lock with an atomic rename; session consents last for this
-//! process.
+//! written under a lock with an atomic rename. Session consents stay in memory
+//! and apply only to the same session ID in this process.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use ego_core::event::id::SessionId;
 use ego_core::remote_skill::{
     RemoteSkillConsentKey, RemoteSkillConsentScope, RemoteSkillConsentStore,
 };
@@ -28,10 +29,12 @@ struct ConsentDocument {
     grants: Vec<RemoteSkillConsentKey>,
 }
 
-/// Session consents of this process, shared by every turn loop it opens.
-fn session_grants() -> &'static Mutex<BTreeSet<RemoteSkillConsentKey>> {
-    static GRANTS: OnceLock<Mutex<BTreeSet<RemoteSkillConsentKey>>> = OnceLock::new();
-    GRANTS.get_or_init(|| Mutex::new(BTreeSet::new()))
+type SessionGrants = BTreeMap<SessionId, BTreeSet<RemoteSkillConsentKey>>;
+
+/// Keep grants when a turn loop is rebuilt for the same session ID.
+fn session_grants() -> &'static Mutex<SessionGrants> {
+    static GRANTS: OnceLock<Mutex<SessionGrants>> = OnceLock::new();
+    GRANTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 pub(crate) struct FileRemoteSkillConsent {
@@ -61,10 +64,13 @@ impl FileRemoteSkillConsent {
             key.server == server && uri.is_none_or(|uri| key.uri == uri)
         };
         let mut removed = 0;
-        if let Ok(mut session) = session_grants().lock() {
-            let before = session.len();
-            session.retain(|key| !matches(key));
-            removed += before - session.len();
+        if let Ok(mut sessions) = session_grants().lock() {
+            sessions.retain(|_, grants| {
+                let before = grants.len();
+                grants.retain(|key| !matches(key));
+                removed += before - grants.len();
+                !grants.is_empty()
+            });
         }
         let mut persisted = 0;
         let Some(store) = &self.store else {
@@ -81,11 +87,12 @@ impl FileRemoteSkillConsent {
 }
 
 impl RemoteSkillConsentStore for FileRemoteSkillConsent {
-    fn granted(&self, key: &RemoteSkillConsentKey) -> bool {
-        if session_grants()
-            .lock()
-            .is_ok_and(|session| session.contains(key))
-        {
+    fn granted(&self, session: SessionId, key: &RemoteSkillConsentKey) -> bool {
+        if session_grants().lock().is_ok_and(|sessions| {
+            sessions
+                .get(&session)
+                .is_some_and(|grants| grants.contains(key))
+        }) {
             return true;
         }
         // An unreadable document grants nothing.
@@ -98,6 +105,7 @@ impl RemoteSkillConsentStore for FileRemoteSkillConsent {
 
     fn grant(
         &self,
+        session: SessionId,
         key: &RemoteSkillConsentKey,
         scope: RemoteSkillConsentScope,
     ) -> Result<(), String> {
@@ -106,6 +114,8 @@ impl RemoteSkillConsentStore for FileRemoteSkillConsent {
                 session_grants()
                     .lock()
                     .map_err(|_| "session consent lock poisoned".to_owned())?
+                    .entry(session)
+                    .or_default()
                     .insert(key.clone());
                 Ok(())
             }
@@ -141,33 +151,45 @@ mod tests {
     }
 
     // Catches: a persisted consent that survives a manifest change, a
-    // revocation that leaves the grant usable, or a grant for one server
-    // label honoured for a re-pointed transport.
+    // revocation that leaves a grant usable in any session, or a grant
+    // for one server label honoured for a re-pointed transport.
     #[test]
     fn always_consent_binds_the_exact_version_and_revoke_removes_it() {
         let home = tempfile::tempdir().expect("home");
+        let session = SessionId::new();
+        let other_session = SessionId::new();
         let store = FileRemoteSkillConsent::new(home.path());
         store
-            .grant(&key("sha256:v1"), RemoteSkillConsentScope::Always)
+            .grant(session, &key("sha256:v1"), RemoteSkillConsentScope::Always)
             .expect("grant");
-        assert!(store.granted(&key("sha256:v1")));
+        assert!(store.granted(session, &key("sha256:v1")));
         assert!(
-            !store.granted(&key("sha256:v2")),
+            !store.granted(session, &key("sha256:v2")),
             "a changed manifest asks again"
         );
         let mut moved = key("sha256:v1");
         moved.server_fingerprint = "sha256:other".into();
-        assert!(!store.granted(&moved), "a re-pointed label asks again");
-        // A fresh store instance reads the same file.
-        assert!(FileRemoteSkillConsent::new(home.path()).granted(&key("sha256:v1")));
+        assert!(
+            !store.granted(session, &moved),
+            "a re-pointed label asks again"
+        );
+        // A fresh store instance for another session reads the same file.
+        assert!(FileRemoteSkillConsent::new(home.path()).granted(other_session, &key("sha256:v1")));
         store
-            .grant(&key("sha256:v2"), RemoteSkillConsentScope::Always)
+            .grant(session, &key("sha256:v2"), RemoteSkillConsentScope::Always)
             .expect("grant v2");
         assert!(
-            !store.granted(&key("sha256:v1")),
+            !store.granted(session, &key("sha256:v1")),
             "the newer version replaces it"
         );
-        assert_eq!(store.revoke("docs", None).expect("revoke"), 1);
-        assert!(!store.granted(&key("sha256:v2")));
+        for id in [session, other_session] {
+            store
+                .grant(id, &key("sha256:v1"), RemoteSkillConsentScope::Session)
+                .expect("grant session");
+        }
+        assert_eq!(store.revoke("docs", None).expect("revoke"), 3);
+        assert!(!store.granted(session, &key("sha256:v2")));
+        assert!(!store.granted(session, &key("sha256:v1")));
+        assert!(!store.granted(other_session, &key("sha256:v1")));
     }
 }

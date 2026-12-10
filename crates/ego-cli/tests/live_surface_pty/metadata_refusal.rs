@@ -32,7 +32,6 @@ fn unknown_metadata_subcommands_print_usage_without_changing_state() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "METADATA-529-TITLE");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
     // Echoed input and an intermediate repaint can precede durable metadata
     // application. Establish the real baseline before testing refusal effects.
     let deadline = Instant::now() + PROGRESS_DEADLINE;
@@ -59,13 +58,12 @@ fn unknown_metadata_subcommands_print_usage_without_changing_state() {
         input.write_all(format!("{command}\r").as_bytes()).unwrap();
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, usage);
-        drain_until_quiet(&reader, &mut output);
         // A local status command replaces prompt notices. A refusal must stay
         // readable in the transcript instead of vanishing on the next action.
         input.write_all(b"/name show\r").unwrap();
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, "METADATA-529-TITLE");
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         expected_usages.push(usage);
     }
     let after = std::fs::read_to_string(&journal).expect("metadata journal after refusal");

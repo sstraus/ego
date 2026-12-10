@@ -245,7 +245,9 @@ pub trait McpAcpEffects: Send + Sync {
         params: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), McpError>;
 
-    fn disconnect(&self, connection_id: String) -> McpFuture<'static, Result<(), McpError>>;
+    /// Remove the local route synchronously, including on cancellation.
+    fn disconnect(&self, connection_id: &str);
 
-    fn publish_resource(&self, uri: &str, text: String);
+    /// Publish the initial notes and enable notifications for a committed channel.
+    fn commit(&self, connection_id: &str, resources: Vec<(&'static str, String)>);
 }

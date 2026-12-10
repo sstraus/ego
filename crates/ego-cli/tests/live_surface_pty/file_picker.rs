@@ -18,7 +18,7 @@ fn file_picker_selects_at_cursor_without_submitting() {
     session.wait("picked file.txt");
     session.press(b"\x1b[B");
     session.press(b"\r");
-    drain_until_quiet(&session.reader, &mut session.output);
+    settle_for_absence(&session.reader, &mut session.output);
     assert!(
         session.stub.generations().is_empty(),
         "selection submitted the draft: {}",
@@ -150,7 +150,7 @@ fn file_picker_escape_keeps_the_draft() {
     session.press(b"draft @cancel");
     session.wait("CANCEL-FILE.TXT");
     session.press(b"\x1b");
-    drain_until_quiet(&session.reader, &mut session.output);
+    settle_for_absence(&session.reader, &mut session.output);
     assert!(session.stub.generations().is_empty());
     session.press(b"\r");
     session.wait("FILE-CANCEL-REPLY");

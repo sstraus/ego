@@ -24,12 +24,6 @@ use ego_core::permit::{Confinement, ExecObservation, MissingExecCaps};
 
 use crate::model_picker::reasoning_levels;
 
-/// Every mode an ACP host may select.
-///
-/// The host is the human seat and shows each mode before the operator selects
-/// it. A selection changes only this session's subsequent generations.
-const HOST_MODES: [Mode; 5] = Mode::SELECTABLE;
-
 /// What one ACP session's operator has picked, if anything.
 #[derive(Debug, Clone, Default)]
 struct Chosen {
@@ -75,6 +69,7 @@ struct SessionSeat {
     connection: Option<String>,
     /// The saved accounts a bound seat may move to when its model changes route.
     connections: BTreeMap<String, ConnectionConfig>,
+    account_numbers: ego_core::config::AccountNumbers,
     catalogue: Option<ModelCatalogueSnapshot>,
     read_only_dir: Option<std::path::PathBuf>,
     chosen: Chosen,
@@ -107,7 +102,7 @@ pub struct AcpSessionControls {
     /// session starts on.
     ///
     /// A ceiling rather than a default:
-    /// `docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`.
+    /// `docs/guides/permissions.md`.
     /// The operator who spawned the process set it, and no message on this
     /// connection can move it.
     sandbox_ceiling: Confinement,
@@ -220,36 +215,46 @@ impl AcpSessionControls {
 
     /// Instance-capable seats retain one authority through live model switches.
     /// A seat bound to an ordinary account keeps its existing execution path.
-    pub(crate) fn execution_config(
+    pub(crate) async fn execution_config(
         &self,
         request: &ego_core::run::RunPreparation,
     ) -> Result<Option<Arc<crate::config::FrozenRunConfig>>, ControlError> {
-        let sessions = self.lock_sessions()?;
-        let Some(seat) = sessions.get(&request.run_id.session_id()) else {
-            return Ok(None);
-        };
-        let Some(capture) = &seat.capture else {
-            return Ok(None);
+        let (capture, model, connection, profile) = {
+            let sessions = self.lock_sessions()?;
+            let Some(seat) = sessions.get(&request.run_id.session_id()) else {
+                return Ok(None);
+            };
+            let Some(capture) = seat.capture.clone() else {
+                return Ok(None);
+            };
+            (
+                capture,
+                seat.chosen.model.clone(),
+                seat.connection.clone(),
+                seat.profile
+                    .as_ref()
+                    .map(|profile| (profile.profile.clone(), profile.ceiling_profile.clone())),
+            )
         };
         let mut args = crate::run::protocol_args(None, crate::cli::SessionShape::default());
         args.directory = Some(request.root.as_path().to_path_buf());
         args.model = request
             .selections
             .model()
-            .or(seat.chosen.model.as_ref())
+            .or(model.as_ref())
             .map(|model| model.0.clone());
         args.connection = request
             .selections
             .connection()
             .map(str::to_owned)
-            .or_else(|| seat.connection.clone());
-        if let Some(profile) = &seat.profile {
-            args.profile = profile.profile.clone();
+            .or_else(|| connection.clone());
+        if let Some((profile, ceiling)) = profile {
+            args.profile = profile;
             args.profile_source = args
                 .profile
                 .as_ref()
                 .map(|_| ego_core::config::Source::Flags);
-            args.ceiling_profile = profile.ceiling_profile.clone();
+            args.ceiling_profile = ceiling;
         }
         let effective = capture
             .resolve(&args)
@@ -257,21 +262,24 @@ impl AcpSessionControls {
                 control: "model",
                 why: error.to_string(),
             })?;
-        if seat.connection.is_some()
-            && crate::models::selected_instance_provider(&effective).is_none()
-        {
+        if connection.is_some() && crate::models::selected_instance_provider(&effective).is_none() {
             return Ok(None);
         }
         let trust = request
             .selections
             .trust()
             .unwrap_or(ego_core::config::Trust::Untrusted);
-        let capture = capture
-            .admit_workspace(request.root.as_path(), trust)
-            .map_err(|error| ControlError::Refused {
-                control: "model",
-                why: error.to_string(),
-            })?;
+        let workspace = request.root.as_path().to_path_buf();
+        let capture =
+            tokio::task::spawn_blocking(move || capture.admit_workspace(&workspace, trust))
+                .await
+                .map_err(|error| {
+                    ControlError::Internal(format!("workspace configuration task failed: {error}"))
+                })?
+                .map_err(|error| ControlError::Refused {
+                    control: "model",
+                    why: error.to_string(),
+                })?;
         Ok(Some(Arc::new(capture)))
     }
 
@@ -296,6 +304,7 @@ impl AcpSessionControls {
                 crate::models::instance_discovery_connection(
                     &effective.providers,
                     &effective.connections,
+                    &effective.account_numbers,
                     restored.as_deref().or(effective.connection.as_deref()),
                     Some(provider),
                 )
@@ -308,6 +317,7 @@ impl AcpSessionControls {
                     .map(|(route, _)| crate::auth::connection_vendor(route));
                 ego_core::config::select_connection(
                     &effective.connections,
+                    &effective.account_numbers,
                     restored.as_deref().or(effective.connection.as_deref()),
                     if restored.is_some() { None } else { vendor },
                 )
@@ -394,6 +404,7 @@ impl AcpSessionControls {
         }
         seat.connection = selected;
         seat.connections.clone_from(&effective.connections);
+        seat.account_numbers.clone_from(&effective.account_numbers);
         // Ordinary accounts retain their existing policy. Configured instances also
         // pin default-profile settings so a later save cannot rebind the seat.
         if profile.is_some()
@@ -587,7 +598,12 @@ impl AcpSessionControls {
             ));
         }
         if let Some(model) = &selected_model
-            && let Some(account) = rebinding(&seat.connections, seat.connection.as_deref(), model)?
+            && let Some(account) = rebinding(
+                &seat.connections,
+                &seat.account_numbers,
+                seat.connection.as_deref(),
+                model,
+            )?
         {
             seat.connection = account;
         }
@@ -795,7 +811,7 @@ impl AcpSessionControls {
     /// Auto is offered only where it can work: it delegates to a judge model,
     /// and without one the run refuses at startup rather than mid-turn.
     fn modes(&self, judge: bool) -> Vec<Mode> {
-        HOST_MODES
+        Mode::SELECTABLE
             .into_iter()
             .filter(|mode| judge || *mode != Mode::Auto)
             .collect()
@@ -913,7 +929,12 @@ impl SessionControls for AcpSessionControls {
                         ),
                     });
                 }
-                let account = rebinding(&seat.connections, seat.connection.as_deref(), &model)?;
+                let account = rebinding(
+                    &seat.connections,
+                    &seat.account_numbers,
+                    seat.connection.as_deref(),
+                    &model,
+                )?;
                 // A protocol session admits its account once, with its run.
                 // After that, a pick on another provider could only fail at
                 // the next generation, so it is refused while it can be.
@@ -1015,6 +1036,7 @@ impl SessionControls for AcpSessionControls {
 /// its model. An unbound seat has nothing to move: its run selects by vendor.
 fn rebinding(
     connections: &BTreeMap<String, ConnectionConfig>,
+    numbers: &ego_core::config::AccountNumbers,
     bound: Option<&str>,
     model: &ModelRef,
 ) -> Result<Option<Option<String>>, ControlError> {
@@ -1027,7 +1049,7 @@ fn rebinding(
     {
         return Ok(None);
     }
-    crate::models::route_account(connections, route)
+    crate::models::route_account(connections, numbers, route)
         .map(|account| Some(account.map(|(id, _)| id)))
         .map_err(|why| ControlError::Refused {
             control: "model",
@@ -1044,6 +1066,61 @@ mod named_connection_tests {
     use ego_core::event::time::Timestamp;
     use ego_core::run::RunSelections;
     use ego_core::store::session_store::SessionStore;
+
+    // Catches: a queued workspace read holding the shared ACP seat lock.
+    #[test]
+    fn execution_config_releases_seats_before_workspace_read() {
+        use ego_core::run::{RunId, RunOrigin, RunPreparation, RunRoot};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workspace = tempfile::tempdir().unwrap();
+            let args = crate::run::protocol_args(None, crate::cli::SessionShape::default());
+            let controls = AcpSessionControls::seeded(
+                None,
+                None,
+                Mode::Default,
+                false,
+                Confinement::default(),
+                None,
+            );
+            let session = SessionId::new();
+            controls
+                .lock_sessions()
+                .unwrap()
+                .entry(session)
+                .or_default()
+                .capture = Some(Arc::new(crate::config::FrozenRunConfig::from_layers(
+                Vec::new(),
+                &args,
+                Trust::Untrusted,
+            )));
+            let request = RunPreparation {
+                run_id: RunId::new(session, uuid::Uuid::now_v7()),
+                invocation: ego_core::evidence::RunInvocationId::new(),
+                root: RunRoot::new(workspace.path()).unwrap(),
+                selections: RunSelections::new(None, None, None, None, None)
+                    .with_trust(Trust::Trusted),
+                continuation: false,
+                origin: RunOrigin::TopLevel,
+            };
+            let (release, queued) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || queued.recv());
+            let prepare = controls.execution_config(&request);
+            tokio::pin!(prepare);
+            let first = futures::poll!(&mut prepare);
+            let available = controls.sessions.try_lock().is_ok();
+            drop(release);
+            assert!(first.is_pending(), "workspace read ran on the async worker");
+            assert!(available, "pending workspace read holds every seat");
+            assert!(prepare.await.unwrap().is_some());
+            assert!(busy.await.unwrap().is_err());
+        });
+    }
 
     // Catches: a seat bound to one account offering only that account's route,
     // a pick on another signed-in route that keeps the old account (the next

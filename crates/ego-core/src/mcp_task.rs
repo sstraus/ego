@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use event_listener::Event;
 use futures::future::BoxFuture;
 
 use crate::mcp::{McpOperationKind, McpProjectionError, McpSubject};
@@ -241,57 +242,6 @@ impl From<String> for McpTaskSettlement {
     }
 }
 
-pub trait McpTaskPort: Send + Sync {
-    fn started(&self, ticket: McpTaskTicket, start: &McpTaskStart);
-
-    fn refresh<'a>(
-        &'a self,
-        effects: ToolEffectPorts<'a>,
-    ) -> BoxFuture<'a, Result<Vec<McpTaskSettlement>, String>>;
-
-    /// When the next live task is due for a poll, or now when a settled
-    /// result waits for delivery; `None` with no live task. An idle
-    /// interactive host wakes at this time (story 890-7df7).
-    fn next_due(&self) -> Option<Instant> {
-        None
-    }
-
-    /// Work that would be discarded if the owner ended this session now.
-    fn has_pending_work(&self) -> bool {
-        self.next_due().is_some()
-    }
-
-    /// Poll the due tasks outside a generation and keep the settled ones for
-    /// the next [`Self::refresh`]. True when a settled result waits, so an
-    /// idle host starts one generation for it and none for a task that is
-    /// still working.
-    fn poll_due<'a>(
-        &'a self,
-        _effects: ToolEffectPorts<'a>,
-    ) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(futures::future::ready(Ok(false)))
-    }
-
-    /// Present a queued task form using the trusted human-input port.
-    fn answer_pending<'a>(
-        &'a self,
-        _effects: ToolEffectPorts<'a>,
-        _elicitor: &'a dyn Elicitor,
-    ) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(futures::future::ready(Ok(false)))
-    }
-
-    /// Revoke automatic continuation for tasks admitted since `turn_started`,
-    /// the start of the turn the user stopped; tasks of earlier turns keep
-    /// their wakes. Their eventual results remain available to `refresh`.
-    fn stop_automatic_wakes(&self, _turn_started: Instant) {}
-
-    /// Ask each server to cancel every live task of the session, which is
-    /// ending (exit, `/new`, resume, fork, compaction). Best effort: a cancel
-    /// that fails is not retried and the task is dropped either way.
-    fn cancel_all<'a>(&'a self, effects: ToolEffectPorts<'a>) -> BoxFuture<'a, ()>;
-}
-
 struct LiveTask {
     automatic_wake: bool,
     admitted: Instant,
@@ -310,6 +260,7 @@ struct LiveTask {
 #[derive(Default)]
 pub struct McpTaskLedger {
     live: Mutex<Vec<LiveTask>>,
+    deadline_changed: Event,
     /// Settled results that an idle poll found, delivered by the next refresh.
     ready: Mutex<Vec<McpTaskSettlement>>,
     min_interval: Option<Duration>,
@@ -322,6 +273,7 @@ impl McpTaskLedger {
 
     /// Replace the 500 ms floor of the poll interval (tests).
     #[must_use]
+    #[cfg(feature = "test-support")]
     pub fn with_min_interval(mut self, floor: Duration) -> Self {
         self.min_interval = Some(floor);
         self
@@ -346,8 +298,9 @@ impl McpTaskLedger {
     }
 }
 
-impl McpTaskPort for McpTaskLedger {
-    fn stop_automatic_wakes(&self, turn_started: Instant) {
+impl McpTaskLedger {
+    /// Revoke automatic wakes and queued forms for tasks admitted in the stopped turn.
+    pub fn stop_automatic_wakes(&self, turn_started: Instant) {
         if let Ok(mut live) = self.live.lock() {
             for task in live.iter_mut().filter(|task| task.admitted >= turn_started) {
                 task.automatic_wake = false;
@@ -355,12 +308,14 @@ impl McpTaskPort for McpTaskLedger {
                     // Recheck the server's state without opening a stopped
                     // turn's form. Outstanding forms take the cancel path.
                     task.next_poll = Instant::now();
+                    self.deadline_changed.notify(1);
                 }
             }
         }
     }
 
-    fn cancel_all<'a>(&'a self, effects: ToolEffectPorts<'a>) -> BoxFuture<'a, ()> {
+    /// Cancel live tasks and discard buffered results when the session ends.
+    pub fn cancel_all<'a>(&'a self, effects: ToolEffectPorts<'a>) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // A result buffered for this session must not reach the next one.
             if let Ok(mut ready) = self.ready.lock() {
@@ -382,7 +337,8 @@ impl McpTaskPort for McpTaskLedger {
         })
     }
 
-    fn started(&self, ticket: McpTaskTicket, start: &McpTaskStart) {
+    /// Register a task using the authority of the original tool call.
+    pub fn started(&self, ticket: McpTaskTicket, start: &McpTaskStart) {
         let now = Instant::now();
         let floor = self.min_interval.unwrap_or(MIN_POLL_INTERVAL);
         let interval = start
@@ -407,10 +363,12 @@ impl McpTaskPort for McpTaskLedger {
         };
         if let Ok(mut live) = self.live.lock() {
             live.push(task);
+            self.deadline_changed.notify(1);
         }
     }
 
-    fn refresh<'a>(
+    /// Deliver buffered results and poll due tasks before generation.
+    pub fn refresh<'a>(
         &'a self,
         effects: ToolEffectPorts<'a>,
     ) -> BoxFuture<'a, Result<Vec<McpTaskSettlement>, String>> {
@@ -431,7 +389,13 @@ impl McpTaskPort for McpTaskLedger {
         })
     }
 
-    fn next_due(&self) -> Option<Instant> {
+    /// Subscribe before reading `next_due` so admissions cannot race the sleep.
+    pub fn deadline_changed(&self) -> impl Future<Output = ()> + use<> {
+        self.deadline_changed.listen()
+    }
+
+    /// Return the next time idle polling may advance a task.
+    pub fn next_due(&self) -> Option<Instant> {
         // A buffered result is not a reason to wake again: the generation it
         // started delivers it, or the next one does when that turn stopped
         // before it generated (a budget or a pause).
@@ -446,12 +410,17 @@ impl McpTaskPort for McpTaskLedger {
             .min()
     }
 
-    fn has_pending_work(&self) -> bool {
+    /// Report work that would be discarded if this session ended now.
+    pub fn has_pending_work(&self) -> bool {
         self.live.lock().map_or(true, |live| !live.is_empty())
             || self.ready.lock().map_or(true, |ready| !ready.is_empty())
     }
 
-    fn poll_due<'a>(&'a self, effects: ToolEffectPorts<'a>) -> BoxFuture<'a, Result<bool, String>> {
+    /// Buffer settled results and report whether this poll requests an automatic wake.
+    pub fn poll_due<'a>(
+        &'a self,
+        effects: ToolEffectPorts<'a>,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let settled = self.poll_now(effects).await?;
             let mut ready = self
@@ -466,7 +435,8 @@ impl McpTaskPort for McpTaskLedger {
         })
     }
 
-    fn answer_pending<'a>(
+    /// Present a queued task form through the trusted human-input port.
+    pub fn answer_pending<'a>(
         &'a self,
         effects: ToolEffectPorts<'a>,
         elicitor: &'a dyn Elicitor,
@@ -499,6 +469,7 @@ impl McpTaskPort for McpTaskLedger {
                             .lock()
                             .map_err(|_| "task ledger lock".to_owned())?
                             .push(task);
+                        self.deadline_changed.notify(1);
                         return Ok(false);
                     }
                     "form update was not acknowledged and may have reached the server; ego will not resend it and asked the server to cancel the task"
@@ -666,6 +637,7 @@ impl McpTaskLedger {
                     .lock()
                     .map_err(|_| "task ledger lock".to_owned())?
                     .extend(still_working);
+                self.deadline_changed.notify(1);
             }
             Ok(settled)
         }

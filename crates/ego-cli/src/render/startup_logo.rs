@@ -1,6 +1,6 @@
 //! Boss-selected startup artwork: the braille εgo with a speed trail and a
 //! magenta → violet → cyan gradient. Preserve the recorded glyphs and colours.
-//! Earlier versions: `docs/internals/721-startup-logo.md`.
+//! Earlier versions: `CLI.md`.
 use super::Depth;
 use super::style::{Rgb, Style};
 

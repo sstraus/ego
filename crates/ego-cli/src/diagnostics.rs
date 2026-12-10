@@ -1,6 +1,6 @@
 //! Where the diagnostics this workspace already emits actually go.
 //!
-//! `docs/internals/decisions/2026-09-07-diagnostics-get-a-destination-before-a-switch.md`.
+//! `CLI.md`.
 //!
 //! Seven crates depend on `tracing` and there are seventy-four call sites. Until
 //! this module existed, every one of those events was constructed and dropped:
@@ -12,7 +12,7 @@
 //!
 //! ## Why an environment variable and not `-v`
 //!
-//! `CLI.md` §3 is the argument grammar of a *run*, and story `082-2653` froze
+//! `CLI.md`  is the argument grammar of a *run*, and story `082-2653` froze
 //! it with `-v`/`--verbose` recorded as excluded. A diagnostic level is not an
 //! argument of a run: it changes nothing the run does, is recorded in no
 //! evidence, and belongs in neither the generated reference nor the five
@@ -312,5 +312,16 @@ mod tests {
             "an operator who names the target by hand has asked for it and \
              must get it: {asked}"
         );
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordedNotes(pub(crate) Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl crate::output::Diagnostics for RecordedNotes {
+    fn note(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_owned());
     }
 }

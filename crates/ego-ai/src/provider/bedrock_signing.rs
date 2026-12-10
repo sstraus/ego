@@ -55,6 +55,32 @@ struct CredentialDocument<'a> {
     expiration: Option<&'a str>,
 }
 
+fn parse_expiration(raw: &str) -> Option<SystemTime> {
+    // The credential document requires RFC 3339, while Jiff also accepts
+    // reduced precision, compact dates, and time zone annotations.
+    let (datetime, suffix) = raw.as_bytes().split_at_checked(19)?;
+    if [datetime[4], datetime[7], datetime[13], datetime[16]] != *b"--::"
+        || !matches!(datetime[10], b'T' | b't' | b' ')
+    {
+        return None;
+    }
+    let offset = match suffix {
+        [b'.', b'0'..=b'9', digits @ ..] => {
+            &digits[digits
+                .iter()
+                .take_while(|digit| digit.is_ascii_digit())
+                .count()..]
+        }
+        _ => suffix,
+    };
+    match offset {
+        [b'Z' | b'z'] => {}
+        [b'+' | b'-', h1, h2, b':', _, _] if [*h1, *h2] <= *b"23" => {}
+        _ => return None,
+    }
+    raw.parse::<jiff::Timestamp>().ok().map(SystemTime::from)
+}
+
 pub(crate) struct BedrockSigner {
     endpoint: Url,
     region: String,
@@ -106,10 +132,7 @@ impl BedrockSigner {
             return None;
         }
         let expiration = if let Some(raw) = doc.expiration {
-            let parsed =
-                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                    .ok()?;
-            let expiration = SystemTime::from(parsed);
+            let expiration = parse_expiration(raw)?;
             if expiration <= SystemTime::now() {
                 return None;
             }

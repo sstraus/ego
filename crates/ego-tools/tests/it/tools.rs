@@ -70,6 +70,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
 
+mod batch_contract;
 mod edit_multifile;
 
 fn read_item(result: &str) -> serde_json::Value {
@@ -369,7 +370,7 @@ impl Workspace {
     ///
     /// The mirror of [`Workspace::authorize`], which panics on one. Both are
     /// needed for the same reason the mode is now a parameter: a question the
-    /// run cannot answer is the outcome `CLI.md` §4.4 is written about, and
+    /// run cannot answer is the outcome `CLI.md`  is written about, and
     /// until a tool could produce a mutating op nothing in this workspace
     /// could reach it.
     fn asks(&self, call: PreparedCall) -> Pending {
@@ -922,9 +923,16 @@ mod read {
             });
         }
         assert!(ego_core::generator::history::conversation_from(&state).is_err());
-        assert!(
+        // A tool image whose blob is gone becomes a text receipt, not a failed rebuild (#1362-ffdb).
+        let (lost, _) =
             ego_core::generator::history::conversation_from_with_blobs(&state, &NoEvidence)
-                .is_err()
+                .unwrap();
+        assert!(
+            !lost
+                .messages()
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
         );
         let (history, repairs) =
             ego_core::generator::history::conversation_from_with_blobs(&state, &store).unwrap();
@@ -2430,7 +2438,7 @@ mod edit {
 
     #[test]
     fn edit_prepares_a_read_and_a_write_of_the_file_it_names() {
-        // `docs/internals/13-effect-tools.md` Step C, first invariant. The operation
+        // `docs/guides/tools.md` Step C, first invariant. The operation
         // carries the substitution rather than the resulting bytes, because
         // the resulting bytes are not knowable here — and because "replace
         // this text with that text in this file" is the reviewable sentence
@@ -2787,6 +2795,28 @@ mod glob {
         assert!(
             content.contains("this answer is incomplete"),
             "a truncated listing has to say so: {content}"
+        );
+    }
+
+    // Catches: the entry cap hides the only matching file but glob claims none exist.
+    #[test]
+    fn glob_does_not_claim_absence_after_truncating_a_flat_directory() {
+        let ws = populated();
+        for index in 0..599 {
+            ws.file(&format!("flat/{index:04}.txt"), "not a match");
+        }
+        ws.file("flat/zz-only.match", "the only match sorts last");
+
+        let content = ws
+            .call("glob", json!({ "pattern": "*.match", "path": "flat" }))
+            .expect("the directory is inside the workspace");
+
+        assert!(
+            content.contains("zz-only.match")
+                || (content.contains("this answer is incomplete")
+                    && content.contains("may exist")
+                    && !content.contains("no files")),
+            "a partial scan must not claim the existing file is absent: {content}"
         );
     }
 
@@ -3570,7 +3600,7 @@ mod end_to_end {
                     }),
                     gate,
                     config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
+                        cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                         system: None,
                         identity: None,
                         token_ceiling: None,
@@ -3684,7 +3714,7 @@ mod end_to_end {
                     }),
                     gate,
                     config: TurnConfig {
-                        cache: ego_core::generator::capabilities::CacheRetention::Short,
+                        cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                         system: None,
                         identity: None,
                         token_ceiling: None,
@@ -4219,6 +4249,237 @@ mod native_web {
         })
     }
 
+    /// A CONNECT proxy on loopback that terminates TLS with the trusted fixture
+    /// chain for `provider.test`, then hands each of `connections` streams to `serve`.
+    fn tls_fixture<T: Send + 'static>(
+        alpn: &'static [u8],
+        connections: usize,
+        mut serve: impl FnMut(
+            &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+        ) -> T
+        + Send
+        + 'static,
+    ) -> (u16, std::thread::JoinHandle<Vec<T>>) {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            (0..connections)
+                .map(|_| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let timeout = Some(std::time::Duration::from_secs(10));
+                    socket.set_read_timeout(timeout).unwrap();
+                    let mut connect = Vec::new();
+                    while !connect.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0_u8; 1];
+                        socket.read_exact(&mut byte).unwrap();
+                        connect.push(byte[0]);
+                    }
+                    socket
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .unwrap();
+                    let leaf = include_bytes!("../../src/http/proxy/fixtures/server.der");
+                    let key = include_bytes!("../../src/http/proxy/fixtures/server-key.der");
+                    let mut config = rustls::ServerConfig::builder()
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![CertificateDer::from(leaf.to_vec())],
+                            PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+                        )
+                        .unwrap();
+                    config.alpn_protocols = vec![alpn.to_vec()];
+                    let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+                    serve(&mut rustls::StreamOwned::new(connection, socket))
+                })
+                .collect()
+        });
+        (port, server)
+    }
+
+    /// Web fetch through the fixture proxy, which carries the fixture CA as the
+    /// only extra trust anchor: the platform verifier still judges the chain.
+    fn fetch_through_fixture(port: u16, cancel: CancelToken) -> Result<String, ToolError> {
+        use ego_core::permit::{Confinement, RunConfinement};
+        use ego_tools::{
+            exec::HttpCallTimeout,
+            http::{InferenceHttpPorts, ProviderProxy},
+        };
+        let ws = owner_grant("provider.test:443");
+        let confinement = RunConfinement::new(
+            Confinement::Off,
+            false,
+            CanonPath::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap();
+        let proxy: ProviderProxy = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let proxy = proxy
+            .with_ca_pem(include_bytes!("../../src/http/proxy/fixtures/ca.pem").to_vec())
+            .unwrap();
+        let ports = InferenceHttpPorts::new(confinement, cancel, HttpCallTimeout::default());
+        run(
+            &ws,
+            json!({"url": "https://provider.test/"}),
+            Arc::new(LoopbackResolver),
+            ports.provider_proxy_handle(proxy),
+        )
+    }
+
+    // Catches: an admitted HTTPS fetch reaches a certificate-verified server without the
+    // browser header profile, or carries a credential header next to it.
+    #[test]
+    fn https_fetch_sends_the_browser_header_profile_over_a_verified_session() {
+        let (port, server) = tls_fixture(b"http/1.1", 1, |tls| {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0_u8; 1];
+                tls.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let body = "<html><body>fixture page body</body></html>";
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            tls.flush().unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        let page = fetch_through_fixture(port, CancelToken::new()).unwrap();
+        let request = server.join().unwrap().remove(0);
+        assert!(page.contains("fixture page body"), "{page}");
+        for expected in [
+            "sec-fetch-mode: navigate",
+            "sec-fetch-dest: document",
+            "sec-ch-ua-mobile: ?0",
+            "user-agent: mozilla/5.0 ",
+            "accept-language: en-us",
+        ] {
+            assert!(
+                request.contains(expected),
+                "{expected} missing in {request}"
+            );
+        }
+        for absent in ["authorization:", "cookie:", "accept-encoding:"] {
+            assert!(!request.contains(absent), "{absent} present in {request}");
+        }
+    }
+
+    // Catches: a same-origin redirect hop is built from the default client, so the second
+    // request drops the browser header profile.
+    #[test]
+    fn https_fetch_redirect_hop_keeps_the_browser_header_profile() {
+        let mut hop = 0;
+        let (port, server) = tls_fixture(b"http/1.1", 2, move |tls| {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0_u8; 1];
+                tls.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            hop += 1;
+            let response = if hop == 1 {
+                "HTTP/1.1 302 Found\r\nLocation: https://provider.test/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else {
+                let body = "<html><body>redirected page body</body></html>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.flush().unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        let page = fetch_through_fixture(port, CancelToken::new()).unwrap();
+        let requests = server.join().unwrap();
+        assert!(page.contains("redirected page body"), "{page}");
+        assert!(requests[1].starts_with("get /next "), "{}", requests[1]);
+        for request in &requests {
+            for expected in ["sec-fetch-mode: navigate", "user-agent: mozilla/5.0 "] {
+                assert!(
+                    request.contains(expected),
+                    "{expected} missing in {request}"
+                );
+            }
+            for absent in ["authorization:", "cookie:"] {
+                assert!(!request.contains(absent), "{absent} present in {request}");
+            }
+        }
+    }
+
+    // Catches: cancelling a web_fetch read leaves an active HTTP/2 download running, so the
+    // server never sees the stream reset or the connection close.
+    #[test]
+    fn cancelling_a_web_fetch_stops_an_active_http2_download() {
+        use ego_core::event::domain::CancelCause;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (port, server) = tls_fixture(b"h2", 1, move |tls| {
+            let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
+                let mut out = vec![0, (payload.len() >> 8) as u8, payload.len() as u8];
+                out[0] = (payload.len() >> 16) as u8;
+                out.extend([kind, flags]);
+                out.extend(stream.to_be_bytes());
+                out.extend(payload);
+                out
+            };
+            let mut preface = [0_u8; 24];
+            tls.read_exact(&mut preface).unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            tls.write_all(&frame(4, 0, 0, &[])).unwrap();
+            let started = std::time::Instant::now();
+            loop {
+                let mut head = [0_u8; 9];
+                if tls.read_exact(&mut head).is_err() {
+                    return if started.elapsed() < std::time::Duration::from_secs(9) {
+                        "closed"
+                    } else {
+                        "stalled"
+                    };
+                }
+                let len = (usize::from(head[0]) << 16)
+                    | (usize::from(head[1]) << 8)
+                    | usize::from(head[2]);
+                let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+                let mut payload = vec![0_u8; len];
+                if tls.read_exact(&mut payload).is_err() {
+                    return "closed";
+                }
+                match (head[3], head[4] & 1) {
+                    (4, 0) => tls.write_all(&frame(4, 1, 0, &[])).unwrap(),
+                    (1, _) => {
+                        // :status 200 (static table index 8), then one chunk and a stall.
+                        tls.write_all(&frame(1, 4, stream, &[0x88])).unwrap();
+                        tls.write_all(&frame(0, 0, stream, &[b'x'; 1024])).unwrap();
+                        tls.flush().unwrap();
+                        started_tx.send(()).unwrap();
+                    }
+                    (3, _) => return "reset",
+                    (7, _) => return "closed",
+                    _ => {}
+                }
+            }
+        });
+        let cancel = CancelToken::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the download started");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cancel.cancel(CancelCause::User);
+            })
+        };
+        let begun = std::time::Instant::now();
+        let outcome = fetch_through_fixture(port, cancel);
+        canceller.join().unwrap();
+        assert!(outcome.is_err(), "a cancelled fetch returned a page");
+        assert!(begun.elapsed() < std::time::Duration::from_secs(8));
+        let seen = server.join().unwrap().remove(0);
+        assert!(matches!(seen, "reset" | "closed"), "server saw {seen}");
+    }
+
     // Catches: the browser-header route of an admitted HTTPS fetch accepts a
     // certificate the platform verifier rejects and sends the request.
     #[tokio::test]
@@ -4683,7 +4944,7 @@ mod native_web {
                 }
             ]
         ));
-        let png = b"\x89PNG\r\n\x1a\nfixture-image-bytes".to_vec();
+        let png = include_bytes!("../fixtures/read-images/red.png").to_vec();
         let reply = json!({
             "data": [{"b64_json": base64::engine::general_purpose::STANDARD.encode(&png)}],
             "usage": {"input_tokens": 3, "output_tokens": 100},
@@ -4812,7 +5073,7 @@ mod native_web {
                 })
                 .unwrap();
             assert!(!target.exists());
-            let png = b"\x89PNG\r\n\x1a\nfixture-image-bytes";
+            let png = include_bytes!("../fixtures/read-images/red.png");
             let body = json!({"data":[{"b64_json":
                 base64::engine::general_purpose::STANDARD.encode(png)}]})
             .to_string()
@@ -4843,32 +5104,28 @@ mod native_web {
         }
     }
 
-    /// The subscription backend: fixed endpoint, a secret bearer, and a model.
     struct FakeSubscription;
     impl ego_tools::tools::SubscriptionAccess for FakeSubscription {
-        fn route(&self) -> Result<ego_tools::tools::SubscriptionRoute, String> {
-            Ok(ego_tools::tools::SubscriptionRoute {
-                url: url::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap(),
-                headers: vec![
-                    HttpHeader::secret(
-                        "authorization",
-                        ego_core::credentials::SecretMaterial::new(b"Bearer sub-token".to_vec()),
-                    )
-                    .unwrap(),
-                    HttpHeader::new("originator", b"ego".to_vec()).unwrap(),
-                ],
-                model: "gpt-test".into(),
-                effort: None,
-            })
+        fn headers(&self) -> Result<Vec<HttpHeader>, String> {
+            Ok(vec![
+                HttpHeader::secret(
+                    "authorization",
+                    ego_core::credentials::SecretMaterial::new(b"Bearer sub-token".to_vec()),
+                )
+                .unwrap(),
+            ])
+        }
+
+        fn unauthorized(&self) -> String {
+            "fixture subscription rejected its bearer (HTTP 401)".into()
         }
     }
 
-    /// Answers the subscription request with a fixed event stream and checks
-    /// the endpoint, the credential and the hosted image tool it was sent.
-    struct StreamHop {
+    /// Checks the standalone subscription Images API request before returning its stub response.
+    struct SubscriptionHop {
         body: Vec<u8>,
     }
-    impl OneHop for StreamHop {
+    impl OneHop for SubscriptionHop {
         fn begin_call(&self) -> Instant {
             Instant::now() + std::time::Duration::from_secs(30)
         }
@@ -4878,54 +5135,30 @@ mod native_web {
             request: HttpRequest,
             _deadline: Instant,
         ) -> BoxFuture<'static, Result<OneHopResponse, TransportError>> {
-            assert_eq!(request.path(), "/backend-api/codex/responses");
+            assert_eq!(request.path(), "/backend-api/codex/images/generations");
             assert!(request.headers().iter().any(|h| h.name() == "authorization"
                 && h.is_secret()
                 && h.value() == b"Bearer sub-token"));
-            assert!(
-                request
-                    .headers()
-                    .iter()
-                    .any(|h| h.name() == "accept" && h.value() == b"text/event-stream")
-            );
             let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
-            assert_eq!(body["model"], "gpt-test");
-            assert_eq!(body["stream"], true);
-            assert_eq!(body["store"], false);
-            assert_eq!(body["tools"][0]["type"], "image_generation");
-            assert!(body["tools"][0].get("size").is_none());
-            assert!(body["tools"][0].get("quality").is_none());
-            assert!(body.get("reasoning").is_none());
-            assert_eq!(body["input"][0]["content"], "a cat");
-            assert!(
-                body["instructions"]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty())
+            assert_eq!(
+                body,
+                json!({
+                    "prompt": "a cat",
+                    "background": "opaque",
+                    "model": "gpt-image-2",
+                    "quality": "low",
+                    "size": "1024x1024"
+                })
             );
             let reply = self.body.clone();
             Box::pin(async move { Ok(OneHopResponse::response(200, vec![], reply)) })
         }
     }
 
-    fn sse(events: &[serde_json::Value]) -> Vec<u8> {
-        events
-            .iter()
-            .map(|event| {
-                format!(
-                    "event: {}\ndata: {event}\n\n",
-                    event["type"].as_str().unwrap()
-                )
-            })
-            .collect::<String>()
-            .into_bytes()
-    }
-
-    /// Catches: the subscription path needing an API key or `allow_paid`, the
-    /// partial-image event or the text being taken for the image, a key in
-    /// the model-visible text, and the image not being the stream's
-    /// `image_generation_call` result.
+    /// Catches: routing subscription generation through the retired Responses
+    /// request or requiring API-key cost consent to publish a subscription image.
     #[test]
-    fn image_gen_subscription_writes_png_from_the_event_stream() {
+    fn image_gen_subscription_writes_png_from_images_api() {
         use base64::Engine as _;
         let ws = Workspace::in_mode(Mode::Yolo);
         let tool = Typed(ego_tools::tools::ImageGen::with_subscription(Arc::new(
@@ -4950,22 +5183,14 @@ mod native_web {
                 }
             ]
         ));
-        // Signature, then an IHDR chunk: length 13, "IHDR", width 8, height 4.
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&[0, 0, 0, 13]);
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&8u32.to_be_bytes());
-        png.extend_from_slice(&4u32.to_be_bytes());
-        png.extend_from_slice(b"subscription-image");
-        let stream = sse(&[
-            json!({"type":"response.created","response":{}}),
-            json!({"type":"response.image_generation_call.partial_image","partial_image_b64":"AAAA"}),
-            json!({"type":"response.output_text.delta","delta":"ignored words"}),
-            json!({"type":"response.output_item.done","item":{
-                "id":"ig_1","type":"image_generation_call","status":"completed",
-                "result": base64::engine::general_purpose::STANDARD.encode(&png)}}),
-            json!({"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":7}}}),
-        ]);
+        let png = include_bytes!("../fixtures/read-images/red.png").to_vec();
+        let reply = json!({
+            "created": 1,
+            "background": "opaque",
+            "data": [{"b64_json": base64::engine::general_purpose::STANDARD.encode(&png)}]
+        })
+        .to_string()
+        .into_bytes();
         let (call, permit) = ws.authorize(call).unwrap().into_parts();
         let guarded = GuardedEffects::new(
             permit,
@@ -4973,7 +5198,7 @@ mod native_web {
             &ws.process,
             &ws.evidence,
             image_fixture(),
-            Arc::new(StreamHop { body: stream }),
+            Arc::new(SubscriptionHop { body: reply }),
             Arc::new(NoDuplex),
         );
         let result = match block_on(tool.execute(call, &guarded)).unwrap() {
@@ -4983,31 +5208,27 @@ mod native_web {
         let text = result.model_text();
         assert!(text.contains("chatgpt-subscription"), "{text}");
         assert!(
-            text.contains("\"width\":8") && text.contains("\"height\":4"),
+            text.contains("\"width\":2") && text.contains("\"height\":2"),
             "{text}"
         );
         assert!(!text.contains("sub-token"));
         assert_eq!(fs::read(ws.root.join("cat.png")).unwrap(), png);
     }
 
-    /// Catches: a stream with no image being reported as success, and the
-    /// model's refusal text being lost instead of shown to the caller.
+    /// Catches: publishing an output when the subscription returns no image.
     #[test]
-    fn image_gen_subscription_stream_without_an_image_is_an_error_with_what_the_model_said() {
+    fn image_gen_subscription_without_an_image_is_an_error() {
         let ws = Workspace::in_mode(Mode::Yolo);
         let tool = Typed(ego_tools::tools::ImageGen::with_subscription(Arc::new(
             FakeSubscription,
         )));
         let call = tool
             .prepare(
-                json!({"prompt":"a cat","path":"none.png","size":"1024x1024"}),
+                json!({"prompt":"a cat","path":"none.png","size":"1024x1024","quality":"low"}),
                 &ws.ctx(),
             )
             .unwrap();
-        let stream = sse(&[
-            json!({"type":"response.output_text.delta","delta":"I cannot draw that"}),
-            json!({"type":"response.completed","response":{"usage":{}}}),
-        ]);
+        let reply = json!({"created":1,"data":[]}).to_string().into_bytes();
         let (call, permit) = ws.authorize(call).unwrap().into_parts();
         let guarded = GuardedEffects::new(
             permit,
@@ -5015,17 +5236,14 @@ mod native_web {
             &ws.process,
             &ws.evidence,
             image_fixture(),
-            Arc::new(StreamHop { body: stream }),
+            Arc::new(SubscriptionHop { body: reply }),
             Arc::new(NoDuplex),
         );
         let error = block_on(tool.execute(call, &guarded))
             .err()
             .unwrap()
             .to_string();
-        assert!(
-            error.contains("no image") && error.contains("I cannot draw that"),
-            "{error}"
-        );
+        assert!(error.contains("no image"), "{error}");
         assert!(!ws.root.join("none.png").exists());
     }
 

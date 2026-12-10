@@ -1,12 +1,7 @@
 //! The keys ego decides about, before the editor's own keymap sees them.
 //!
-//! Kept as a function over `(KeyCode, KeyModifiers)` — the two types reedline
-//! re-exports — rather than over its `ReedlineRawEvent`. Constructing one of
-//! those in a test needs `crossterm::event::Event`, which reedline does *not*
-//! re-export, so a test would have to depend on crossterm pinned to whatever
-//! version reedline resolved. That pin is a maintenance trap for no gain: the
-//! part it would cover is one `Event::Key` destructure, and the part it would
-//! not cover is every rule below.
+//! These rules use key codes and modifiers. The keyboard module parses
+//! configurable shortcuts and filters incoming terminal events.
 
 use reedline::{KeyCode, KeyModifiers};
 

@@ -4,6 +4,7 @@
 
 use crossterm::event::KeyCode;
 
+use crate::render::Line;
 use crate::setup_config::Screen;
 
 /// The smallest terminal that can show text, one option and the key line.
@@ -37,45 +38,17 @@ struct Areas {
     width: usize,
 }
 
-/// Split at display columns, so a wide character never makes a row wrap.
+/// Wrap in display cells so all title rows stay within the seat's viewport.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        let mut row = String::new();
-        let mut used = 0;
-        for character in ego_core::permit::terminal_safe(line).chars() {
-            let columns = character.width().unwrap_or(0);
-            if used + columns > width {
-                lines.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            row.push(character);
-            used += columns;
-        }
-        lines.push(row);
-    }
-    lines
+    text.lines()
+        .flat_map(|line| Line::plain(ego_core::permit::terminal_safe(line)).wrap(width))
+        .map(|line| line.text())
+        .collect()
 }
 
 /// Cut to `width` display columns, marking a cut with an ellipsis.
-pub(crate) fn fit(text: &str, width: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if text.width() <= width {
-        return text.to_owned();
-    }
-    let mut row = String::new();
-    let mut used = 0;
-    for character in text.chars() {
-        let columns = character.width().unwrap_or(0);
-        if used + columns + 1 > width {
-            break;
-        }
-        row.push(character);
-        used += columns;
-    }
-    row.push('…');
-    row
+fn fit(text: &str, width: usize) -> String {
+    Line::plain(text).truncate_with_ellipsis(width).text()
 }
 
 impl View {
@@ -394,7 +367,27 @@ mod tests {
             }
             view.key(KeyCode::Right, 24, 8);
         }
-        assert_eq!(rows.concat(), text.replace('\n', ""));
+        // Word wrapping may drop the separator space at a row break.
+        let non_space = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(non_space(&rows.concat()), non_space(&text));
+    }
+
+    // Catches: scalar-based wrapping and fitting split a joined emoji.
+    #[test]
+    fn setup_wraps_and_clips_at_whole_graphemes() {
+        let title = "abcdefghijklmnopqrs👩‍💻";
+        let label = "abcdefghijklmn\u{200b}e\u{301}👩‍💻rest";
+        let mut view = View::new(title, &[label.into()], false);
+        let frame = view.render(20, 8).unwrap();
+        assert_eq!(
+            &frame[..4],
+            [
+                "abcdefghijklmnopqrs",
+                "👩‍💻",
+                "",
+                "> abcdefghijklmn\u{200b}e\u{301}…"
+            ]
+        );
     }
 
     // Catches: confirmation defaults to Yes, or accepts Yes before the end of

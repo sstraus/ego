@@ -122,6 +122,7 @@ fn private_directory_symlink_is_refused_and_target_stays_empty() {
 /// reaches the typed error's Display or Debug.
 #[test]
 fn storage_error_text_never_reaches_the_typed_error() {
+    // The error must contain the actual private write payload, which the path-only fault hook does not receive.
     struct Leaky;
     impl StoreIo for Leaky {
         fn open_private_log(

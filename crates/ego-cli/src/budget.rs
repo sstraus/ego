@@ -1,7 +1,7 @@
 //! `--budget`: the one place a ceiling written on a command line becomes a
 //! ceiling the run can be stopped by.
 //!
-//! `CLI.md` §3 spells it as "'2.5$' or '400k' tokens → exit 5 when hit", which
+//! `CLI.md`  spells it as "'2.5$' or '400k' tokens → exit 5 when hit", which
 //! is two ceilings in one flag, and they are enforced in two places for a
 //! reason that is not going to change:
 //!
@@ -14,7 +14,7 @@
 //!
 //! ## Where a ceiling comes from
 //!
-//! Not from here. `docs/internals/decisions/2026-08-21-a-run-with-no-ceiling.md` §4:
+//! Not from here. `ARCHITECTURE.md`:
 //! `CLI.md:296-299` makes an administrator's `/etc/ego/config.toml` "the only
 //! source of ceilings", so `--budget` is not parsed on the side — it is
 //! written into the flags layer (`config::flags_layer`) as the `budget` key
@@ -67,7 +67,7 @@ use ego_tools::store::StoreIo;
 /// `CeilingEffect::Binds`, so a run under a reduced ceiling says which figure
 /// binds and which one was asked for.
 ///
-/// `CLI.md` §7: hard ceilings come only from an administrator's `/etc/ego`,
+/// `CLI.md` : hard ceilings come only from an administrator's `/etc/ego`,
 /// and "ego itself imposes none". Until `Ledger::Unlimited` existed the
 /// honest-sounding way to impose nothing was the largest amount `Amount` can
 /// represent, which made "nobody set a budget" indistinguishable from

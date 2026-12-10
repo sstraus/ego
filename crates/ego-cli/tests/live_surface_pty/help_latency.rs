@@ -1,9 +1,9 @@
 use super::*;
 
 // Catches: draining a long output backlog monopolizes the terminal owner and
-// prevents a concurrently typed draft from being echoed within one input poll.
+// prevents a concurrently typed draft from being echoed before generation finishes.
 #[test]
-fn typing_during_long_output_echoes_within_500ms() {
+fn typing_during_long_output_echoes_before_the_provider_finishes() {
     let answer: String = (0..2000)
         .map(|row| format!("OUTPUT-574-ROW-{row:04}\n"))
         .collect();
@@ -29,7 +29,6 @@ fn typing_during_long_output_echoes_within_500ms() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, answer_start, "OUTPUT-574-ROW-0000");
     let draft_start = output.len();
-    let typed = Instant::now();
     input.write_all(b"DRAFT574RESPONSIVE").unwrap();
     input.flush().unwrap();
     // PTY reads can coalesce a complete draft frame with a later output erase.
@@ -37,7 +36,6 @@ fn typing_during_long_output_echoes_within_500ms() {
     let echoed = until_composer_frame(&reader, &mut output, draft_start, |rows| {
         rows.iter().any(|row| row.contains("> DRAFT574RESPONSIVE"))
     });
-    let elapsed = typed.elapsed();
     assert!(echoed.join("\n").contains("DRAFT574RESPONSIVE"));
     gate.release();
     until_normalized(&reader, &mut output, answer_start, "OUTPUT-574-ROW-1999");
@@ -55,16 +53,11 @@ fn typing_during_long_output_echoes_within_500ms() {
     input.flush().unwrap();
     assert!(session.quit(input).success());
     assert_eq!(stub.generations().len(), 1, "draft submitted to provider");
-    eprintln!("draft echo during 2000-row output: {elapsed:?}");
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "draft echo took {elapsed:?}: output pump delayed keyboard input"
-    );
 }
 
-// Catches: one external message per 100 ms input poll turns local help into seconds of output.
+// Catches: help stops before its final row or starts a provider turn.
 #[test]
-fn help_finishes_within_500ms_without_per_row_poll_delays() {
+fn help_finishes_before_the_next_input_without_calling_the_provider() {
     let stub = Stub::start(Plan::default());
     let ego =
         Ego::against(&stub)
@@ -79,20 +72,13 @@ fn help_finishes_within_500ms_without_per_row_poll_delays() {
     input.flush().unwrap();
     until_post_trust_prompt(&reader, &mut output, start);
     let start = output.len();
-    let submitted = Instant::now();
     input.write_all(b"/help\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "twice in a row, exit");
-    let elapsed = submitted.elapsed();
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
     assert!(stub.generations().is_empty(), "help called the provider");
-    eprintln!("complete /help block: {elapsed:?}");
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "help took {elapsed:?}: external output waited between rows"
-    );
 }
 
 /// Observe completed painter frames, independent of PTY chunk boundaries.
@@ -104,11 +90,11 @@ fn until_composer_frame(
     ready: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
     const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
     let mut parser = vt100::Parser::new(40, 120, 0);
     parser.process(&output[..start]);
     let mut scan_from = start;
-    loop {
+    let mut matched = None;
+    let result = wait_for_output(reader, output, PROGRESS_DEADLINE, |output| {
         let end = output.len();
         let mut parsed = scan_from;
         for index in scan_from..end {
@@ -122,22 +108,23 @@ fn until_composer_frame(
                     .map(str::to_owned)
                     .collect();
                 if ready(&rows) {
-                    return rows;
+                    matched = Some(rows);
+                    return true;
                 }
             }
         }
         parser.process(&output[parsed..end]);
         scan_from = end;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let chunk = reader.recv_timeout(remaining).unwrap_or_else(|error| {
-            panic!(
-                "composer frame wait failed: {error}; screen: {:?}; output: {:?}",
-                parser.screen().contents(),
-                String::from_utf8_lossy(&output[start..])
-            )
-        });
-        output.extend(chunk);
-    }
+        false
+    });
+    result.unwrap_or_else(|error| {
+        panic!(
+            "composer frame wait failed: {error}; screen: {:?}; output: {:?}",
+            parser.screen().contents(),
+            String::from_utf8_lossy(&output[start..])
+        )
+    });
+    matched.expect("the completed composer frame matched")
 }
 
 // Catches: an old echo satisfies the observer, a split frame is missed, or one

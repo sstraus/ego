@@ -4,20 +4,21 @@
 //! `web_search_external` is added when its backend is configured, and `image_gen` when
 //! `OPENAI_API_KEY` is set.
 //!
-//! See `docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` and
-//! `docs/internals/decisions/2026-08-21-three-tools-on-a-real-filesystem.md`.
+//! See `docs/guides/sessions.md` and
+//! `docs/guides/tools.md`.
 //! Listing, searching and reading prepare distinct authorities: a `glob` that
 //! prepared `Op::Read` over its root would gain access to every byte after
 //! asking only for names.
 //!
 //! `write` declares a mutation. `edit` declares both a read and a write of the
 //! same file; policy must authorize both effects before execution. See
-//! `docs/internals/decisions/2026-08-23-an-edit-is-two-authorities-and-a-conditional-write.md`.
+//! `docs/guides/permissions.md`.
 //!
 //! Filesystem tools receive `GuardedIo`, not an unrestricted `Fs`; the guarded
 //! filesystem re-resolves and re-checks paths before touching them. Process,
 //! evidence and web operations use the corresponding guarded ports.
 
+mod batch_write;
 mod edit;
 mod exec;
 mod exec_cancel;
@@ -40,13 +41,13 @@ pub use exec_monitor::{ExecMonitorParams, ExecMonitorTool};
 pub use exec_status::{ExecStatusParams, ExecStatusTool};
 pub use glob::{GlobParams, GlobTool};
 pub use grep::{GrepParams, GrepTool};
-pub use image_gen::{ImageGen, ImageGenParams, SubscriptionAccess, SubscriptionRoute};
+pub use image_gen::{ImageGen, ImageGenParams, SubscriptionAccess};
 pub use notebook_edit::{NotebookEditParams, NotebookEditTool};
 pub use read::{ReadParams, ReadTool};
 pub use read_tool_result::{ReadToolResult, ReadToolResultParams};
 pub use web::{
-    ExaSearch, HostedWebSearch, SearchBackend, WebFetch, WebFetchParams, WebSearch,
-    WebSearchParams, default_web_search, selected_web_search,
+    ExaSearch, HostedWebSearch, WebFetch, WebFetchParams, WebSearch, WebSearchParams,
+    default_web_search, selected_web_search,
 };
 pub use write::{WriteParams, WriteTool};
 

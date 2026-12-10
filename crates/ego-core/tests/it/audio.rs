@@ -133,6 +133,7 @@ fn queued_audio_metadata_and_gc_roots_survive_event_roundtrip() {
             text: String::new(),
             images: Vec::new(),
             audio: vec![audio.clone()],
+            skill: None,
         },
     };
     let decoded: DomainEvent =

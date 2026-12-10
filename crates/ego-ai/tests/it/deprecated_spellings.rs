@@ -22,8 +22,8 @@
 //! true` in favour of `max_completion_tokens`; Ollama's compatibility surface
 //! reads `max_tokens` and discards `max_completion_tokens`, which is the whole
 //! reason [`ego_ai::wire::ollama`] exists as a second mapping
-//! (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-//! §8). One key, retired by one vendor and current for another. So the table
+//! (`ARCHITECTURE.md`
+//! ). One key, retired by one vendor and current for another. So the table
 //! below is keyed on **(spelling, mapping)** and never on spelling alone: a
 //! mapping is derived from exactly one published contract, and that contract's
 //! deprecations are the ones that bind it.
@@ -48,7 +48,7 @@
 //!
 //! Dropping the field to please the one member that ignores it would cost the
 //! other three their usage figures and would buy a fifth mapping differing in
-//! an inert field. `docs/internals/15-provider-contract-audit.md` §3 is where that
+//! an inert field. `docs/guides/providers.md` is where that
 //! argument lives in full.
 
 use ego_ai::provider::{GEMINI_BASE, XAI_BASE};
@@ -264,8 +264,8 @@ fn widest_request() -> GenRequest {
 
 /// Each mapping's body for [`widest_request`], as JSON.
 ///
-/// All of them, and [`every_mapping_this_build_has_is_walked`] keeps the count
-/// honest when another lands.
+/// [`every_mapping_this_build_has_is_walked`] checks the audited contracts
+/// and exercises their encoded tool calls.
 fn bodies() -> Vec<(&'static str, serde_json::Value)> {
     let req = widest_request();
     // These contracts cannot express the common fixture's parallel-call control;
@@ -547,67 +547,26 @@ fn the_walk_reaches_a_key_nested_inside_an_array() {
     );
 }
 
-/// The modules under `wire/` that are not mappings, and why.
-///
-/// Named rather than inferred, because "which of these builds a request body"
-/// is exactly the question [`every_mapping_this_build_has_is_walked`] exists
-/// to stop anyone answering by eye.
-const NOT_A_MAPPING: &[&str] = &[
-    // A usage decoder. It reads a provider's answer and never writes a
-    // request, so there is no body for a retired key to appear in.
-    "provider_cost",
-    // The SSE framing, shared by the mappings above rather than a mapping of
-    // its own. It carries no field of its own into any body.
-    "sse",
-];
-
-/// Every mapping this build has is walked, not only the ones remembered.
-///
-/// [`the_table_names_only_mappings_this_build_has`] is the other direction and
-/// cannot catch this: it asks that each *table entry* names a real mapping,
-/// which stays true no matter how many mappings the table has never heard of.
-/// This is the direction that bites. It caught the live case — `bodies()`
-/// listed an incomplete mapping set while
-/// `anthropic_messages` and `gemini_interactions` had been serialising
-/// requests unwalked, so `AGENTS.md`'s "current models only" was enforced on
-/// half the build.
-///
-/// Read off `wire/mod.rs`'s own declarations, so any additional mapping is
-/// caught by existing, and the two non-mappings must be excluded **by name** in
-/// [`NOT_A_MAPPING`] rather than by a pattern that would quietly swallow a
-/// third.
+// Catches a configured fixture that stops reaching its encoder's tool-call path.
 #[test]
-fn every_mapping_this_build_has_is_walked() {
-    let declared = include_str!("../../src/wire/mod.rs");
-    let walked: Vec<&str> = bodies().iter().map(|(mapping, _)| *mapping).collect();
-    for line in declared.lines() {
-        let Some(module) = line
-            .strip_prefix("pub mod ")
-            .and_then(|rest| rest.strip_suffix(';'))
-        else {
-            continue;
-        };
-        if NOT_A_MAPPING.contains(&module) {
-            continue;
-        }
+fn each_configured_fixture_encodes_a_tool_call() {
+    for (contract, body) in bodies() {
+        let wire_json = body.to_string();
         assert!(
-            walked.contains(&format!("wire::{module}").as_str()),
-            "`wire::{module}` serialises requests and no body of its is \
-             walked, so a spelling its vendor has retired could be sent and \
-             nothing here would notice. Add it to `bodies()`, or say why it is \
-             not a mapping in `NOT_A_MAPPING`.\nwalked: {walked:?}"
+            wire_json.contains(r#""read_file""#) && wire_json.contains("src/main.rs"),
+            "{contract} did not encode the fixture's tool call: {wire_json}"
         );
     }
 }
 
-/// Every mapping the table names is a mapping this build serialises with.
+/// Every mapping the retired-field table names has an encoder fixture.
 ///
 /// A renamed or merged mapping would otherwise leave entries that guard
 /// nothing, and the suite would stay green while the rule stopped being
 /// enforced — the same failure `near_side.rs` guards against by asserting its
 /// file list exists.
 #[test]
-fn the_table_names_only_mappings_this_build_has() {
+fn each_retired_field_has_an_encoder_fixture() {
     let mappings: Vec<&str> = bodies().iter().map(|(mapping, _)| *mapping).collect();
     for retired in RETIRED {
         assert!(

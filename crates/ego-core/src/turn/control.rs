@@ -69,6 +69,11 @@ pub(crate) enum ControlIntent {
     Submit {
         text: String,
         images: SubmissionImages,
+        skill: Option<crate::event::domain::QueuedSkill>,
+        reply: oneshot::Sender<Result<QueueStatus, ControlError>>,
+    },
+    SubmitHostCommand {
+        command: crate::event::domain::QueuedHostCommand,
         reply: oneshot::Sender<Result<QueueStatus, ControlError>>,
     },
     Interrupt {
@@ -154,7 +159,18 @@ impl InteractiveIngress {
         text: String,
         images: Vec<ImageRef>,
     ) -> Result<QueueStatus, ControlError> {
-        self.submit_images(text, SubmissionImages::Published(images))
+        self.submit_images(text, SubmissionImages::Published(images), None)
+            .await
+    }
+
+    /// Accept one user skill command. It keeps its FIFO position but runs as
+    /// its own turn instead of steering the running one.
+    pub async fn submit_skill(
+        &self,
+        text: String,
+        skill: crate::event::domain::QueuedSkill,
+    ) -> Result<QueueStatus, ControlError> {
+        self.submit_images(text, SubmissionImages::Published(Vec::new()), Some(skill))
             .await
     }
 
@@ -164,7 +180,7 @@ impl InteractiveIngress {
         text: String,
         images: Vec<Image>,
     ) -> Result<QueueStatus, ControlError> {
-        self.submit_images(text, SubmissionImages::Inline(images))
+        self.submit_images(text, SubmissionImages::Inline(images), None)
             .await
     }
 
@@ -172,6 +188,7 @@ impl InteractiveIngress {
         &self,
         text: String,
         images: SubmissionImages,
+        skill: Option<crate::event::domain::QueuedSkill>,
     ) -> Result<QueueStatus, ControlError> {
         let (reply, answer) = oneshot::channel();
         let mut sender = self.sender.lock().await;
@@ -182,8 +199,27 @@ impl InteractiveIngress {
             .send(ControlIntent::Submit {
                 text,
                 images,
+                skill,
                 reply,
             })
+            .await
+            .map_err(|_| ControlError::Closed)?;
+        drop(sender);
+        answer.await.map_err(|_| ControlError::Closed)?
+    }
+
+    /// Accept a host action into the same durable queue as typed input.
+    pub async fn submit_host_command(
+        &self,
+        command: crate::event::domain::QueuedHostCommand,
+    ) -> Result<QueueStatus, ControlError> {
+        let (reply, answer) = oneshot::channel();
+        let mut sender = self.sender.lock().await;
+        if !self.admission.open.load(Ordering::Acquire) {
+            return Err(ControlError::Closed);
+        }
+        sender
+            .send(ControlIntent::SubmitHostCommand { command, reply })
             .await
             .map_err(|_| ControlError::Closed)?;
         drop(sender);

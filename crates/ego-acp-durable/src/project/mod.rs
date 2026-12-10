@@ -44,7 +44,7 @@
 //! as a diff in one function, not both.
 //!
 //! Which of the two a connection calls is decided by
-//! [`negotiate`](crate::negotiate::negotiate), and that is the whole reason
+//! [`negotiate`](ego_acp::negotiate::negotiate), and that is the whole reason
 //! the negotiated version must be a decision rather than an echo.
 //!
 //! ## Stateless mapping and live notification sequence
@@ -183,9 +183,9 @@
 //!
 //! ## Notices are never message chunks
 //!
-//! Every ego notice — cost anomaly, hook error, replayed failure, execution
-//! policy notice and out-of-turn card — goes through `notice_v1`, a
-//! `session_info_update` carrying `_meta["it.straus.ego/notice"]`. A notice in
+//! V1 notices (cost anomalies, hook errors, replayed failures and execution
+//! policy notices) go through `notice_v1`, a `session_info_update` carrying
+//! `_meta["it.straus.ego/notice"]`. A notice in
 //! `agent_message_chunk` is joined to the model's answer by any client that
 //! reads the answer from those chunks (story 1202-c67e). v2 has a standard
 //! `notice` update instead, built in `v2_notice`.
@@ -207,7 +207,7 @@
 //!   by [`idle_v2`], so `project_v2` maps this event to nothing as well.
 
 use agent_client_protocol_schema::{IndexMap, v1, v2};
-use ego_core::cost::{CostAttribution, CostDelta, Money};
+use ego_core::cost::Money;
 use ego_core::event::domain::ExitReason;
 use ego_core::event::id::ItemId;
 use ego_core::generator::capabilities::ModelCapabilities;
@@ -215,12 +215,12 @@ use ego_core::public::{ItemKind, PublicEvent};
 use ego_core::run::{DeniedBy, RunTermination};
 use ego_core::session_lifecycle::ReplayFrame;
 use ego_core::state::SessionState;
-use serde::Serialize;
 use std::path::PathBuf;
 
 mod child;
 mod notice;
 mod tool;
+mod turn_failure;
 mod usage;
 mod user_message;
 mod v1_projection;
@@ -228,6 +228,7 @@ mod v2_live;
 mod v2_notice;
 mod v2_plan;
 mod v2_projection;
+mod v2_replay;
 mod v2_session_info;
 mod v2_subagent;
 mod v2_terminal;
@@ -236,6 +237,8 @@ mod v2_tool;
 pub use child::*;
 pub use notice::*;
 pub(crate) use tool::*;
+pub(crate) use turn_failure::failure_kind;
+pub use turn_failure::turn_failure_kind;
 pub use usage::*;
 pub use user_message::*;
 pub use v1_projection::*;
@@ -243,6 +246,7 @@ pub use v2_live::*;
 pub use v2_notice::*;
 pub use v2_plan::*;
 pub use v2_projection::*;
+pub use v2_replay::*;
 pub use v2_session_info::*;
 pub use v2_subagent::*;
 pub(crate) use v2_terminal::*;

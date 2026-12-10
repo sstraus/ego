@@ -33,7 +33,7 @@ pub fn same_repository_roots(workspace: &Path) -> Vec<CanonPath> {
     }
     roots.sort();
     roots.dedup();
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
+    let home = crate::paths::user_home().ok();
     roots
         .into_iter()
         .filter(|root| {

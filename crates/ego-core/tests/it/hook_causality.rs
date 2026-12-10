@@ -1,6 +1,6 @@
 //! contracts for closed hook-owner causality and durable journal links.
 
-use std::sync::Mutex;
+use crate::support::{fixed_clock::FixedClock, hook_journal::HookJournal};
 
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::hook::{
@@ -8,72 +8,13 @@ use ego_core::event::hook::{
     HookOccurrenceOwner, HookOutcome, HookPlan, HookPlanEntry, HookResult, HookSubject,
 };
 use ego_core::event::id::{EventId, ItemId, Producer, Seq, SessionId, TurnId};
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::hook::HookStartedEvidence;
-use ego_core::run::{RunAppend, RunRevision};
 use ego_core::sink::CollectingSink;
 use ego_core::state::{RefusalReason, SessionState};
-use ego_core::store::session_store::{SessionEntry, SessionMeta, SessionStore, StoreError};
 use ego_core::turn::Journal;
-use futures::stream::BoxStream;
 
-#[derive(Default)]
-struct Store {
-    events: Mutex<Vec<DomainEvent>>,
-}
-
-impl Store {
-    fn events(&self) -> Vec<DomainEvent> {
-        self.events.lock().expect("journal events").clone()
-    }
-}
-
-impl SessionStore for Store {
-    fn append(&self, _id: &SessionId, event: &DomainEvent) -> Result<(), StoreError> {
-        self.events
-            .lock()
-            .expect("journal events")
-            .push(event.clone());
-        Ok(())
-    }
-
-    fn read(
-        &self,
-        _id: &SessionId,
-    ) -> Result<BoxStream<'static, Result<SessionEntry, StoreError>>, StoreError> {
-        let events = self
-            .events
-            .lock()
-            .expect("journal events")
-            .iter()
-            .cloned()
-            .map(|event| Ok(SessionEntry::Event(event)))
-            .collect::<Vec<_>>();
-        Ok(Box::pin(futures::stream::iter(events)))
-    }
-
-    fn compare_and_append_run(
-        &self,
-        _session: &SessionId,
-        _expected_revision: Option<RunRevision>,
-        _transaction: ego_core::run::RunTransaction,
-    ) -> Result<RunAppend, StoreError> {
-        panic!("run transactions are outside this hook fixture")
-    }
-
-    fn list(&self) -> Result<Vec<SessionMeta>, StoreError> {
-        panic!("session listing is outside this hook fixture")
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(79_000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(79_000);
 
 fn event(
     turn: TurnId,
@@ -320,8 +261,8 @@ fn durable_start_and_settlement_repeat_reached_turn_item_and_parent_chain() {
     let item = ItemId::new();
     let hook = HookId::parse(&format!("h1:{}", "b".repeat(64))).expect("valid hook id");
     let invocation = HookInvocationId::new();
-    let store = Store::default();
-    let clock = FixedClock;
+    let store = HookJournal::default();
+    let clock = CLOCK;
     let sink = CollectingSink::new();
     let mut journal = Journal::new(
         session,

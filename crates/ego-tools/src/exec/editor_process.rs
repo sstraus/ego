@@ -52,6 +52,8 @@ impl std::fmt::Display for EditorProcessError {
 
 impl std::error::Error for EditorProcessError {}
 
+// An inherited-terminal editor has no output pumps to drain. Keep terminal
+// restoration after tree cleanup and preserve the original error if cleanup fails.
 enum Settlement {
     Exited(ExitStatus),
     Failed(EditorProcessError),

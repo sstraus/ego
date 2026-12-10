@@ -74,10 +74,10 @@ pub(super) fn admit(
 ) -> Result<Option<Confinement>, crate::cli::UsageError> {
     let (start, human_seat) = match driver {
         super::Driver::Once => (StartKind::Direct, None),
-        super::Driver::Interactive { seat, .. } if seat.has_human() => {
+        super::Driver::Interactive(super::InteractiveDriver { seat, .. }) if seat.has_human() => {
             (StartKind::InteractiveHuman, Some(seat))
         }
-        super::Driver::Interactive { .. } => (StartKind::InteractiveNoHuman, None),
+        super::Driver::Interactive(_) => (StartKind::InteractiveNoHuman, None),
     };
     match decide(AdmissionInput {
         start,

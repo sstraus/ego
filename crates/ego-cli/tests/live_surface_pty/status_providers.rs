@@ -1,5 +1,15 @@
 use super::*;
 
+fn shell_path(path: &std::path::Path) -> String {
+    let path = path.to_str().expect("fixture path");
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
 // Catches: terminal redraws rerun external commands or cache unsafe terminal controls.
 #[test]
 fn status_provider_runs_once_per_epoch_not_on_help_or_resize() {
@@ -19,9 +29,9 @@ fn status_provider_runs_once_per_epoch_not_on_help_or_resize() {
     let marker = ego.workspace_path().join("provider-runs");
     let command = format!(
         "printf x >> {}; printf 'PROVIDER-VALUE\\033[2J'",
-        marker.display()
+        shell_path(&marker)
     );
-    let argv = serde_json::to_string(&["/bin/sh", "-c", &command]).unwrap();
+    let argv = serde_json::to_string(&["sh", "-c", &command]).unwrap();
     ego.home_file(
         "config.toml",
         &format!("[ui.statusline.providers.build]\nargv={argv}\ntimeout_ms=1000\n"),
@@ -37,7 +47,6 @@ fn status_provider_runs_once_per_epoch_not_on_help_or_resize() {
     assert_eq!(std::fs::read(&marker).unwrap(), b"x");
     let resize_start = output.len();
     session
-        .pair
         .master
         .resize(PtySize {
             rows: 24,
@@ -79,8 +88,8 @@ fn status_provider_timeout_kills_the_command_and_keeps_the_composer_usable() {
         .env("TERM", "xterm-256color");
     ego.file("AGENTS.md", "# status timeout fixture\n");
     let marker = ego.workspace_path().join("should-not-finish");
-    let command = format!("/bin/sleep 5; printf finished > {}", marker.display());
-    let argv = serde_json::to_string(&["/bin/sh", "-c", &command]).unwrap();
+    let command = format!("/bin/sleep 5; printf finished > {}", shell_path(&marker));
+    let argv = serde_json::to_string(&["sh", "-c", &command]).unwrap();
     ego.home_file(
         "config.toml",
         &format!("[ui.statusline.providers.slow]\nargv={argv}\ntimeout_ms=20\n"),
@@ -117,8 +126,8 @@ fn status_provider_obeys_plan_policy_without_spawning() {
         .env("TERM", "xterm-256color");
     ego.file("AGENTS.md", "# status policy fixture\n");
     let marker = ego.workspace_path().join("must-not-run");
-    let command = format!("printf ran > {}", marker.display());
-    let argv = serde_json::to_string(&["/bin/sh", "-c", &command]).unwrap();
+    let command = format!("printf ran > {}", shell_path(&marker));
+    let argv = serde_json::to_string(&["sh", "-c", &command]).unwrap();
     ego.home_file(
         "config.toml",
         &format!("[ui.statusline.providers.denied]\nargv={argv}\n"),

@@ -51,7 +51,6 @@ fn attached_child_submission_restores_parked_prompt_without_another_ctrl_s() {
     input.write_all(b"parked child prompt\x13").unwrap();
     input.flush().unwrap();
     until_draft_ready(&reader, &mut output, stash_start);
-    drain_until_quiet(&reader, &mut output);
     let submit_start = output.len();
     input.write_all(b"send child prompt\r").unwrap();
     input.flush().unwrap();
@@ -75,7 +74,7 @@ fn child_tool_calls_share_one_task_header_and_keep_output_width() {
         completions: vec![
             Reply::Sse(tool_call("task1", "task", &serde_json::json!({"name": label, "prompt": "Read calc.py then print three progress lines"}).to_string())),
             Reply::Sse(tool_call("read1", "read", r#"{"files":[{"path":"calc.py"}]}"#)),
-            Reply::Sse(tool_call("exec1", "exec", r#"{"argv":["printf","TASK-535-one\nTASK-535-two\nTASK-535-three\n"]}"#)),
+            Reply::Sse(tool_call("exec1", "exec", r#"{"argv":["printf","TASK-535-one\\nTASK-535-two\\nTASK-535-three\\n"]}"#)),
             Reply::Sse(text("child final")),
             Reply::Sse(text("TASK-535-DONE")),
         ],
@@ -105,14 +104,14 @@ fn child_tool_calls_share_one_task_header_and_keep_output_width() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "TASK-535-DONE");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (40, 80), |screen| {
+        screen.contains(&format!("↳ task {label}"))
+            && screen.contains("✓ $ printf")
+            && ["TASK-535-one", "TASK-535-two", "TASK-535-three"]
+                .iter()
+                .all(|tail| screen.contains(tail))
+    });
     let rows = screen_rows(&output, 40, 80);
-    if let Some(directory) = std::env::var_os("EGO_535_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("task.ansi"), &output).unwrap();
-        std::fs::write(directory.join("task.json"), b"{\"rows\":40,\"cols\":80}").unwrap();
-    }
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
@@ -183,27 +182,8 @@ fn running_child_activity_is_cyan_and_retires_without_corrupting_the_composer() 
         ]);
     ego.file("AGENTS.md", "# child activity fixture\n");
     ego.file("ledger.txt", "usage ledger\n");
-    // Native evidence uses a copied binary, never a shared build target while it builds.
-    let program = std::env::var_os("EGO_643_BIN");
-    let command = program.as_ref().map_or_else(
-        || ego.pty_command(),
-        |path| ego.pty_command_with_program(path),
-    );
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-    let child = pair.slave.spawn_command(command).unwrap();
-    let (mut input, responder, writer_join) = writer_owner(pair.master.take_writer().unwrap());
-    let (reader, reader_join) = stream_with_screen(
-        pair.master.try_clone_reader().unwrap(),
-        responder,
-        Some((24, 80)),
-    );
+    let command = ego.pty_command();
+    let (session, mut input, reader) = PtySession::start_command(command, 24, 80, Some((24, 80)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     input.write_all(b"yes\r").unwrap();
@@ -213,31 +193,23 @@ fn running_child_activity_is_cyan_and_retires_without_corrupting_the_composer() 
     input.write_all(b"inspect with a child\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "Responding");
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (24, 80), |screen| {
+        screen.contains("requested: task")
+            && screen.contains("Working")
+            && screen.contains("○ Inspect ledger")
+            && screen.contains("· ↓ 4 tokens")
+    });
     let live = output.clone();
     gate.release();
     until_normalized(&reader, &mut output, start, "PARENT-643-DONE");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (24, 80), |screen| {
+        screen.contains("PARENT-643-DONE") && !screen.contains("○ Inspect ledger")
+    });
     let settled = output.clone();
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
-    assert!(bounded_exit(child).success());
-    drop(input);
-    drop(pair);
-    reader_join.join().unwrap();
-    writer_join.join().unwrap();
-    if let Some(directory) = std::env::var_os("EGO_643_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("live.ansi"), &live).unwrap();
-        std::fs::write(directory.join("settled.ansi"), &settled).unwrap();
-        std::fs::write(
-            directory.join("geometry.json"),
-            b"{\"rows\":24,\"cols\":80}",
-        )
-        .unwrap();
-    }
+    assert!(session.finish(input, PROGRESS_DEADLINE, &output).success());
     let mut screen = vt100::Parser::new(24, 80, 0);
     screen.process(&live);
     let visible = screen.screen().contents();
@@ -247,7 +219,7 @@ fn running_child_activity_is_cyan_and_retires_without_corrupting_the_composer() 
         .position(|row| row.contains("○ Inspect ledger"))
         .expect(&visible);
     assert!(
-        rows[index].contains("Responding") && rows[index].ends_with("· ↓ 4 tokens"),
+        rows[index].contains("Responding") && rows[index].trim_end().ends_with("· ↓ 4 tokens"),
         "{visible}"
     );
     // The running task tool keeps its own command row under Working.
@@ -267,7 +239,9 @@ fn running_child_activity_is_cyan_and_retires_without_corrupting_the_composer() 
             .cell(physical_row as u16, 0)
             .unwrap()
             .fgcolor(),
-        vt100::Color::Rgb(0, 255, 255)
+        vt100::Color::Rgb(0, 255, 255),
+        "child colour; raw: {:?}",
+        String::from_utf8_lossy(&live)
     );
     screen.process(&settled[live.len()..]);
     assert!(
@@ -325,26 +299,8 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
         ]);
     ego.file("AGENTS.md", "# durable activity fixture\n");
     ego.file("ledger.txt", "usage ledger\n");
-    let program = std::env::var_os("EGO_644_BIN");
-    let command = program.as_ref().map_or_else(
-        || ego.pty_command(),
-        |path| ego.pty_command_with_program(path),
-    );
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-    let child = pair.slave.spawn_command(command).unwrap();
-    let (mut input, responder, writer_join) = writer_owner(pair.master.take_writer().unwrap());
-    let (reader, reader_join) = stream_with_screen(
-        pair.master.try_clone_reader().unwrap(),
-        responder,
-        Some((24, 100)),
-    );
+    let command = ego.pty_command();
+    let (session, mut input, reader) = PtySession::start_command(command, 24, 100, Some((24, 100)));
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     input.write_all(b"yes\r").unwrap();
@@ -355,12 +311,6 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "PARENT-644-DONE");
     until_normalized(&reader, &mut output, start, "qwen3 · off · yolo");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while stub.generations().len() < 4 && Instant::now() < deadline {
-        if let Ok(bytes) = reader.recv_timeout(Duration::from_millis(100)) {
-            output.extend(bytes);
-        }
-    }
     // Idle replaces Working with the status row via an indicator-only paint,
     // not necessarily a full composer redraw. Inspect the complete screen
     // after each cursor-restoring paint following the answer. A received child
@@ -369,7 +319,13 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
     let deadline = Instant::now() + PROGRESS_DEADLINE;
     loop {
         let rows = screen_rows(&output, 24, 100);
-        let complete = output.ends_with(b"\x1b[?25h\x1b[?2026l");
+        let complete = if cfg!(windows) {
+            // Native captures restore the cursor before an optional SGR reset;
+            // the host does not preserve the Unix synchronized-update suffix.
+            output.ends_with(b"\x1b[?25h") || output.ends_with(b"\x1b[?25h\x1b[m")
+        } else {
+            output.ends_with(b"\x1b[?25h\x1b[?2026l")
+        };
         if complete
             && rows.iter().any(|row| row.contains("qwen3 · off · yolo"))
             && !rows.iter().any(|row| row.contains("Working"))
@@ -383,7 +339,12 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let chunk = reader.recv_timeout(remaining).expect("idle status paint");
+        let chunk = reader.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!(
+                "idle status paint: {error}; rows: {rows:?}; raw: {:?}",
+                String::from_utf8_lossy(&output)
+            )
+        });
         output.extend(chunk);
     }
     // Child progress is deliberately not parent transcript. Probe with editing input
@@ -391,49 +352,38 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
     let composer_cycle = output.len();
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
-    let draft_start = output.len();
+    settle_for_absence(&reader, &mut output);
     input.write_all(b"DRAFT-644").unwrap();
     input.flush().unwrap();
     // A quiet window alone can close before the draft echo under load.
-    until_normalized(&reader, &mut output, draft_start, "DRAFT-644");
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (24, 100), |screen| {
+        screen.contains("> DRAFT-644")
+            && screen.contains("○ Inspect durable")
+            && !screen.contains("Working")
+    });
     let live = output.clone();
-    // Always release the provider before assertions so a failed RED cannot leak a child.
+    // Native idle can arrive before the composer is repainted. Wait for both
+    // the retirement signal and the restored draft on the current screen.
     gate.release();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
     loop {
-        if let Ok(bytes) = reader.recv_timeout(Duration::from_millis(100)) {
-            output.extend(bytes);
-        }
         let visible = screen_rows(&output, 24, 100).join("\n");
-        if (!visible.contains("○ Inspect durable")
-            && String::from_utf8_lossy(&output[live.len()..]).contains("7770;state=idle"))
-            || Instant::now() >= deadline
+        if !visible.contains("○ Inspect durable")
+            && visible.contains("> DRAFT-644")
+            && String::from_utf8_lossy(&output[live.len()..]).contains("7770;state=idle")
         {
             break;
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let chunk = reader.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!("waiting for child retirement and draft restoration: {error}: {visible}")
+        });
+        output.extend(chunk);
     }
-    drain_until_quiet(&reader, &mut output);
     let settled = output.clone();
     input.write_all(b"\x15/quit\r").unwrap();
     input.flush().unwrap();
-    assert!(bounded_exit(child).success());
-    drop(input);
-    drop(pair);
-    reader_join.join().unwrap();
-    writer_join.join().unwrap();
-    if let Some(directory) = std::env::var_os("EGO_644_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("live.ansi"), &live).unwrap();
-        std::fs::write(directory.join("settled.ansi"), &settled).unwrap();
-        std::fs::write(
-            directory.join("geometry.json"),
-            b"{\"rows\":24,\"cols\":100}",
-        )
-        .unwrap();
-    }
+    assert!(session.finish(input, PROGRESS_DEADLINE, &output).success());
     // Catches: empty Enter republishes native idle while the gated child is owned.
     assert!(
         !String::from_utf8_lossy(&live[composer_cycle..]).contains("7770;state=idle"),
@@ -478,7 +428,9 @@ fn durable_child_activity_survives_parent_idle_and_retires_in_the_real_pty() {
             .cell(physical_row as u16, 0)
             .unwrap()
             .fgcolor(),
-        vt100::Color::Rgb(0, 255, 255)
+        vt100::Color::Rgb(0, 255, 255),
+        "child colour; raw: {:?}",
+        String::from_utf8_lossy(&live)
     );
     screen.process(&settled[live.len()..]);
     assert!(

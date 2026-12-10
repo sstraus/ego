@@ -52,6 +52,10 @@ pub(super) struct ResumeCommand {
     #[arg(long, value_name = "TITLE", conflicts_with_all = ["name", "goal_operation"])]
     pub(super) title: Option<String>,
 
+    /// Select the Nth session in this workspace's `ego ls` order (1 = first).
+    #[arg(long, value_name = "N", conflicts_with_all = ["title", "name", "goal_operation", "fork_for_prompt"])]
+    pub(super) rank: Option<std::num::NonZeroUsize>,
+
     /// Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout.
     #[arg(long, conflicts_with = "answers")]
     pub(super) queue: bool,
@@ -232,23 +236,32 @@ pub(super) struct ModelsCommand {
     #[command(subcommand)]
     pub(super) action: Option<ModelsSubcommand>,
 
+    #[command(flatten)]
+    pub(super) args: ModelsArgs,
+}
+
+/// The model catalogue options and the selected usage-note operation.
+#[derive(Debug, Clone, PartialEq, Eq, ClapArgs)]
+pub struct ModelsArgs {
+    #[arg(skip)]
+    pub set_purpose: Option<(String, String)>,
     /// Internal identity override.
     #[arg(long, hide = true, conflicts_with = "account")]
-    pub(super) connection: Option<String>,
+    pub connection: Option<String>,
     /// Select an account by its stable number within the provider.
     #[arg(long, value_name = "N")]
-    pub(super) account: Option<std::num::NonZeroU32>,
+    pub account: Option<std::num::NonZeroU32>,
     /// Restrict enumeration and output to one admitted provider.
     #[arg(long)]
-    pub(super) provider: Option<String>,
+    pub provider: Option<String>,
 
     /// Refresh the selected discoverable provider slices.
     #[arg(long)]
-    pub(super) refresh: bool,
+    pub refresh: bool,
 
     /// Emit the exact versioned snapshot object.
     #[arg(long)]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -273,81 +286,35 @@ pub(super) struct HooksCommand {
     pub(super) action: HooksSubcommand,
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "ego doctor",
     about = "Report a read-only redacted health snapshot of this installation.",
     disable_help_subcommand = true
 )]
-pub(super) struct DoctorCommand {
+pub struct DoctorArgs {
     /// Emit the exact versioned health snapshot.
     #[arg(long)]
-    pub(super) json: bool,
+    pub json: bool,
     /// Skip every provider network probe.
     #[arg(long)]
-    pub(super) offline: bool,
+    pub offline: bool,
     /// Probe the network reachability of each configured provider, like `doctor_network = true`.
     #[arg(long)]
-    pub(super) probe_network: bool,
+    pub probe_network: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub(super) enum HooksSubcommand {
     /// List the admitted hook catalogue without changing configuration.
-    Ls {
-        /// Emit the exact versioned hook-listing object.
-        #[arg(long)]
-        json: bool,
-    },
+    Ls(HooksArgs),
 }
 
-/// `ego acp` — the protocol, on stdio or one explicitly selected endpoint.
-#[derive(Debug, Parser)]
-#[command(
-    name = "ego acp",
-    about = "Serve the Agent Client Protocol on stdio or an endpoint.",
-    disable_help_subcommand = true
-)]
-pub(super) struct AcpCommand {
-    #[command(flatten)]
-    pub(super) places: Places,
-
-    #[command(flatten)]
-    pub(super) ceiling: Ceiling,
-
-    #[command(flatten)]
-    pub(super) shape: Shape,
-
-    /// Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list.
-    #[arg(
-        long,
-        conflicts_with_all = ["tools", "no_tools", "allow", "deny", "profile"]
-    )]
-    pub(super) exclusive_read_only: bool,
-
-    /// Keep this environment variable under --exclusive-read-only. Repeatable.
-    #[arg(long, value_name = "NAME", action = ArgAction::Append, requires = "exclusive_read_only")]
-    pub(super) env_allow: Vec<String>,
-
-    /// Serve on a socket path or address instead of stdio.
+#[derive(Debug, Clone, PartialEq, Eq, ClapArgs)]
+pub struct HooksArgs {
+    /// Emit the exact versioned hook-listing object.
     #[arg(long)]
-    pub(super) listen: Option<String>,
-
-    /// Serve on an address reachable from outside this machine.
-    #[arg(long, requires = "listen")]
-    pub(super) allow_public_bind: bool,
-
-    /// Maximum simultaneous listener connections (runtime default: 32).
-    #[arg(long, requires = "listen")]
-    pub(super) max_connections: Option<NonZeroU32>,
-
-    /// Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h).
-    #[arg(long, requires = "listen", value_parser = positive_duration)]
-    pub(super) connection_lifetime: Option<Duration>,
-
-    /// Maximum cumulative bytes read from one listener connection (runtime default: 134217728 bytes).
-    #[arg(long, requires = "listen")]
-    pub(super) max_ingress_bytes: Option<NonZeroU64>,
+    pub json: bool,
 }
 
 /// The general shape of a session: what the model may use, what it is allowed
@@ -358,7 +325,7 @@ pub(super) struct AcpCommand {
 /// opens one — a terminal run, a resumed run, a served protocol — answers them
 /// the same way or answers them wrongly. Declaring them once is what stops
 /// `ego acp` from growing a `--tools` that means something else.
-#[derive(Debug, ClapArgs)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, ClapArgs)]
 pub(super) struct Shape {
     /// Grant reads of one existing canonical absolute upload directory.
     #[arg(long, value_name = "DIR")]
@@ -419,7 +386,7 @@ pub(super) struct Shape {
 /// process that serves runs and not to the protocol it happens to speak:
 /// `ego a2a` is the same question and flattens the same two lines.
 ///
-/// `docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`
+/// `docs/guides/permissions.md`
 #[derive(Debug, ClapArgs)]
 pub(super) struct Ceiling {
     /// The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included.
@@ -1211,19 +1178,19 @@ impl clap::ValueEnum for RootAccessValue {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "ego setup",
     about = "Review provider readiness and configure saved user settings in an interactive terminal.",
     disable_help_subcommand = true
 )]
-pub(super) struct SetupCommand {
+pub struct SetupArgs {
     /// Edit one user profile rather than the base user settings.
     #[arg(long)]
-    pub(super) profile: Option<String>,
+    pub profile: Option<String>,
     /// Resolve effective settings for this workspace.
     #[arg(short = 'C', long)]
-    pub(super) directory: Option<PathBuf>,
+    pub directory: Option<PathBuf>,
 }
 
 /// Delete one stored session without taking a model turn.

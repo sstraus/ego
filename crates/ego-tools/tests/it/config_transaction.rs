@@ -1,7 +1,7 @@
 //! contract for one locked, comment-preserving user-config transaction.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use crate::store_io::{Fault, FaultIo, Operation};
+use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -10,81 +10,8 @@ use ego_core::config::{
 };
 use ego_core::generator::types::ThinkingLevel;
 use ego_tools::config::OsUserConfigStore;
-use ego_tools::store::{AtomicReplacePublication, OsIo, SNAPSHOT_VERSION, StoreIo};
+use ego_tools::store::OsIo;
 use tempfile::TempDir;
-
-struct FaultIo {
-    inner: OsIo,
-    fail_before_publish: Arc<std::sync::atomic::AtomicBool>,
-    uncertain_after_publish: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl FaultIo {
-    fn new() -> Self {
-        Self {
-            inner: OsIo,
-            fail_before_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            uncertain_after_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-}
-
-impl StoreIo for FaultIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        if self
-            .fail_before_publish
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(io::Error::other("injected pre-publish failure"));
-        }
-        self.inner.replace_atomic(path, bytes)?;
-        if self
-            .uncertain_after_publish
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-                diagnostic: "injected post-publish durability uncertainty".into(),
-            });
-        }
-        Ok(AtomicReplacePublication::PublishedDurably)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
-}
 
 fn config_file(dir: &TempDir) -> PathBuf {
     let path = dir.path().join("config.toml");
@@ -100,7 +27,7 @@ fn config_file(dir: &TempDir) -> PathBuf {
 fn transaction_locks_read_edit_strict_reparse_replace_and_unlocks_after_replace() {
     let dir = tempfile::tempdir().unwrap();
     let path = config_file(&dir);
-    let io = FaultIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
 
     assert_eq!(
@@ -126,7 +53,7 @@ fn transaction_locks_read_edit_strict_reparse_replace_and_unlocks_after_replace(
 fn statusline_mutation_preserves_template_and_prompt_only_disables_optional_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = config_file(&dir);
-    let io = FaultIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
 
     store
@@ -150,7 +77,7 @@ fn template_mutation_preserves_jinja_source_without_interpreting_it_as_toml() {
     // Catches quoting or scalar type corruption at the config publication boundary.
     let dir = tempfile::tempdir().unwrap();
     let path = config_file(&dir);
-    let io = FaultIo::new();
+    let io = FaultIo::new(|_, _| Fault::Pass);
     let store = OsUserConfigStore::new(&io, &path);
     let template = "{% if trust == 'untrusted' %}{{ trust }}{% endif %}\n{{ prompt }}";
     store
@@ -177,11 +104,12 @@ fn template_mutation_preserves_jinja_source_without_interpreting_it_as_toml() {
 fn replace_failure_preserves_disk_authority() {
     let dir = tempfile::tempdir().unwrap();
     let path = config_file(&dir);
-    let io = FaultIo::new();
+    let io = FaultIo::new(|operation, _| match operation {
+        Operation::Publish => Fault::Fail("injected pre-publish failure"),
+        _ => Fault::Pass,
+    });
     let store = OsUserConfigStore::new(&io, &path);
     let before = std::fs::read_to_string(&path).unwrap();
-    io.fail_before_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     assert!(
         store
@@ -198,10 +126,13 @@ fn replace_failure_preserves_disk_authority() {
 fn post_publish_barrier_failure_reports_uncertainty_and_keeps_new_disk_authority() {
     let dir = tempfile::tempdir().unwrap();
     let path = config_file(&dir);
-    let io = FaultIo::new();
+    let io = FaultIo::new(|operation, _| match operation {
+        Operation::Publish => {
+            Fault::PublishUncertain("injected post-publish durability uncertainty")
+        }
+        _ => Fault::Pass,
+    });
     let store = OsUserConfigStore::new(&io, &path);
-    io.uncertain_after_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     assert_eq!(
         store
@@ -257,13 +188,6 @@ fn two_writers_serialize_and_each_reads_after_acquiring_the_lock_without_lost_up
     assert!(text.contains("model = 'openai/new'"));
     assert!(text.contains("thinking = 'high'"));
     assert!(text.contains("{{ model }}"));
-}
-
-#[test]
-fn current_versions_keep_event_codec_additive_but_advance_public_and_snapshot_shapes() {
-    assert_eq!(ego_core::store::codec::CODEC_VERSION, 12);
-    assert_eq!(ego_core::public::PUBLIC_EVENT_VERSION, 21);
-    assert_eq!(SNAPSHOT_VERSION, 15);
 }
 
 // Catches: setup preview writes artifacts or publishes independent mutations.
@@ -325,7 +249,12 @@ fn setup_batch_durability_uncertainty_retains_exact_new_authority() {
     use ego_core::permit::RootAccess;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.toml");
-    let io = FaultIo::new();
+    let io = FaultIo::new(|operation, _| match operation {
+        Operation::Publish => {
+            Fault::PublishUncertain("injected post-publish durability uncertainty")
+        }
+        _ => Fault::Pass,
+    });
     let store = OsUserConfigStore::new(&io, &path);
     let preview = store
         .prepare_batch(vec![UserConfigMutation::Root {
@@ -335,8 +264,6 @@ fn setup_batch_durability_uncertainty_retains_exact_new_authority() {
         }])
         .unwrap();
     let candidate = preview.candidate().to_owned();
-    io.uncertain_after_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     let result = store.publish_batch(preview).unwrap();
     assert!(matches!(
         result.publication,

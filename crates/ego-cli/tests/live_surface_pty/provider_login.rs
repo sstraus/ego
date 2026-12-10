@@ -83,6 +83,7 @@ fn login_refuses_an_external_token_that_would_override_the_store() {
 fn browser_login_interrupt_restores_terminal_without_storing_a_token() {
     let mut lock = browser_lock();
     let _guard = lock.write().unwrap();
+    await_callback_port();
     let stub = Stub::start(Plan::default());
     let places = support::Places::new();
     places.file("AGENTS.md", "# login fixture\n");
@@ -155,6 +156,7 @@ fn login_method_escape_restores_the_prompt_without_credentials() {
 fn browser_login_saves_a_connection_without_switching_the_current_account() {
     let mut lock = browser_lock();
     let _guard = lock.write().unwrap();
+    await_callback_port();
     let stub = Stub::start(Plan {
         completions: vec![Reply::Sse(text("OAUTH-PTY-TURN"))],
         ..Plan::default()
@@ -181,9 +183,26 @@ fn browser_login_saves_a_connection_without_switching_the_current_account() {
     input.write_all(b"before login\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "OAUTH-PTY-TURN");
-    until_prompt_from(&reader, &mut output, start);
-    // The turn's status row can outlive the first prompt; login is refused until it ends.
-    drain_until_quiet(&reader, &mut output);
+    // A busy turn also paints an empty composer. Observe the latest complete
+    // frame without its busy status before submitting the idle-only command.
+    until_observed(
+        &reader,
+        &mut output,
+        start,
+        PROGRESS_DEADLINE,
+        |bytes| {
+            let Some(frame) = bytes
+                .windows(HIDE_CURSOR.len())
+                .rposition(|window| window == HIDE_CURSOR)
+                .map(|position| &bytes[position..])
+            else {
+                return false;
+            };
+            !normalized(frame).contains("Esc to interrupt")
+                && ready_prompt_count_at(frame, (30, 200)) > 0
+        },
+        || "browser login requires the completed idle composer frame".to_owned(),
+    );
     let start = output.len();
     input.write_all(b"/login anthropic\r").unwrap();
     input.flush().unwrap();
@@ -323,14 +342,45 @@ fn login_session(
     (session, input, reader, output)
 }
 
+/// Waits, under the browser lock, until the Anthropic callback port is bindable.
+/// 53692 lies inside the Linux (32768-60999) and macOS (49152-65535) ephemeral ranges,
+/// so any loopback client of a concurrent test can hold it as its local port, live or
+/// for the 60 s of TIME_WAIT after an active close. That socket has no SO_REUSEADDR,
+/// so the login listener fails with `Address already in use` and the lock cannot
+/// exclude it. The probe listener keeps new clients off the port until it is dropped,
+/// which leaves only the short gap before ego binds it.
+fn await_callback_port() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match std::net::TcpListener::bind(("127.0.0.1", 53692)) {
+            Ok(_) => return,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(error) => panic!("OAuth callback port 127.0.0.1:53692 stayed unavailable: {error}"),
+        }
+    }
+}
+
+/// The Anthropic callback port (53692) belongs to the whole host, so the lock must too:
+/// a per-run `TMPDIR` gave each concurrent test run its own lock and the runs collided
+/// on the port with `Address already in use`.
 fn browser_lock() -> fd_lock::RwLock<std::fs::File> {
+    let dir = if cfg!(unix) {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
     fd_lock::RwLock::new(
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(std::env::temp_dir().join("ego-provider-oauth-pty.lock"))
+            .open(dir.join("ego-provider-oauth-pty.lock"))
             .unwrap(),
     )
 }

@@ -83,7 +83,10 @@ impl TurnLoop<'_, '_> {
                     verifier: None,
                     session_id: self.session_id,
                     lineage_root: self.lineage_root,
-                    retention: self.config.cache,
+                    retention: profile
+                        .capabilities
+                        .cache
+                        .request_retention(self.config.cache),
                     stable_messages,
                 }),
                 model: profile.request_model.clone(),

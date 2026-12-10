@@ -26,9 +26,8 @@ python3 tools/docs/check-book.py docs/book
 The source-link checker requires Git and checks only tracked Markdown files in
 its scope. Stage new pages before running it. Ignored local records, generated
 files, and untracked drafts are excluded; tracked files remain checked even if
-a later ignore rule matches them. A link to a missing target that Git ignores,
-such as a local recording under `results/` or `.tmp/`, is skipped, because no
-checkout contains it; a force-added file under an ignore rule is still checked.
+a later ignore rule matches them. Links to the private `internals/` tree and
+links to missing targets fail, even if an ignore rule matches the target.
 
 The HTML output is `docs/book/`, which is ignored by Git. To preview locally,
 run `mdbook serve docs --hostname 127.0.0.1 --port 3000`, open the displayed
@@ -133,6 +132,10 @@ packages inherit it. Let Cargo refresh their lockfile versions; do not edit
 Keep dated captures and external dependency versions unchanged; they are
 evidence, not release declarations. Do not write new `release-notes/VERSION.md`
 files: the files for `0.3.0` to `0.4.3` remain as an archive.
+
+Prepare and publish public snapshots through the shared orchestrator
+`tools/release/snapshot.py` workflow in the maintainer checkout.
+`make release-local` installs locally; it does not publish a snapshot.
 
 The tag workflow runs the same check without `--history`, because a public
 squash snapshot carries no story IDs. It publishes the version section of

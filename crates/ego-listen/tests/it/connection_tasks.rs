@@ -63,63 +63,34 @@ async fn ordinary_handler_completion_permits_a_new_accept() {
     task.await.unwrap().unwrap();
 }
 
+// Catches a gate that admits a second accepted stream without waiting for a permit.
 #[tokio::test]
-async fn max_one_blocks_the_second_handler_until_the_first_finishes() {
+async fn max_one_blocks_the_second_connection_at_the_gate() {
     let bound = bound_loopback().await;
     let address = bound.advertised().unwrap();
     let gate =
         ConnectionGate::new(ConnectionLimits::new(1, Duration::from_secs(60), 1024).unwrap());
-    let handled = Arc::new(AtomicUsize::new(0));
-    let first_started = Arc::new(Notify::new());
-    let release_first = Arc::new(Notify::new());
-    let (stop, shutdown) = oneshot::channel::<()>();
-    let task = tokio::spawn(serve_connections(
-        bound,
-        gate,
-        {
-            let handled = Arc::clone(&handled);
-            let first_started = Arc::clone(&first_started);
-            let release_first = Arc::clone(&release_first);
-            move |accepted: GuardedAccepted| {
-                let ordinal = handled.fetch_add(1, Ordering::SeqCst) + 1;
-                let first_started = Arc::clone(&first_started);
-                let release_first = Arc::clone(&release_first);
-                async move {
-                    if ordinal == 1 {
-                        first_started.notify_one();
-                        release_first.notified().await;
-                    }
-                    drop(accepted);
-                }
-            }
-        },
-        async move {
-            let _ = shutdown.await;
-        },
-    ));
 
-    let first = TcpStream::connect(&address).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), first_started.notified())
+    let _first_client = TcpStream::connect(&address).await.unwrap();
+    let first = gate
+        .guard(bound.accept().await.unwrap().expect("loopback peer"))
         .await
         .unwrap();
-    let second = TcpStream::connect(&address).await.unwrap();
+    let _second_client = TcpStream::connect(&address).await.unwrap();
+    let mut second =
+        std::pin::pin!(gate.guard(bound.accept().await.unwrap().expect("loopback peer")));
+    let pending = std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx))).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), async {
-            while handled.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_err(),
-        "the second handler ran while the first connection still held the only permit"
+        pending.is_pending(),
+        "the first stream still holds the only permit"
     );
-    release_first.notify_one();
-    wait_for_count(&handled, 2).await;
-
     drop(first);
-    drop(second);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[tokio::test]

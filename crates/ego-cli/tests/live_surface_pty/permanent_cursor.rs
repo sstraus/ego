@@ -50,7 +50,7 @@ fn cursor_silence(after_turn: bool) {
         input.write_all(b"complete one turn\r").unwrap();
         input.flush().unwrap();
         until_prompt_after_reply(&reader, &mut output, b"CURSOR-813-TURN-COMPLETED");
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         replies.store(false, Ordering::SeqCst);
         let start = output.len();
         // Ctrl+L discards the old screen and genuinely rediscovers the cursor.

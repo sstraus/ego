@@ -12,7 +12,7 @@ fn resize_right_after_accept_keeps_every_receipt_row() {
     let mut failures = Vec::new();
     for round in 0..6 {
         let line = format!("queued receipt {round}");
-        drain_until_quiet(&session.reader, &mut session.output);
+        settle_for_absence(&session.reader, &mut session.output);
         session.mark = session.output.len();
         session
             .input

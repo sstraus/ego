@@ -121,7 +121,14 @@ supply `tool_name` and the parsed JSON `tool_input`; successful completion adds
 supplies `source="startup"`. `Stop` supplies `transcript`: current-turn user and
 assistant text, in journal order, capped at 8 KiB. This is inline text, not a
 transcript-file path. Names and tool schemas remain ego's own.
-Requests over 64 KiB fail visibly; prompt or tool input is not silently cut.
+The encoded event is limited to 64 KiB. Ego first shortens long text at UTF-8
+boundaries and marks each shortened string with the number of source bytes
+removed. If the event still exceeds the limit, Ego can omit `tool_response`,
+`tool_input`, or both. The event lists the absent fields in `omitted_fields`,
+for example `["tool_input"]`. A pre-effect hook that requires complete input
+should block the effect when required data is absent or marked as shortened.
+An event that still exceeds the limit fails visibly through the hook failure
+policy.
 
 A handler can return context directly in a `hookSpecificOutput` envelope:
 

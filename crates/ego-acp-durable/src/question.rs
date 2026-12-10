@@ -18,12 +18,15 @@ use ego_core::question::{
 
 pub use ego_core::question::QuestionRequest;
 
+const INTERVENTION: &str = "it.straus.tuicommander/intervention";
+
 /// The elicitation capability observed on the client's initialize request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityCapture {
     form: bool,
     child_activity: bool,
     compacted: bool,
+    intervention: bool,
     /// The protocol version the connection negotiated, so every question,
     /// permission and sandbox adapter built from this capture asks on it.
     protocol: ProtocolVersion,
@@ -35,6 +38,7 @@ impl Default for CapabilityCapture {
             form: false,
             child_activity: false,
             compacted: false,
+            intervention: false,
             protocol: ProtocolVersion::V1,
         }
     }
@@ -49,8 +53,8 @@ impl CapabilityCapture {
     }
 
     pub fn capture_initialize(&mut self, capabilities: &ClientCapabilities) {
-        self.child_activity = crate::negotiate::child_activity_requested(capabilities);
-        self.compacted = crate::negotiate::compacted_requested(capabilities);
+        self.child_activity = ego_acp::negotiate::child_activity_requested(capabilities);
+        self.compacted = ego_acp::negotiate::compacted_requested(capabilities);
         self.form = capabilities
             .elicitation
             .as_ref()
@@ -61,6 +65,12 @@ impl CapabilityCapture {
     /// Record what a v2 client declared on `initialize`.
     pub fn capture_initialize_v2(&mut self, capabilities: &v2::ClientCapabilities) {
         self.protocol = ProtocolVersion::V2;
+        self.intervention = capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(INTERVENTION))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         self.form = capabilities
             .elicitation
             .as_ref()
@@ -213,6 +223,20 @@ impl AcpQuestionAdapter {
             }
             v2::ElicitationAction::Decline => Ok(QuestionOutcome::Declined),
             _ => Ok(QuestionOutcome::Cancelled),
+        }
+    }
+
+    /// Preserve the host's distinct hands-on completion actions.
+    pub fn intervention_outcome_v2(
+        response: &v2::CreateElicitationResponse,
+    ) -> Result<QuestionOutcome, ElicitorError> {
+        match &response.action {
+            v2::ElicitationAction::Accept(_) => Ok(QuestionOutcome::Answered(
+                QuestionAnswer::Form(serde_json::Map::new()),
+            )),
+            v2::ElicitationAction::Decline => Ok(QuestionOutcome::Declined),
+            v2::ElicitationAction::Cancel => Ok(QuestionOutcome::Cancelled),
+            _ => Err(ElicitorError::new("Unknown ACP intervention outcome")),
         }
     }
 
@@ -379,6 +403,39 @@ impl AcpQuestionAdapter {
         Ok(outcome)
     }
 
+    pub fn intervention_request(
+        &self,
+        question: ItemId,
+        request: &QuestionRequest,
+    ) -> Result<Option<v2::CreateElicitationRequest>, QuestionMappingError> {
+        let Some(target) = &request.intervention else {
+            return Ok(None);
+        };
+        if self.protocol != ProtocolVersion::V2
+            || !self.capabilities.form
+            || !self.capabilities.intervention
+        {
+            return Ok(None);
+        }
+        request
+            .validate()
+            .map_err(|error| invalid_request(question, error))?;
+        let meta = serde_json::Map::from_iter([(
+            INTERVENTION.to_owned(),
+            serde_json::to_value(target).expect("intervention serializes"),
+        )]);
+        Ok(Some(
+            v2::CreateElicitationRequest::new(
+                v2::ElicitationFormMode::new(
+                    v2::ElicitationSessionScope::new(v2::SessionId::new(self.session.0.clone())),
+                    v2::ElicitationSchema::new(),
+                ),
+                request.prompt.clone(),
+            )
+            .meta(meta),
+        ))
+    }
+
     async fn elicit_live(
         &self,
         question: ItemId,
@@ -441,6 +498,24 @@ impl AcpQuestionAdapter {
                 },
             );
         }
+        if request.intervention.is_some() {
+            let Some(wire) = self
+                .intervention_request(question, &request)
+                .map_err(|error| ElicitorError::new(error.to_string()))?
+            else {
+                return Ok(QuestionOutcome::Unavailable);
+            };
+            let connection = self
+                .connection
+                .as_ref()
+                .ok_or_else(|| ElicitorError::new("ACP intervention has no connection"))?;
+            let response = connection
+                .send_request(wire)
+                .block_task()
+                .await
+                .map_err(|error| ElicitorError::new(error.to_string()))?;
+            return Self::intervention_outcome_v2(&response);
+        }
         if !self.capabilities.form_available() {
             return Ok(QuestionOutcome::Unavailable);
         }
@@ -489,6 +564,12 @@ fn map_form_schema(
 }
 
 impl Elicitor for AcpQuestionAdapter {
+    fn intervention_available(&self) -> bool {
+        self.protocol == ProtocolVersion::V2
+            && self.capabilities.form
+            && self.capabilities.intervention
+    }
+
     fn elicit<'a>(
         &'a self,
         question: ItemId,

@@ -58,7 +58,7 @@ fn retry_contract(term: &str, plain: bool, live: bool) {
         force_retry(&mut input);
     }
     until_normalized(&reader, &mut output, 0, "attempt 3/3");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let before = screen_rows(&output, 40, 180).join("\n");
     if !live {
         assert!(
@@ -72,7 +72,7 @@ fn retry_contract(term: &str, plain: bool, live: bool) {
     force_retry(&mut input);
     until_normalized(&reader, &mut output, start, "RETRY-RECOVERED");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let after = screen_rows(&output, 40, 180).join("\n");
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
@@ -154,7 +154,7 @@ fn retry_colour_contract(recovers: bool, no_color: bool) {
     until_normalized(&reader, &mut output, 0, "attempt 1/2");
     force_retry(&mut input);
     until_normalized(&reader, &mut output, 0, "attempt 2/2");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let before = output.clone();
     let start = output.len();
     force_retry(&mut input);
@@ -171,7 +171,7 @@ fn retry_colour_contract(recovers: bool, no_color: bool) {
         },
     );
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let after = output.clone();
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
@@ -217,18 +217,23 @@ fn force_retry(input: &mut impl std::io::Write) {
     input.flush().unwrap();
 }
 
+/// Colours of the rendered rows that name the provider cause. Matching the
+/// whole `HTTP 503` cause keeps unrelated digits out of the count: a turn
+/// that took 503 ms renders `Turn elapsed 503ms` on its own row.
 fn cause_colours(output: &[u8]) -> Vec<vt100::Color> {
+    const CAUSE: &str = "HTTP 503";
     let mut parser = vt100::Parser::new(40, 180, 0);
     parser.process(output);
     let screen = parser.screen();
     let mut colours = Vec::new();
     for row in 0..40 {
-        for col in 0..178 {
-            let text: String = (col..col + 3)
+        for col in 0..=(180 - CAUSE.len() as u16) {
+            let text: String = (col..col + CAUSE.len() as u16)
                 .map(|column| screen.cell(row, column).unwrap().contents())
                 .collect();
-            if text == "503" {
-                colours.push(screen.cell(row, col).unwrap().fgcolor());
+            if text == CAUSE {
+                // The colour of the status code itself, as before.
+                colours.push(screen.cell(row, col + 5).unwrap().fgcolor());
                 // A detailed cause can repeat the status code on one receipt.
                 // Count rendered rows, not occurrences within the same row.
                 break;
@@ -249,4 +254,14 @@ fn cause_colours_counts_receipt_rows_not_repeated_status_codes() {
     two.extend_from_slice(b"\r\n");
     two.extend_from_slice(one);
     assert_eq!(cause_colours(&two), vec![red, red]);
+}
+
+// Catches: a turn that took 503 ms renders `Turn elapsed 503ms`, and the
+// oracle counts that elapsed row as a second settled receipt (wave on
+// f251be73d7: `one settled cause` left 2, right 1).
+#[test]
+fn cause_colours_ignores_503_outside_the_provider_cause() {
+    let green = vt100::Color::Rgb(151, 207, 167);
+    let screen = b"\x1b[38;2;151;207;167m\xce\xb5go: the provider returned HTTP 503 \xe2\x80\x94 retry succeeded\x1b[0m\r\n\r\nRETRY-RECOVERED\r\n\r\n\xce\xb5go: Turn elapsed 503ms \xc2\xb7 done 6:20 AM\r\n";
+    assert_eq!(cause_colours(screen), vec![green]);
 }

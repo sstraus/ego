@@ -172,14 +172,16 @@ fn section(out: &mut String, command: &Command, path: &str, common: &BTreeMap<St
         );
     }
     if command.get_name() == "acp" {
-        out.push_str(
+        out.push_str(&format!(
             "Prompt flags use the same composition as `ego run`. For example:\n\n\
              ```sh\nego acp --system @agent-prompt.txt --append-system \"Use concise answers\" --bare\n```\n\n\
              `--bare` and `--instructions` conflict. ACP hosts can also pass per-session\n\
-             settings: the `it.straus.ego/systemPrompt` `_meta` key (`mode` and `text`) and `it.straus.ego/bare` in `session/new`.\n\
+             settings: the `{}` `_meta` key (`mode` and `text`) and `{}` in `session/new`.\n\
              See [session initialization prompt](../integrations/acp.md#session-initialization-prompt)\n\
              for the wire example and launch-default precedence.\n\n",
-        );
+            ego_acp::ns::key("systemPrompt"),
+            ego_acp::ns::key("bare"),
+        ));
     }
     for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
         section(out, sub, &format!("{path} {}", sub.get_name()), common);

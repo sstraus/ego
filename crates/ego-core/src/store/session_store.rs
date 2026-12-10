@@ -1,6 +1,6 @@
 //! The `SessionStore` port: append, read and list durable sessions.
 //!
-//! See `ARCHITECTURE.md` §3.3 and §5. The trait lives here; the filesystem
+//! See `ARCHITECTURE.md` . The trait lives here; the filesystem
 //! implementation lives in `ego-tools`, because `ego-core` opens no files.
 
 use std::path::PathBuf;
@@ -130,7 +130,7 @@ impl SessionProfiles {
     }
 }
 
-/// The catalogue entry for one session (`ARCHITECTURE.md` §5's
+/// The catalogue entry for one session (`ARCHITECTURE.md` 's
 /// `manifest.json` fields: `id, workspace_root, model, created, updated,
 /// title, lineage`).
 ///
@@ -150,7 +150,7 @@ impl SessionProfiles {
 /// reads it back from the header. An `Option` here would be a state no store
 /// in this build can produce, handed to `ego ls` and `ego resume` to write
 /// dead branches for. See
-/// `docs/internals/decisions/2026-08-21-the-two-commands-the-header-unblocked.md` §1.
+/// `ARCHITECTURE.md`.
 ///
 /// `created` and `updated` are never optional: both come from the durable
 /// entry timestamps and the header authored at session birth.
@@ -184,7 +184,7 @@ fn is_zero(value: &u32) -> bool {
 /// one addition and is neither of those: it is a store saying it does not
 /// serve that session at all, which any implementation scoped to a subset of
 /// sessions can say (see
-/// `docs/internals/decisions/2026-08-21-opening-a-session-for-writing.md` §3).
+/// `docs/guides/sessions.md`).
 #[derive(Debug)]
 pub enum StoreError {
     /// The underlying I/O failed: open, read, write, fsync or rename.
@@ -203,8 +203,8 @@ pub enum StoreError {
     /// remedy is different — the header is *there* and damaged, so the
     /// records under it are probably fine — and because tail repair must
     /// treat the two identically only in one respect: neither may cost a
-    /// byte. See `docs/internals/decisions/2026-08-21-a-header-the-repair-must-not-delete.md`
-    /// §1.
+    /// byte. See `ARCHITECTURE.md`
+    /// .
     UnreadableHeader { reason: String },
     /// The log's header names a codec version this build does not implement.
     ///
@@ -275,7 +275,7 @@ pub struct SessionWriterLease<'a> {
 }
 
 /// Durable session storage: append events, read them back, and catalogue
-/// sessions. `ARCHITECTURE.md` §3.3; `JsonlStore`, the filesystem
+/// sessions. `ARCHITECTURE.md` ; `JsonlStore`, the filesystem
 /// implementation, lives in `ego-tools`, because this crate opens no files.
 pub trait SessionStore: Send + Sync {
     /// Acquire the existing session writer lease before reading journal state.

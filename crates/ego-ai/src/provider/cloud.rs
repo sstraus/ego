@@ -166,7 +166,7 @@ impl ProviderRow {
     /// from IAM credentials; both arrive in the same variable.
     ///
     /// Selectable on the published contract
-    /// (`docs/internals/decisions/2026-09-07-a-published-contract-is-enough-to-offer-a-row.md`).
+    /// (`ARCHITECTURE.md`).
     /// No request has been recorded against Bedrock yet; a wrong body comes
     /// back as a 400 with the provider's own text.
     pub fn bedrock(base: Url) -> Self {

@@ -28,7 +28,7 @@ fn busy_seat_notice_does_not_leave_stale_working_row() {
         input.write_all(format!("/{command}\r").as_bytes()).unwrap();
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, &format!("{command}:"));
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let mut screen = vt100::Parser::new(24, 80, 100);
         screen.process(&output);
         let visible = screen.screen().contents();

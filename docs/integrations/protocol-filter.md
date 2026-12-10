@@ -425,6 +425,18 @@ The existing size limits apply to each response frame. The command timeout
 bounds each exchange and final shutdown; it does not count time awaiting the
 provider's next chunk. Run cancellation/deadline and process ownership remain
 active during that idle interval. Dropping the response stream cancels its child.
+
+When a provider returns a non-200 status, Ego retains up to 64 KiB of filtered
+bytes for diagnostics while validating through the final frame and successful
+exit. If validation succeeds, Ego classifies the provider error using its
+status and that diagnostic prefix. A filter failure, including one after the
+retained prefix, is reported as a local failure. Validation stops with a local
+failure if the total input or total output exceeds 16 MiB.
+
+An intentional consumer cutoff, such as the Codex hosted-search limit, aborts
+the stream and cancels the filter. The filter receives no EOF frame at that
+cutoff and must release its resources on cancellation.
+
 The selected executable must support startup and each direction it declares.
 A DLP executable that restores placeholders must declare response interest;
 otherwise returned placeholders will not be restored.

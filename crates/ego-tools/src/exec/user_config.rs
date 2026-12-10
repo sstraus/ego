@@ -18,13 +18,9 @@ pub(super) fn capture() -> Result<Vec<PathBuf>, ProcessError> {
 
 /// The protected paths and the resolved configuration file among them.
 fn capture_with_file() -> Result<(Vec<PathBuf>, PathBuf), ProcessError> {
-    let selected = std::env::var("EGO_HOME")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ego")))
-        .ok_or_else(|| {
-            ProcessError::Backend("cannot protect user config: EGO_HOME and HOME are absent".into())
-        })?;
+    let selected = crate::paths::ego_home().ok_or_else(|| {
+        ProcessError::Backend("cannot protect user config: EGO_HOME and HOME are absent".into())
+    })?;
     let selected = std::path::absolute(selected)
         .map_err(|error| ProcessError::Backend(format!("cannot resolve user config: {error}")))?;
     let canonical = super::adaptive::resolve_filesystem(&selected)?;
@@ -42,7 +38,7 @@ fn capture_with_file() -> Result<(Vec<PathBuf>, PathBuf), ProcessError> {
 #[cfg(unix)]
 pub(super) fn capture_for(writable: &[&Path]) -> Result<Vec<PathBuf>, ProcessError> {
     let (mut paths, config) = capture_with_file()?;
-    paths.extend(aliases(&config, writable)?);
+    paths.extend(aliases(&config, writable, ALIAS_SCAN_LIMIT)?);
     paths.sort();
     paths.dedup();
     Ok(paths)
@@ -74,7 +70,7 @@ pub(super) fn writable_roots<'a>(
 }
 
 #[cfg(unix)]
-fn aliases(config: &Path, writable: &[&Path]) -> Result<Vec<PathBuf>, ProcessError> {
+fn aliases(config: &Path, writable: &[&Path], limit: usize) -> Result<Vec<PathBuf>, ProcessError> {
     use std::os::unix::fs::MetadataExt;
     let identity = match std::fs::metadata(config) {
         Ok(metadata) if metadata.nlink() > 1 => (metadata.dev(), metadata.ino()),
@@ -89,27 +85,35 @@ fn aliases(config: &Path, writable: &[&Path]) -> Result<Vec<PathBuf>, ProcessErr
     };
     let mut found = Vec::new();
     let mut visited = 0_usize;
-    let mut pending = writable
-        .iter()
-        .map(|root| root.to_path_buf())
-        .collect::<Vec<_>>();
-    while let Some(directory) = pending.pop() {
+    let mut pending = Vec::new();
+    for &path in writable {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            pending.push((path.to_path_buf(), path));
+        } else if (metadata.dev(), metadata.ino()) == identity && path != config {
+            found.push(path.to_path_buf());
+        }
+    }
+    while let Some((directory, root)) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > ALIAS_SCAN_LIMIT {
+            if visited > limit {
                 return Err(ProcessError::Backend(format!(
-                    "user config {} has multiple hardlinks and the writable roots hold more than {ALIAS_SCAN_LIMIT} entries; cannot prove no alias is writable",
-                    config.display()
+                    "user config {} has multiple hardlinks and the writable roots hold more than {limit} entries, exceeded while scanning {}; cannot prove no alias is writable. Give the config a single link, or narrow that writable root",
+                    config.display(),
+                    root.display()
                 )));
             }
             let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending.push((entry.path(), root));
             } else if (metadata.dev(), metadata.ino()) == identity && entry.path() != config {
                 found.push(entry.path());
             }
@@ -122,16 +126,8 @@ fn aliases(config: &Path, writable: &[&Path]) -> Result<Vec<PathBuf>, ProcessErr
 /// overlapping policy and admission falls through to Landlock, which enumerates
 /// around the protected paths.
 #[cfg(target_os = "linux")]
-pub(super) fn reject_overlap(
-    policy: &ego_core::permit::RunConfinement,
-    scratch: &Path,
-) -> Result<(), ProcessError> {
-    use ego_core::permit::Confinement;
-    if policy.level() != Confinement::Workspace {
-        return Ok(());
-    }
-    let writable = writable_roots(policy, scratch);
-    let protected = capture_for(&writable)?;
+pub(super) fn reject_overlap(writable: &[&Path]) -> Result<(), ProcessError> {
+    let protected = capture_for(writable)?;
     for writable in writable {
         for directory in &protected {
             if directory.starts_with(writable) || writable.starts_with(directory) {
@@ -162,12 +158,58 @@ mod tests {
         std::fs::create_dir_all(workspace.join("deep/er")).unwrap();
         std::fs::write(workspace.join("unrelated"), "x").unwrap();
         std::os::unix::fs::symlink(&config, workspace.join("symlink")).unwrap();
-        assert!(aliases(&config, &[workspace.as_path()]).unwrap().is_empty());
+        assert!(
+            aliases(&config, &[workspace.as_path()], usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
         let alias = workspace.join("deep/er/alias");
         std::fs::hard_link(&config, &alias).unwrap();
-        assert_eq!(aliases(&config, &[workspace.as_path()]).unwrap(), [alias]);
+        assert_eq!(
+            aliases(&config, &[workspace.as_path()], usize::MAX).unwrap(),
+            [alias]
+        );
         // The configuration's own directory is not an alias of itself.
         let own = [config.parent().unwrap()];
-        assert!(aliases(&config, &own).unwrap().is_empty());
+        assert!(aliases(&config, &own, usize::MAX).unwrap().is_empty());
+    }
+
+    // Catches: the hardlink scan ignores an exact writable file such as a Cargo lock.
+    #[test]
+    fn exact_writable_file_alias_of_the_config_is_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        let lock = root.path().join(".package-cache");
+        std::fs::write(&config, "mode = 'default'\n").unwrap();
+        std::fs::hard_link(&config, &lock).unwrap();
+
+        assert_eq!(
+            aliases(&config, &[lock.as_path()], usize::MAX).unwrap(),
+            vec![lock]
+        );
+    }
+
+    // Catches: a scan that reaches its limit refuses the run without naming the
+    // writable root that holds the entries, so the operator cannot fix it.
+    #[test]
+    fn alias_scan_limit_names_the_root_that_reached_it() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        std::fs::write(&config, "mode = 'default'\n").unwrap();
+        std::fs::hard_link(&config, root.path().join("second-link")).unwrap();
+        let small = root.path().join("small");
+        let registry = root.path().join("registry");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(registry.join("index")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(registry.join("index").join(name), "x").unwrap();
+        }
+        let error = aliases(&config, &[small.as_path(), registry.as_path()], 3).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&registry.display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains(&small.display().to_string()), "{message}");
     }
 }

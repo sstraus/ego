@@ -38,9 +38,7 @@ fn write(path: &Path) -> Vec<std::ffi::OsString> {
 // lift the floor, or approval automatically replays a partially run command.
 #[test]
 fn exact_maintenance_grant_updates_instructions_without_sandbox_off() {
-    let Some(root) =
-        isolated("maintenance::exact_maintenance_grant_updates_instructions_without_sandbox_off")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");
@@ -84,9 +82,7 @@ fn exact_maintenance_grant_updates_instructions_without_sandbox_off() {
 // global toolchain installation or relocation of a protected ancestor.
 #[test]
 fn untrusted_hook_cannot_write_controls_without_exact_maintenance_grant() {
-    let Some(root) = isolated(
-        "maintenance::untrusted_hook_cannot_write_controls_without_exact_maintenance_grant",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");

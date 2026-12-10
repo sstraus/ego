@@ -56,7 +56,7 @@ fn expand_during_turn_finish_does_not_deadlock_terminal() {
     } else {
         input.write_all(b"\x03").unwrap();
         input.flush().unwrap();
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         input.write_all(b"/expand\r").unwrap();
         input.flush().unwrap();
         let slash_start = output.len();

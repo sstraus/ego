@@ -16,7 +16,7 @@ use a2a_lf::agent_card::{
 use a2a_lf::types::TRANSPORT_PROTOCOL_JSONRPC;
 use ego_core::endpoint::Authentication;
 
-use crate::auth::BEARER;
+use ego_listen::BEARER_SCHEME;
 
 /// The name of the security scheme in the card, referenced by requirements.
 const SCHEME_NAME: &str = "bearer";
@@ -52,7 +52,7 @@ fn bearer_scheme(authentication: Authentication) -> Option<HashMap<String, Secur
         Authentication::BearerCredential => Some(HashMap::from([(
             SCHEME_NAME.to_string(),
             SecurityScheme::HttpAuth(HttpAuthSecurityScheme {
-                scheme: BEARER.to_string(),
+                scheme: BEARER_SCHEME.to_string(),
                 description: Some(
                     "A shared secret the operator sets in EGO_A2A_TOKEN and gives \
                      to the agents they want to admit."
@@ -109,7 +109,7 @@ pub fn card(served: &Served) -> AgentCard {
         icon_url: None,
         // The card declares the scheme this endpoint actually enforces, which
         // is a property of the transport it is served over and not of A2A.
-        // `docs/internals/decisions/2026-09-07-one-inbound-endpoint-serves-every-host-protocol.md`
+        // `docs/integrations/acp.md`
         // authenticates a local endpoint by the operating system, and a card
         // demanding a bearer token there would send a caller to configure a
         // secret this listener will never read — an instruction that is simply
@@ -223,13 +223,13 @@ mod tests {
     }
 
     /// The scheme a caller reads must be the one the listener enforces; the
-    /// two used to be able to drift because `BEARER` was spelled twice.
+    /// two used to be able to drift because `BEARER_SCHEME` was spelled twice.
     #[test]
     fn the_declared_security_scheme_is_the_one_the_listener_checks() {
         let json = serde_json::to_value(card(&served())).expect("a card serialises");
         assert_eq!(
             json["securitySchemes"][SCHEME_NAME]["httpAuthSecurityScheme"]["scheme"],
-            BEARER
+            BEARER_SCHEME
         );
         assert_eq!(
             json["securityRequirements"][0][SCHEME_NAME],

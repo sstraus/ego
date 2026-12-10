@@ -182,6 +182,7 @@ complete -c ego -n "__fish_ego_using_subcommand run" -l vim -d 'Use Vim normal/i
 complete -c ego -n "__fish_ego_using_subcommand run" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand resume" -l answer -d 'Settle a pending question. Repeat for multiple sibling questions' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l title -d 'Resume the session of this workspace whose title is exactly TITLE' -r
+complete -c ego -n "__fish_ego_using_subcommand resume" -l rank -d 'Select the Nth session in this workspace\'s `ego ls` order (1 = first)' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l name -d 'Read or change the session title without starting a turn: show, set=TEXT, clear' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l goal-operation -d 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l input-format -d 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session' -r -f -a "jsonl\t''"
@@ -254,6 +255,7 @@ complete -c ego -n "__fish_ego_using_subcommand resume" -l no-checkpoints -d 'Do
 complete -c ego -n "__fish_ego_using_subcommand resume" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand continue" -l answer -d 'Settle a pending question. Repeat for multiple sibling questions' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l title -d 'Resume the session of this workspace whose title is exactly TITLE' -r
+complete -c ego -n "__fish_ego_using_subcommand continue" -l rank -d 'Select the Nth session in this workspace\'s `ego ls` order (1 = first)' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l name -d 'Read or change the session title without starting a turn: show, set=TEXT, clear' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l goal-operation -d 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l input-format -d 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session' -r -f -a "jsonl\t''"
@@ -429,7 +431,7 @@ complete -c ego -n "__fish_ego_using_subcommand acp" -l no-hooks -d 'Run with ev
 complete -c ego -n "__fish_ego_using_subcommand acp" -l no-skill-safety-check -d 'Skip the skill safety review for this launch without changing permissions'
 complete -c ego -n "__fish_ego_using_subcommand acp" -l exclusive-read-only -d 'Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list'
 complete -c ego -n "__fish_ego_using_subcommand acp" -l allow-public-bind -d 'Serve on an address reachable from outside this machine'
-complete -c ego -n "__fish_ego_using_subcommand acp" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand acp" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c ego -n "__fish_ego_using_subcommand a2a" -s C -d 'Run as if started in DIR. `ego a2a` keeps no sessions, so it takes no `--session-dir`' -r -F
 complete -c ego -n "__fish_ego_using_subcommand a2a" -l sandbox -d 'The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_using_subcommand a2a" -l listen -d 'Where to serve: a socket path, or an address such as `127.0.0.1:8080`' -r

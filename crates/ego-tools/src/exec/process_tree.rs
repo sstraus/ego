@@ -138,9 +138,6 @@ fn configure_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
-#[cfg(not(any(unix, windows)))]
-fn configure_process_group(_command: &mut Command) {}
-
 #[cfg(not(windows))]
 async fn terminate_group(tree_id: Option<u32>, grace: Duration) {
     if signal_tree(tree_id, false).await {
@@ -180,11 +177,6 @@ async fn tree_is_absent(tree_id: Option<u32>) -> bool {
     )
 }
 
-#[cfg(not(any(unix, windows)))]
-async fn tree_is_absent(_tree_id: Option<u32>) -> bool {
-    false
-}
-
 #[cfg(unix)]
 async fn signal_tree(tree_id: Option<u32>, force: bool) -> bool {
     use nix::sys::signal::{Signal, killpg};
@@ -202,9 +194,4 @@ async fn signal_tree(tree_id: Option<u32>, force: bool) -> bool {
         Signal::SIGTERM
     };
     killpg(Pid::from_raw(id), signal).is_ok()
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn signal_tree(_tree_id: Option<u32>, _force: bool) -> bool {
-    false
 }

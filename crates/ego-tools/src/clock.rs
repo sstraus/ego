@@ -2,7 +2,7 @@
 //!
 //! `ego-core` declares the [`Clock`] port and never implements it, for the
 //! same reason it never opens a file — see
-//! `docs/internals/decisions/2026-08-21-the-turn-loop.md` §2.
+//! `ARCHITECTURE.md`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

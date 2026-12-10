@@ -1,11 +1,7 @@
-//! ACP projection: core events → `session/update`, ACP requests → core
-//! operations.
+//! ACP requests and transports over Ego's durable session operations.
 //!
-//! See `ARCHITECTURE.md` §7. A thin projection over `ego-core`; it retains only
-//! protocol correlation and active opaque cancellation keys while core owns
-//! the durable run lifecycle. The protocol kernel it implements is `ego-acp`.
-
-pub use ego_acp::negotiate;
+//! The router registers protocol methods, manages connection-local state and
+//! projects core events onto the wire. Core owns the durable run lifecycle.
 
 pub mod auth;
 pub mod controls;

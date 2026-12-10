@@ -21,49 +21,6 @@ pub(super) fn readmit_after_root_grant(
     until_prompt_after_reply(reader, output, reply);
 }
 
-/// Revocation can change backends without a measured approval. The composer
-/// may repaint before that permission question, so wait for the decision.
-fn readmit_after_root_revocation(
-    reader: &mpsc::Receiver<Vec<u8>>,
-    output: &mut Vec<u8>,
-    input: &mut PtyWriter,
-    start: usize,
-) {
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
-    loop {
-        let words = normalized(&output[start..])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if words.contains("Allow Re-admit execution policy") && words.contains("[y] yes") {
-            input.write_all(b"y\r").unwrap();
-            input.flush().unwrap();
-            let approved = output.len();
-            until_prompt_from(reader, output, approved);
-            return;
-        }
-        if words.contains("Re-admitting under equal") && words.contains("authority.") {
-            // The prompt can share a read with the note; start after the note.
-            let note_end = start
-                + output[start..]
-                    .windows(b"authority.".len())
-                    .rposition(|window| window == b"authority.")
-                    .expect("re-admission note")
-                + b"authority.".len();
-            until_prompt_from(reader, output, note_end);
-            return;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match reader.recv_timeout(remaining) {
-            Ok(chunk) => output.extend(chunk),
-            Err(error) => panic!(
-                "no re-admission after root revocation: {error}; output: {:?}",
-                normalized(&output[start..])
-            ),
-        }
-    }
-}
-
 /// Catches: recording a root choice only in profile config, widening the live
 /// PolicyEngine, or leaking the session root into a new conversation.
 #[test]
@@ -231,11 +188,11 @@ fn terminal_session_root_is_denied_live_and_admitted_only_on_same_id_resume() {
     );
 }
 
-/// Catches: a root-bearing /clear or /new advertises an ineffective same-ID
-/// restart instead of /compact, /fork or a root revocation. Pressure with roots
-/// now compacts and carries them (1208-097a), covered in ego-cli headless_compaction.
+/// Catches: /clear or /new refusing in a session that holds session roots, or
+/// the new session reusing the source policy and reading the granted path
+/// without asking again. /compact and /fork carry roots (1208-097a).
 #[test]
-fn resumed_session_root_recovery_is_actionable_and_pressure_does_not_rearm() {
+fn new_session_from_a_rooted_session_proceeds_without_its_roots() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("switch-758.txt");
     std::fs::write(&target, "SWITCH-758-SECRET").unwrap();
@@ -289,73 +246,99 @@ fn resumed_session_root_recovery_is_actionable_and_pressure_does_not_rearm() {
     input.flush().unwrap();
     assert!(session.quit(input).success());
 
-    let resumed = Stub::start(Plan::default());
-    let ego = places.ego(&resumed).subcommand("resume").args([
-        support::FIXTURE_SESSION_ID,
-        "--model",
-        "ollama/qwen3",
-        "--sandbox",
-        "workspace",
-        "--mode",
-        "yolo",
-    ]);
-    let (session, mut input, reader) = PtySession::start(&ego, 40, 160, None);
+    // The same-ID resume restores the session root; each command below starts
+    // from that rooted session.
+    let resume = |stub: &Stub| {
+        places.ego(stub).subcommand("resume").args([
+            support::FIXTURE_SESSION_ID,
+            "--model",
+            "ollama/qwen3",
+            "--sandbox",
+            "workspace",
+            "--mode",
+            "yolo",
+        ])
+    };
+    const NOT_CARRIED: &str = "Session roots were not carried to the new session";
+    let cleared = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "asks-again",
+                "read",
+                &serde_json::json!({"files":[{"path": target}]}).to_string(),
+            )),
+            Reply::Sse(text("CLEARED-DENIED-758")),
+        ],
+        ..Plan::default()
+    });
+    let (session, mut input, reader) = PtySession::start(&resume(&cleared), 40, 160, None);
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
-    // /compact and /fork carry session roots to the successor (1208-097a);
-    // only a fresh session, which has no receipts, still refuses.
-    for command in ["/clear", "/new"] {
-        let start = output.len();
-        input.write_all(format!("{command}\r").as_bytes()).unwrap();
-        input.flush().unwrap();
-        until_normalized(&reader, &mut output, start, "session roots");
-        until_prompt_from(&reader, &mut output, start);
-        drain_until_quiet(&reader, &mut output);
-        let shown = support::notice_prose(&normalized(&output[start..]));
-        for expected in [
-            "session is still open",
-            support::FIXTURE_SESSION_ID,
-            "/config roots",
-            "/config roots revoke EXACT_PATH",
-            "start a fresh session with ego",
-            "only /compact and /fork carry them",
-        ] {
-            assert!(
-                shown.contains(expected),
-                "{command}: missing {expected}: {shown}"
-            );
-        }
-        assert!(!shown.contains("Retry with '/compact'"), "{shown}");
-        assert!(
-            !shown.contains("exit and resume in a new process"),
-            "{shown}"
-        );
-    }
-    assert!(
-        resumed.generations().is_empty(),
-        "refusal requested a checkpoint"
-    );
-    // Exercise the advertised narrowing recovery through the real owner command.
-    let revoked = output.len();
-    input
-        .write_all(format!("/config roots revoke {}\r", target.display()).as_bytes())
-        .unwrap();
-    input.flush().unwrap();
-    until_normalized(&reader, &mut output, revoked, "Root revoked");
-    readmit_after_root_revocation(&reader, &mut output, &mut input, revoked);
-    let cleared = output.len();
+    let start = output.len();
     input.write_all(b"/clear\r").unwrap();
     input.flush().unwrap();
-    until_normalized(&reader, &mut output, cleared, "Conversation cleared");
-    until_prompt_from(&reader, &mut output, cleared);
-    assert_eq!(
-        resumed.generations().len(),
-        0,
-        "clear requested a checkpoint"
-    );
+    until_notice_prose(&reader, &mut output, start, NOT_CARRIED);
+    let notice_end = output
+        .windows(b"needs them.".len())
+        .rposition(|window| window == b"needs them.")
+        .expect("fresh-session notice")
+        + b"needs them.".len();
+    until_prompt_from(&reader, &mut output, notice_end);
+    let shown = support::notice_prose(&normalized(&output[start..]));
+    assert!(shown.contains("Conversation cleared"), "{shown}");
+    assert!(shown.contains(support::FIXTURE_SESSION_ID), "{shown}");
+    assert!(!shown.contains("Session change paused"), "{shown}");
+    // The cleared session asks for the root again; keep it blocked.
+    let asked = output.len();
+    input.write_all(b"read external file again\r").unwrap();
+    input.flush().unwrap();
+    until_normalized(&reader, &mut output, asked, "Esc cancels.");
+    let offered = normalized(&output[asked..]);
+    assert!(offered.contains(target.to_str().unwrap()), "{offered}");
+    assert!(offered.contains("Keep blocked"), "{offered}");
+    input.write_all(b"1\r").unwrap();
+    input.flush().unwrap();
+    until_prompt_after_reply(&reader, &mut output, b"CLEARED-DENIED-758");
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
+    let generations = cleared.generations();
+    assert_eq!(generations.len(), 2, "clear requested a checkpoint");
+    assert!(
+        !generations[0]
+            .to_string()
+            .contains("record the readmission"),
+        "the cleared session kept the source conversation"
+    );
+    assert!(
+        !generations[1].to_string().contains("SWITCH-758-SECRET"),
+        "the cleared session read the source session root"
+    );
+
+    let fresh = Stub::start(Plan::default());
+    let (session, mut input, reader) = PtySession::start(&resume(&fresh), 40, 160, None);
+    let mut output = Vec::new();
+    until_prompt_from(&reader, &mut output, 0);
+    let start = output.len();
+    input.write_all(b"/new\r").unwrap();
+    input.flush().unwrap();
+    until_notice_prose(&reader, &mut output, start, NOT_CARRIED);
+    let notice_end = output
+        .windows(b"needs them.".len())
+        .rposition(|window| window == b"needs them.")
+        .expect("fresh-session notice")
+        + b"needs them.".len();
+    until_prompt_from(&reader, &mut output, notice_end);
+    let shown = support::notice_prose(&normalized(&output[start..]));
+    assert!(!shown.contains("Conversation cleared"), "{shown}");
+    assert!(!shown.contains("Session change paused"), "{shown}");
+    input.write_all(b"/quit\r").unwrap();
+    input.flush().unwrap();
+    assert!(session.quit(input).success());
+    assert!(
+        fresh.generations().is_empty(),
+        "/new requested a checkpoint"
+    );
 }
 
 /// Catches: a durable background child inherits a session-only root from

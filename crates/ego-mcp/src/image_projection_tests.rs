@@ -484,10 +484,19 @@ fn mcp_images_missing_store_and_blob_are_explicit_and_do_not_expose_base64() {
         Err(HistoryError::ImageBlobStoreRequired { .. })
     ));
     io.bytes.lock().unwrap().clear();
-    assert!(matches!(
-        conversation_from_with_blobs(&state, &io),
-        Err(HistoryError::ImageUnavailable { .. })
-    ));
+    // Catches a lost historical tool-image blob failing the whole history
+    // rebuild: it becomes a text receipt, and no image survives.
+    let (conversation, _) = conversation_from_with_blobs(&state, &io).unwrap();
+    let got = blocks(&conversation);
+    assert!(
+        !got.iter()
+            .any(|block| matches!(block, ModelBlock::Image { .. }))
+    );
+    assert!(
+        got.iter()
+            .any(|block| matches!(block, ModelBlock::Text { text }
+        if text.contains("Tool image unavailable")))
+    );
 }
 
 // Catches duplicated ordered text bypassing secret masking, or text spill

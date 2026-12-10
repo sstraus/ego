@@ -1,0 +1,28 @@
+: recorded from https://openrouter.ai/api/v1/ against moonshotai/kimi-k3.1-pro on 2026-12-07
+: provider openrouter-kimi, ego 0.5.2
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"I","reasoning_details":[{"type":"reasoning.text","text":"I","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" should follow","reasoning_details":[{"type":"reasoning.text","text":" should follow","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" user says","reasoning_details":[{"type":"reasoning.text","text":" user says","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" single word ok.","reasoning_details":[{"type":"reasoning.text","text":" single word ok.","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" No","reasoning_details":[{"type":"reasoning.text","text":" No","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" issue","reasoning_details":[{"type":"reasoning.text","text":" issue","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":". Respond","reasoning_details":[{"type":"reasoning.text","text":". Respond","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" exactly","reasoning_details":[{"type":"reasoning.text","text":" exactly","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" ok.","reasoning_details":[{"type":"reasoning.text","text":" ok.","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"ok","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":null},"finish_reason":"stop","native_finish_reason":"stop"}]}
+
+data: {"id":"gen-1796633595-3Rt4d6DDt8DdUfsHfud8","object":"chat.completion.chunk","created":1796633595,"model":"moonshotai/kimi-k3.1-pro","provider":"Alibaba","service_tier":null,"choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":93,"completion_tokens":29,"total_tokens":122,"cost":0.0005474,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.0005474,"upstream_inference_prompt_cost":0.0002139,"upstream_inference_completions_cost":0.0003335},"completion_tokens_details":{"reasoning_tokens":16,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+

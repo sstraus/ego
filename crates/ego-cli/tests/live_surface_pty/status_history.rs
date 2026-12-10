@@ -24,8 +24,10 @@ fn submission_contract(multiline: bool, resize: bool) {
         .collect::<String>();
     let stub = Stub::start(Plan {
         completions: vec![
-            Reply::Sse(text(&format!("{reply}HISTORY-FIRST-DONE"))),
-            Reply::Sse(text(&format!("{reply}HISTORY-SECOND-DONE"))),
+            // Keep the completion markers out of the paragraph the renderer
+            // wraps. The test waits for contiguous bytes before checking idle.
+            Reply::Sse(text(&format!("{reply}\nHISTORY-FIRST-DONE"))),
+            Reply::Sse(text(&format!("{reply}\nHISTORY-SECOND-DONE"))),
         ],
         ..Plan::default()
     });
@@ -48,14 +50,13 @@ fn submission_contract(multiline: bool, resize: bool) {
     input.write_all(b"yes\r").unwrap();
     input.flush().unwrap();
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut parser = vt100::Parser::new(24, 100, 10_000);
     parser.process(&output);
     let processed = output.len();
     let width = if resize { 60 } else { 100 };
     if resize {
         session
-            .pair
             .master
             .resize(PtySize {
                 rows: 24,
@@ -66,7 +67,7 @@ fn submission_contract(multiline: bool, resize: bool) {
             .unwrap();
         parser.screen_mut().set_size(24, width);
         until_from(&reader, &mut output, processed, "qwen3 · ".as_bytes());
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
     }
     for (prompt, done) in [
         (
@@ -89,7 +90,7 @@ fn submission_contract(multiline: bool, resize: bool) {
         // an idle frame after this reply proves that the turn has settled.
         let completed = start + find(&output[start..], done.as_bytes()) + done.len();
         until_idle_status_ready(&reader, &mut output, completed);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
     }
     parser.process(&output[processed..]);
     let live = parser.screen().contents();

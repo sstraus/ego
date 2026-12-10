@@ -119,6 +119,7 @@ fn first_turn() -> Vec<Message> {
 fn search() -> Option<HostedSearch> {
     Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(3).unwrap(),
+        used_in_turn: 0,
         allow_live_access: true,
     })
 }

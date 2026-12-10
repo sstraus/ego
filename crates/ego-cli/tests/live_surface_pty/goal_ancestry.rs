@@ -66,13 +66,11 @@ fn goal_continuations_compact_without_cross_session_parent() {
         until_normalized(&reader, &mut output, start, "Goal stopped:");
         let stopped = start + find(&output[start..], b"Goal stopped:");
         until_prompt_from(&reader, &mut output, stopped);
-        drain_until_quiet(&reader, &mut output);
         let start = output.len();
         input.write_all(b"/compact\r").unwrap();
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, "Compacting");
         until_successor_ready(&reader, &mut output, start, "compact", &stub);
-        drain_until_quiet(&reader, &mut output);
         let start = output.len();
         // A host-command repaint can precede its metadata write. The helper
         // follows it with a visible /help driver round trip before inspection.
@@ -84,7 +82,7 @@ fn goal_continuations_compact_without_cross_session_parent() {
             "goal achieve",
             None,
         );
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let metadata_output = normalized(&output[start..]);
         input.write_all(b"/quit\r").unwrap();
         input.flush().unwrap();

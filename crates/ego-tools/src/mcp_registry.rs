@@ -187,10 +187,7 @@ impl McpRegistryJournal for JsonlMcpRegistryJournal {
     ) -> Result<(), McpRegistryJournalError> {
         let operation = McpRegistryJournalOperation::PrivateDiagnostic;
         let error = || Self::error(operation, McpRegistryJournalErrorKind::Unavailable);
-        let mut end = cause.len().min(MAX_PRIVATE_CAUSE_BYTES);
-        while !cause.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = ego_core::text_bound::prefix(cause, cause.len().min(MAX_PRIVATE_CAUSE_BYTES));
         let record = serde_json::to_vec(&PrivateDiagnostic {
             server,
             cause: &cause[..end],

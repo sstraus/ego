@@ -56,6 +56,14 @@ fn stable_guide_requires_native_owner_approval_for_every_scope() {
     }
 }
 
+// Catches: the stable guide tells every one-call model to use mcp_batch, an owner
+// opt-in tool that is off by default and absent from most catalogues.
+#[test]
+fn stable_guide_mentions_mcp_batch_only_when_offered() {
+    let guide = captured_stable_guide("workspace");
+    assert!(guide.contains("with mcp_batch when offered"), "{guide}");
+}
+
 fn captured_stable_guide(sandbox: &str) -> String {
     let layer = ConfigLayer::parse(Source::User, &format!("sandbox='{sandbox}'"))
         .expect("valid explicit confinement");
@@ -84,6 +92,7 @@ fn captured_stable_guide(sandbox: &str) -> String {
             sandbox: effective.sandbox.expect("explicit confinement"),
             offline: false,
             host: None,
+            background_completion_wakes: false,
             config_notes: Vec::new(),
         }),
     )

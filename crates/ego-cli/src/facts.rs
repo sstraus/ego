@@ -1,6 +1,6 @@
 //! `models.toml`: where a hosted model's price and ceilings are *supplied*.
 //!
-//! `docs/internals/decisions/2026-08-21-what-a-model-resolves-to.md` §1 forbids this
+//! `docs/guides/providers.md` forbids this
 //! repository from writing down a hosted price — "a price written from memory
 //! is not a cheaper version of a price, it is a number the budget gate will
 //! trust and that nothing can check" — and says the hosted path "works as soon
@@ -41,7 +41,7 @@
 //!
 //! ## Why a run with no money ceiling ignores the prices in it
 //!
-//! `docs/internals/decisions/2026-08-21-a-run-with-no-ceiling.md` §5 gates every rate
+//! `ARCHITECTURE.md` gates every rate
 //! source on a ceiling existing: "none of them is consulted at all unless a
 //! ceiling is configured". This file is the first of the three, so the gate
 //! starts here.
@@ -60,6 +60,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use ego_ai::catalogue::{self, HostedModel, ModelSlug, SuppliedAuthority};
 use ego_core::budget::PricingQuote;
@@ -103,7 +104,7 @@ const BUILTIN_GENERATED: &str = include_str!("../catalogue/models.generated.toml
 pub const BUILTIN_CATALOGUE_REVISION: &str = "2026-11-19";
 
 /// One `models.toml`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Facts {
     /// Ego's explicit startup choice for each provider.
@@ -154,11 +155,11 @@ struct Retired {
     retired: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Supplied {
     capabilities: ModelCapabilities,
-    /// Optional, per `docs/internals/decisions/2026-08-21-a-run-with-no-ceiling.md` §3.
+    /// Optional, per `ARCHITECTURE.md`.
     /// A run that configures no ceiling needs no prices, so a `[model."x"]`
     /// entry with capabilities alone is a complete entry and resolves.
     /// Capabilities are not optional beside it, and the asymmetry is the
@@ -178,7 +179,7 @@ struct Supplied {
 /// Every category is optional and none defaults: `None` is *unpriced* and
 /// makes observed usage in that category unpriceable. A missing field must
 /// never read as free.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Quote {
     revision: PricingRevision,
@@ -228,7 +229,7 @@ fn read(path: &Path) -> Result<Facts, UsageError> {
 /// so callers name it once.
 pub type Hosted = HostedModel;
 
-/// [`BUILTIN`], decoded.
+/// An owned copy of the immutable, once-decoded [`BUILTIN`] layer.
 ///
 /// Panics if it does not decode, and that is the right failure: the file is
 /// compiled in, so a malformed one is a broken build rather than a broken
@@ -236,6 +237,20 @@ pub type Hosted = HostedModel;
 /// on somebody's machine. Returning an empty layer instead would ship a binary
 /// whose out-of-the-box path silently is not one.
 fn builtin() -> Facts {
+    builtin_facts().clone()
+}
+
+fn builtin_facts() -> &'static Facts {
+    static FACTS: LazyLock<Facts> = LazyLock::new(decode_builtin);
+    &FACTS
+}
+
+#[cfg(test)]
+static BUILTIN_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn decode_builtin() -> Facts {
+    #[cfg(test)]
+    BUILTIN_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut facts: Facts = toml::from_str(BUILTIN)
         .expect("the compiled-in catalogue is valid TOML this build controls");
     let generated: Facts = toml::from_str(BUILTIN_GENERATED)
@@ -281,12 +296,11 @@ fn merge_layers<T>(
 /// refusal is assembled by the caller that also knows which paths an operator
 /// may override in.
 pub fn retirement(slug: &str) -> Option<ego_ai::catalogue::ResolveError> {
-    let mut catalogue = builtin();
-    let retired = catalogue.retired.remove(slug)?;
+    let retired = builtin_facts().retired.get(slug)?;
     Some(ego_ai::catalogue::ResolveError::ModelRetired {
         slug: slug.to_owned(),
-        replacement: retired.replacement,
-        retired: retired.retired,
+        replacement: retired.replacement.clone(),
+        retired: retired.retired.clone(),
         overrides: override_paths(),
         revision: BUILTIN_CATALOGUE_REVISION.to_owned(),
     })
@@ -456,7 +470,6 @@ mod critic_tests;
 mod snapshot_tests;
 
 #[cfg(test)]
-#[path = "../tests/contracts/native_search.rs"]
 mod native_search_contract;
 
 #[cfg(test)]
@@ -615,6 +628,20 @@ transport = "sse"
         let (authority, supplied) = &merged["openai/gpt-5.6"];
         assert_eq!(*authority, SuppliedAuthority::Builtin);
         assert_eq!(supplied.capabilities.max_context_tokens, Some(100000));
+    }
+
+    #[test]
+    fn builtin_catalogue_decodes_only_once_across_readers() {
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4).map(|_| scope.spawn(builtin)).collect();
+            for reader in readers {
+                assert!(!reader.join().unwrap().model.is_empty());
+            }
+        });
+        assert_eq!(
+            BUILTIN_DECODES.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     /// The compiled-in catalogue decodes, and says what its header says.

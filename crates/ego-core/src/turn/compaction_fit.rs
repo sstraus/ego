@@ -96,8 +96,7 @@ pub(super) fn fit(
                 unreachable!("transcript contains only text")
             };
             let keep = (bytes / 2).max(MIN_EXCERPT_BYTES) - OMITTED.len();
-            let head = text.floor_char_boundary(keep / 2);
-            let tail = text.ceil_char_boundary(text.len() - keep / 2);
+            let (head, tail) = crate::text_bound::head_tail(text, keep / 2, keep / 2);
             *text = format!("{}{OMITTED}{}", &text[..head], &text[tail..]);
         } else if !transcript.is_empty() {
             transcript.remove(0);

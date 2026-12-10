@@ -812,7 +812,7 @@ fn config_no_layer_writing_a_budget_leaves_no_ceiling_at_all() {
 /// and that name is now a claim it does not check. "Cannot be relaxed" was
 /// true of `resolve` while `resolve` ended with
 /// `allow.retain(|e| !deny.contains(e))`, and that line is gone
-/// (`docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6): whether a
+/// (`docs/guides/permissions.md`): whether a
 /// deny beats an allow is now decided per call, by the engine, against a
 /// canonical `PreparedCall`.
 ///
@@ -868,7 +868,7 @@ fn config_system_deny_survives_a_higher_precedence_layer_that_clears_it() {
     // for a reason that does not generalise — the two strings happened to be
     // equal. Change the allow to `list(src/**)` and the retain kept it,
     // while the deny it violates sat right beside it in the same `Effective`.
-    // See `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6.
+    // See `docs/guides/permissions.md`.
     assert!(carries(&effective.permissions.allow, "list(**)"));
 }
 
@@ -1121,7 +1121,7 @@ fn config_bare_flag_forces_bare_even_when_trusted() {
 //
 // The pure half: which files, in what order, and — the part that matters —
 // that an untrusted workspace's files are never *touched*. See
-// `docs/internals/decisions/2026-08-21-instructions-a-workspace-may-hand-a-model.md`.
+// `docs/guides/providers.md`.
 
 mod instructions {
     use std::cell::RefCell;
@@ -1270,23 +1270,33 @@ mod instructions {
             paths,
             [
                 PathBuf::from("/ws/AGENTS.md"),
+                PathBuf::from("/ws/CLAUDE.md"),
                 PathBuf::from("/ws/crates/AGENTS.md"),
+                PathBuf::from("/ws/crates/CLAUDE.md"),
                 PathBuf::from("/ws/crates/core/AGENTS.md"),
+                PathBuf::from("/ws/crates/core/CLAUDE.md"),
             ]
         );
     }
 
     #[test]
-    fn instructions_at_the_root_itself_plan_exactly_one_candidate() {
+    fn instructions_at_the_root_itself_plan_ordered_candidates() {
         let paths = plan(Path::new("/ws"), Path::new("/ws"), &Selection::Ambient).unwrap();
-        assert_eq!(paths, [PathBuf::from("/ws/AGENTS.md")]);
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/ws/AGENTS.md"),
+                PathBuf::from("/ws/CLAUDE.md")
+            ]
+        );
     }
 
     #[test]
     fn instructions_load_in_planned_order_skipping_directories_without_one() {
         let io = Fake::new(vec![
             ("/ws/AGENTS.md", read("workspace rules")),
-            ("/ws/crates/core/AGENTS.md", read("crate rules")),
+            ("/ws/CLAUDE.md", read("must not override canonical rules")),
+            ("/ws/crates/core/CLAUDE.md", read("crate rules")),
         ]);
 
         let set = load(
@@ -1300,6 +1310,26 @@ mod instructions {
 
         assert_eq!(texts(&set.loaded), ["workspace rules", "crate rules"]);
         assert!(set.skipped.is_empty(), "an absent file is not a refusal");
+    }
+
+    #[test]
+    fn imported_primary_still_takes_precedence_over_the_ambient_fallback() {
+        let io = Fake::new(vec![
+            ("/ws/AGENTS.md", read("@src/AGENTS.md\n")),
+            ("/ws/src/AGENTS.md", read("primary rules")),
+            ("/ws/src/CLAUDE.md", read("fallback rules")),
+        ]);
+        let set = load(
+            &io,
+            Path::new("/ws"),
+            Path::new("/ws/src"),
+            &Selection::Ambient,
+            Limits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(texts(&set.loaded), ["@src/AGENTS.md\n", "primary rules"]);
+        assert!(!io.calls().contains(&PathBuf::from("/ws/src/CLAUDE.md")));
     }
 
     #[test]
@@ -1936,7 +1966,7 @@ fn config_a_deny_written_in_two_layers_reports_the_layer_that_can_lift_it() {
     // denial. The old skip kept whichever origin arrived first, which is the
     // user's: the one line an operator can delete without effect.
     //
-    // `docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md`.
+    // `docs/guides/permissions.md`.
     let overlapping = || PermCfg {
         judge: None,
         allow: vec![],
@@ -2459,6 +2489,7 @@ fn trusted_project_long_cache_is_admitted() {
             .expect("a project layer may select long cache retention");
         let effective = resolve(&[layer], Trust::Trusted, None).expect("resolve");
         assert_eq!(effective.cache, CacheRetention::Long, "{source:?}");
+        assert_eq!(effective.configured_cache(), Some(CacheRetention::Long));
     }
 }
 
@@ -2471,6 +2502,7 @@ fn untrusted_project_cannot_silently_enable_long_cache() {
         let layer = ConfigLayer::parse(source, "cache = \"long\"\n").expect("parse");
         let effective = resolve(&[layer], Trust::Untrusted, None).expect("resolve");
         assert_eq!(effective.cache, CacheRetention::Short, "{source:?}");
+        assert_eq!(effective.configured_cache(), None);
         assert_eq!(effective.discarded.len(), 1, "{source:?}");
         assert_eq!(effective.discarded[0].settings, vec!["cache"], "{source:?}");
     }
@@ -2496,6 +2528,7 @@ access = "oauth"
     assert_eq!(
         select_connection(
             &effective.connections,
+            &effective.account_numbers,
             effective.connection.as_deref(),
             Some("openai")
         )
@@ -2504,7 +2537,15 @@ access = "oauth"
         .0,
         "account_b"
     );
-    assert!(select_connection(&effective.connections, None, Some("openai")).is_err());
+    assert!(
+        select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            None,
+            Some("openai")
+        )
+        .is_err()
+    );
     let renamed = ConfigLayer::parse(
         Source::User,
         &text.replace("name = \"Work\"", "name = \"Personal\""),
@@ -2515,6 +2556,7 @@ access = "oauth"
     assert_eq!(
         select_connection(
             &effective.connections,
+            &effective.account_numbers,
             effective.connection.as_deref(),
             None
         )
@@ -2523,9 +2565,81 @@ access = "oauth"
         .0,
         "account_a"
     );
-    assert!(select_connection(&effective.connections, Some("Personal"), None).is_err());
     assert!(
-        select_connection(&effective.connections, Some("account_a"), Some("anthropic")).is_err()
+        select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            Some("Personal"),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            Some("account_a"),
+            Some("anthropic")
+        )
+        .is_err()
+    );
+}
+
+// Catches: map order, a retired number or a partly numbered set choosing the identity.
+#[test]
+fn select_connection_defaults_to_the_lowest_numbered_vendor_account() {
+    use ego_core::config::select_connection;
+    let text = r#"
+[connections.account_a]
+name = "anthropic"
+vendor = "anthropic"
+access = "oauth"
+[connections.account_b]
+name = "anthropic"
+vendor = "anthropic"
+access = "oauth"
+[connections.openai_a]
+name = "openai"
+vendor = "openai"
+access = "oauth"
+[account_numbers.anthropic]
+retired = 1
+account_a = 3
+account_b = 2
+"#;
+    let user = ConfigLayer::parse(Source::User, text).unwrap();
+    let effective = resolve(&[user], Trust::Trusted, None).unwrap();
+    let select = |selected, vendor| {
+        select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            selected,
+            vendor,
+        )
+        .map(|found| found.map(|(id, _)| id.to_owned()))
+    };
+    assert_eq!(
+        select(None, Some("anthropic")).unwrap().as_deref(),
+        Some("account_b")
+    );
+    assert_eq!(
+        select(Some("account_a"), Some("anthropic"))
+            .unwrap()
+            .as_deref(),
+        Some("account_a")
+    );
+    assert!(select(None, None).is_err());
+    let unnumbered =
+        ConfigLayer::parse(Source::User, &text.replace("account_a = 3\n", "")).unwrap();
+    let effective = resolve(&[unnumbered], Trust::Trusted, None).unwrap();
+    assert!(
+        select_connection(
+            &effective.connections,
+            &effective.account_numbers,
+            None,
+            Some("anthropic")
+        )
+        .is_err()
     );
 }
 

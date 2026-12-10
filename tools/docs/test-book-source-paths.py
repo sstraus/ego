@@ -30,8 +30,8 @@ class SourcePathsTests(unittest.TestCase):
             "Parser (repository: `crates/ego-cli/src/cli.rs`) Design (repository: `CLI.md#flags`)",
         )
         self.assertEqual(
-            self.render("[Research](../internals/README.md)"),
-            "Research (repository: `docs/internals/README.md`)",
+            self.render("[Design limits](../design-limits.md)"),
+            "Design limits (repository: `docs/design-limits.md`)",
         )
 
     def test_code_formatted_link_labels_do_not_hide_checkout_targets(self):

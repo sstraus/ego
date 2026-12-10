@@ -11,6 +11,7 @@ use url::{Host, Url};
 
 use super::error::ConfigError;
 use super::source::{Source, Sourced};
+use super::vocabulary::{ManagedConfigKey, ManagedConfigValue};
 use crate::ceiling::Budget;
 use crate::generator::types::ThinkingLevel;
 use crate::hook::HookConfigEntry;
@@ -33,27 +34,21 @@ impl std::fmt::Display for ModelRef {
     }
 }
 
-/// Permission mode — `ARCHITECTURE.md` §3.4 axis 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Plan,
-    Default,
-    Auto,
-    #[serde(rename = "accept-edits", alias = "edits")]
-    Edits,
-    Yolo,
+crate::control_vocabulary::control_vocabulary! {
+    /// Permission mode — `ARCHITECTURE.md` §3.4 axis 1.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum Mode {
+        Plan => "plan",
+        Default => "default",
+        Auto => "auto",
+        Edits => "accept-edits" | "edits",
+        Yolo => "yolo",
+    }
 }
 
 impl Mode {
     /// Public selection and cycle order. Default is the ordinary deterministic permission policy.
-    pub const SELECTABLE: [Self; 5] = [
-        Self::Plan,
-        Self::Default,
-        Self::Auto,
-        Self::Edits,
-        Self::Yolo,
-    ];
+    pub const SELECTABLE: [Self; Self::NAMES.len()] = Self::ALL;
 
     pub fn parse_selection(value: &str) -> Option<Self> {
         Self::SELECTABLE
@@ -81,16 +76,6 @@ impl Mode {
             Self::Edits => 2,
             Self::Auto => 3,
             Self::Yolo => 4,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mode::Plan => "plan",
-            Mode::Default => "default",
-            Mode::Auto => "auto",
-            Mode::Edits => "accept-edits",
-            Mode::Yolo => "yolo",
         }
     }
 }
@@ -852,107 +837,31 @@ impl<'de> Deserialize<'de> for McpServerConfig {
     }
 }
 
-/// A persisted status-line segment name.
-///
-/// Custom render values exist at the live UI boundary, but persisted names
-/// must be supplied by ego itself so a typo cannot silently become an empty
-/// row on every launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StatusSegmentName {
-    Cache,
-    RateLimits,
-    Fast,
-    Model,
-    Effort,
-    Mode,
-    Context,
-    Cost,
-    Queue,
-    Drafts,
-    Interrupt,
-    Cwd,
-    Git,
-    Trust,
-}
-
-impl Serialize for StatusSegmentName {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for StatusSegmentName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let name = String::deserialize(deserializer)?;
-        Self::from_name(&name)
-            .ok_or_else(|| serde::de::Error::unknown_variant(&name, StatusSegmentName::NAMES))
+crate::control_vocabulary::control_vocabulary! {
+    /// A persisted built-in statusline segment, in diagnostic selection order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum StatusSegmentName {
+        Model => "model",
+        Effort => "effort",
+        Fast => "fast",
+        Mode => "mode",
+        Context => "context",
+        Cache => "cache",
+        RateLimits => "rate_limits",
+        Cost => "cost",
+        Queue => "queue",
+        Drafts => "drafts",
+        Interrupt => "interrupt",
+        Cwd => "cwd",
+        Git => "git",
+        Trust => "trust",
     }
 }
 
 impl StatusSegmentName {
-    /// Every accepted persisted spelling.
-    pub const NAMES: &[&str] = &[
-        "model",
-        "effort",
-        "fast",
-        "mode",
-        "context",
-        "cache",
-        "rate_limits",
-        "cost",
-        "queue",
-        "drafts",
-        "interrupt",
-        "cwd",
-        "git",
-        "trust",
-    ];
-
     /// Parse one persisted built-in name.
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "model" => Some(Self::Model),
-            "effort" => Some(Self::Effort),
-            "fast" => Some(Self::Fast),
-            "mode" => Some(Self::Mode),
-            "context" => Some(Self::Context),
-            "cache" => Some(Self::Cache),
-            "rate_limits" => Some(Self::RateLimits),
-            "cost" => Some(Self::Cost),
-            "queue" => Some(Self::Queue),
-            "drafts" => Some(Self::Drafts),
-            "interrupt" => Some(Self::Interrupt),
-            "cwd" => Some(Self::Cwd),
-            "git" => Some(Self::Git),
-            "trust" => Some(Self::Trust),
-            _ => None,
-        }
-    }
-
-    /// Return the canonical persisted spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Effort => "effort",
-            Self::Fast => "fast",
-            Self::Mode => "mode",
-            Self::Context => "context",
-            Self::Cache => "cache",
-            Self::RateLimits => "rate_limits",
-            Self::Cost => "cost",
-            Self::Queue => "queue",
-            Self::Drafts => "drafts",
-            Self::Interrupt => "interrupt",
-            Self::Cwd => "cwd",
-            Self::Git => "git",
-            Self::Trust => "trust",
-        }
+        Self::parse_name(name)
     }
 }
 
@@ -1141,6 +1050,9 @@ pub struct ConfigLayer {
     /// Stable numbers; inactive assignments reserve numbers after deletion.
     #[serde(default)]
     pub account_numbers: super::AccountNumbers,
+    /// Last explicitly selected interactive connection, keyed by vendor.
+    #[serde(default)]
+    pub last_accounts: std::collections::BTreeMap<String, String>,
     pub residual_limits: Option<crate::permit::residual::ResidualLimits>,
     /// Owner-only compaction policy, merged field by field.
     pub compaction: Option<crate::compact::CompactionLayer>,
@@ -1243,7 +1155,9 @@ impl ConfigLayer {
     pub fn parse(source: Source, text: &str) -> Result<Sourced<ConfigLayer>, ConfigError> {
         let value: ConfigLayer =
             toml::from_str(text).map_err(|err| classify_parse_error(source, &err))?;
-        if ((!value.connections.is_empty() || !value.account_numbers.is_empty())
+        if ((!value.connections.is_empty()
+            || !value.account_numbers.is_empty()
+            || !value.last_accounts.is_empty())
             && source != Source::User)
             || (value.connection.is_some() && !matches!(source, Source::User | Source::Flags))
         {
@@ -1422,7 +1336,7 @@ impl ConfigLayer {
             });
         }
         if let Some((name, _)) = value.profile.iter().find(|(name, profile)| {
-            name.as_str() != "ci"
+            !super::is_ci(Some(name.as_str()))
                 && (profile.session_dir.is_some() || profile.artifact_dir.is_some())
         }) {
             return Err(ConfigError::Invalid {
@@ -1639,4 +1553,186 @@ pub(super) fn validate_providers(
             .map_err(|message| ConfigError::Invalid { source, message })?;
     }
     Ok(())
+}
+
+impl ConfigLayer {
+    /// A declaration in this layer only; never inherit from the base or another profile.
+    pub fn managed(
+        &self,
+        key: &ManagedConfigKey,
+        profile: Option<&str>,
+    ) -> Option<ManagedConfigValue> {
+        match profile {
+            None => match key {
+                ManagedConfigKey::ExecPaths => {
+                    self.exec_paths.clone().map(ManagedConfigValue::ExecPaths)
+                }
+                ManagedConfigKey::AuthHeaders(provider) => Some(ManagedConfigValue::AuthHeaders(
+                    self.auth.get(provider)?.headers.clone(),
+                )),
+                ManagedConfigKey::AuthCredentialCommand(provider) => self
+                    .auth
+                    .get(provider)?
+                    .credential_command
+                    .clone()
+                    .map(ManagedConfigValue::AuthCredentialCommand),
+                ManagedConfigKey::Roots => self.roots.clone().map(ManagedConfigValue::Roots),
+                ManagedConfigKey::Model => self.model.clone().map(ManagedConfigValue::Model),
+                ManagedConfigKey::Thinking => self.thinking.map(ManagedConfigValue::Thinking),
+                ManagedConfigKey::Mode => self.mode.map(ManagedConfigValue::Mode),
+                ManagedConfigKey::Sandbox => self.sandbox.map(ManagedConfigValue::Sandbox),
+                ManagedConfigKey::ExecEnv => self
+                    .exec
+                    .as_ref()
+                    .and_then(|exec| exec.env)
+                    .map(ManagedConfigValue::ExecEnv),
+                ManagedConfigKey::ExecEnvAllowlist => self
+                    .exec
+                    .as_ref()
+                    .and_then(|exec| exec.env_allowlist.clone())
+                    .map(ManagedConfigValue::ExecEnvAllowlist),
+                ManagedConfigKey::Network => self.network.map(ManagedConfigValue::Network),
+                ManagedConfigKey::WebPrivateNetwork => self
+                    .web_private_network
+                    .map(ManagedConfigValue::WebPrivateNetwork),
+                ManagedConfigKey::Budget => self.budget.clone().map(ManagedConfigValue::Budget),
+                ManagedConfigKey::Bare => self.bare.map(ManagedConfigValue::Bare),
+                ManagedConfigKey::Memory => self.memory.map(ManagedConfigValue::Memory),
+                ManagedConfigKey::Checkpoints => {
+                    self.checkpoints.map(ManagedConfigValue::Checkpoints)
+                }
+                ManagedConfigKey::Tools => self.tools.clone().map(ManagedConfigValue::Tools),
+                ManagedConfigKey::SessionsCompress => self
+                    .sessions
+                    .as_ref()
+                    .and_then(|sessions| sessions.compress)
+                    .map(ManagedConfigValue::SessionsCompress),
+                ManagedConfigKey::Cache => self.cache.map(ManagedConfigValue::Cache),
+                ManagedConfigKey::CompactionIdleMarginSeconds => self
+                    .compaction
+                    .and_then(|compaction| compaction.idle_margin_seconds)
+                    .map(ManagedConfigValue::CompactionIdleMarginSeconds),
+                ManagedConfigKey::CompactionIdleThreshold => self
+                    .compaction
+                    .and_then(|compaction| compaction.idle_threshold)
+                    .map(ManagedConfigValue::CompactionIdleThreshold),
+                ManagedConfigKey::InstructionsMaxFiles => self
+                    .instructions
+                    .as_ref()
+                    .and_then(|instructions| instructions.max_files)
+                    .and_then(std::num::NonZeroUsize::new)
+                    .map(ManagedConfigValue::InstructionsMaxFiles),
+                ManagedConfigKey::Lsp => self.lsp.map(ManagedConfigValue::Lsp),
+                ManagedConfigKey::BuildRecipes => {
+                    self.build_recipes.map(ManagedConfigValue::BuildRecipes)
+                }
+                ManagedConfigKey::McpTasks => self.mcp_tasks.map(ManagedConfigValue::McpTasks),
+                ManagedConfigKey::Keybindings => self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.keybindings.clone())
+                    .map(ManagedConfigValue::Keybindings),
+                ManagedConfigKey::Vim => self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.vim)
+                    .map(ManagedConfigValue::Vim),
+                ManagedConfigKey::CompactionIdle => self
+                    .compaction
+                    .and_then(|compaction| compaction.idle)
+                    .map(ManagedConfigValue::CompactionIdle),
+                ManagedConfigKey::CompactionHeadless => self
+                    .compaction
+                    .and_then(|compaction| compaction.headless)
+                    .map(ManagedConfigValue::CompactionHeadless),
+                ManagedConfigKey::DoctorNetwork => {
+                    self.doctor_network.map(ManagedConfigValue::DoctorNetwork)
+                }
+                ManagedConfigKey::RecapEnabled => self
+                    .recap
+                    .and_then(|recap| recap.enabled)
+                    .map(ManagedConfigValue::RecapEnabled),
+                ManagedConfigKey::RecapAfterMinutes => self
+                    .recap
+                    .and_then(|recap| recap.after_minutes)
+                    .map(ManagedConfigValue::RecapAfterMinutes),
+                ManagedConfigKey::PermissionsJudge => self
+                    .permissions
+                    .as_ref()
+                    .and_then(|permissions| permissions.judge.clone())
+                    .map(ManagedConfigValue::PermissionsJudge),
+                ManagedConfigKey::StatuslineTemplate => self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.statusline.as_ref())
+                    .and_then(|statusline| statusline.template.clone())
+                    .map(ManagedConfigValue::StatuslineTemplate),
+                ManagedConfigKey::SessionDir | ManagedConfigKey::ArtifactDir => None,
+            },
+            Some(name) => {
+                let profile = self.profile.get(name)?;
+                match key {
+                    ManagedConfigKey::ExecPaths => profile
+                        .exec_paths
+                        .clone()
+                        .map(ManagedConfigValue::ExecPaths),
+                    ManagedConfigKey::AuthHeaders(_)
+                    | ManagedConfigKey::AuthCredentialCommand(_) => None,
+                    ManagedConfigKey::Roots => profile.roots.clone().map(ManagedConfigValue::Roots),
+                    ManagedConfigKey::Model => profile.model.clone().map(ManagedConfigValue::Model),
+                    ManagedConfigKey::Thinking => {
+                        profile.thinking.map(ManagedConfigValue::Thinking)
+                    }
+                    ManagedConfigKey::Mode => profile.mode.map(ManagedConfigValue::Mode),
+                    ManagedConfigKey::Sandbox => profile.sandbox.map(ManagedConfigValue::Sandbox),
+                    ManagedConfigKey::ExecEnv => profile
+                        .exec
+                        .as_ref()
+                        .and_then(|exec| exec.env)
+                        .map(ManagedConfigValue::ExecEnv),
+                    ManagedConfigKey::ExecEnvAllowlist => profile
+                        .exec
+                        .as_ref()
+                        .and_then(|exec| exec.env_allowlist.clone())
+                        .map(ManagedConfigValue::ExecEnvAllowlist),
+                    ManagedConfigKey::Network => profile.network.map(ManagedConfigValue::Network),
+                    ManagedConfigKey::Budget => {
+                        profile.budget.clone().map(ManagedConfigValue::Budget)
+                    }
+                    ManagedConfigKey::PermissionsJudge => profile
+                        .permissions
+                        .as_ref()
+                        .and_then(|permissions| permissions.judge.clone())
+                        .map(ManagedConfigValue::PermissionsJudge),
+                    ManagedConfigKey::SessionDir => {
+                        profile.session_dir.clone().map(ManagedConfigValue::Path)
+                    }
+                    ManagedConfigKey::ArtifactDir => {
+                        profile.artifact_dir.clone().map(ManagedConfigValue::Path)
+                    }
+                    ManagedConfigKey::Bare
+                    | ManagedConfigKey::WebPrivateNetwork
+                    | ManagedConfigKey::StatuslineTemplate
+                    | ManagedConfigKey::Keybindings
+                    | ManagedConfigKey::Vim
+                    | ManagedConfigKey::CompactionIdle
+                    | ManagedConfigKey::CompactionIdleMarginSeconds
+                    | ManagedConfigKey::CompactionIdleThreshold
+                    | ManagedConfigKey::Cache
+                    | ManagedConfigKey::Tools
+                    | ManagedConfigKey::Checkpoints
+                    | ManagedConfigKey::SessionsCompress
+                    | ManagedConfigKey::InstructionsMaxFiles
+                    | ManagedConfigKey::CompactionHeadless
+                    | ManagedConfigKey::DoctorNetwork
+                    | ManagedConfigKey::RecapEnabled
+                    | ManagedConfigKey::RecapAfterMinutes
+                    | ManagedConfigKey::Memory
+                    | ManagedConfigKey::Lsp
+                    | ManagedConfigKey::BuildRecipes
+                    | ManagedConfigKey::McpTasks => None,
+                }
+            }
+        }
+    }
 }

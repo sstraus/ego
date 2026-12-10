@@ -71,8 +71,11 @@ pub(super) fn run_model_picker(
         status.lock().expect("surface status lock").notice = notice;
         repaint_status(status);
     }
-    // The frame is drawn from this row down. Read it once: later frames start at
-    // the same row because the picker never lets one scroll the screen.
+    // Native console entry paths have different insertion cursors. Use the
+    // owned painting anchor there; retain Unix cursor-derived row budgeting.
+    #[cfg(windows)]
+    let start_row = Some(usize::from(editor.prompt_start_row()));
+    #[cfg(not(windows))]
     let start_row = crossterm::cursor::position()
         .ok()
         .map(|(column, row)| usize::from(row) + usize::from(column > 0));
@@ -470,12 +473,7 @@ fn model_window(
         } else {
             ""
         };
-        let label = match (row.slug.provider.as_str(), row.slug.model.as_str()) {
-            ("openai" | "openai-codex", "gpt-6.2-sol") => Some("GPT-6.2-Sol"),
-            ("openai" | "openai-codex", "gpt-6.2-sol-fast") => Some("GPT-6.2-Sol · Fast"),
-            ("openai" | "openai-codex", "gpt-6.2-sol-ultrafast") => Some("GPT-6.2-Sol · Ultrafast"),
-            _ => None,
-        };
+        let label = ego_ai::service_tier::model_display_name(&id);
         let label = label.map_or(id, |label| format!("{label}  ({})", row.slug.provider));
         let text = model_row(marker, index + 1, &label, suffix, width);
         lines.push(picker_row(
@@ -578,9 +576,11 @@ fn model_row(marker: &str, index: usize, slug: &str, suffix: &str, width: usize)
 }
 
 pub(super) fn truncate_cells(text: &str, width: usize) -> String {
-    crate::render::table::plain_table_with_width(vec![vec![text.into()]], width)
-        .pop()
-        .unwrap_or_default()
+    let mut row = crate::render::Line::plain(text.replace(['\n', '\r', '\t'], " "))
+        .truncate_with_ellipsis(width)
+        .text();
+    row.truncate(row.trim_end().len());
+    row
 }
 
 fn wrap_instruction(instruction: &str, width: usize) -> Vec<String> {
@@ -956,6 +956,7 @@ mod tests {
             terminal: true,
             registry,
             coordinator: Mutex::new(Some(coordinator)),
+            idle_wrap: std::sync::OnceLock::new(),
         };
         let SeatKind::Live(live) = &seat.kind else {
             unreachable!("live fixture");

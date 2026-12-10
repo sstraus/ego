@@ -1,7 +1,5 @@
 use super::*;
 
-const CASE: &str = "js_caches::adaptive_derives_pnpm_home_but_keeps_npx_and_dlx_readonly";
-
 /// Each child write must match the approved pnpm-home/cache boundary.
 fn assert_writes(root: &Path, expectations: &[(PathBuf, bool)]) {
     let policy = admit(&root.join("workspace")).unwrap();
@@ -22,24 +20,12 @@ fn assert_writes(root: &Path, expectations: &[(PathBuf, bool)]) {
     }
 }
 
-fn rerun(layout: &str, env: &[(&str, PathBuf)]) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            &format!("adaptive_admission::{CASE}"),
-            "--nocapture",
-        ])
-        .env("EGO_JS_LAYOUT", layout);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{layout}: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+fn rerun(name: &str, layout: &str, env: &[(&str, PathBuf)]) {
+    reexec::run_child(name, |command| {
+        command
+            .env("EGO_JS_LAYOUT", layout)
+            .envs(env.iter().map(|(key, value)| (*key, value)));
+    });
 }
 
 // Catches: Adaptive omits the pnpm store and npm cache, so pnpm fails with
@@ -50,7 +36,7 @@ fn rerun(layout: &str, env: &[(&str, PathBuf)]) {
 // The approved whole-pnpm-home contract includes engine/global/bin writes.
 #[test]
 fn adaptive_derives_pnpm_home_but_keeps_npx_and_dlx_readonly() {
-    let Some(root) = isolated(CASE) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let home = root.join("home");
@@ -86,6 +72,7 @@ fn adaptive_derives_pnpm_home_but_keeps_npx_and_dlx_readonly() {
     }
     assert_writes(&root, &defaults);
     rerun(
+        crate::reexec::child_test!(),
         "relocated",
         &[
             ("PNPM_HOME", root.join("pnpm-home")),
@@ -95,6 +82,7 @@ fn adaptive_derives_pnpm_home_but_keeps_npx_and_dlx_readonly() {
         ],
     );
     rerun(
+        crate::reexec::child_test!(),
         "empty",
         &[
             ("XDG_DATA_HOME", PathBuf::new()),

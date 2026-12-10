@@ -1,6 +1,8 @@
 //! Text projection of captured configuration; this module never resolves or writes policy.
 
-use ego_core::config::{ConfigLayer, Effective, ManagedConfigValue, Posture, Source, Sourced};
+use ego_core::config::{
+    ConfigLayer, Effective, ManagedConfigKey, ManagedConfigValue, Posture, Source, Sourced,
+};
 
 /// Show the startup values and every eligible declaration that contributed them.
 pub(crate) fn repl_text(
@@ -48,20 +50,21 @@ fn render_config(
             .position(|source| *source == layer.source)
     });
     let mut table = vec![vec!["Setting".into(), "Value".into(), "Source".into()]];
-    for (_section, key) in [
-        ("Model", "model"),
-        ("Model", "thinking"),
-        ("Mode", "mode"),
-        ("Sandbox", "sandbox"),
-        ("Perimeter", "roots"),
-        ("Perimeter", "network"),
-        ("Perimeter", "exec.env"),
-        ("Perimeter", "exec.env_allowlist"),
-        ("Budget", "budget"),
+    for key in [
+        ManagedConfigKey::Model,
+        ManagedConfigKey::Thinking,
+        ManagedConfigKey::Mode,
+        ManagedConfigKey::Sandbox,
+        ManagedConfigKey::Roots,
+        ManagedConfigKey::Network,
+        ManagedConfigKey::ExecEnv,
+        ManagedConfigKey::ExecEnvAllowlist,
+        ManagedConfigKey::Budget,
     ] {
-        let declarations = declarations(key, profile, &ordered);
+        let declarations = declarations(&key, profile, &ordered);
+        let key = key.as_str();
         if declarations.is_empty() {
-            let value = match key {
+            let value = match key.as_ref() {
                 "sandbox" => effective.sandbox.unwrap_or_default().to_string(),
                 "network" => ManagedConfigValue::Network(effective.network).to_toml(),
                 "exec.env" => {
@@ -71,7 +74,7 @@ fn render_config(
                 "roots" => "see admitted perimeter below".into(),
                 _ => "<unset>".into(),
             };
-            table.push(vec![key.into(), value, "default".into()]);
+            table.push(vec![key.to_string(), value, "default".into()]);
         }
         for (index, (value, origin)) in declarations.iter().enumerate() {
             // Money and token ceilings are independent: a token declaration cannot override money.
@@ -97,7 +100,7 @@ fn render_config(
             });
             if details || winning.is_none() {
                 table.push(vec![
-                    key.into(),
+                    key.to_string(),
                     super::escape_field(&value.to_toml()),
                     format!("{origin}{warning}"),
                 ]);
@@ -165,66 +168,19 @@ fn render_config(
 }
 
 fn declarations(
-    key: &str,
+    key: &ManagedConfigKey,
     profile: Option<&str>,
     ordered: &[&Sourced<ConfigLayer>],
 ) -> Vec<(ManagedConfigValue, String)> {
     let mut declarations = Vec::new();
     for layer in ordered {
-        let base = &layer.value;
-        let selected = profile.and_then(|name| base.profile.get(name));
-        let base_value = match key {
-            "model" => base.model.clone().map(ManagedConfigValue::Model),
-            "thinking" => base.thinking.map(ManagedConfigValue::Thinking),
-            "mode" => base.mode.map(ManagedConfigValue::Mode),
-            "sandbox" => base.sandbox.map(ManagedConfigValue::Sandbox),
-            "roots" => base.roots.clone().map(ManagedConfigValue::Roots),
-            "network" => base.network.map(ManagedConfigValue::Network),
-            "exec.env" => base
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env)
-                .map(ManagedConfigValue::ExecEnv),
-            "exec.env_allowlist" => base
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env_allowlist.clone())
-                .map(ManagedConfigValue::ExecEnvAllowlist),
-            "budget" => base.budget.clone().map(ManagedConfigValue::Budget),
-            _ => unreachable!("fixed config keys"),
-        };
-        let profile_value = selected.and_then(|selected| match key {
-            "model" => selected.model.clone().map(ManagedConfigValue::Model),
-            "thinking" => selected.thinking.map(ManagedConfigValue::Thinking),
-            "mode" => selected.mode.map(ManagedConfigValue::Mode),
-            "sandbox" => selected.sandbox.map(ManagedConfigValue::Sandbox),
-            "roots" => selected.roots.clone().map(ManagedConfigValue::Roots),
-            "network" => selected.network.map(ManagedConfigValue::Network),
-            "exec.env" => selected
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env)
-                .map(ManagedConfigValue::ExecEnv),
-            "exec.env_allowlist" => selected
-                .exec
-                .as_ref()
-                .and_then(|exec| exec.env_allowlist.clone())
-                .map(ManagedConfigValue::ExecEnvAllowlist),
-            "budget" => selected.budget.clone().map(ManagedConfigValue::Budget),
-            _ => unreachable!("fixed config keys"),
-        });
-        if let Some(value) = base_value {
+        if let Some(value) = layer.value.managed(key, None) {
             declarations.push((value, layer.source.to_string()));
         }
-        if let Some(value) = profile_value {
-            declarations.push((
-                value,
-                format!(
-                    "{} profile {}",
-                    layer.source,
-                    profile.expect("selected profile")
-                ),
-            ));
+        if let Some(profile) = profile
+            && let Some(value) = layer.value.managed(key, Some(profile))
+        {
+            declarations.push((value, format!("{} profile {profile}", layer.source)));
         }
     }
     declarations
@@ -273,7 +229,7 @@ pub(crate) fn saved_override(
         .active_profile
         .as_ref()
         .map(|profile| profile.name.as_str());
-    let declarations = declarations(&key.as_str(), profile, &ordered);
+    let declarations = declarations(key, profile, &ordered);
     declarations
         .into_iter()
         .rev()

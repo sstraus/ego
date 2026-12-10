@@ -59,7 +59,6 @@ fn headless_worker_receives_mcp_lookup_without_the_batch_tool() {
         }
         return;
     }
-    super::headless_driver::TEST_MCP_BATCH.store(true, Ordering::SeqCst);
     let crate::cli::Invocation::Interactive(mut args) = crate::cli::parse(fixture_args()).unwrap()
     else {
         panic!("expected launch arguments");

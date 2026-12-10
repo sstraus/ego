@@ -49,6 +49,7 @@ impl Journal {
             id,
             text: text.into(),
             images: Vec::new(),
+            skill: None,
         });
         id
     }

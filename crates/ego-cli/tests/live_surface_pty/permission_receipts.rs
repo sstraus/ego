@@ -164,10 +164,10 @@ fn every_answer_settles_into_its_own_receipt() {
         (
             "edit",
             &[
-                (b"e", "argv: "),
-                (b"\x15seq 1 4\r", "cwd: "),
-                (b"\r", "timeout_ms: "),
-                (b"\r", "background: "),
+                (b"e", "argv:"),
+                (b"\x15seq 1 4\r", "cwd:"),
+                (b"\r", "timeout_ms:"),
+                (b"\r", "background:"),
                 (b"false\r", "Allow run seq 1 4?"),
                 (b"y", TOOL_TURN_DONE),
             ],
@@ -193,8 +193,8 @@ fn every_answer_settles_into_its_own_receipt() {
         for form in [
             "Parameters:",
             "What should it do instead?",
-            "argv: ",
-            "background: ",
+            "argv:",
+            "background:",
         ] {
             assert_eq!(
                 rows_with(&screen, form),

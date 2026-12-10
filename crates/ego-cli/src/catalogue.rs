@@ -248,6 +248,23 @@ fn stamp(millis: u64) -> String {
     )
 }
 
+/// Select exactly the Nth row in this workspace's `ego ls` catalogue.
+pub(crate) fn resolve_rank(
+    store: &ego_tools::store::JsonlStore,
+    root: &Path,
+    rank: std::num::NonZeroUsize,
+) -> Result<SessionId, UsageError> {
+    let metas = listing(store, root, false)
+        .map_err(|err| UsageError(format!("the session store could not be listed: {err}")))?;
+    metas.get(rank.get() - 1).map(|meta| meta.id).ok_or_else(|| {
+        UsageError(format!(
+            "session rank {rank} is out of range: {} has {} listed sessions; use 'ego ls' to see them",
+            root.display(),
+            metas.len(),
+        ))
+    })
+}
+
 /// What `ego ls` was asked for, listed and ordered.
 pub fn listing(
     store: &dyn SessionStore,
@@ -397,6 +414,59 @@ mod unreadable_tests {
                 "named session lookup must not enumerate the store",
             ))
         }
+    }
+
+    // Catches: rank selecting across workspaces, sorting ties by filesystem
+    // order, or opening a session when the rank or selectors are invalid.
+    #[test]
+    fn resume_rank_selects_workspace_catalogue_row() {
+        use crate::cli::{Invocation, parse};
+        use crate::session::id_for;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Path::new("/workspace");
+        let store = JsonlStore::new(dir.path(), root, Box::new(OsIo));
+        let smallest: SessionId = "01930000-0000-7000-8000-000000000001".parse().unwrap();
+        let larger: SessionId = "01930000-0000-7000-8000-000000000002".parse().unwrap();
+        let other: SessionId = "01930000-0000-7000-8000-000000000003".parse().unwrap();
+        for (id, workspace, updated) in [
+            (larger, root, Timestamp::EPOCH),
+            (smallest, root, Timestamp::EPOCH),
+            (other, Path::new("/other"), Timestamp::from_millis(1000)),
+        ] {
+            store.publish_empty_session(id, workspace, updated).unwrap();
+        }
+        let invoke = |command: &[&str]| {
+            parse(
+                std::iter::once("ego")
+                    .chain(command.iter().copied())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        };
+        let resolve = |command: &[&str]| {
+            let args = match invoke(command)? {
+                Invocation::Interactive(args) | Invocation::Resume(args) => args,
+                other => panic!("expected a resume, got {other:?}"),
+            };
+            id_for(&args.session, root, &store)
+        };
+        assert_eq!(resolve(&["resume", "--rank", "1"]).unwrap(), smallest);
+        assert_eq!(
+            resolve(&["continue", "--rank", "2", "next step"]).unwrap(),
+            larger
+        );
+        assert!(
+            resolve(&["resume", "--rank", "3"])
+                .unwrap_err()
+                .0
+                .contains("out of range")
+        );
+        for invalid in ["0", "-1", "abc"] {
+            assert!(invoke(&["resume", "--rank", invalid]).is_err());
+        }
+        assert!(invoke(&["resume", "--rank", "2", "--title", "title"]).is_err());
+        assert!(invoke(&["resume", "--rank", "2", &smallest.to_string()]).is_err());
     }
 
     // Catches: explicit resume enumerates and replays all unrelated session histories.

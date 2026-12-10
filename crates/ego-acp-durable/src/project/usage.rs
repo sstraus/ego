@@ -39,21 +39,6 @@ pub(crate) fn acp_cost(total: &Money) -> (f64, String) {
     )
 }
 
-/// A currency total is incomplete when any generation had no currency price.
-pub(crate) fn acp_visible_cost(state: &SessionState) -> Option<&Money> {
-    state.cost.known().filter(|_| {
-        !state.charges.iter().any(|charge| {
-            matches!(
-                &charge.cost,
-                CostDelta::Known {
-                    attribution: CostAttribution::MeteringPolicy { .. },
-                    ..
-                }
-            )
-        })
-    })
-}
-
 /// Whether this event is one only reduced state can answer.
 ///
 /// Both usage-shaped public events land here, and they are the only two: see

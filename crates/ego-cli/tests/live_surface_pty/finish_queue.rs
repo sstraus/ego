@@ -49,29 +49,9 @@ fn finish_with_typeahead(pending_answer: bool) {
         "yolo",
     ]);
     ego.file("AGENTS.md", "# turn finish fixture\n");
-    // Allow replay against an explicitly selected historical executable.
-    let command = match std::env::var_os("EGO_463_BINARY") {
-        Some(binary) => ego.pty_command_with_program(binary),
-        None => ego.pty_command(),
-    };
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let child = pair.slave.spawn_command(command).expect("spawn");
-    let (mut input, responder, writer_join) =
-        writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream(pair.master.try_clone_reader().expect("reader"), responder);
-    let session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
+    let command = ego.pty_command();
+    let (session, mut input, reader) =
+        PtySession::spawn(command, (24, 100), None, None, |reader, _| reader);
     let mut output = Vec::new();
     until(&reader, &mut output, b"Trust project files");
     let start = output.len();
@@ -94,7 +74,7 @@ fn finish_with_typeahead(pending_answer: bool) {
     input.flush().unwrap();
     // Busy submissions clear the editor instead of echoing accepted text.
     // Let the real owner consume the burst before ending the generation.
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let finished = output.len();
     gate.release();
     until_normalized(
@@ -120,7 +100,7 @@ fn finish_with_typeahead(pending_answer: bool) {
         first < second && second < third,
         "queued commands reordered: {receipts}"
     );
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let draft = output.len();
     input.write_all(b"discard this draft").unwrap();
     input.flush().unwrap();

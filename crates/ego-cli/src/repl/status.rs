@@ -9,7 +9,6 @@ use ego_core::cost::{CostAttribution, CostDelta, CumulativeCost, Money, Subscrip
 use ego_core::event::id::SessionId;
 use ego_core::generator::types::ThinkingLevel;
 use ego_core::state::{QueueStatus, SessionState};
-use unicode_width::UnicodeWidthStr;
 
 use crate::render::line::{Line, Span};
 use crate::render::style::{Palette, Style};
@@ -20,11 +19,11 @@ pub(crate) use template::{DEFAULT_TEMPLATE, StatusTemplate};
 const SEPARATOR: &str = " · ";
 
 fn compact_cwd(cwd: &str) -> String {
-    let home = std::env::var_os("HOME");
+    let home = ego_tools::paths::user_home().ok();
     let path = Path::new(cwd);
     let shown = home
         .as_deref()
-        .and_then(|home| path.strip_prefix(Path::new(home)).ok())
+        .and_then(|home| path.strip_prefix(home).ok())
         .map(|suffix| {
             if suffix.as_os_str().is_empty() {
                 "~".to_owned()
@@ -33,6 +32,8 @@ fn compact_cwd(cwd: &str) -> String {
             }
         })
         .unwrap_or_else(|| cwd.to_owned());
+    #[cfg(windows)]
+    let shown = shown.replace('\\', "/");
     let mut parts = shown.split('/').collect::<Vec<_>>();
     let last = parts.len().saturating_sub(1);
     for part in &mut parts[..last] {
@@ -231,6 +232,7 @@ impl GitCommand {
     }
 
     /// This adapter never delegates parsing or execution to a shell.
+    #[cfg(feature = "test-support")]
     pub fn uses_shell(&self) -> bool {
         false
     }
@@ -467,22 +469,13 @@ impl SurfaceSnapshot {
         self.drafts = drafts;
     }
 
-    /// Replace the live generation choice without re-deriving session facts.
-    pub fn set_selection(&mut self, model: ModelRef, effort: ThinkingLevel) {
-        self.prompt_cache = self
-            .prompt_cache
-            .take()
-            .filter(|cache| cache.model == model.0);
-        self.model = model.0;
-        self.effort = effort.as_str().to_owned();
-    }
-
     /// Replace selector focus before publishing a new surface projection.
     pub fn set_modal(&mut self, modal: bool) {
         self.modal = modal;
     }
 
     /// Replace the working directory before publishing a new snapshot.
+    #[cfg(feature = "test-support")]
     pub fn set_cwd(&mut self, cwd: impl Into<String>) {
         self.raw_cwd = cwd.into();
         self.cwd = compact_cwd(&self.raw_cwd);
@@ -501,16 +494,10 @@ impl SurfaceSnapshot {
     }
 
     /// Return a replacement snapshot recording a failed Git refresh.
+    #[cfg(feature = "test-support")]
     pub fn without_git(mut self) -> Self {
         self.git = None;
         self.git_failed = true;
-        self
-    }
-
-    /// Return a replacement snapshot carrying a successful Git refresh.
-    pub fn with_git(mut self, git: GitFacts) -> Self {
-        self.git = Some(git);
-        self.git_failed = false;
         self
     }
 
@@ -555,6 +542,7 @@ impl SurfaceSnapshot {
     }
 
     /// Project action availability from these exact facts.
+    #[cfg(feature = "test-support")]
     pub fn action_snapshot(&self) -> ActionSnapshot {
         ActionSnapshot {
             busy: self.queue.pending_steers > 0
@@ -757,14 +745,17 @@ fn visible_cost(state: &SessionState) -> (Option<String>, Option<String>, bool) 
 }
 
 /// Action availability derived from one surface snapshot.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionSnapshot {
     busy: bool,
     modal: bool,
 }
 
+#[cfg(feature = "test-support")]
 impl ActionSnapshot {
     /// Whether the named action may dispatch against this snapshot.
+    #[cfg(feature = "test-support")]
     pub fn can_dispatch(&self, action: &str) -> bool {
         if self.modal {
             return matches!(action, "answer" | "cancel");
@@ -896,36 +887,6 @@ pub enum StatusDiagnostic {
     CriticalOverflow,
 }
 
-/// Conversion accepted by the pure renderer for known and unknown widths.
-pub trait StatusWidth {
-    /// Convert into a known display-cell count, or `None` when unavailable.
-    fn status_width(self) -> Option<usize>;
-}
-
-impl StatusWidth for usize {
-    fn status_width(self) -> Option<usize> {
-        Some(self)
-    }
-}
-
-impl StatusWidth for u16 {
-    fn status_width(self) -> Option<usize> {
-        Some(usize::from(self))
-    }
-}
-
-impl StatusWidth for i32 {
-    fn status_width(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-}
-
-impl StatusWidth for Option<usize> {
-    fn status_width(self) -> Option<usize> {
-        self
-    }
-}
-
 #[derive(Debug, Clone)]
 struct RenderedSegment {
     name: StatusSegmentName,
@@ -948,23 +909,23 @@ pub struct StatusLine {
 
 impl StatusLine {
     /// Render built-ins in configured order from one immutable snapshot.
-    pub fn render<W: StatusWidth>(
+    pub fn render(
         snapshot: &SurfaceSnapshot,
         configured: &[StatusSegmentName],
-        width: W,
+        width: usize,
     ) -> Self {
-        Self::render_with_values(snapshot, configured, &[], width)
+        Self::render_with_values(snapshot, configured, &[], Some(width))
     }
 
     /// Render built-ins and caller-supplied extension values through one path.
-    pub fn render_with_values<W: StatusWidth>(
+    pub fn render_with_values(
         snapshot: &SurfaceSnapshot,
         configured: &[StatusSegmentName],
         values: &[(StatusSegmentName, SegmentValue)],
-        width: W,
+        width: Option<usize>,
     ) -> Self {
         let mut diagnostics = Vec::new();
-        let Some(limit) = width.status_width().filter(|width| *width > 0) else {
+        let Some(limit) = width.filter(|width| *width > 0) else {
             diagnostics.push(StatusDiagnostic::WidthUnavailable);
             return Self::empty(snapshot, configured.to_vec(), diagnostics);
         };
@@ -1129,12 +1090,12 @@ impl StatusLine {
 fn segments_width(segments: &[RenderedSegment]) -> usize {
     let contents = segments
         .iter()
-        .map(|segment| UnicodeWidthStr::width(segment.text.as_str()))
+        .map(|segment| crate::render::line::cells(segment.text.as_str()))
         .sum::<usize>();
     contents.saturating_add(
         segments
             .windows(2)
-            .map(|pair| UnicodeWidthStr::width(segment_separator(&pair[0].name, &pair[1].name)))
+            .map(|pair| crate::render::line::cells(segment_separator(&pair[0].name, &pair[1].name)))
             .sum::<usize>(),
     )
 }
@@ -1445,30 +1406,45 @@ mod cache_countdown_tests {
     #[test]
     fn default_cache_rate_is_token_weighted_and_custom_cache_remains_ttl() {
         let mut state = SessionState::default();
-        for (uncached, read, write, output) in [(0, 20, 0, 100), (70, 0, 10, 800)] {
+        let attempt = ego_core::generator::attempt::AttemptRef::first(
+            ego_core::event::id::GenerationId::new(),
+        );
+        let turn = TurnId::new();
+        let mut seq = Seq::ZERO;
+        let mut apply = |kind| {
             state.apply(&DomainEvent {
                 env: Envelope {
-                    seq: Seq::default(),
+                    seq: seq.next(),
                     id: EventId::new(),
-                    turn: TurnId::new(),
+                    turn,
                     item: None,
                     parent: None,
-                    ts: Timestamp::from_millis(0),
+                    ts: Timestamp::EPOCH,
                     producer: Producer::Main,
                 },
-                kind: EventKind::UsageUpdated {
-                    usage: ego_core::state::Usage {
-                        uncached_input_tokens: uncached,
-                        cache_read_tokens: read,
-                        cache_write_tokens: write,
-                        output_tokens: output,
-                        ..ego_core::state::Usage::IDENTITY
-                    },
-                    cost_delta: ego_core::cost::CostDelta::Unknown(
-                        ego_core::cost::UnknownCost::NoPricingQuote,
-                    ),
-                    attempt: None,
+                kind,
+            });
+        };
+        apply(EventKind::GenerationStarted {
+            profile: None,
+            attempt,
+            role: ego_core::event::domain::GenerationRole::Main,
+            cache: None,
+            snapshot: None,
+        });
+        for (uncached, read, write, output) in [(0, 20, 0, 100), (70, 0, 10, 800)] {
+            apply(EventKind::UsageUpdated {
+                usage: ego_core::state::Usage {
+                    uncached_input_tokens: uncached,
+                    cache_read_tokens: read,
+                    cache_write_tokens: write,
+                    output_tokens: output,
+                    ..ego_core::state::Usage::IDENTITY
                 },
+                cost_delta: ego_core::cost::CostDelta::Unknown(
+                    ego_core::cost::UnknownCost::NoPricingQuote,
+                ),
+                attempt,
             });
         }
         let snapshot = SurfaceSnapshot::from_state(

@@ -1,7 +1,7 @@
 //! Final provider inventory and the cost behavior each profile declares.
 
 use crate::definitions::{DuplicateProvider, ProviderDefinition, provider_rows};
-use crate::provider::{CostExpectation, ProviderRow};
+use crate::provider::ProviderRow;
 
 /// The final inventory, with the five rows whose base an operator may move.
 ///
@@ -15,7 +15,7 @@ use crate::provider::{CostExpectation, ProviderRow};
 /// API-key rows above, because OpenRouter is itself a gateway.
 ///
 /// `gemini` is here as of
-/// `docs/internals/decisions/2026-09-07-a-published-contract-is-enough-to-offer-a-row.md`.
+/// `ARCHITECTURE.md`.
 /// It was the one implemented row left out of this array, and it was left out
 /// for the reason that ADR rejects: no sanitized live recording exists. Its
 /// absence was worse than the `openai` refusal it mirrored, because a row that
@@ -91,36 +91,6 @@ pub fn final_provider_rows(
             ProviderRow::mistral_default(),
         ),
     ])
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FinalCostExpectation {
-    profile_id: String,
-    expected: CostExpectation,
-}
-
-impl FinalCostExpectation {
-    pub fn profile_id(&self) -> &str {
-        &self.profile_id
-    }
-
-    pub fn expected(&self) -> CostExpectation {
-        self.expected
-    }
-
-    pub fn accepts(&self, observed: CostExpectation) -> bool {
-        self.expected == observed
-    }
-}
-
-pub fn final_cost_expectations() -> Result<Vec<FinalCostExpectation>, DuplicateProvider> {
-    Ok(default_final_provider_rows()?
-        .iter()
-        .map(|row| FinalCostExpectation {
-            profile_id: row.id().to_string(),
-            expected: row.cost_expectation(),
-        })
-        .collect())
 }
 
 /// The final inventory at every row's default base.

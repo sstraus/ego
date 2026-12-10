@@ -361,10 +361,7 @@ fn render(answers: &[Answer]) -> String {
             let mut output = answer.output.as_str();
             let mut truncated = false;
             if output.len() > budget {
-                let mut end = budget;
-                while !output.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = crate::text_bound::prefix(output, budget);
                 output = &output[..end];
                 truncated = true;
             }
@@ -524,7 +521,8 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
             } = member;
             let outcome = self
                 .tools
-                .prepare_selected(RegisteredTool::Effect(Arc::clone(tool)), args);
+                .prepare_selected(RegisteredTool::Effect(Arc::clone(tool)), args)
+                .await;
             match outcome {
                 Ok(PreparedToolCall::Effect {
                     tool,

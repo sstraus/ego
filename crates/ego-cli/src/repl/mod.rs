@@ -7,7 +7,7 @@
 mod clipboard;
 mod images;
 mod keyboard;
-pub(crate) use images::{DraftImage, DraftImageSource, ImageOperation};
+pub(crate) use images::{DraftImage, DraftImageSource, ImageOperation, pasted_image};
 pub use images::{ImageDraft, ImageRequest};
 mod keys;
 mod seat;
@@ -24,11 +24,11 @@ pub(crate) const INTERRUPTED_RECEIPT: &str = "Interrupted by user";
 /// A busy-turn steer stopped the turn; its queued message continues the work.
 pub(crate) const QUEUED_CONTINUATION_RECEIPT: &str = "Queued message continues the work";
 
-pub(crate) use policy_controls::PermissionRuleApplication;
 pub(crate) use seat::effective_statusline_template;
 pub(crate) use seat::{BackgroundActivity, BackgroundTaskSurface, Confirmation};
 pub use seat::{
-    DraftStash, EditPhase, Seat, StatusSetup, SurfaceEditMode, SurfaceOutput, SurfacePhase,
+    DraftStash, EditPhase, IdleWrap, Seat, StatusSetup, SurfaceEditMode, SurfaceOutput,
+    SurfacePhase,
 };
 pub(crate) use seat::{
     render_action_help, render_action_help_details, render_key_hints, render_startup_key_hints,
@@ -349,8 +349,7 @@ fn report_input_failure(error: &std::io::Error, report: &mut dyn FnMut(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repl::policy_controls::{PolicyControlController, PolicyControlRequest};
-    use ego_core::config::Mode;
+    use crate::repl::policy_controls::PolicyControlRequest;
     use ego_core::event::skill::{
         SkillContentDigest, SkillDescriptorEvidence, SkillId, SkillSourceAuthority,
         SkillSourceLocation,
@@ -459,20 +458,6 @@ mod tests {
         let line = Line::of(Signal::Success(pasted.to_string()));
 
         assert_eq!(line, Line::Submitted(pasted.to_string()));
-    }
-
-    #[test]
-    fn policy_controls_cross_the_host_boundary_as_one_typed_command() {
-        let mut controller = PolicyControlController::new();
-        let request = controller
-            .select_mode(Mode::Plan)
-            .expect("plan emits a typed policy request");
-        assert_eq!(
-            Line::HostCommand(HostCommand::Policy(request.clone())),
-            Line::HostCommand(HostCommand::Policy(PolicyControlRequest::SetMode(
-                Mode::Plan
-            )))
-        );
     }
 
     #[test]
@@ -779,4 +764,4 @@ mod live_surface_red {
 }
 
 #[cfg(test)]
-pub(crate) use seat::test_resumed_round_terminal;
+pub(crate) use seat::{SeatFixture, test_resumed_round_terminal};

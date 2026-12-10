@@ -4,9 +4,7 @@ use super::*;
 // nested modules, other worktrees, and newly created .git selector files.
 #[test]
 fn adaptive_git_control_floors_block_rename_and_nested_control_writes() {
-    let Some(root) = isolated(
-        "git_controls::adaptive_git_control_floors_block_rename_and_nested_control_writes",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");
@@ -160,7 +158,7 @@ fn adaptive_git_control_floors_block_rename_and_nested_control_writes() {
     execute(
         policy.clone(),
         &root,
-        vec!["git".into(), "add".into(), "tracked".into()],
+        vec![git_binary(), "add".into(), "tracked".into()],
     )
     .unwrap();
     std::fs::write(workspace.join("nested/tracked"), "fixture").unwrap();
@@ -168,7 +166,7 @@ fn adaptive_git_control_floors_block_rename_and_nested_control_writes() {
         policy.clone(),
         &root,
         vec![
-            "git".into(),
+            git_binary(),
             "-C".into(),
             "nested".into(),
             "add".into(),
@@ -181,9 +179,7 @@ fn adaptive_git_control_floors_block_rename_and_nested_control_writes() {
 // Catches: dropping a top-level Git floor name silently permits its write.
 #[test]
 fn adaptive_top_level_git_floor_writes_report_native_refusal() {
-    let Some(root) =
-        isolated("git_controls::adaptive_top_level_git_floor_writes_report_native_refusal")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");

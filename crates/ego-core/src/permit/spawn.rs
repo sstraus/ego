@@ -432,16 +432,17 @@ impl fmt::Display for SpawnSpecError {
 
 impl std::error::Error for SpawnSpecError {}
 
-/// Filesystem confinement selected once for a run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Confinement {
-    Ro,
-    #[cfg_attr(not(target_os = "macos"), default)]
-    Workspace,
-    #[cfg_attr(target_os = "macos", default)]
-    Adaptive,
-    Off,
+crate::control_vocabulary::control_vocabulary! {
+    /// Filesystem confinement selected once for a run, in admission order.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Confinement {
+        Ro => "ro",
+        #[cfg_attr(not(target_os = "macos"), default)]
+        Workspace => "workspace",
+        #[cfg_attr(target_os = "macos", default)]
+        Adaptive => "adaptive",
+        Off => "off",
+    }
 }
 
 impl Confinement {
@@ -450,20 +451,6 @@ impl Confinement {
         match Self::default() {
             Self::Adaptive => "platform default: macOS supports adaptive confinement",
             _ => "platform default: adaptive confinement is unsupported; using workspace",
-        }
-    }
-
-    /// Admission order, narrowest first; backend guarantees remain level-specific.
-    pub const ALL: [Self; 4] = [Self::Ro, Self::Workspace, Self::Adaptive, Self::Off];
-
-    /// The one spelling: what `--sandbox` takes, what the config key holds,
-    /// and what a host sends as a value id. `FromStr` reads these back.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ro => "ro",
-            Self::Workspace => "workspace",
-            Self::Adaptive => "adaptive",
-            Self::Off => "off",
         }
     }
 
@@ -487,7 +474,7 @@ impl Confinement {
     /// Whether this confines at least as much as `ceiling` does.
     ///
     /// The only question a ceiling is ever asked
-    /// (`docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`).
+    /// (`docs/guides/permissions.md`).
     /// Explicit strict levels narrow Adaptive authority. This orders selections,
     /// not backend capability guarantees, which are checked separately.
     pub const fn within(self, ceiling: Self) -> bool {
@@ -511,15 +498,9 @@ impl FromStr for Confinement {
     type Err = ConfinementParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "ro" => Ok(Self::Ro),
-            "workspace" => Ok(Self::Workspace),
-            "adaptive" => Ok(Self::Adaptive),
-            "off" => Ok(Self::Off),
-            _ => Err(ConfinementParseError {
-                value: value.to_string(),
-            }),
-        }
+        Self::parse_name(value).ok_or_else(|| ConfinementParseError {
+            value: value.to_string(),
+        })
     }
 }
 
@@ -530,10 +511,14 @@ pub struct ConfinementParseError {
 
 impl fmt::Display for ConfinementParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (last, preceding) = Confinement::NAMES
+            .split_last()
+            .expect("at least one confinement level");
         write!(
             f,
-            "invalid sandbox {:?}: expected ro, workspace, adaptive, or off",
-            self.value
+            "invalid sandbox {:?}: expected {}, or {last}",
+            self.value,
+            preceding.join(", ")
         )
     }
 }
@@ -1230,12 +1215,14 @@ pub trait ProcessExecutor: Send + Sync {
         ))
     }
 
-    /// Remove and return the monitored lines queued since the last call.
-    fn take_background_output(
+    /// Deliver the queued lines. Consume them only if their receiver confirms
+    /// publication. The receiver must not call back into the process port.
+    fn deliver_background_output(
         &self,
         _id: DetachedExecId,
-    ) -> Result<Option<DetachedExecLines>, ProcessError> {
-        Ok(None)
+        _commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+    ) -> Result<bool, ProcessError> {
+        Ok(false)
     }
 
     /// Whether monitored lines are queued for delivery, without taking them.
@@ -1302,30 +1289,6 @@ impl DetachedExecSnapshot {
         }
         text
     }
-
-    /// The typed output totals this read observed. The tails are bounded and
-    /// `omitted` counts what fell out of them, so each total only grows.
-    pub fn output_observation(&self) -> SessionOutputObservation {
-        SessionOutputObservation {
-            id: self.id,
-            stdout_bytes: self
-                .stdout_omitted
-                .saturating_add(self.stdout_tail.len() as u64),
-            stderr_bytes: self
-                .stderr_omitted
-                .saturating_add(self.stderr_tail.len() as u64),
-        }
-    }
-}
-
-/// How much output one session process had written when a status read saw it.
-/// Journaled on the inspection result, so a later read can tell new output from
-/// the same output read again, also after replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionOutputObservation {
-    pub id: crate::event::id::DetachedExecId,
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
 }
 
 /// What the model asked to see of one running session-owned process.
@@ -1336,6 +1299,8 @@ pub struct DetachedExecMonitor {
     pub pattern: Option<String>,
     /// The largest number of lines one delivery carries.
     pub max_lines: usize,
+    /// Notify once if no line matches within this many milliseconds.
+    pub until_ms: Option<u64>,
 }
 
 impl DetachedExecMonitor {
@@ -1423,6 +1388,9 @@ pub enum ProcessError {
         admitted: Box<ExecObservation>,
         observed: Box<ExecObservation>,
     },
+    CleanupUnconfirmed {
+        cause: Box<Self>,
+    },
     Backend(String),
     Invariant(String),
     Launch {
@@ -1464,6 +1432,10 @@ impl fmt::Display for ProcessError {
                 observed.backend().revision(),
                 observed.capabilities(),
                 observed.policy_digest(),
+            ),
+            Self::CleanupUnconfirmed { cause } => write!(
+                f,
+                "{cause}; processes that this command left running may still be running: cleanup could not be confirmed"
             ),
             Self::Backend(reason) => write!(f, "process backend failed: {reason}"),
             Self::Invariant(reason) => write!(f, "process invariant failed: {reason}"),
@@ -1573,5 +1545,33 @@ mod confinement {
             "the offer is not ordered strongest first: {:?}",
             Confinement::ALL
         );
+    }
+}
+
+#[cfg(test)]
+mod detached_snapshot {
+    use super::{DetachedExecOutcome, DetachedExecSnapshot};
+    use crate::event::id::DetachedExecId;
+
+    // Catches: one settled background command putting its whole output into the
+    // model context, which ended a child with a provider "prompt is too long" (1345-20af).
+    #[test]
+    fn a_settled_command_with_a_megabyte_of_output_enters_the_context_bounded() {
+        let output = "line of build output that is not a progress row\n".repeat(21_000);
+        assert!(output.len() > 1_000_000);
+        let snapshot = DetachedExecSnapshot {
+            id: DetachedExecId::new(),
+            outcome: Some(DetachedExecOutcome::Exited {
+                code: 1,
+                result: crate::permit::ToolResult::builtin(output.clone()),
+            }),
+            stdout_tail: output.clone().into_bytes(),
+            stderr_tail: output.into_bytes(),
+            stdout_omitted: 0,
+            stderr_omitted: 0,
+        };
+        let text = snapshot.model_text();
+        assert!(text.len() < 10_000, "{} bytes", text.len());
+        assert!(text.contains("bounded output excerpt"));
     }
 }

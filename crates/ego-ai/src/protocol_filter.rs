@@ -1,6 +1,7 @@
 //! Strict byte exchange at the user-owned protocol-filter boundary.
 
 use crate::http::HttpRequest;
+use crate::wire::MAX_ERROR_BODY;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ego_core::config::ProtocolFilterConfig;
 use ego_core::event::id::SessionId;
@@ -29,6 +30,9 @@ fn retry_timeout(retries: &mut usize) -> bool {
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 22_435_160;
+// Allow up to one maximum-sized frame's worth of bytes in each direction
+// when validating an entire response solely to report a provider error.
+const MAX_ERROR_VALIDATION_BYTES: usize = MAX_BODY_BYTES;
 /// Identity headers one filter exchange may replace.
 ///
 /// RFC 9110 sets no header-count limit. hyper 1.12 parses an HTTP/1 message
@@ -749,12 +753,9 @@ async fn apply_once(
         notices
             .publish(&output.notices)
             .map_err(|error| phase.notice(error))?;
-        if output.expected_revision != accepted.state.revision {
-            return Err(phase.invalid("protocol_filter state revision conflict"));
-        }
         accepted
             .state
-            .proposed(&output.state_writes)
+            .apply(output.expected_revision, &output.state_writes)
             .map_err(|detail| phase.invalid(detail))?;
         if output.body_base64.len() > MAX_BODY_BYTES.div_ceil(3) * 4 {
             return Err(phase.failure(ChildFailure::OutputLimit));
@@ -949,40 +950,55 @@ impl ResponseFilter {
     ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
         let status = response.status;
         let mut body = stream::unfold(
-            (response.body, self, false),
-            move |(mut body, mut filter, done)| async move {
+            (response.body, self, false, MAX_ERROR_VALIDATION_BYTES),
+            move |(mut body, mut filter, done, mut remaining)| async move {
                 if done {
                     return None;
                 }
                 let next = body.next().await;
                 let eof = next.is_none();
                 let bytes = match next {
-                    Some(Err(error)) => return Some((Err(error), (body, filter, true))),
+                    Some(Err(error)) => {
+                        return Some((Err(error), (body, filter, true, remaining)));
+                    }
                     Some(Ok(bytes)) => bytes,
                     None => bytes::Bytes::new(),
                 };
+                if status != 200 {
+                    let Some(budget) = remaining.checked_sub(bytes.len()) else {
+                        let error = crate::http::HttpError::protocol_filter(
+                            "protocol_filter response input exceeds the error body validation limit"
+                                .into(),
+                        );
+                        return Some((Err(error), (body, filter, true, remaining)));
+                    };
+                    remaining = budget;
+                }
                 let result = filter
                     .frame(&bytes, eof, status)
                     .await
                     .map(bytes::Bytes::from)
                     .map_err(crate::http::HttpError::protocol_filter);
                 let done = eof || result.is_err();
-                Some((result, (body, filter, done)))
+                Some((result, (body, filter, done, remaining)))
             },
         )
         .boxed();
-        // Error decoders intentionally stop at a diagnostic cap. Validate the
-        // entire bounded filtered error response before handing it to them.
+        // Keep only the diagnostic prefix, but validate through EOF before
+        // the decoder sees it. The transport and filter deadlines still apply.
         if status != 200 {
             let mut diagnostic = Vec::new();
+            let mut remaining = MAX_ERROR_VALIDATION_BYTES;
             while let Some(chunk) = body.next().await {
                 let chunk = chunk?;
-                if diagnostic.len().saturating_add(chunk.len()) > 64 * 1024 {
-                    return Err(crate::http::HttpError::protocol_filter(
-                        Phase::Response.failure(ChildFailure::OutputLimit),
-                    ));
-                }
-                diagnostic.extend_from_slice(&chunk);
+                remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                    crate::http::HttpError::protocol_filter(
+                        "protocol_filter response output exceeds the error body validation limit"
+                            .into(),
+                    )
+                })?;
+                let retained = chunk.len().min(MAX_ERROR_BODY - diagnostic.len());
+                diagnostic.extend_from_slice(&chunk[..retained]);
             }
             body = stream::once(futures::future::ready(Ok(bytes::Bytes::from(diagnostic)))).boxed();
         }

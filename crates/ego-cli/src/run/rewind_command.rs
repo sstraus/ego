@@ -2,6 +2,7 @@
 //! then fork the conversation there. The ordering policy is
 //! [`crate::rewind`]; this is the command around it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ego_core::run::RunTermination;
@@ -89,14 +90,25 @@ async fn rewound(args: &RewindArgs, out: &Stdout) -> Result<Ended, RunTerminatio
 
     // Report every file changed outside ego before anything is restored.
     let mut changed = Vec::new();
-    for checkpoint in crate::rewind::newest_per_file(&order, &chain) {
-        let preview = CheckpointFs::preview_one(&root, source, checkpoint)
-            .map_err(|error| failed(format!("cannot check checkpoint {checkpoint}: {error}")))?;
-        if preview.conflict {
+    let mut completed = HashMap::new();
+    for checkpoints in crate::rewind::checkpoints_by_file(&order, &chain) {
+        let previews =
+            CheckpointFs::preview_rewind(&root, source, &checkpoints, &chain).map_err(|error| {
+                failed(format!(
+                    "cannot check checkpoint {}: {error}",
+                    checkpoints[0]
+                ))
+            })?;
+        if let Some(preview) = previews.pending
+            && preview.conflict
+        {
             changed.push(format!("  {}", preview.path.display()));
         }
+        for preview in previews.completed {
+            completed.insert(preview.checkpoint.clone(), preview);
+        }
     }
-    let mut images = std::collections::HashMap::new();
+    let mut images = HashMap::new();
     for checkpoint in &order {
         let image = CheckpointFs::images(&root, source, checkpoint)
             .map_err(|error| failed(format!("cannot check checkpoint {checkpoint}: {error}")))?;
@@ -117,9 +129,13 @@ async fn rewound(args: &RewindArgs, out: &Stdout) -> Result<Ended, RunTerminatio
 
     let mut restored = Vec::new();
     for checkpoint in &order {
+        if let Some(preview) = completed.remove(checkpoint) {
+            restored.push(preview);
+            continue;
+        }
         let preview = CheckpointFs::restore(&root, source, checkpoint).map_err(|error| {
             failed(format!(
-                "restoring checkpoint {checkpoint} failed: {error}. {} earlier restore(s) were applied and no session was created; fix the cause and run the same rewind again (restores repeat safely)",
+                "restoring checkpoint {checkpoint} failed: {error}. {} earlier checkpoint(s) reached the requested state and no session was created; fix the cause and run the same rewind again (restores repeat safely)",
                 restored.len()
             ))
         })?;
@@ -130,7 +146,7 @@ async fn rewound(args: &RewindArgs, out: &Stdout) -> Result<Ended, RunTerminatio
         .await
         .map_err(|error| {
             failed(format!(
-                "the files were restored, but the fork failed: {error}. Run the same rewind again to create the session"
+                "the files reached the requested state, but the fork failed: {error}. Run the same rewind again to create the session"
             ))
         })?;
     for preview in &restored {

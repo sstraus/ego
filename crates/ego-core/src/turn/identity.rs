@@ -26,6 +26,8 @@ pub struct AgentIdentity {
     /// Configuration entries that were skipped or degraded at startup, so the
     /// model can tell the user what is wrong (story 966-97ad).
     pub config_notes: Vec<String>,
+    /// Whether background completion wakes an idle session.
+    pub background_completion_wakes: bool,
 }
 
 /// An ACP client as it named itself in `initialize`.
@@ -47,7 +49,9 @@ impl AgentIdentity {
         thinking: ThinkingLevel,
         policy: &GenerationPolicySnapshot,
         mcp_servers: &[String],
+        tool_facts: (Option<std::num::NonZeroU32>, bool),
     ) -> String {
+        let (web_search_limit, parallel_tool_calls) = tool_facts;
         let host = match &self.host {
             Some(host) => format!("{} {} over ACP", host.name, host.version),
             None => "CLI".to_owned(),
@@ -71,17 +75,32 @@ impl AgentIdentity {
                 self.config_notes.join(" | ")
             )
         };
+        let search = web_search_limit.map_or_else(String::new, |limit| {
+            format!("\n- {}", crate::model_prompts::web_search_budget(limit))
+        });
         format!(
             "Current runtime facts (ego-owned; updated when facts change):\n\
              - Ego session ID: {session}\n\
              - Model: {model} (reasoning effort: {thinking})\n\
              - Workspace root: {workspace}\n\
              - Posture: permission mode: {mode}; sandbox: {sandbox}; network: {network}\n\
-             - Host: {host}{servers}{notices}",
+             - Host: {host}\n\
+             - Tool calls per response: {calls}\n\
+             - Background completion wakes this session: {wakes}{servers}{search}{notices}",
             thinking = thinking.as_str(),
             workspace = policy.workspace().as_path().display(),
             mode = policy.mode(),
             sandbox = self.sandbox,
+            calls = if parallel_tool_calls {
+                "several"
+            } else {
+                "one"
+            },
+            wakes = if self.background_completion_wakes {
+                "yes"
+            } else {
+                "no"
+            },
         )
     }
 }

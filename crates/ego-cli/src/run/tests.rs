@@ -1,6 +1,5 @@
 use super::*;
 
-#[path = "../../tests/contracts/default_native_search.rs"]
 mod default_native_search;
 use crate::render::caps::{Depth, OscProfile};
 use ego_core::event::domain::{DomainEvent, Envelope};
@@ -23,6 +22,9 @@ use tempfile::tempdir;
 
 #[path = "background_indicator_tests.rs"]
 mod background_indicator_tests;
+
+#[path = "subscription_image_tests.rs"]
+mod subscription_image_tests;
 
 #[test]
 fn configured_shared_instructions_respect_exclusions_and_repository_boundaries() {
@@ -97,13 +99,7 @@ fn configured_shared_instructions_respect_exclusions_and_repository_boundaries()
 #[cfg(unix)]
 #[test]
 fn unapproved_instruction_symlink_to_private_bytes_never_reaches_the_prompt() {
-    #[derive(Default)]
-    struct Notes(Mutex<Vec<String>>);
-    impl crate::output::Diagnostics for Notes {
-        fn note(&self, message: &str) {
-            self.0.lock().unwrap().push(message.to_owned());
-        }
-    }
+    use crate::diagnostics::RecordedNotes as Notes;
     let tree = tempdir().expect("fixture directory");
     let base = std::fs::canonicalize(tree.path()).expect("canonical fixture");
     let repo = base.join("repo");
@@ -489,7 +485,10 @@ fn launch_barrier_parent_hooks(
     let catalogue = HookCatalogue::admit_typed(&[], &[], Trust::Trusted)
         .expect("empty launch barrier hook catalogue");
     SessionHookState::new(
-        HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+        HookLifecycleDispatcher::new(
+            HookRunner::new(|_| Box::pin(std::future::pending())),
+            catalogue,
+        ),
         journal,
         CancelToken::new(),
         Instant::now() + Duration::from_secs(30),
@@ -834,8 +833,9 @@ fn durable_compact_is_enabled_when_idle_before_confirmation_resolution_generatio
     )));
     let opened =
         crate::session::open(store, &source, &SystemClock).expect("durable session writer");
-    let active = crate::session::ActiveSession::durable(opened, SessionState::default(), 1024)
-        .expect("durable active session");
+    let active =
+        crate::session::ActiveSession::durable(opened, SessionState::default(), 1024, true)
+            .expect("durable active session");
 
     assert_eq!(
         super::compaction_availability(false),
@@ -851,13 +851,10 @@ pub(super) struct CompactionDecisionSeat {
     pub(super) activate: bool,
 }
 
-impl Reads for CompactionDecisionSeat {
+impl InteractiveSeat for CompactionDecisionSeat {
     fn read(&self) -> repl::Line {
         repl::Line::Ended
     }
-}
-
-impl InteractiveSeat for CompactionDecisionSeat {
     fn has_human(&self) -> bool {
         true
     }
@@ -915,13 +912,10 @@ struct TrustingSeat {
     asked: AtomicUsize,
 }
 
-impl Reads for TrustingSeat {
+impl InteractiveSeat for TrustingSeat {
     fn read(&self) -> repl::Line {
         repl::Line::Ended
     }
-}
-
-impl InteractiveSeat for TrustingSeat {
     fn has_human(&self) -> bool {
         true
     }
@@ -942,6 +936,14 @@ impl InteractiveSeat for TrustingSeat {
     fn permission(&self, _request: &PermissionRequest) -> PermissionDecision {
         PermissionDecision::Deny
     }
+
+    fn confirm_compaction(&self, _source: SessionId) -> bool {
+        false
+    }
+
+    fn activate_session(&self, _target: SessionId) -> bool {
+        false
+    }
 }
 
 fn interactive_args(extra: &[&str]) -> Args {
@@ -961,13 +963,13 @@ fn only_an_interactive_non_bare_run_can_ask_for_trust() {
     });
     let dyn_seat: Arc<dyn InteractiveSeat> = seat.clone();
     let between = || {};
-    let interactive = Driver::Interactive {
+    let interactive = Driver::Interactive(InteractiveDriver {
         seat: dyn_seat,
         between: &between,
         resume_after_root: None,
         root_transition: RootTransitionSlot::default(),
         seed_opening_prompt: true,
-    };
+    });
     // A workspace with something to trust and a home of its own, so the
     // routing under test is the only thing that decides whether the seat
     // is consulted. What the *store* then does with the answer is
@@ -1314,7 +1316,10 @@ fn hooks_listing_renders_the_exact_runtime_arc_with_active_skill_scope() {
         SessionState::default(),
     ));
     let runtime = SessionHookState::new(
-        ego_core::hook::HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+        ego_core::hook::HookLifecycleDispatcher::new(
+            HookRunner::new(|_| Box::pin(std::future::pending())),
+            catalogue,
+        ),
         journal,
         CancelToken::new(),
         Instant::now() + Duration::from_secs(30),
@@ -1562,8 +1567,6 @@ fn real_remember_preview() -> crate::rules::RememberPreview {
 
 #[test]
 fn presented_remember_uses_the_atomic_owner_once_and_stages_the_written_rule() {
-    use crate::repl::policy_controls::PermissionRuleApplication as _;
-
     let directory = tempdir().unwrap();
     let path = directory.path().join("config.toml");
     let selection = GenerationPolicySelection::new(Mode::Default, Ruleset::default());
@@ -2024,7 +2027,7 @@ fn an_unchosen_control_leaves_what_configuration_resolved_alone() {
 ///
 /// `ego acp --no-tools` is worth having only if that chain holds end to end: a
 /// permission request originates from a tool call and nowhere else
-/// (`crates/ego-acp/src/permission.rs`), so an empty catalogue is the same
+/// (`crates/ego-acp-durable/src/permission.rs`), so an empty catalogue is the same
 /// guarantee stated one link earlier. The second half of the test is what
 /// stops it passing for the wrong reason — a protocol that had quietly lost
 /// its tools would satisfy the first assertion just as well.
@@ -2617,6 +2620,21 @@ fn a_finished_turn_returns_the_pane_to_idle() {
         inside.signal(&done, &SessionState::default()),
         "\x1b]7770;state=idle\x07"
     );
+}
+
+/// catches: the host seeing idle between a pressure overflow and the automatic
+/// compaction, which a supervisor reads as a stopped session (1342-190c).
+#[test]
+fn pressure_overflow_turn_does_not_signal_idle_before_compaction() {
+    let out = Stdout::new(CancelToken::new());
+    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
+    let overflow = PublicEvent::TurnCompleted {
+        turn: TurnId::new(),
+        ok: false,
+        exit_reason: ego_core::event::domain::ExitReason::ContextOverflow,
+    };
+    let signalled = inside.signal(&overflow, &SessionState::default());
+    assert!(!signalled.contains("state="), "{signalled:?}");
 }
 
 /// catches: an escape sequence reaching a pipe or an unknown terminal through
@@ -3357,7 +3375,7 @@ impl<'a> DrainFixture<'a> {
         ));
         let hooks = SessionHookState::new(
             HookLifecycleDispatcher::new(
-                HookRunner::new(),
+                HookRunner::new(|_| Box::pin(std::future::pending())),
                 HookCatalogue::admit_typed(&[], &[], Trust::Trusted).unwrap(),
             ),
             journal,
@@ -3880,13 +3898,7 @@ fn native_search_registry_honors_explicit_tool_selection() {
 #[test]
 fn output_style_precedes_explicit_appends_and_session_replace_suppresses_it() {
     // Catches: style overriding explicit appends or leaking into a session replacement.
-    #[derive(Default)]
-    struct Notes(Mutex<Vec<String>>);
-    impl crate::output::Diagnostics for Notes {
-        fn note(&self, message: &str) {
-            self.0.lock().unwrap().push(message.to_owned());
-        }
-    }
+    use crate::diagnostics::RecordedNotes as Notes;
     let root = tempdir().unwrap();
     let effective = ego_core::config::resolve(&[], Trust::Untrusted, None).unwrap();
     let mut args = protocol_args(
@@ -4943,13 +4955,10 @@ fn sandbox_grant_decline_does_not_widen_the_session() {
 #[derive(Debug)]
 struct AnsweringSeat(PermissionDecision);
 
-impl Reads for AnsweringSeat {
+impl InteractiveSeat for AnsweringSeat {
     fn read(&self) -> repl::Line {
         repl::Line::Ended
     }
-}
-
-impl InteractiveSeat for AnsweringSeat {
     fn has_human(&self) -> bool {
         true
     }
@@ -4968,6 +4977,14 @@ impl InteractiveSeat for AnsweringSeat {
 
     fn permission(&self, _request: &PermissionRequest) -> PermissionDecision {
         self.0.clone()
+    }
+
+    fn confirm_compaction(&self, _source: SessionId) -> bool {
+        false
+    }
+
+    fn activate_session(&self, _target: SessionId) -> bool {
+        false
     }
 }
 
@@ -5004,13 +5021,10 @@ struct CountingSeat {
     asked: AtomicUsize,
 }
 
-impl Reads for CountingSeat {
+impl InteractiveSeat for CountingSeat {
     fn read(&self) -> repl::Line {
         repl::Line::Ended
     }
-}
-
-impl InteractiveSeat for CountingSeat {
     fn has_human(&self) -> bool {
         true
     }
@@ -5030,6 +5044,14 @@ impl InteractiveSeat for CountingSeat {
     fn permission(&self, _request: &PermissionRequest) -> PermissionDecision {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.answer.clone()
+    }
+
+    fn confirm_compaction(&self, _source: SessionId) -> bool {
+        false
+    }
+
+    fn activate_session(&self, _target: SessionId) -> bool {
+        false
     }
 }
 

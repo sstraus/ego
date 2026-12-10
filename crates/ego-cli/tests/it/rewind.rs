@@ -232,15 +232,7 @@ fn an_external_change_after_the_turn_is_reported_and_nothing_is_rewound() {
     assert_eq!(sessions(&places), before, "a session was created");
 }
 
-// Catches: the pre-check reads only the newest checkpoint of each file, so a
-// change outside ego between two later builtin writes of one file (an exec
-// `sed`, a formatter, a hand edit) passes it; the newer restore is applied,
-// the older one then conflicts, and the rewind fails with the file left at
-// an intermediate state and no session. Running it again cannot finish,
-// because the older checkpoint keeps conflicting.
-#[test]
-fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore() {
-    let places = Places::new();
+fn three_turns(places: &Places, external_save: Option<&str>) -> (Stub, String) {
     let workspace = places.workspace_path();
     git(workspace, &["init", "-q", "-b", "master"]);
     std::fs::write(workspace.join("a.txt"), "one\n").unwrap();
@@ -271,7 +263,9 @@ fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore(
         .args([FIXTURE_SESSION_ID, "Change a again"])
         .run();
     assert_eq!(second.code, Some(0), "stderr: {}", second.stderr);
-    std::fs::write(workspace.join("a.txt"), "formatted outside ego\n").unwrap();
+    if let Some(external_save) = external_save {
+        std::fs::write(workspace.join("a.txt"), external_save).unwrap();
+    }
     let third = places
         .ego(&stub)
         .platform_sandbox()
@@ -283,7 +277,7 @@ fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore(
         std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "four\n"
     );
-    let message = events(&places, FIXTURE_SESSION_ID)
+    let message = events(places, FIXTURE_SESSION_ID)
         .into_iter()
         .find_map(|entry| match entry {
             SessionEntry::Event(event)
@@ -295,6 +289,20 @@ fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore(
         })
         .expect("turn one persisted an assistant message")
         .to_string();
+    (stub, message)
+}
+
+// Catches: the pre-check reads only the newest checkpoint of each file, so a
+// change outside ego between two later builtin writes of one file (an exec
+// `sed`, a formatter, a hand edit) passes it; the newer restore is applied,
+// the older one then conflicts, and the rewind fails with the file left at
+// an intermediate state and no session. Running it again cannot finish,
+// because the older checkpoint keeps conflicting.
+#[test]
+fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore() {
+    let places = Places::new();
+    let (stub, message) = three_turns(&places, Some("formatted outside ego\n"));
+    let workspace = places.workspace_path();
     let before = sessions(&places);
 
     let refused = places
@@ -317,6 +325,70 @@ fn a_change_outside_ego_between_two_later_writes_is_reported_before_any_restore(
         refused.stderr
     );
     assert_eq!(sessions(&places), before, "a session was created");
+}
+
+// Catches: a retry checking the newest write against bytes restored by an older checkpoint.
+#[cfg(unix)]
+#[test]
+fn rewind_retry_after_fork_failure_preserves_restored_bytes_and_creates_fork() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let places = Places::new();
+    let (stub, message) = three_turns(&places, None);
+    let file = places.workspace_path().join("a.txt");
+    let store = places.home_path().join("sessions");
+    let before = sessions(&places);
+    let original_permissions = std::fs::metadata(&store).unwrap().permissions();
+    let mut read_only = original_permissions.clone();
+    read_only.set_mode(read_only.mode() & !0o222);
+    std::fs::set_permissions(&store, read_only).unwrap();
+
+    // Probe the operation the target store needs. Mode bits do not deny
+    // mkdir to a process with DAC override (for example container root).
+    let probe = store.join("rewind-dac-probe");
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            std::fs::remove_dir(&probe).unwrap();
+            std::fs::set_permissions(&store, original_permissions).unwrap();
+            eprintln!("skipping rewind fault injection: directory mode does not deny mkdir");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+
+    let rewind = || {
+        places
+            .ego(&stub)
+            .platform_sandbox()
+            .subcommand("rewind")
+            .args([FIXTURE_SESSION_ID, "--at", message.as_str()])
+            .run()
+    };
+    let failed = rewind();
+    std::fs::set_permissions(&store, original_permissions).unwrap();
+
+    assert_ne!(failed.code, Some(0), "stdout: {}", failed.stdout);
+    assert!(
+        failed
+            .stderr
+            .contains("the files reached the requested state, but the fork failed"),
+        "{}",
+        failed.stderr
+    );
+    assert_eq!(sessions(&places), before);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+
+    let retried = rewind();
+    assert_eq!(retried.code, Some(0), "stderr: {}", retried.stderr);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    assert_eq!(sessions(&places), before + 1);
+    let events = events(&places, retried.stdout.trim());
+    assert!(events.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Event(event)
+            if matches!(event.kind, EventKind::Forked { source, .. }
+                if source.to_string() == FIXTURE_SESSION_ID)
+    )));
 }
 
 // Catches: failed batch completion loses an earlier checkpoint or lets rewind

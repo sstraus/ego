@@ -3,6 +3,7 @@
 //! and per-call cancellation for an exec.
 
 use super::*;
+use ego_core::tool_catalogue::{Kind, by_name};
 
 /// What a tool call started with, kept until it completes: a completion
 /// event carries neither the tool's name nor its arguments.
@@ -13,21 +14,22 @@ pub(crate) struct ToolStart {
 }
 
 impl ToolStart {
-    pub(crate) fn is_exec(&self) -> bool {
-        self.name == "exec"
+    pub(crate) fn new(name: &str, input: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            input: tool_raw_input(input),
+        }
+    }
+
+    pub(crate) fn has_terminal(&self) -> bool {
+        by_name(&self.name).is_some_and(|tool| tool.terminal)
     }
 }
 
-/// The standard kind of an ego tool.
-pub(crate) fn tool_kind_v2(name: &str) -> v2::ToolKind {
-    match name {
-        "exec" => v2::ToolKind::Execute,
-        "read" | "read_tool_result" => v2::ToolKind::Read,
-        "edit" | "write" | "notebook_edit" => v2::ToolKind::Edit,
-        "glob" | "grep" => v2::ToolKind::Search,
-        "web_fetch" | "web_search" => v2::ToolKind::Fetch,
-        _ => v2::ToolKind::Other,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolProjection {
+    Live,
+    History,
 }
 
 /// The absolute paths `start` names, relative ones joined to `root`.
@@ -39,28 +41,38 @@ fn locations(start: &ToolStart, root: Option<&std::path::Path>) -> Vec<PathBuf> 
         .collect()
 }
 
-/// The upsert that opens a tool call. An exec shows as a terminal named by
-/// the tool call id and can be cancelled on its own.
+/// The upsert that opens a tool call. A live exec exposes its terminal and
+/// can be cancelled on its own.
 pub(crate) fn tool_started_v2(
     item: ItemId,
     start: &ToolStart,
     root: Option<&std::path::Path>,
+    projection: ToolProjection,
 ) -> v2::ToolCallUpdate {
     let id = item_id_string(item);
-    let (title, _, _) = tool_presentation(&start.name, &start.input, root);
-    let update = v2::ToolCallUpdate::new(id.clone())
+    let (title, kind, locations) = tool_presentation(&start.name, &start.input, root);
+    let mut update = v2::ToolCallUpdate::new(id.clone())
         .name(start.name.clone())
         .title(title)
-        .kind(tool_kind_v2(&start.name))
+        .kind(match kind {
+            Kind::Read => v2::ToolKind::Read,
+            Kind::Edit => v2::ToolKind::Edit,
+            Kind::Execute => v2::ToolKind::Execute,
+            Kind::Search => v2::ToolKind::Search,
+            Kind::Fetch => v2::ToolKind::Fetch,
+            Kind::Other => v2::ToolKind::Other,
+        })
         .status(v2::ToolCallStatus::Pending)
-        .locations(
-            locations(start, root)
-                .into_iter()
-                .map(v2::ToolCallLocation::new)
-                .collect::<Vec<_>>(),
-        )
         .raw_input(start.input.clone());
-    if !start.is_exec() {
+    if projection == ToolProjection::Live || !locations.is_empty() {
+        update = update.locations(
+            locations
+                .into_iter()
+                .map(|location| v2::ToolCallLocation::new(location.path))
+                .collect::<Vec<_>>(),
+        );
+    }
+    if projection == ToolProjection::History || !start.has_terminal() {
         return update;
     }
     update
@@ -76,18 +88,22 @@ pub(crate) fn tool_completed_v2(
     text: Option<&str>,
     start: Option<&ToolStart>,
     root: Option<&std::path::Path>,
+    projection: ToolProjection,
 ) -> v2::ToolCallUpdate {
     let mut content = vec![v2::ToolCallContent::from(
         text.unwrap_or_default().to_owned(),
     )];
     if let Some(start) = start {
-        if start.is_exec() {
+        if projection == ToolProjection::Live && start.has_terminal() {
             content.insert(
                 0,
                 v2::ToolCallContent::from(v2::Terminal::new(item_id_string(item))),
             );
         }
-        if ok && matches!(start.name.as_str(), "edit" | "write") {
+        if ok
+            && by_name(&start.name)
+                .is_some_and(|tool| tool.kind == Kind::Edit && tool.batch_file_paths)
+        {
             let changes: Vec<_> = locations(start, root)
                 .into_iter()
                 .map(v2::DiffChange::modify)

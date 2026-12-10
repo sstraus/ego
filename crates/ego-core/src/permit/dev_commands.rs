@@ -136,40 +136,7 @@ fn subcommand_in(rest: &[String], allowed: &[&str]) -> bool {
 }
 
 fn git(rest: &[String]) -> bool {
-    let Some(subcommand) = rest.first() else {
-        return false;
-    };
-    let args = &rest[1..];
-    match subcommand.as_str() {
-        "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree"
-        | "blame" | "describe" | "shortlog" | "grep" | "add" | "commit" | "merge-base"
-        | "cat-file" | "for-each-ref" => true,
-        "branch" => args.iter().all(|word| {
-            matches!(
-                word.as_str(),
-                "--show-current" | "--list" | "-a" | "-r" | "-v" | "-vv"
-            )
-        }),
-        "config" => {
-            !args.is_empty()
-                && args
-                    .iter()
-                    .all(|word| word.starts_with('-') || !word.contains('='))
-                && args.iter().any(|word| {
-                    matches!(
-                        word.as_str(),
-                        "--list" | "-l" | "--get" | "--get-all" | "--get-regexp" | "--show-origin"
-                    )
-                })
-                && !args.iter().any(|word| {
-                    matches!(
-                        word.as_str(),
-                        "--unset" | "--add" | "--replace-all" | "--edit" | "-e"
-                    )
-                })
-        }
-        _ => false,
-    }
+    subcommand_in(rest, &["add", "commit"]) || shell::git_development_inspection(rest)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Markdown, rendered by the harness — because nobody else can.
 //!
 //! The captures behind
-//! `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` settle
+//! `CLI.md` settle
 //! what would otherwise be a matter of taste. A model emits
 //! `**Step 13.5 spedito** (` a9b84ad `)`; what reaches the terminal is
 //! `ESC[1mStep 13.5 spedito ESC[22m ( ESC[38;2;174;185;213ma9b84ad ESC[39m )`.
@@ -960,7 +960,7 @@ mod tests {
     }
 
     /// Every construct at `Depth::None` is the text and nothing else — the
-    /// property `CLI.md` §4.5 turns on.
+    /// property `CLI.md`  turns on.
     #[test]
     fn nothing_escapes_at_depth_none() {
         let source = "# h\n\n**b** *i* `c` [l](http://x) ~~s~~\n\n> q\n\n- i\n\n| a |\n|---|\n| 1 |\n\n---\n";

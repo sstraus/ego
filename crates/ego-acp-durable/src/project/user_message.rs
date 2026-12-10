@@ -25,10 +25,8 @@ fn parts<'a>(text: &'a str, images: &'a [Image]) -> Vec<Part<'a>> {
     let mut parts = Vec::with_capacity(2 * ordered.len() + 1);
     let mut at = 0;
     for image in ordered {
-        let mut offset = image.text_offset().unwrap_or(0).clamp(at, text.len());
-        while !text.is_char_boundary(offset) {
-            offset += 1;
-        }
+        let offset =
+            text.ceil_char_boundary(image.text_offset().unwrap_or(0).clamp(at, text.len()));
         if offset > at {
             parts.push(Part::Text(&text[at..offset]));
         }

@@ -70,34 +70,13 @@ pub(crate) fn is_compaction_successor(meta: &SessionMeta) -> bool {
 /// A lineage that cannot be read leaves the session on `named`, where the
 /// caller's own read reports the failure.
 pub(crate) fn bound_session(lifecycle: &dyn LifecycleOperations, named: SessionId) -> SessionId {
-    let root = match lifecycle.meta(named) {
-        Ok(meta) => meta.workspace_root,
-        Err(_) => return named,
+    let successors = match compaction_successors(lifecycle, named) {
+        Ok(successors) => successors,
+        Err(error) => {
+            tracing::warn!(session = %named, %error, "the compaction lineage could not be read");
+            return named;
+        }
     };
-    let mut successors: HashMap<SessionId, Vec<(ego_core::event::time::Timestamp, SessionId)>> =
-        HashMap::new();
-    let mut cursor = None;
-    loop {
-        let page = match lifecycle.list(cursor.as_ref(), Some(root.as_path())) {
-            Ok(page) => page,
-            Err(error) => {
-                tracing::warn!(session = %named, %error, "the compaction lineage could not be read");
-                return named;
-            }
-        };
-        for meta in page.items {
-            if let Some(SessionLineage::Compaction { source, .. }) = meta.lineage {
-                successors
-                    .entry(source)
-                    .or_default()
-                    .push((meta.created, meta.id));
-            }
-        }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
     let mut current = named;
     let mut visited = HashSet::from([named]);
     while let Some(next) = successors
@@ -111,4 +90,80 @@ pub(crate) fn bound_session(lifecycle: &dyn LifecycleOperations, named: SessionI
         current = next;
     }
     current
+}
+
+type CompactionSuccessors = HashMap<SessionId, Vec<(ego_core::event::time::Timestamp, SessionId)>>;
+
+fn compaction_successors(
+    lifecycle: &dyn LifecycleOperations,
+    named: SessionId,
+) -> Result<CompactionSuccessors, LifecycleError> {
+    let root = lifecycle.meta(named)?.workspace_root;
+    let mut successors = CompactionSuccessors::new();
+    let mut cursor = None;
+    loop {
+        let page = lifecycle.list(cursor.as_ref(), Some(root.as_path()))?;
+        for meta in page.items {
+            if let Some(SessionLineage::Compaction { source, .. }) = meta.lineage {
+                successors
+                    .entry(source)
+                    .or_default()
+                    .push((meta.created, meta.id));
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(successors),
+        }
+    }
+}
+
+/// Delete successors before their source, so a failed deletion leaves the
+/// wire identity available for retry. Forks are separate conversations.
+pub(crate) fn compaction_deletion_order(
+    lifecycle: &dyn LifecycleOperations,
+    named: SessionId,
+) -> Result<Vec<SessionId>, LifecycleError> {
+    let successors = compaction_successors(lifecycle, named)?;
+    let mut order = vec![named];
+    let mut visited = HashSet::from([named]);
+    let mut index = 0;
+    while index < order.len() {
+        if let Some(children) = successors.get(&order[index]) {
+            for (_, child) in children {
+                if visited.insert(*child) {
+                    order.push(*child);
+                }
+            }
+        }
+        index += 1;
+    }
+    order.reverse();
+    Ok(order)
+}
+
+/// Recover the original source of a deterministic compact retry, but only
+/// when the target belongs to this wire identity's compaction ancestry.
+pub(crate) fn compact_retry_source(
+    lifecycle: &dyn LifecycleOperations,
+    named: SessionId,
+    target: SessionId,
+) -> Option<SessionId> {
+    let lineage = lifecycle.lineage_info(target).ok()??;
+    let SessionLineage::Compaction { source, .. } = lineage.lineage else {
+        return None;
+    };
+    let mut current = source;
+    let mut visited = HashSet::new();
+    while visited.insert(current) {
+        if current == named {
+            return Some(source);
+        }
+        let lineage = lifecycle.lineage_info(current).ok()??;
+        let SessionLineage::Compaction { source, .. } = lineage.lineage else {
+            return None;
+        };
+        current = source;
+    }
+    None
 }

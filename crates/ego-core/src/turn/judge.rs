@@ -46,65 +46,26 @@ impl JudgeGeneration<'_, '_, '_> {
         if !self.admit_request(turn, profile, &request)? {
             return Ok(JudgeGenerationResult::Unavailable);
         }
-        let budget = self
-            .gate
-            .snapshot()
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        self.journal.publish(&PublicEvent::metering_selected(
-            turn,
-            &profile.metering,
-            budget.ledger(),
-            profile
-                .rates
-                .as_ref()
-                .map_or(&RateSource::None, |rates| &rates.source),
-        ))?;
-        let quote = profile.rates.as_ref().map(|rates| &rates.quote);
-        let admission =
-            match self
-                .gate
-                .admit(&profile.metering, quote, &request, &profile.capabilities)
-            {
-                Ok(admission) => admission,
-                Err(denied) => {
-                    tracing::warn!(%denied, "the budget gate refused the judge generation");
-                    let reason = if matches!(&denied, SharedBudgetError::Denied(_)) {
-                        ExitReason::Budget
-                    } else {
-                        ExitReason::Internal
-                    };
-                    return Ok(JudgeGenerationResult::Ended(reason));
-                }
-            };
-        let attempt = match GenerationAttempt::new(
-            GenerationId::new(),
-            admission,
-            &profile.metering,
-            quote,
-            &request,
-            &profile.capabilities,
-        ) {
-            Ok(attempt) => attempt,
-            Err(denied) => {
-                tracing::error!(%denied, "the judge admission did not authorise its request");
-                return Ok(JudgeGenerationResult::Ended(ExitReason::Internal));
-            }
+        let runner = GenerationRunner {
+            journal: self.journal,
+            gate: self.gate,
+            session_id: self.session_id,
+            invocation: self.invocation,
+            admission: self.admission,
+            evidence: self.evidence,
         };
+        runner.select_metering(turn, profile)?;
+        let quote = profile.rates.as_ref().map(|rates| &rates.quote);
+        let attempt =
+            match runner.reserve(profile, &request, AttemptRef::first(GenerationId::new())) {
+                Ok(attempt) => attempt,
+                Err(error) => return Ok(JudgeGenerationResult::Ended(error.exit_reason())),
+            };
         let reference = attempt.attempt();
-        admit_generation_evidence(
-            self.session_id,
-            self.invocation,
-            self.admission,
-            self.evidence,
-            profile,
-            reference,
-            GenerationRole::Judge,
-            &request.tools,
-        )?;
-        self.journal.append(
+        runner.start(
             turn,
-            None,
-            None,
+            profile,
+            &request,
             EventKind::GenerationStarted {
                 profile: None,
                 attempt: reference,
@@ -142,7 +103,7 @@ impl JudgeGeneration<'_, '_, '_> {
                 EventKind::UsageUpdated {
                     usage: observed,
                     cost_delta,
-                    attempt: Some(reference),
+                    attempt: reference,
                 },
             ) {
                 failure = Some(cause.into());
@@ -216,21 +177,14 @@ impl JudgeGeneration<'_, '_, '_> {
         stream: &mut AttemptStream,
     ) -> JudgeObservation {
         let mut decoder = JudgeDecoder::new();
-        let mut usage: Option<Usage> = None;
-        let mut provider_cost: Option<Money> = None;
+        let mut observation =
+            GenerationObservation::new(FilterStateScope::Session(GenerationRole::Judge));
         let mut interrupted = false;
         let mut failure = None;
         loop {
-            let event = match await_controlled(
-                self.journal,
-                self.cancel,
-                self.control,
-                turn,
-                stream.next(),
-                InterruptDisposition::Return,
-                None,
-            )
-            .await
+            let event = match observation
+                .next(self.journal, self.cancel, self.control, turn, stream, None)
+                .await
             {
                 Controlled::Completed(Some(event)) => event,
                 Controlled::Completed(None) => break,
@@ -243,38 +197,13 @@ impl JudgeGeneration<'_, '_, '_> {
                     break;
                 }
             };
-            if let AiEvent::FilterState(exchange) = event {
-                if let Err(error) = self.journal.filter_state(
-                    turn,
-                    crate::event::domain::GenerationRole::Judge,
-                    exchange,
-                ) {
-                    failure = Some(error);
-                    break;
-                }
-                continue;
-            }
-            if let AiEvent::FilterNotice { text } = event {
-                if let Err(error) = self
-                    .journal
-                    .publish(&crate::public::PublicEvent::FilterNotice { turn, text })
-                {
-                    failure = Some(error.into());
-                    break;
-                }
-                continue;
-            }
             decoder.observe(&event);
-            match &event {
-                AiEvent::Usage(delta) => {
-                    let mut total = usage.unwrap_or(Usage::IDENTITY);
-                    total.add(delta);
-                    usage = Some(total);
-                }
-                AiEvent::ProviderCost { cost } => provider_cost = Some(*cost),
-                _ => {}
-            }
         }
+        let GenerationObservation {
+            usage,
+            provider_cost,
+            ..
+        } = observation;
 
         JudgeObservation {
             decoder,
@@ -291,30 +220,13 @@ impl JudgeGeneration<'_, '_, '_> {
         profile: &GenerationProfile,
         request: &GenRequest,
     ) -> Result<bool, StoreError> {
-        let gaps = profile.capabilities.request_gaps(request);
-        if !gaps.is_empty() {
+        if let Err(error) = GenerationRunner::preflight(profile, request, None) {
             self.journal.append(
                 turn,
                 None,
                 None,
                 EventKind::Error {
-                    message: gaps
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                    kind: ErrorKind::Unclassified,
-                },
-            )?;
-            return Ok(false);
-        }
-        if let Err(refused) = profile.generator.ensure_expressible(request) {
-            self.journal.append(
-                turn,
-                None,
-                None,
-                EventKind::Error {
-                    message: refused.to_string(),
+                    message: error.to_string(),
                     kind: ErrorKind::Unclassified,
                 },
             )?;

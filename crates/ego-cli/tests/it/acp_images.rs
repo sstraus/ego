@@ -1,6 +1,6 @@
 //! An ACP image block, followed all the way to the provider request.
 //!
-//! `ego-acp/tests/it/prompt.rs` proves the wire half — that an image block becomes
+//! `ego-acp-durable/tests/it/prompt.rs` proves the wire half — that an image block becomes
 //! a decoded, measured `Image` on the `RunPrompt` — and `agent_file.rs`
 //! proves the publication half for `--attach`. Neither drives the join, and the
 //! join is where this used to be impossible: the ACP adapter has no blob store,

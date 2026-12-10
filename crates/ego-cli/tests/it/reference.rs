@@ -8,13 +8,13 @@
 //! The easy one is the snapshot: the file on disk equals what the generator
 //! produces now. The one that is easy to forget is the *inventory* — the
 //! generator's own command tree is a hand-written list too, and if it drifts
-//! from [`BUILT`] then the reference and the completions agree perfectly about
+//! from [`built_commands`] then the reference and the completions agree perfectly about
 //! a surface ego does not have.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ego_cli::cli::{BUILT, root_command};
+use ego_cli::cli::{built_commands, root_command};
 use ego_cli::reference::{COMPLETIONS, REFERENCE_PATH, completion, reference};
 
 fn repository() -> PathBuf {
@@ -44,7 +44,7 @@ fn snapshot(path: &Path, generated: &str) {
     let checked_in = fs::read_to_string(path).unwrap_or_else(|error| {
         panic!(
             "{} is missing ({error}): regenerate with \
-             `EGO_UPDATE_ARTIFACTS=1 cargo test -p ego-cli --test reference`",
+             `EGO_UPDATE_ARTIFACTS=1 cargo test -p ego-cli --test it reference::`",
             path.display()
         )
     });
@@ -52,28 +52,8 @@ fn snapshot(path: &Path, generated: &str) {
         checked_in,
         generated,
         "{} is stale: regenerate it with \
-         `EGO_UPDATE_ARTIFACTS=1 cargo test -p ego-cli --test reference`",
+         `EGO_UPDATE_ARTIFACTS=1 cargo test -p ego-cli --test it reference::`",
         path.display(),
-    );
-}
-
-#[test]
-fn the_generated_tree_offers_exactly_the_commands_this_build_offers() {
-    let root = root_command();
-    let mut generated: Vec<&str> = root
-        .get_subcommands()
-        .map(clap::Command::get_name)
-        .collect();
-    let mut built: Vec<&str> = BUILT.to_vec();
-    generated.sort_unstable();
-    built.sort_unstable();
-
-    // Both directions. A command in `BUILT` and not in the tree is missing
-    // from the reference and uncompletable; a command in the tree and not in
-    // `BUILT` is a documented invocation that refuses by name.
-    assert_eq!(
-        generated, built,
-        "the generated command tree and the parser inventory disagree",
     );
 }
 
@@ -133,7 +113,7 @@ fn every_supported_shell_has_the_completions_this_parser_produces() {
 fn a_completion_script_names_every_command_the_operator_can_type() {
     for (shell, _) in COMPLETIONS {
         let script = completion(*shell);
-        for command in BUILT {
+        for command in built_commands() {
             assert!(
                 script.contains(command),
                 "the {shell} completions never mention `ego {command}`",

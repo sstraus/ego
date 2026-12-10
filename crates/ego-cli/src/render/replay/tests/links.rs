@@ -28,24 +28,27 @@ fn live_and_replayed_answers_emit_the_same_workspace_link() {
         osc: crate::render::OscProfile::Standard,
         ..Capabilities::plain()
     };
-    // Live output consumes deltas; replay prefers the durable final message.
-    let mut delta = event.clone();
-    delta.kind = EventKind::AssistantDelta {
-        text: "[Rapporto](docs/report.md)".into(),
-    };
-    let mut event = event;
-    event.env.seq = seq.next();
-    event.env.id = EventId::new();
-    let events = [delta, event];
     let replayed = Recorded::default();
-    render(&events, &replayed, caps, Some(root.path()));
+    render(
+        std::slice::from_ref(&event),
+        &replayed,
+        caps,
+        Some(root.path()),
+    );
     let live = Recorded::default();
     let sink = TextSink::new(&live, false, caps, Some(root.path()));
     let mut state = SessionState::default();
-    for event in &events {
-        state.apply(event);
-        sink.publish(&ego_core::public::project_public(event).unwrap(), &state);
-    }
+    state.apply(&event);
+    sink.publish(
+        &ego_core::public::PublicEvent::ItemDelta {
+            turn: event.env.turn,
+            item: event.env.item.unwrap(),
+            kind: ego_core::public::ItemKind::AgentMessage,
+            text: "[Rapporto](docs/report.md)".into(),
+        },
+        &state,
+    );
+    sink.publish(&ego_core::public::project_public(&event).unwrap(), &state);
     sink.finish();
     let base = url::Url::from_directory_path(root.path()).unwrap();
     let expected = format!("\x1b]8;;{base}docs/report.md\x07");

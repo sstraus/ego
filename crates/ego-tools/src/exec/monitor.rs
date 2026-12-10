@@ -4,11 +4,14 @@
 //! `exec_status` tail receives. Matching lines wait in a bounded queue until
 //! the next generation boundary takes them.
 
+use std::sync::Arc;
+
 use ego_core::event::id::DetachedExecId;
 use ego_core::permit::{
     DetachedExecLines, DetachedExecMonitor, MonitoredLine, ProcessError, StreamProvenance,
 };
 use regex::Regex;
+use tokio_util::sync::CancellationToken;
 
 /// Marks a line cut at [`DetachedExecMonitor::LINE_BYTES`].
 const CUT_MARKER: &str = " [line cut]";
@@ -21,6 +24,7 @@ pub(super) struct LineMonitor {
     pending: Vec<MonitoredLine>,
     pending_bytes: usize,
     omitted: u64,
+    deadline: Option<(Arc<()>, CancellationToken)>,
 }
 
 #[derive(Default)]
@@ -73,6 +77,7 @@ impl LineMonitor {
             pending: Vec::new(),
             pending_bytes: 0,
             omitted: 0,
+            deadline: None,
         }
     }
 
@@ -80,6 +85,45 @@ impl LineMonitor {
     pub(super) fn retarget(&mut self, (pattern, max_lines): (Option<Regex>, usize)) {
         self.pattern = pattern;
         self.max_lines = max_lines;
+    }
+
+    pub(super) fn arm_deadline(&mut self, token: Option<(Arc<()>, CancellationToken)>) {
+        if let Some((_, cancel)) = self.deadline.take() {
+            cancel.cancel();
+        }
+        self.deadline = token;
+    }
+
+    pub(super) fn expire_deadline(&mut self, token: &Arc<()>, elapsed_ms: u128) -> bool {
+        if !self
+            .deadline
+            .as_ref()
+            .is_some_and(|(active, _)| Arc::ptr_eq(active, token))
+        {
+            return false;
+        }
+        self.deadline = None;
+        let was_ready = self.ready();
+        let text = format!(
+            "no matching line arrived within {elapsed_ms} ms; process is still running. Check exec_status before calling exec_monitor again; re-arming unchanged repeats the same wait."
+        );
+        // Preserve the advertised delivery bounds, accounting for any older
+        // queued lines displaced by this required deadline notice.
+        while self.pending.len() >= self.max_lines
+            || self.pending_bytes + text.len() > DetachedExecMonitor::DELIVERY_BYTES
+        {
+            let Some(displaced) = self.pending.pop() else {
+                break;
+            };
+            self.pending_bytes -= displaced.text.len();
+            self.omitted = self.omitted.saturating_add(1);
+        }
+        self.pending_bytes += text.len();
+        self.pending.push(MonitoredLine {
+            stream: StreamProvenance::Stderr,
+            text,
+        });
+        !was_ready
     }
 
     /// Feed one masked chunk. Returns true when the queue was empty and now
@@ -109,16 +153,36 @@ impl LineMonitor {
         !self.pending.is_empty() || self.omitted > 0
     }
 
-    pub(super) fn take(&mut self, id: DetachedExecId) -> Option<DetachedExecLines> {
+    pub(super) fn deliver(
+        &mut self,
+        id: DetachedExecId,
+        commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+    ) -> bool {
         if !self.ready() {
-            return None;
+            return false;
         }
-        self.pending_bytes = 0;
-        Some(DetachedExecLines {
+        let output = DetachedExecLines {
             id,
             lines: std::mem::take(&mut self.pending),
-            omitted: std::mem::take(&mut self.omitted),
-        })
+            omitted: self.omitted,
+        };
+        if !commit(&output) {
+            self.pending = output.lines;
+            return false;
+        }
+        self.pending_bytes = 0;
+        self.omitted = 0;
+        true
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, id: DetachedExecId) -> Option<DetachedExecLines> {
+        let mut output = None;
+        self.deliver(id, &mut |batch| {
+            output = Some(batch.clone());
+            true
+        });
+        output
     }
 
     fn offer(&mut self, stream: StreamProvenance, text: String) {
@@ -129,6 +193,7 @@ impl LineMonitor {
         {
             return;
         }
+        self.arm_deadline(None);
         if self.pending.len() >= self.max_lines
             || self.pending_bytes + text.len() > DetachedExecMonitor::DELIVERY_BYTES
         {
@@ -177,6 +242,7 @@ mod tests {
         let request = DetachedExecMonitor {
             pattern: pattern.map(str::to_owned),
             max_lines,
+            until_ms: None,
         };
         LineMonitor::new(compile(&request).unwrap(), b"", b"")
     }
@@ -231,6 +297,7 @@ mod tests {
         let request = DetachedExecMonitor {
             pattern: None,
             max_lines: 20,
+            until_ms: None,
         };
         let mut monitor = LineMonitor::new(compile(&request).unwrap(), b"old\npart", b"done\n");
         monitor.push(StreamProvenance::Stdout, b"ial\nnew\n");
@@ -248,6 +315,7 @@ mod tests {
             let request = DetachedExecMonitor {
                 pattern: pattern.map(str::to_owned),
                 max_lines,
+                until_ms: None,
             };
             assert!(compile(&request).is_err(), "{pattern:?} {max_lines}");
         }

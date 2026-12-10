@@ -1,7 +1,7 @@
 //! Catches command names being submitted to the model after launch flags.
 use crate::support;
 
-use ego_cli::cli::{BUILT, Invocation, parse};
+use ego_cli::cli::{Invocation, built_commands, parse};
 use support::{Ego, Places};
 
 #[test]
@@ -21,7 +21,7 @@ fn global_flags_before_acp_serve_acp() {
 #[test]
 fn global_flags_before_each_subcommand_are_not_a_prompt() {
     // Catches an ACP-only fix that leaves other operator commands as prompts.
-    for command in BUILT {
+    for command in built_commands() {
         for flags in [
             vec!["--model", "ollama/qwen3"],
             vec!["-q"],

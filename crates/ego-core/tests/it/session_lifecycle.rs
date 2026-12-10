@@ -4,13 +4,15 @@
 //! handles. The lifecycle service has no test-only control surface and opens
 //! no filesystem paths.
 
+use crate::support::fixed_clock::FixedClock;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ego_core::config::ModelRef;
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind, GenerationRole};
 use ego_core::event::id::{EventId, GenerationId, ItemId, Producer, Seq, SessionId, TurnId};
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::evidence::{
     EvidenceLogSource, EvidenceRecord, GenerationAdmissionEvidence, GenerationTarget,
     ManifestEvidenceError, PricingEvidence, RunInvocationId,
@@ -399,12 +401,7 @@ impl SessionRunLifecycle for FakeRunControl {
     }
 }
 
-struct FixedClock;
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(83)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(83);
 
 fn service() -> (
     SessionLifecycle<FakeStore>,
@@ -422,14 +419,14 @@ fn service() -> (
     });
     let run_port: Arc<dyn SessionRunLifecycle> = runs.clone();
     (
-        SessionLifecycle::new(Arc::new(store), run_port, Arc::new(FixedClock)),
+        SessionLifecycle::new(Arc::new(store), run_port, Arc::new(CLOCK)),
         control,
         runs,
     )
 }
 
 fn metadata_fixture(control: &FakeStoreControl) -> SessionMetadata<FakeStore> {
-    SessionMetadata::new(Arc::new(control.0.clone()), Arc::new(FixedClock))
+    SessionMetadata::new(Arc::new(control.0.clone()), Arc::new(CLOCK))
 }
 
 fn lease(control: &FakeStoreControl, session: SessionId) -> FakeLease {
@@ -555,6 +552,27 @@ fn load_replays_events_while_resume_emits_no_history() {
         futures::executor::block_on(service.resume(id, PathBuf::from("/workspace").as_path()))
             .unwrap();
     assert!(resumed.replay.is_empty());
+}
+
+// Catches: every replay frame keeping the whole session state, so the retained
+// state of a replay grows with the square of the event count.
+#[test]
+fn replay_frames_retain_state_linear_in_the_event_count() {
+    let (service, store, _runs) = service();
+    let id = service.create(PathBuf::from("/workspace")).unwrap().id;
+    for n in 1..=300u64 {
+        store.append_event(id, event("prompt", n));
+    }
+    let loaded =
+        futures::executor::block_on(service.load(id, PathBuf::from("/workspace").as_path()))
+            .unwrap();
+    assert_eq!(loaded.replay.len(), 300);
+    let retained: usize = loaded
+        .replay
+        .iter()
+        .map(|frame| frame.state.items.len())
+        .sum();
+    assert!(retained <= loaded.replay.len(), "{retained} items retained");
 }
 
 #[test]
@@ -858,8 +876,7 @@ fn restart_rebuilds_from_shared_durable_state() {
     let id = service.create(PathBuf::from("/workspace")).unwrap().id;
     drop(service);
     let run_port: Arc<dyn SessionRunLifecycle> = _runs.clone();
-    let _restarted =
-        SessionLifecycle::new(Arc::new(store.0.clone()), run_port, Arc::new(FixedClock));
+    let _restarted = SessionLifecycle::new(Arc::new(store.0.clone()), run_port, Arc::new(CLOCK));
     assert_eq!(metadata_fixture(&store).meta(id).unwrap().id, id);
 }
 

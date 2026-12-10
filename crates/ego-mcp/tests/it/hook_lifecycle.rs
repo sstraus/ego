@@ -4,6 +4,24 @@
 //! contract requires `McpContinuationOwner` to own both the asynchronous
 //! input-required projection and accepted-answer resume.
 
+trait AnswerFailureDetails {
+    fn failure(&self) -> ego_mcp::McpFailure;
+    fn delivery(&self) -> Option<ego_core::generator::attempt::DeliveryCertainty>;
+}
+
+impl AnswerFailureDetails for ego_mcp::McpAnswerError {
+    fn failure(&self) -> ego_mcp::McpFailure {
+        match self {
+            Self::CancelledBeforeClaim(error) | Self::Failed(error) => error.failure(),
+        }
+    }
+    fn delivery(&self) -> Option<ego_core::generator::attempt::DeliveryCertainty> {
+        match self {
+            Self::CancelledBeforeClaim(error) | Self::Failed(error) => error.delivery(),
+        }
+    }
+}
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,18 +72,19 @@ use ego_core::turn::{
     SharedJournal, ToolEffectPorts,
 };
 use ego_mcp::{
-    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateError,
-    McpCandidateIdentity, McpCandidateInventory, McpCapabilities, McpCaptureResolver,
-    McpContinuationOwner, McpError, McpFailure, McpFuture, McpInputMapping, McpInputRequired,
-    McpRegistryCandidate, McpRegistryCapture, McpRegistryController, McpRegistryRefresh,
-    McpServerAdmission, McpStdioOperationFactory, McpTransportMaterial, RegistryScope,
-    RegistryTrigger,
+    McpAdmittedCandidate, McpCacheMetadata, McpCandidateAdmission, McpCandidateIdentity,
+    McpCandidateInventory, McpCapabilities, McpCaptureResolver, McpContinuationOwner, McpError,
+    McpFailure, McpFuture, McpInputMapping, McpInputRequired, McpRegistryCandidate,
+    McpRegistryCapture, McpRegistryController, McpRegistryRefresh, McpServerAdmission,
+    McpStdioOperationFactory, McpTransportMaterial, RegistryScope, RegistryTrigger,
 };
 use futures::executor::block_on;
 use futures::future::BoxFuture;
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::stream::{self, BoxStream};
 use serde_json::json;
+
+mod admission_cancellation;
 
 const SCHEMA: &[u8] = br#"{"type":"object","properties":{"choice":{"type":"string"}},"required":["choice"],"additionalProperties":false}"#;
 
@@ -258,7 +277,10 @@ fn hooks_with_mode(mode: HookMode, trace: Trace) -> SessionHookRuntime<'static> 
         .expect("tool call start");
     let cancel = CancelToken::new();
     let state = SessionHookState::new(
-        HookLifecycleDispatcher::new(HookRunner::new(), catalogue),
+        HookLifecycleDispatcher::new(
+            HookRunner::new(|_| Box::pin(std::future::pending())),
+            catalogue,
+        ),
         shared,
         cancel.clone(),
         std::time::Instant::now() + Duration::from_secs(60),
@@ -3052,12 +3074,11 @@ impl McpCandidateAdmission for OneCandidate {
     fn admit(
         &self,
         _request: ego_mcp::McpCandidateRequest,
-    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpCandidateError>> {
+    ) -> McpFuture<'static, Result<McpAdmittedCandidate, McpError>> {
         let candidate = self.0.lock().expect("candidate").pop_front();
         Box::pin(async move {
-            candidate.ok_or_else(|| McpCandidateError::Invalid {
-                cause: "candidate already used".into(),
-            })
+            candidate
+                .ok_or_else(|| McpError::new(McpFailure::InvalidValue, "candidate already used"))
         })
     }
 }

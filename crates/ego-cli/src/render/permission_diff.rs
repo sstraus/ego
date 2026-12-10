@@ -1,9 +1,8 @@
 //! Bounded display of canonical pending write changes, without filesystem reads.
 
 use ego_core::permit::Change;
-use similar::TextDiff;
 
-use super::{Capabilities, Line, Palette, Style};
+use super::{Capabilities, diff::render_unified};
 
 /// Keep the pending change readable without filling the permission prompt.
 const MAX_DIFF_LINES: usize = 30;
@@ -40,13 +39,14 @@ pub fn render(change: &Change, capabilities: Capabilities) -> String {
                     format!(
                         "Chunk {}:\n{}",
                         index + 1,
-                        render_diff(
+                        render_unified(
                             &chunk.old_string,
                             &chunk.new_string,
                             "old fragment",
                             "new fragment",
                             note,
-                            capabilities
+                            capabilities,
+                            MAX_DIFF_LINES,
                         )
                     )
                 })
@@ -79,48 +79,5 @@ pub fn render(change: &Change, capabilities: Capabilities) -> String {
             }
         },
     };
-    render_diff(old, new, before, after, note, capabilities)
-}
-
-fn render_diff(
-    old: &str,
-    new: &str,
-    before: &str,
-    after: &str,
-    note: &str,
-    capabilities: Capabilities,
-) -> String {
-    let unified = TextDiff::from_lines(old, new)
-        .unified_diff()
-        .header(before, after)
-        .to_string();
-    let total = unified.lines().count();
-    let mut out = format!("{note}\n");
-    for row in unified.lines().take(MAX_DIFF_LINES) {
-        let style = match row.as_bytes().first() {
-            Some(b'+') => Style::fg(Palette::ADDED_FG),
-            Some(b'-') => Style::fg(Palette::REMOVED_FG),
-            _ => Style::PLAIN,
-        };
-        let safe: String = row
-            .chars()
-            .map(|c| {
-                if c.is_control() {
-                    char::REPLACEMENT_CHARACTER
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let line = Line::styled(safe, style).truncate_to(capabilities.width);
-        out.push_str(&line.render(capabilities.depth));
-        out.push('\n');
-    }
-    if total > MAX_DIFF_LINES {
-        out.push_str(&format!(
-            "[{} diff lines omitted]\n",
-            total - MAX_DIFF_LINES
-        ));
-    }
-    out.trim_end_matches('\n').to_string()
+    render_unified(old, new, before, after, note, capabilities, MAX_DIFF_LINES)
 }

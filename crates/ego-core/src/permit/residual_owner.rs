@@ -31,6 +31,7 @@ impl ResidualWriteDesk {
     }
 
     /// The host already approved this exact request. Wait for its durable receipt.
+    #[cfg(test)]
     pub async fn record_owner_grant(&self, grant: SandboxGrant) -> bool {
         self.record_owner_answer(grant, false).await
     }

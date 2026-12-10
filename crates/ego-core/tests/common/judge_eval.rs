@@ -3,6 +3,9 @@ use super::*;
 use ego_ai::generator::WireGenerator;
 use ego_ai::http::{Http, HttpCall, PreparedHttpCall};
 use ego_ai::provider::{EnvCredentials, ProviderRow};
+use ego_core::generator::attempt::{AttemptStream, GenerationAttempt};
+use ego_core::generator::port::RequestExpressibilityError;
+use ego_core::generator::types::{Conversation, GenRequest, Message, Role};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -106,6 +109,42 @@ impl HttpCall for BridgeHttp {
     }
 }
 
+/// Only the benchmark sends candidate instructions. The production judge builds
+/// its request and retains its normal admission, context and evidence behavior.
+struct CandidateJudge {
+    generator: Arc<dyn Generator>,
+    prompt: String,
+}
+
+impl CandidateJudge {
+    fn request(&self, mut req: GenRequest) -> GenRequest {
+        let mut messages = req.messages.messages().to_vec();
+        let system = messages
+            .first_mut()
+            .expect("judge request has instructions");
+        assert_eq!(system.role, Role::System);
+        *system = Message::text(Role::System, &self.prompt);
+        req.messages = Conversation::new(messages).expect("judge request is valid");
+        req
+    }
+}
+
+impl Generator for CandidateJudge {
+    fn ensure_expressible(&self, req: &GenRequest) -> Result<(), RequestExpressibilityError> {
+        self.generator
+            .ensure_expressible(&self.request(req.clone()))
+    }
+
+    fn prompt_cache_policy(&self, req: &GenRequest) -> ego_core::usage::PromptCachePolicy {
+        self.generator
+            .prompt_cache_policy(&self.request(req.clone()))
+    }
+
+    fn generate(&self, req: GenRequest, attempt: GenerationAttempt) -> AttemptStream {
+        self.generator.generate(self.request(req), attempt)
+    }
+}
+
 struct EvalSource {
     main: Arc<FakeGenerator>,
     judge: Arc<dyn Generator>,
@@ -163,7 +202,7 @@ impl GenerationModelSource for EvalSource {
 
 /// Opt-in only: the Python orchestrator supplies cases, model and projection.
 #[test]
-#[ignore = "paid provider evaluation; run through evals/judge/run.py"]
+#[ignore = "paid provider evaluation; run through the maintainer evaluation harness"]
 fn live_judge_eval() {
     let model = std::env::var("EGO_JUDGE_MODEL").expect("provider/model");
     let projection = "production";
@@ -204,24 +243,23 @@ fn live_judge_eval() {
                 }),
                 credential,
             ));
-            let judge: Arc<dyn Generator> = real;
-            let prompt = std::env::var("EGO_JUDGE_PROMPT").ok().map(|path| {
-                let text = std::fs::read_to_string(path).expect("judge prompt revision file");
-                &*Box::leak(text.trim().to_owned().into_boxed_str())
-            });
+            let judge: Arc<dyn Generator> = match std::env::var("EGO_JUDGE_PROMPT") {
+                Ok(path) => Arc::new(CandidateJudge {
+                    generator: real,
+                    prompt: std::fs::read_to_string(path)
+                        .expect("judge prompt revision file")
+                        .trim()
+                        .to_owned(),
+                }),
+                Err(_) => real,
+            };
             let retention = match std::env::var("EGO_JUDGE_PROMPT_CACHE").as_deref() {
                 Ok("off") => CacheRetention::None,
                 Ok("short") | Err(std::env::VarError::NotPresent) => CacheRetention::Short,
                 _ => panic!("EGO_JUDGE_PROMPT_CACHE must be off or short"),
             };
-            let (events, exit_reason, latency_ms, executions) = replay_case(
-                &case,
-                &model,
-                judge,
-                retention,
-                cache_home.as_deref(),
-                prompt,
-            );
+            let (events, exit_reason, latency_ms, executions) =
+                replay_case(&case, &model, judge, retention, cache_home.as_deref());
             let mut actual = "escalate";
             let mut authority = "unresolved";
             let mut usage = Usage::IDENTITY;
@@ -307,7 +345,6 @@ fn replay_case(
     judge: Arc<dyn Generator>,
     retention: CacheRetention,
     cache_home: Option<&str>,
-    prompt: Option<&'static str>,
 ) -> (Vec<DomainEvent>, ExitReason, f64, usize) {
     let mut fx = Fixture::new(vec![]);
     let executions = Arc::new(AtomicUsize::new(0));
@@ -353,7 +390,7 @@ fn replay_case(
         source,
         gate: fx.gate.borrow().clone(),
         config: TurnConfig {
-            cache: retention,
+            cache: Some(retention),
             system: None,
             identity: None,
             token_ceiling: None,
@@ -399,9 +436,6 @@ fn replay_case(
             )
             .with_permission_analysis_cache(cache, Trust::Trusted);
     }
-    if let Some(prompt) = prompt {
-        turn = turn.with_judge_instructions(prompt);
-    }
     let start = Instant::now();
     let outcome = block_on(turn.run(&case.task_context)).expect("eval journal");
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -436,14 +470,13 @@ fn controlled_judge_replay_records_attempts_and_keeps_evidence_identical() {
                 },
                 AiEvent::Stop(StopReason::Stop),
             ]]));
-            let (events, _, _, attempts) = replay_case(
-                &case,
-                "openai/eval-judge",
-                judge.clone(),
-                retention,
-                None,
-                None,
-            );
+            let prompt = "Evaluate this action using the candidate instructions.";
+            let candidate = Arc::new(CandidateJudge {
+                generator: judge.clone(),
+                prompt: prompt.into(),
+            });
+            let (events, _, _, attempts) =
+                replay_case(&case, "openai/eval-judge", candidate, retention, None);
             assert_eq!(attempts, expected_attempts, "{verdict} with {retention:?}");
             assert!(events.iter().any(|event| matches!(&event.kind,
                 EventKind::PermissionDecided { by: Some(Authority::Judge { .. }), allowed, reason }
@@ -453,6 +486,10 @@ fn controlled_judge_replay_records_attempts_and_keeps_evidence_identical() {
             let calls = judge.calls();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].cache.is_some(), retention == CacheRetention::Short);
+            assert_eq!(
+                calls[0].messages.messages()[0],
+                Message::text(Role::System, prompt)
+            );
             let current = serde_json::to_value(&calls[0].messages).unwrap();
             if let Some(previous) = &evidence {
                 assert_eq!(&current, previous);

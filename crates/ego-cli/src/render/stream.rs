@@ -7,7 +7,7 @@
 //!
 //! - **Render each delta.** Cheap and incoherent: `| a | b |` is a paragraph
 //!   until the delimiter row arrives, and by then it has been printed.
-//! - **Buffer the whole message.** Correct and dead: `CLI.md` §4 makes text
+//! - **Buffer the whole message.** Correct and dead: `CLI.md`  makes text
 //!   mode *live*, and a run that shows nothing for ninety seconds and then
 //!   everything is a progress bar that only draws at 100%.
 //! - **Flush at block boundaries.** A markdown block ends at a blank line
@@ -16,13 +16,13 @@
 //!   everything after it is still arriving.
 //!
 //! The third is what this does. It is also why the non-TTY path does none of
-//! it: `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §2
+//! it: `CLI.md`
 //! rules that a redirected run is a *different* rendering, and for a pipe the
 //! right rendering of the model's markdown is the model's markdown — byte for
 //! byte, so `ego run … > answer.md` is a markdown file and not a transcript of
 //! one being drawn.
 
-use pulldown_cmark::{Event, Parser};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 use super::caps::Capabilities;
 use super::{block_with, markdown};
@@ -37,6 +37,19 @@ pub struct Answer {
     /// Whether anything has been emitted, so a run can know it has to close
     /// the last line.
     started: bool,
+    /// Set while the pending text ends inside an unterminated top-level fence.
+    open_fence: Option<OpenFence>,
+    /// Bytes handed to the parser, so a test can bound the work per answer.
+    #[cfg(test)]
+    parsed: usize,
+}
+
+/// A top-level fence that only a closing line can end. Nothing before it can
+/// become a safe boundary either, so no parse is needed until that line comes.
+struct OpenFence {
+    marker: u8,
+    /// Offset in `pending` up to which complete lines were inspected.
+    scanned: usize,
 }
 
 impl Answer {
@@ -46,6 +59,9 @@ impl Answer {
             link_base: workspace.and_then(|path| url::Url::from_directory_path(path).ok()),
             pending: String::new(),
             started: false,
+            open_fence: None,
+            #[cfg(test)]
+            parsed: 0,
         }
     }
 
@@ -75,6 +91,9 @@ impl Answer {
             return delta.to_string();
         }
         self.pending.push_str(delta);
+        if self.fence_stays_open() {
+            return String::new();
+        }
         match self.split() {
             Some(at) => {
                 let finished: String = self.pending.drain(..at).collect();
@@ -89,6 +108,7 @@ impl Answer {
         if !self.rendering() {
             return String::new();
         }
+        self.open_fence = None;
         let rest = std::mem::take(&mut self.pending);
         self.render(&rest)
     }
@@ -139,23 +159,81 @@ impl Answer {
     /// the dead-renderer option §1 of this module rejects. It is rare enough,
     /// and wrong in a small enough way (a link renders as literal text), to be
     /// worth the trade rather than worth blocking a live stream over.
-    fn split(&self) -> Option<usize> {
+    fn split(&mut self) -> Option<usize> {
+        #[cfg(test)]
+        {
+            self.parsed += self.pending.len();
+        }
         let mut depth = 0usize;
         let mut last_safe = None;
+        // The last top-level block, and whether it is a fenced code block.
+        let mut last_block: Option<(bool, usize, usize)> = None;
+        let mut fence_start = None;
         for (event, range) in Parser::new_ext(&self.pending, markdown::options()).into_offset_iter()
         {
             match event {
-                Event::Start(_) => depth += 1,
-                Event::End(_) => {
+                Event::Start(tag) => {
+                    if depth == 0 {
+                        fence_start = matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                            .then_some(range.start);
+                    }
+                    depth += 1;
+                }
+                Event::End(end) => {
                     depth = depth.saturating_sub(1);
-                    if depth == 0 && self.settled(range.end) {
-                        last_safe = Some(range.end);
+                    if depth == 0 {
+                        let fenced = matches!(end, TagEnd::CodeBlock) && fence_start.is_some();
+                        last_block = Some((fenced, range.start, range.end));
+                        if self.settled(range.end) {
+                            last_safe = Some(range.end);
+                        }
                     }
                 }
                 _ => {}
             }
         }
+        self.open_fence = match last_block {
+            Some((true, start, end)) if last_safe.is_none() => self.unterminated(start, end),
+            _ => None,
+        };
         last_safe
+    }
+
+    /// The fence in `start..end`, when no line after its opening line could
+    /// close it. The parser closes every construct at end of input, so an
+    /// unterminated fence looks like a finished block here.
+    fn unterminated(&self, start: usize, end: usize) -> Option<OpenFence> {
+        let block = &self.pending[start..end];
+        let marker = *block.trim_start_matches(' ').as_bytes().first()?;
+        if !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+        let opening = block.find('\n')? + 1;
+        let closes = block[opening..]
+            .lines()
+            .any(|line| line.trim_start_matches([' ', '\t']).as_bytes().first() == Some(&marker));
+        (!closes).then_some(OpenFence {
+            marker,
+            scanned: end.max(start + opening),
+        })
+    }
+
+    /// Whether the new text leaves an unterminated fence unterminated. A line
+    /// that starts with the fence character may close it, so it ends the wait;
+    /// the check is deliberately wider than a real closing fence.
+    fn fence_stays_open(&mut self) -> bool {
+        let Some(fence) = self.open_fence.as_mut() else {
+            return false;
+        };
+        while let Some(newline) = self.pending[fence.scanned..].find('\n') {
+            let line = &self.pending[fence.scanned..fence.scanned + newline];
+            fence.scanned += newline + 1;
+            if line.trim_start_matches([' ', '\t']).as_bytes().first() == Some(&fence.marker) {
+                self.open_fence = None;
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the source after `offset` proves the block before it is closed.
@@ -217,6 +295,30 @@ mod tests {
         }
         out.push_str(&answer.finish());
         out
+    }
+
+    // Catches: a long fence delivered in tiny chunks is parsed again on every
+    // chunk, so the work grows with the square of its length.
+    #[test]
+    fn a_long_fence_in_tiny_chunks_is_parsed_a_bounded_number_of_times() {
+        let code: String = (0..300)
+            .map(|n| format!("let value_{n} = {n};\n"))
+            .collect();
+        let source = format!("before\n\n```rust\n{code}```\n\nafter\n");
+        let whole = drain(screen(), &[&source]);
+        let mut answer = Answer::new(screen(), Some(&std::env::current_dir().unwrap()));
+        let mut out = String::new();
+        for ch in source.chars() {
+            out.push_str(&answer.push(&ch.to_string()));
+        }
+        out.push_str(&answer.finish());
+        assert_eq!(out, whole);
+        assert!(
+            answer.parsed < 4 * source.len(),
+            "parsed {} bytes of {}",
+            answer.parsed,
+            source.len()
+        );
     }
 
     // Catches: split citation controls leak, code literals change, or source URLs are discarded.

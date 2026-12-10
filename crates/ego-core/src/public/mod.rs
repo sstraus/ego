@@ -1,8 +1,8 @@
 //! `PublicEvent`: the privacy-filtered, compatibility-governed projection of
 //! the internal event log.
 //!
-//! See `ARCHITECTURE.md` §1 (four serialisations, one semantic model) and
-//! `CLI.md` §4.2. A new internal event never becomes public automatically.
+//! See `ARCHITECTURE.md`  (four serialisations, one semantic model) and
+//! `CLI.md` . A new internal event never becomes public automatically.
 
 mod child;
 pub mod transcript;
@@ -21,7 +21,7 @@ use crate::question::{QuestionMode, QuestionOption, QuestionRequest, QuestionTar
 use crate::state::Usage;
 
 /// The current `PublicEvent` schema version, carried in `SessionStarted`'s
-/// `v` field. `CLI.md` §4.2: "the schema is versioned in the header and
+/// `v` field. `CLI.md` : "the schema is versioned in the header and
 /// published".
 ///
 /// **Incremented when the shape moves, not when the branch merges.** This
@@ -136,7 +136,7 @@ pub enum InstructionSource {
 
 /// One instruction file a run loaded, described but **never quoted**.
 ///
-/// `docs/internals/08-codex-critique.md` I2 asks for each path, digest and scope to be
+/// `internals/08-codex-critique.md` I2 asks for each path, digest and scope to be
 /// recorded in the public start event, and asks for the *text* to stay out of
 /// it. Those are one requirement, not two: the stream this rides is what a CI
 /// job archives, and an `AGENTS.md` is one symlink away from being something
@@ -152,7 +152,7 @@ pub struct InstructionDescriptor {
     /// It describes the file, not the prompt: the assembler frames what it
     /// sends, so a digest over the framed text would change with the framing
     /// and prove nothing about the repository. See
-    /// `docs/internals/decisions/2026-08-21-a-binary-that-produces-the-exit-code.md` §4.
+    /// `CLI.md`.
     pub sha256: String,
     /// How many bytes that digest covers.
     pub bytes: u64,
@@ -163,7 +163,7 @@ pub struct InstructionDescriptor {
     pub source: InstructionSource,
 }
 
-/// The item kinds carried by `item.*` events, per `CLI.md` §4.2.
+/// The item kinds carried by `item.*` events, per `CLI.md` .
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -247,7 +247,7 @@ pub enum SkillSafetyStatus {
     Blocked,
 }
 
-/// The privacy-filtered, versioned JSONL wire event — `CLI.md` §4.2's
+/// The privacy-filtered, versioned JSONL wire event — `CLI.md` 's
 /// three-level envelope: `session.started` / `turn.started|completed` /
 /// `item.started|delta|completed`.
 ///
@@ -291,7 +291,7 @@ pub enum PublicEvent {
         v: u32,
         session: SessionId,
         /// Feature detection by name, never version parsing (`CLI.md`
-        /// §4.2).
+        /// ).
         capabilities: Vec<String>,
         /// MCP server load errors. Present only when non-empty — a CI gate
         /// is a presence check, not a length check.
@@ -424,14 +424,14 @@ pub enum PublicEvent {
         item: ItemId,
         kind: ItemKind,
         /// One outcome field, never a second status field beside it
-        /// (`ARCHITECTURE.md` §1: "single `ok` field for outcomes").
+        /// (`ARCHITECTURE.md` : "single `ok` field for outcomes").
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
     /// A turn finished. Every `TurnCompleted` carries its own outcome; the
     /// *last* one in the stream is, by construction, the terminal event —
-    /// no separate "final result" mechanism is needed (`CLI.md` §4.2: "no
+    /// no separate "final result" mechanism is needed (`CLI.md` : "no
     /// `--output-last-message` temp-file dance").
     ///
     /// Deliberately no usage field: turn completion is a turn *outcome*,
@@ -639,14 +639,6 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
             ok: true,
             text: Some(text.clone()),
         }),
-        // New turns publish this `ItemDelta` live from the turn loop.
-        // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-        EventKind::AssistantDelta { text } => Some(PublicEvent::ItemDelta {
-            turn,
-            item: item?,
-            kind: ItemKind::AgentMessage,
-            text: text.clone(),
-        }),
         // Live hosts already saw the item's chunks; the completion follows.
         EventKind::AssistantMessageStarted => None,
         EventKind::AssistantMessage { text } => Some(PublicEvent::ItemCompleted {
@@ -669,6 +661,7 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
         // compatibility-governed change with no consumer asking for it.
         EventKind::ToolCallStarted { name, args, .. }
         | EventKind::ContextCommandStarted { name, args }
+        | EventKind::CommandCaptureStarted { name, args }
         | EventKind::BatchMemberStarted { name, args, .. } => Some(PublicEvent::ItemStarted {
             turn,
             item: item?,
@@ -744,7 +737,7 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
         // ACP host and every `--output jsonl` reader, for a field none of them
         // asks for.
         //
-        // **`CLI.md` §4.1 does publish an authority, and that is the same rule
+        // **`CLI.md`  does publish an authority, and that is the same rule
         // rather than an exception to it.** `Report.denied_by` reaches a
         // consumer through `RunTermination`, not through this projection —
         // `--output json` publishes to a `NullSink` and produces no events at
@@ -806,7 +799,7 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
         }),
         // `window` is deliberately not projected. It reaches consumers through
         // the reduction a sink is handed beside the event
-        // (`docs/internals/decisions/2026-08-21-what-a-sink-is-handed.md`), which is
+        // (`ARCHITECTURE.md`), which is
         // where the only reader of it — the ACP `UsageUpdate` denominator —
         // already looks. Carrying it here as well would put the same fact on
         // two versioned surfaces that could then disagree, and would cost a
@@ -830,11 +823,14 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
         // not know what is encoded in it, which is precisely why it cannot
         // publish it. A consumer that needs to know the model reasoned has
         // the reasoning item and its deltas; nothing downstream can act on
-        // the continuation token, and `CLI.md` §4.2's rule is that a new
+        // the continuation token, and `CLI.md` 's rule is that a new
         // internal event never becomes public automatically.
         EventKind::ReasoningState { .. } | EventKind::ProviderContent { .. } => None,
         EventKind::PromptQueued { .. }
+        | EventKind::HostCommandQueued { .. }
+        | EventKind::QueuedHostCommandRemoved { .. }
         | EventKind::PromptDeliveryExpedited { .. }
+        | EventKind::QueuedSkillStarted { .. }
         | EventKind::PromptRetracted { .. } => None,
         EventKind::Compacted { .. } => None,
         EventKind::Forked { .. } => None,

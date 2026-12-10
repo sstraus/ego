@@ -1,7 +1,7 @@
 //! `DomainEvent` and the pure sync reducer: replay determinism, totality
 //! and causal-parent resolution.
 //!
-//! See `ARCHITECTURE.md` §1 and `plans/m0a-contracts.md` Step 2.
+//! See `ARCHITECTURE.md`  and `plans/m0a-contracts.md` Step 2.
 
 use ego_core::config::Mode;
 use ego_core::cost::{
@@ -40,6 +40,16 @@ use ego_core::store::blob::{BlobId, BlobRef};
 #[allow(clippy::module_inception)]
 mod reducer {
     use super::*;
+
+    fn generation_started(attempt: AttemptRef) -> EventKind {
+        EventKind::GenerationStarted {
+            profile: None,
+            attempt,
+            role: GenerationRole::Main,
+            cache: None,
+            snapshot: None,
+        }
+    }
 
     #[test]
     fn detached_exec_settlement_replays_as_one_model_notification() {
@@ -197,18 +207,6 @@ mod reducer {
         );
         push!(
             Some(msg_item),
-            EventKind::AssistantDelta {
-                text: "Sure".to_string()
-            }
-        );
-        push!(
-            Some(msg_item),
-            EventKind::AssistantDelta {
-                text: ", one sec".to_string()
-            }
-        );
-        push!(
-            Some(msg_item),
             EventKind::AssistantMessage {
                 text: "Sure, one sec".to_string()
             }
@@ -258,12 +256,14 @@ mod reducer {
                 reason: None,
             }
         );
+        let attempt = AttemptRef::first(GenerationId::new());
+        push!(None, generation_started(attempt));
         push!(
             None,
             EventKind::UsageUpdated {
                 usage: tokens(42, 7),
                 cost_delta: priced("0.000441"),
-                attempt: None,
+                attempt,
             }
         );
         push!(
@@ -564,12 +564,6 @@ mod reducer {
                 },
             ),
             (
-                "assistant_delta",
-                EventKind::AssistantDelta {
-                    text: String::new(),
-                },
-            ),
-            (
                 "assistant_message",
                 EventKind::AssistantMessage {
                     text: String::new(),
@@ -651,7 +645,7 @@ mod reducer {
                     cost_delta: CostDelta::Unknown(
                         ego_core::cost::UnknownCost::ProviderReportedNoUsage,
                     ),
-                    attempt: None,
+                    attempt: AttemptRef::first(GenerationId::new()),
                 },
             ),
             (
@@ -759,12 +753,6 @@ mod reducer {
                     kind: ErrorKind::Unclassified,
                 },
             ),
-            // The attempt lifecycle, last on purpose: `generation_started`
-            // flips attribution on, and every entry above it is written the
-            // way a pre-attribution log is. The settlement and the correction
-            // below name attempts nobody started, so both are refused —
-            // exactly the degenerate case this test is about. A refusal is
-            // recorded; it is never a panic.
             (
                 "generation_started",
                 EventKind::GenerationStarted {
@@ -808,9 +796,9 @@ mod reducer {
                 },
             ),
         ];
+        let variant_count = table.len();
         assert_eq!(
-            table.len(),
-            28,
+            variant_count, 27,
             "keep this table in sync with EventKind's variant count (ARCH §1)"
         );
 
@@ -840,7 +828,7 @@ mod reducer {
 
         assert_eq!(
             state.unresolved_parents.len(),
-            28,
+            variant_count,
             "every event's parent was unresolvable"
         );
         assert_eq!(
@@ -854,13 +842,13 @@ mod reducer {
                 .map(|r| r.reason)
                 .collect::<Vec<RefusalReason>>(),
             vec![
+                RefusalReason::UnknownAttempt,
                 RefusalReason::HookOccurrenceParentMismatch,
                 RefusalReason::HookInvocationUnknown,
                 RefusalReason::UnknownAttempt,
                 RefusalReason::UnknownAttempt,
             ],
-            "the hook start has the wrong parent and its settlement has no live invocation, while the settlement and the correction name attempts nobody started, \
-             and a refusal is recorded rather than raised"
+            "usage, settlement, and correction name unknown attempts, and the hook events lack matching evidence"
         );
         assert_eq!(
             state.live_attempts.len(),
@@ -876,12 +864,11 @@ mod reducer {
             std::collections::HashSet::from([primer_id, duplicate_id]),
             "the primer's id and the (repeated) duplicate id — deduped by the HashSet"
         );
-        assert_eq!(state.usage.uncached_input_tokens, u64::MAX);
-        assert_eq!(state.usage.output_tokens, u64::MAX);
+        assert_eq!(state.usage, Usage::IDENTITY);
         assert_eq!(
             state.cost,
-            CumulativeCost::Unknown(ego_core::cost::UnknownCost::ProviderReportedNoUsage),
-            "an unpriced generation must poison the cumulative total, not read as free"
+            CumulativeCost::default(),
+            "a rejected usage event leaves the cumulative total untouched"
         );
     }
 
@@ -890,6 +877,14 @@ mod reducer {
         let turn = TurnId::new();
         let mut seq = Seq::default();
         let mut state = SessionState::default();
+        let attempt = AttemptRef::first(GenerationId::new());
+        state.apply(&ev(
+            seq.next(),
+            turn,
+            None,
+            None,
+            generation_started(attempt),
+        ));
 
         state.apply(&ev(
             seq.next(),
@@ -899,7 +894,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(u64::MAX - 1, u64::MAX - 1),
                 cost_delta: priced("0"),
-                attempt: None,
+                attempt,
             },
         ));
         // Summing past u64::MAX must not panic (dev profile has
@@ -912,7 +907,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(10, 10),
                 cost_delta: priced("0"),
-                attempt: None,
+                attempt,
             },
         ));
 
@@ -962,33 +957,6 @@ mod reducer {
     }
 
     #[test]
-    fn assistant_deltas_accumulate_into_the_item_text() {
-        let turn = TurnId::new();
-        let item = ItemId::new();
-        let mut seq = Seq::default();
-        let mut state = SessionState::default();
-        state.apply(&ev(
-            seq.next(),
-            turn,
-            Some(item),
-            None,
-            EventKind::AssistantDelta {
-                text: "Hel".to_string(),
-            },
-        ));
-        state.apply(&ev(
-            seq.next(),
-            turn,
-            Some(item),
-            None,
-            EventKind::AssistantDelta {
-                text: "lo".to_string(),
-            },
-        ));
-        assert_eq!(state.items[&item].text, "Hello");
-    }
-
-    #[test]
     fn assistant_message_replaces_the_item_text() {
         let turn = TurnId::new();
         let item = ItemId::new();
@@ -999,7 +967,7 @@ mod reducer {
             turn,
             Some(item),
             None,
-            EventKind::AssistantDelta {
+            EventKind::AssistantMessage {
                 text: "partial".to_string(),
             },
         ));
@@ -1073,7 +1041,7 @@ mod reducer {
             turn,
             None,
             None,
-            EventKind::AssistantDelta {
+            EventKind::AssistantMessage {
                 text: "orphaned".to_string(),
             },
         ));
@@ -1145,6 +1113,14 @@ mod reducer {
         let turn = TurnId::new();
         let mut seq = Seq::default();
         let mut state = SessionState::default();
+        let attempt = AttemptRef::first(GenerationId::new());
+        state.apply(&ev(
+            seq.next(),
+            turn,
+            None,
+            None,
+            generation_started(attempt),
+        ));
 
         for (used, provenance) in [
             (4_300, OccupancyProvenance::GenerationBoundary),
@@ -1158,7 +1134,7 @@ mod reducer {
                 EventKind::UsageUpdated {
                     usage: tokens(100, 20),
                     cost_delta: priced("0.001"),
-                    attempt: None,
+                    attempt,
                 },
             ));
             state.apply(&ev(
@@ -1201,6 +1177,14 @@ mod reducer {
         let turn = TurnId::new();
         let mut seq = Seq::default();
         let mut state = SessionState::default();
+        let attempt = AttemptRef::first(GenerationId::new());
+        state.apply(&ev(
+            seq.next(),
+            turn,
+            None,
+            None,
+            generation_started(attempt),
+        ));
         state.apply(&ev(
             seq.next(),
             turn,
@@ -1209,7 +1193,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(10, 2),
                 cost_delta: priced("0.25"),
-                attempt: None,
+                attempt,
             },
         ));
         state.apply(&ev(
@@ -1220,7 +1204,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(5, 1),
                 cost_delta: priced("0.125"),
-                attempt: None,
+                attempt,
             },
         ));
         assert_eq!(state.usage.uncached_input_tokens, 15);
@@ -1468,7 +1452,7 @@ mod reducer {
 
     // --- the attempt ledger ------------------------------------------------
     //
-    // See `docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`. The
+    // See `ARCHITECTURE.md`. The
     // reducer is total, so "refused" means the variant's effect is not
     // applied and a typed `Refusal` is recorded — the envelope bookkeeping
     // still happens either way.
@@ -1507,7 +1491,7 @@ mod reducer {
             });
         }
 
-        fn book(&mut self, attempt: Option<AttemptRef>, usage: Usage, cost: CostDelta) {
+        fn book(&mut self, attempt: AttemptRef, usage: Usage, cost: CostDelta) {
             self.apply(EventKind::UsageUpdated {
                 usage,
                 cost_delta: cost,
@@ -1539,7 +1523,7 @@ mod reducer {
     fn one_generation(s: &mut Session, usage: Usage, cost: CostDelta) -> AttemptRef {
         let attempt = AttemptRef::first(GenerationId::new());
         s.start(attempt);
-        s.book(Some(attempt), usage, cost);
+        s.book(attempt, usage, cost);
         s.settle(attempt, UsageReport::Reported(usage));
         attempt
     }
@@ -1596,8 +1580,8 @@ mod reducer {
         s.start(b);
         assert_eq!(s.state.live_attempts.len(), 2);
 
-        s.book(Some(a), tokens(10, 1), priced("0.01"));
-        s.book(Some(b), tokens(20, 2), priced("0.02"));
+        s.book(a, tokens(10, 1), priced("0.01"));
+        s.book(b, tokens(20, 2), priced("0.02"));
         s.settle(b, UsageReport::Reported(tokens(20, 2)));
 
         assert_eq!(s.state.live_attempts.len(), 1, "a is still in flight");
@@ -1663,7 +1647,7 @@ mod reducer {
         let mut s = Session::new();
         s.start(AttemptRef::first(GenerationId::new()));
         s.book(
-            Some(AttemptRef::first(GenerationId::new())),
+            AttemptRef::first(GenerationId::new()),
             tokens(999, 999),
             priced("99"),
         );
@@ -1673,34 +1657,11 @@ mod reducer {
         assert_eq!(s.state.cost, CumulativeCost::Unstarted);
     }
 
-    /// Unattributed usage is accepted only while nothing has shown it knows
-    /// how to attribute. Otherwise a producer opts out by omitting a field.
-    #[test]
-    fn unattributed_usage_is_legacy_only_and_refused_once_attribution_has_begun() {
-        let mut s = Session::new();
-        s.book(None, tokens(10, 1), priced("0.01"));
-        assert_eq!(s.state.cost, CumulativeCost::Known { total: usd("0.01") });
-        assert!(
-            s.reasons().is_empty(),
-            "a pre-attribution log still reduces"
-        );
-
-        s.start(AttemptRef::first(GenerationId::new()));
-        s.book(None, tokens(10, 1), priced("0.01"));
-
-        assert_eq!(s.reasons(), vec![RefusalReason::UnattributedUsage]);
-        assert_eq!(
-            s.state.cost,
-            CumulativeCost::Known { total: usd("0.01") },
-            "the refused figure did not move the total"
-        );
-    }
-
     #[test]
     fn usage_booked_after_settlement_is_refused_because_a_correction_is_the_only_way_back() {
         let mut s = Session::new();
         let attempt = one_generation(&mut s, tokens(10, 1), priced("0.01"));
-        s.book(Some(attempt), tokens(10, 1), priced("0.01"));
+        s.book(attempt, tokens(10, 1), priced("0.01"));
 
         assert_eq!(s.reasons(), vec![RefusalReason::AlreadySettled]);
         assert_eq!(
@@ -1717,7 +1678,7 @@ mod reducer {
         let mut s = Session::new();
         let attempt = AttemptRef::first(GenerationId::new());
         s.start(attempt);
-        s.book(Some(attempt), tokens(10, 1), priced("0.01"));
+        s.book(attempt, tokens(10, 1), priced("0.01"));
         s.settle(attempt, UsageReport::Reported(tokens(999, 999)));
 
         assert_eq!(
@@ -1760,7 +1721,7 @@ mod reducer {
         let silent = AttemptRef::first(GenerationId::new());
         s.start(silent);
         s.book(
-            Some(silent),
+            silent,
             Usage::IDENTITY,
             CostDelta::Unknown(ego_core::cost::UnknownCost::ProviderReportedNoUsage),
         );
@@ -1821,7 +1782,7 @@ mod reducer {
         let mut s = Session::new();
         let live = AttemptRef::first(GenerationId::new());
         s.start(live);
-        s.book(Some(live), tokens(10, 1), priced("0.01"));
+        s.book(live, tokens(10, 1), priced("0.01"));
 
         s.correct(live, tokens(99, 9), priced("9"));
         s.correct(
@@ -1860,8 +1821,8 @@ mod reducer {
         let mut s = Session::new();
         let attempt = AttemptRef::first(GenerationId::new());
         s.start(attempt);
-        s.book(Some(attempt), tokens(10, 1), priced("0.01"));
-        s.book(Some(attempt), tokens(5, 1), priced("0.005"));
+        s.book(attempt, tokens(10, 1), priced("0.01"));
+        s.book(attempt, tokens(5, 1), priced("0.005"));
         s.settle(attempt, UsageReport::Reported(tokens(15, 2)));
         assert_eq!(s.state.charges.len(), 2);
         assert_eq!(
@@ -1977,7 +1938,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(10, 1),
                 cost_delta: priced("0.01"),
-                attempt: Some(attempt),
+                attempt,
             },
             EventKind::AttemptSettled {
                 attempt,
@@ -1997,7 +1958,7 @@ mod reducer {
             EventKind::UsageUpdated {
                 usage: tokens(20, 2),
                 cost_delta: priced("0.02"),
-                attempt: Some(other),
+                attempt: other,
             },
             EventKind::UsageCorrected {
                 attempt,

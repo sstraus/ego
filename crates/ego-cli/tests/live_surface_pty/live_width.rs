@@ -37,10 +37,10 @@ impl Write for LateCursorReply {
 }
 
 fn width_fixture(late_reply: bool) {
-    let command = format!("printf '%s' {}", "live-width-573-".repeat(20));
-    let args = serde_json::json!({"argv": ["/bin/sh", "-c", command]}).to_string();
     let mut completions = Vec::new();
     for index in 0..3 {
+        let command = format!("printf 'w{index}:%s' {}", "live-width-573-".repeat(20));
+        let args = serde_json::json!({"argv": ["sh", "-c", command]}).to_string();
         completions.push(Reply::Sse(tool_call(
             &format!("width-{index}"),
             "exec",
@@ -85,21 +85,15 @@ fn width_fixture(late_reply: bool) {
         responder,
         Some(Arc::clone(&size)),
     );
-    let session = PtySession {
-        child,
-        pair,
-        reader_join,
-        writer_join,
-    };
+    let session = PtySession::from_parts(child, pair, reader_join, writer_join);
     let mut output = Vec::new();
     until_prompt_from(&reader, &mut output, 0);
     let mut captures = Vec::new();
     for (index, width) in [80, 200, 60].into_iter().enumerate() {
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let resize_start = output.len();
         *size.lock().unwrap() = (40, width);
         session
-            .pair
             .master
             .resize(PtySize {
                 rows: 40,
@@ -111,7 +105,7 @@ fn width_fixture(late_reply: bool) {
         if late_reply && index == 2 {
             // Isolate the admission query from the resize's own cursor queries.
             until_prompt_from(&reader, &mut output, resize_start);
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
             delay_next.store(true, Ordering::SeqCst);
         }
         let start = output.len();
@@ -124,17 +118,25 @@ fn width_fixture(late_reply: bool) {
             &format!("WIDTH-573-DONE-{index}"),
         );
         until_mcp_composer_is_idle(&reader, &mut output);
-        drain_until_quiet(&reader, &mut output);
-        captures.push((width, normalized(&output[start..])));
+        settle_for_absence(&reader, &mut output);
+        captures.push((
+            index,
+            width,
+            normalized(&output[start..]),
+            output[start..].to_vec(),
+        ));
     }
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
-    for (width, capture) in captures {
+    for (index, width, capture, raw) in captures {
+        // ConPTY can replay earlier completed rows while repainting a resize.
+        // Attribute the width to this turn's command, not the first history row.
+        let command_marker = format!("w{index}:");
         let row = capture
             .lines()
             .map(|line| line.rsplit('\r').next().unwrap_or(line))
-            .find(|line| line.starts_with("✓ $ "))
+            .find(|line| line.starts_with("✓ $ ") && line.contains(&command_marker))
             .unwrap_or_else(|| panic!("missing completed tool row: {capture:?}"));
         let cells = unicode_width::UnicodeWidthStr::width(row.trim_end_matches('\r'));
         assert!(
@@ -143,7 +145,8 @@ fn width_fixture(late_reply: bool) {
         );
         assert!(
             cells > usize::from(width) - 20,
-            "row retains a stale width at {width}: {row:?}"
+            "row retains a stale width at {width}: {row:?}; visible: {capture:?}; raw: {:?}",
+            String::from_utf8_lossy(&raw)
         );
     }
 }

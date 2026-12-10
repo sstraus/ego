@@ -1,27 +1,23 @@
 //! The `openai-codex-responses` wire format: `POST /codex/responses`, streamed.
 //!
 //! ChatGPT/Codex subscription backend, not Platform `api.openai.com`. Pi names
-//! this shape separately from `openai-responses` (`docs/internals/16-subscription-login.md`
+//! this shape separately from `openai-responses` (`internals/16-subscription-login.md`
 //! §4.1). The body is Responses (`input`, `instructions`, `reasoning.effort`);
 //! the path and identity headers are Codex's.
 
-use std::collections::BTreeMap;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ego_core::generator::port::AiEvent;
 use ego_core::generator::types::{
-    ContentBlock, ErrorKind, GenRequest, HostedSearch, Message, Role, StopReason, ThinkingLevel,
+    ContentBlock, GenRequest, HostedSearch, Message, Role, ThinkingLevel,
 };
-use ego_core::state::Usage;
 use futures::stream::BoxStream;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::http::{HttpError, HttpRequest, HttpResponse};
 
 use super::provider_cost::ProviderCost;
-use super::sse::SseDecoder;
 use super::{RequestRefused, RequestTarget, WireFormat};
 
 /// The mapping a Codex subscription row names.
@@ -78,12 +74,13 @@ impl WireFormat for OpenAiCodexResponses {
         _cost: Option<Arc<dyn ProviderCost>>,
         search: Option<HostedSearch>,
     ) -> BoxStream<'static, AiEvent> {
-        super::decode_response(
+        super::responses::decode(
             response,
-            Box::new(StreamDecoder {
-                search_limit: search.map(|search| search.max_requests),
-                ..StreamDecoder::default()
-            }),
+            None,
+            super::responses::Dialect::Codex,
+            // The cutoff bounds one response. The turn gate stops offering
+            // search once the turn has spent its budget.
+            search.map(|search| search.max_requests),
         )
     }
 }
@@ -179,7 +176,7 @@ fn reasoning_effort(level: ThinkingLevel) -> &'static str {
 /// The constant `instructions` sent with any system text. GPT-6.2 Sol never
 /// reads the `instructions` field from the prompt cache, so the variable system
 /// text goes in the first input item, where the cached prefix covers it. See
-/// `docs/internals/2026-11-20-codex-instructions-cache-gap.md`.
+/// `internals/2026-11-20-codex-instructions-cache-gap.md`.
 pub const CODEX_INSTRUCTIONS: &str = "Follow the developer message at the start of the input.";
 
 fn system_instructions(messages: &[Message]) -> Option<String> {
@@ -372,327 +369,4 @@ pub fn build_request(
         ));
     }
     Ok(request)
-}
-
-#[derive(Debug, Deserialize)]
-struct Event {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    delta: Option<String>,
-    #[serde(default)]
-    item: Option<OutputItem>,
-    #[serde(default)]
-    response: Option<Completed>,
-    #[serde(default)]
-    error: Option<EventError>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OutputItem {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
-    call_id: Option<String>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    arguments: Option<String>,
-    #[serde(default)]
-    encrypted_content: Option<String>,
-    #[serde(default)]
-    summary: Vec<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Completed {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-    #[serde(default)]
-    error: Option<EventError>,
-}
-
-#[derive(Debug, Deserialize)]
-struct EventError {
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
-    #[serde(default)]
-    input_tokens_details: Option<InputDetails>,
-}
-
-#[derive(Debug, Deserialize)]
-struct InputDetails {
-    #[serde(default)]
-    cached_tokens: u64,
-    #[serde(default)]
-    cache_write_tokens: u64,
-}
-
-fn map_usage(usage: &WireUsage) -> Option<Usage> {
-    let cache_read_tokens = usage
-        .input_tokens_details
-        .as_ref()
-        .map_or(0, |details| details.cached_tokens);
-    let cache_write_tokens = usage
-        .input_tokens_details
-        .as_ref()
-        .map_or(0, |details| details.cache_write_tokens);
-    let uncached_input_tokens = usage
-        .input_tokens
-        .checked_sub(cache_read_tokens)?
-        .checked_sub(cache_write_tokens)?;
-    Some(Usage {
-        uncached_input_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        cache_write_extended_tokens: 0,
-        output_tokens: usage.output_tokens,
-        web_search_requests: 0,
-        reasoning_tokens: None,
-    })
-}
-
-#[derive(Debug, Default)]
-struct PartialToolCall {
-    id: Option<String>,
-    name: Option<String>,
-    args: String,
-}
-
-#[derive(Debug, Default)]
-struct StreamDecoder {
-    search: super::responses_search::SearchItems,
-    search_limit: Option<NonZeroU32>,
-    search_cutoff: bool,
-    sse: SseDecoder,
-    calls: BTreeMap<String, PartialToolCall>,
-    finish_reason: Option<StopReason>,
-    usage: Option<Usage>,
-    usage_incoherent: bool,
-}
-
-impl super::StreamSink for StreamDecoder {
-    fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
-        StreamDecoder::push(self, chunk)
-    }
-
-    fn finish(self: Box<Self>, transport: Option<HttpError>) -> Vec<AiEvent> {
-        StreamDecoder::finish(*self, transport)
-    }
-
-    fn stop_reading(&self) -> bool {
-        self.search_cutoff
-    }
-
-    fn usage_incoherent(&self) -> bool {
-        self.usage_incoherent
-    }
-}
-
-impl StreamDecoder {
-    fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
-        let mut out = Vec::new();
-        for frame in self.sse.push(chunk) {
-            self.consume(&frame, &mut out);
-            if self.search_cutoff {
-                break;
-            }
-        }
-        out
-    }
-
-    fn finish(mut self, transport: Option<HttpError>) -> Vec<AiEvent> {
-        let mut out = Vec::new();
-        if let Some(error) = &transport {
-            out.push(AiEvent::DeliveryObserved(error.delivery()));
-        }
-        self.flush_calls(&mut out);
-        if let Some(usage) = self.usage.take() {
-            out.push(AiEvent::Usage(usage));
-        }
-        match self.finish_reason {
-            Some(stop) => out.push(AiEvent::Stop(stop)),
-            None => {
-                let kind = transport
-                    .as_ref()
-                    .map_or(ErrorKind::Transient, HttpError::kind);
-                let message = match transport {
-                    Some(error) => format!("the response stream failed: {error}"),
-                    None if self.sse.has_partial_frame() => {
-                        "the response stream was cut in the middle of an event".to_string()
-                    }
-                    None => {
-                        "the response stream ended without a terminal Responses event".to_string()
-                    }
-                };
-                out.push(AiEvent::Error { message, kind });
-                out.push(AiEvent::Stop(StopReason::Error));
-            }
-        }
-        out
-    }
-
-    fn consume(&mut self, frame: &str, out: &mut Vec<AiEvent>) {
-        if frame == "[DONE]" {
-            if self.finish_reason.is_none() {
-                self.finish_reason = Some(if self.calls.is_empty() {
-                    StopReason::Stop
-                } else {
-                    StopReason::ToolUse
-                });
-            }
-            return;
-        }
-        let event: Event = match serde_json::from_str(frame) {
-            Ok(event) => event,
-            Err(error) => {
-                tracing::warn!(%error, "skipping a Codex event this mapping cannot decode");
-                return;
-            }
-        };
-        if self
-            .search
-            .capture(frame, "openai-codex-responses", out, self.search_limit)
-        {
-            self.search_cutoff = true;
-            return;
-        }
-        match event.kind.as_str() {
-            "response.output_text.delta" => {
-                if let Some(text) = event.delta.filter(|text| !text.is_empty()) {
-                    out.push(AiEvent::TextDelta { text });
-                }
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(text) = event.delta.filter(|text| !text.is_empty()) {
-                    out.push(AiEvent::ReasoningDelta { text });
-                }
-            }
-            "response.output_item.done" => {
-                if let Some(item) = event.item
-                    && item.kind.as_deref() == Some("reasoning")
-                    && let Some(encrypted) = item.encrypted_content
-                {
-                    out.push(AiEvent::ReasoningState(ego_core::generator::types::ReasoningState {
-                        connection: None,
-                        dialect: "openai-codex-responses".into(),
-                        blob: serde_json::json!({"type":"reasoning", "id":item.id, "encrypted_content":encrypted, "summary":item.summary}).to_string(),
-                    }));
-                }
-            }
-            "response.output_item.added" => {
-                if let Some(item) = event.item
-                    && item.kind.as_deref() == Some("function_call")
-                {
-                    let key = item
-                        .id
-                        .clone()
-                        .or(item.call_id.clone())
-                        .unwrap_or_else(|| format!("call-{}", self.calls.len()));
-                    let call = self.calls.entry(key).or_default();
-                    if let Some(id) = item.call_id.or(item.id) {
-                        call.id = Some(id);
-                    }
-                    if let Some(name) = item.name {
-                        call.name = Some(name);
-                    }
-                    if let Some(args) = item.arguments {
-                        call.args.push_str(&args);
-                    }
-                }
-            }
-            "response.function_call_arguments.delta" => {
-                if let Some(delta) = event.delta
-                    && let Some(call) = self.calls.values_mut().last()
-                {
-                    call.args.push_str(&delta);
-                }
-            }
-            "response.completed" => {
-                if let Some(usage) = event.response.as_ref().and_then(|done| done.usage.as_ref()) {
-                    match map_usage(usage) {
-                        Some(mut usage) => {
-                            usage.web_search_requests = self.search.observed();
-                            self.usage = Some(usage);
-                        }
-                        None => self.usage_incoherent = true,
-                    }
-                }
-                let status = event
-                    .response
-                    .as_ref()
-                    .and_then(|done| done.status.as_deref())
-                    .unwrap_or("completed")
-                    .to_string();
-                match status.as_str() {
-                    "incomplete" => self.finish_reason = Some(StopReason::Length),
-                    "failed" | "cancelled" => {
-                        let error = event.response.and_then(|done| done.error);
-                        let class = super::classify_stream_code(
-                            error.as_ref().and_then(|error| error.code.as_deref()),
-                        );
-                        let message = error.and_then(|error| error.message).unwrap_or_else(|| {
-                            format!("the Codex backend reported response status {status}")
-                        });
-                        out.extend(super::streamed_failure(message, class));
-                        self.finish_reason = Some(StopReason::Error);
-                    }
-                    _ if !self.calls.is_empty() => self.finish_reason = Some(StopReason::ToolUse),
-                    _ => self.finish_reason = Some(StopReason::Stop),
-                }
-            }
-            "response.failed" | "error" => {
-                let error = event
-                    .response
-                    .and_then(|response| response.error)
-                    .or(event.error);
-                let code = error
-                    .as_ref()
-                    .and_then(|error| error.code.clone())
-                    .or(event.code);
-                let class = super::classify_stream_code(code.as_deref());
-                let message = error
-                    .and_then(|error| error.message)
-                    .or(event.message)
-                    .unwrap_or_else(|| match code {
-                        Some(code) => format!("the Codex backend reported streamed error {code}"),
-                        None => "the Codex backend reported response.failed".to_string(),
-                    });
-                out.extend(super::streamed_failure(message, class));
-                self.finish_reason = Some(StopReason::Error);
-            }
-            _ => {}
-        }
-    }
-
-    fn flush_calls(&mut self, out: &mut Vec<AiEvent>) {
-        // Absent identities pass on empty; the shared stage decides.
-        for call in std::mem::take(&mut self.calls) {
-            let id = call.1.id.unwrap_or_default();
-            let name = call.1.name.unwrap_or_default();
-            out.push(AiEvent::ToolCall {
-                call_id: id,
-                name,
-                args: call.1.args,
-            });
-        }
-    }
 }

@@ -3,7 +3,7 @@
 //! The `std::fs` half of `ego_core::config`'s instruction discovery; the
 //! decision half — which paths, in what order, under what trust — is pure and
 //! lives there. See
-//! `docs/internals/decisions/2026-08-21-instructions-a-workspace-may-hand-a-model.md`.
+//! `docs/guides/providers.md`.
 //!
 //! This is not `OsFs`. That one is the **model-controlled** seam a tool
 //! reaches through a permit; this one is trusted-side and runs before a loop,
@@ -26,7 +26,7 @@ impl InstructionIo for OsInstructionIo {
     }
 
     fn load_external(&self, path: &Path, max_bytes: u64) -> Found {
-        read_instruction(path, open_no_links(path), max_bytes)
+        read_instruction(path, crate::privacy::open_no_links(path), max_bytes)
     }
 }
 
@@ -47,7 +47,7 @@ fn read_instruction(path: &Path, opened: std::io::Result<fs::File>, max_bytes: u
     let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Found::Absent,
-        Err(error) if error.raw_os_error() == Some(nix_symlink_error()) => {
+        Err(error) if error.raw_os_error() == Some(symlink_errno()) => {
             return match leaf_link_target(path) {
                 Some(target) => Found::Link { target },
                 None => Found::Refused(Refusal::Symlink),
@@ -98,7 +98,7 @@ fn read_instruction(path: &Path, opened: std::io::Result<fs::File>, max_bytes: u
 fn open_in_tree(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(unix)]
     {
-        open_no_links(path)
+        crate::privacy::open_no_links(path)
     }
     #[cfg(not(unix))]
     {
@@ -107,57 +107,15 @@ fn open_in_tree(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-fn nix_symlink_error() -> i32 {
-    nix::libc::ELOOP
+fn symlink_errno() -> i32 {
+    rustix::io::Errno::LOOP.raw_os_error()
 }
 #[cfg(not(unix))]
-fn nix_symlink_error() -> i32 {
+fn symlink_errno() -> i32 {
     -1
 }
 
-/// Every lookup is relative to an already opened directory. Substituting a
-/// parent or leaf symlink cannot redirect the read between check and open.
-#[cfg(unix)]
-fn open_no_links(path: &Path) -> std::io::Result<fs::File> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::Mode;
-    use std::path::Component;
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("instruction path must be absolute"));
-    }
-    let mut directory = fs::File::open("/")?;
-    let parts: Vec<_> = path
-        .components()
-        .filter(|part| !matches!(part, Component::RootDir))
-        .collect();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            return Err(std::io::Error::other("instruction path must be normalized"));
-        };
-        let mut flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-        if index + 1 < parts.len() {
-            flags |= OFlag::O_DIRECTORY;
-        }
-        let fd = openat(&directory, Path::new(name), flags, Mode::empty()).map_err(|error| {
-            // Platforms can report ENOTDIR for a no-follow parent link.
-            std::io::Error::from_raw_os_error(if error == nix::errno::Errno::ENOTDIR {
-                nix::libc::ELOOP
-            } else {
-                error as i32
-            })
-        })?;
-        directory = fs::File::from(fd);
-    }
-    Ok(directory)
-}
-
-#[cfg(not(unix))]
-fn open_no_links(path: &Path) -> std::io::Result<fs::File> {
-    let _ = path;
-    unsupported_external()
-}
-
-#[cfg(any(not(unix), test))]
+#[cfg(test)]
 fn unsupported_external() -> std::io::Result<fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -171,7 +129,7 @@ fn open_portable(path: &Path) -> std::io::Result<fs::File> {
     // this check-then-open path because they need substitution protection.
     for ancestor in path.ancestors() {
         if fs::symlink_metadata(ancestor)?.file_type().is_symlink() {
-            return Err(std::io::Error::from_raw_os_error(nix_symlink_error()));
+            return Err(std::io::Error::from_raw_os_error(symlink_errno()));
         }
     }
     fs::File::open(path)
@@ -238,7 +196,10 @@ mod tests {
         else {
             panic!("external instructions must fail closed on this platform")
         };
-        assert!(message.contains("race-safe external instruction reads are unsupported"));
+        assert!(
+            message.contains("race-safe no-link path access is unsupported on this platform"),
+            "{message}"
+        );
     }
 
     /// Catches losing absence, exact byte limits, or regular-file checks.

@@ -9,7 +9,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use ego_core::permit::{
@@ -72,7 +71,7 @@ impl SeatbeltBackend {
         uid: u32,
     ) -> Result<Self, ProcessError> {
         prerequisite()?;
-        validate_private_scratch(private_scratch.as_path())?;
+        super::validate_private_scratch("Seatbelt", private_scratch.as_path())?;
 
         // Every program must be able to stat the workspace ancestor chain:
         // resolving cwd and `mkdir -p` need it even without exec paths.
@@ -88,31 +87,13 @@ impl SeatbeltBackend {
             policy.level(),
             Confinement::Workspace | Confinement::Adaptive
         ) {
-            let home = std::env::var_os("HOME")
-                .ok_or_else(|| ProcessError::Backend("pnpm runtime requires HOME".into()))?;
-            let home = super::adaptive::resolve(Path::new(&home))?;
+            let home = crate::paths::user_home()
+                .map_err(|error| ProcessError::Backend(format!("pnpm runtime: {error}")))?;
             super::pnpm::roots_with_locks(&home, policy.workspace().as_path(), locks, uid)?
         } else {
             Vec::new()
         };
-        let dev = if matches!(
-            policy.level(),
-            Confinement::Workspace | Confinement::Adaptive
-        ) {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            home.and_then(|home| fs::canonicalize(home).ok())
-                .map(|home| {
-                    let env = |key| std::env::var_os(key).map(PathBuf::from);
-                    let toolchain = super::dev_roots::Toolchain {
-                        cargo: env("CARGO_HOME").unwrap_or_else(|| home.join(".cargo")),
-                        rustup: env("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup")),
-                    };
-                    super::dev_roots::derive(&home, &toolchain, tuic_binary().as_deref())
-                })
-                .unwrap_or_default()
-        } else {
-            super::dev_roots::DevRoots::default()
-        };
+        let dev = super::dev_roots::capture(policy.level());
         exec_paths.extend(dev.exec.iter().cloned());
         let (lookup_metadata, lookup_targets) = lookup_metadata(derived_runtime_roots);
         let base = ProfileBase {
@@ -441,48 +422,12 @@ fn prerequisite() -> Result<(), ProcessError> {
             "Seatbelt launcher {SANDBOX_EXEC} is unavailable: {error}"
         ))
     })?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+    if !metadata.is_file() || !super::has_execute_permission(&metadata) {
         return Err(ProcessError::Backend(format!(
             "Seatbelt launcher {SANDBOX_EXEC} is not an executable file"
         )));
     }
     Ok(())
-}
-
-fn validate_private_scratch(path: &Path) -> Result<(), ProcessError> {
-    if !path.is_absolute() {
-        return Err(ProcessError::Backend(format!(
-            "Seatbelt private scratch is not absolute: {}",
-            path.display()
-        )));
-    }
-    let metadata = fs::metadata(path).map_err(|error| {
-        ProcessError::Backend(format!(
-            "Seatbelt private scratch {} is unavailable: {error}",
-            path.display()
-        ))
-    })?;
-    if !metadata.is_dir() {
-        return Err(ProcessError::Backend(format!(
-            "Seatbelt private scratch is not a directory: {}",
-            path.display()
-        )));
-    }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(ProcessError::Backend(format!(
-            "Seatbelt private scratch is not private: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// The `tuic` CLI of the session that TUICommander manages, resolved on `PATH`.
-fn tuic_binary() -> Option<PathBuf> {
-    std::env::var_os("TUIC_SESSION")?;
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("tuic"))
-        .find(|candidate| candidate.is_file())
 }
 
 /// Fixed runtime roots required by Apple's installed command-line runtime.
@@ -538,7 +483,7 @@ pub(crate) fn derived_runtime_roots() -> Result<Vec<CanonPath>, ProcessError> {
         }
         // Git reads global configuration even for `git --version`. Admit
         // only its standard config files, not the user's home directory.
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::paths::user_home().ok();
         let xdg = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|home| home.join(".config")));

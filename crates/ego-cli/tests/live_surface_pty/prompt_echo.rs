@@ -25,6 +25,12 @@ fn full_echo_without_cursor_replies_preserves_submission_and_scrollback() {
 // above the receipt's real final row and overwrites its trailing text.
 #[test]
 fn pasted_tab_receipt_survives_the_next_composer_without_cursor_replies() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let stub = Stub::start(Plan {
         completions: vec![Reply::Sse(text("TAB-ANSWER"))],
         ..Plan::default()
@@ -56,13 +62,22 @@ fn pasted_tab_receipt_survives_the_next_composer_without_cursor_replies() {
     replies.store(false, std::sync::atomic::Ordering::SeqCst);
     let prompt = format!("TAB-START{}TAB-RECEIPT-END", "\t".repeat(18));
     let start = output.len();
-    input.write_all(b"\x1b[200~").unwrap();
-    input.write_all(prompt.as_bytes()).unwrap();
-    input.write_all(b"\x1b[201~\r").unwrap();
+    #[cfg(not(windows))]
+    {
+        input.write_all(b"\x1b[200~").unwrap();
+        input.write_all(prompt.as_bytes()).unwrap();
+        input.write_all(b"\x1b[201~").unwrap();
+    }
+    #[cfg(windows)]
+    {
+        paste.paste(&mut input, &prompt);
+        until_screen_has(&reader, &mut output, (160, 40), "TAB-RECEIPT-END");
+    }
+    input.write_all(b"\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "TAB-ANSWER");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut screen = vt100::Parser::new(160, 40, 1_000);
     screen.process(&output);
     let visible = screen.screen().contents();
@@ -131,7 +146,7 @@ fn submitted_prompt_remains_in_terminal_history(rows: u16, withhold_replies: boo
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "PROMPT-809-ANSWER");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut screen = vt100::Parser::new(rows, 120, 1_000);
     screen.process(&output);
     screen.screen_mut().set_scrollback(usize::MAX);

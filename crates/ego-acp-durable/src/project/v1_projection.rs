@@ -1,6 +1,7 @@
 //! The ACP v1 projection: live updates, replay, plans and objectives.
 
 use super::*;
+use ego_core::tool_catalogue::Kind;
 
 /// Why the `session/prompt` call stops, in v1's vocabulary — or the sentence to
 /// fail it with when v1 has no word for it.
@@ -38,9 +39,10 @@ pub fn stop_reason_v1(termination: &RunTermination) -> Result<v1::StopReason, St
         // An error and not `Cancelled`: a cancelled turn is over and a paused
         // one is waiting, v1 has no word that distinguishes "over" from "waiting", and the
         // only useful thing to say is the one call that continues it.
-        RunTermination::Paused => {
-            Err("the turn is paused; continue it with '_it.straus.ego/resume'".to_string())
-        }
+        RunTermination::Paused => Err(format!(
+            "the turn is paused; continue it with '{}'",
+            ego_acp::ns::RESUME
+        )),
         RunTermination::QuestionRequired { question } => Err(format!(
             "question {} still needs an answer; respond with 'ego resume --answer {}=JSON'",
             question.as_ref().id,
@@ -90,7 +92,7 @@ pub fn project_acp_v1(
     }
     let (used, size) = usage_figures(state_after, caps)?;
     let mut update = v1::UsageUpdate::new(used, size);
-    if let Some(total) = acp_visible_cost(state_after) {
+    if let Some(total) = state_after.monetary_cost() {
         let (amount, currency) = acp_cost(total);
         update = update.cost(Some(v1::Cost::new(amount, currency)));
     }
@@ -105,8 +107,7 @@ pub fn project_acp_v1(
 /// attached now.
 ///
 /// `session/load` opens an empty client view, so replay knows what that view
-/// received. Story 842 stopped persisting message chunks, so a message with no
-/// replayed chunk is sent as one chunk at its last completion.
+/// received. Replay sends each message as one chunk at its last completion.
 pub fn project_replay_v1(
     frames: &[ReplayFrame],
     context_window: Option<u64>,
@@ -115,23 +116,8 @@ pub fn project_replay_v1(
 ) -> Vec<v1::SessionUpdate> {
     let frames: Vec<&ReplayFrame> = frames
         .iter()
-        // Child-only frames were not part of standard replay before the extension.
-        // Keep the existing error-card positions stable for ordinary clients.
+        // Child lifecycle updates are projected separately.
         .filter(|frame| !matches!(frame.event, PublicEvent::ChildLifecycle { .. }))
-        .collect();
-    // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-    // A log written before story 842 replays its chunks; its final message
-    // must not repeat them.
-    let streamed: std::collections::HashSet<ItemId> = frames
-        .iter()
-        .filter_map(|frame| match frame.event {
-            PublicEvent::ItemDelta {
-                item,
-                kind: ItemKind::AgentMessage,
-                ..
-            } => Some(item),
-            _ => None,
-        })
         .collect();
     let last_completion: std::collections::HashMap<ItemId, usize> = frames
         .iter()
@@ -162,7 +148,6 @@ pub fn project_replay_v1(
                 vec![notice_v1(
                     Some(&format!("replay-error-{turn:?}-{item:?}-{position}")),
                     message,
-                    None,
                 )]
             } else if matches!(frame.event, PublicEvent::PlanUpdated { .. }) {
                 vec![project_plan_v1(&frame.state.plan)]
@@ -172,7 +157,6 @@ pub fn project_replay_v1(
                 text: Some(text),
                 ..
             } = &frame.event
-                && !streamed.contains(item)
                 && last_completion.get(item) == Some(&position)
             {
                 vec![v1::SessionUpdate::AgentMessageChunk(
@@ -221,7 +205,7 @@ pub fn project_replay_v1(
     };
     if let (Some(used), Some(size)) = (state.context.used_tokens, context_window) {
         let mut usage = v1::UsageUpdate::new(used, size);
-        if let Some(total) = acp_visible_cost(state) {
+        if let Some(total) = state.monetary_cost() {
             let (amount, currency) = acp_cost(total);
             usage = usage.cost(Some(v1::Cost::new(amount, currency)));
         }
@@ -255,7 +239,6 @@ pub(crate) fn project_v1_with_root(
         } => Some(notice_v1(
             Some(&format!("cost-anomaly-{turn:?}-{model}")),
             &ego_core::public::cost_anomaly_message(model, estimated_upper_bound.as_ref(), *cause),
-            None,
         )),
 
         PublicEvent::ItemStarted {
@@ -274,7 +257,14 @@ pub(crate) fn project_v1_with_root(
                 let (title, kind, locations) = tool_presentation(name, &input, root);
                 Some(v1::SessionUpdate::ToolCall(
                     v1::ToolCall::new(item_id_string(*item), title)
-                        .kind(kind)
+                        .kind(match kind {
+                            Kind::Read => v1::ToolKind::Read,
+                            Kind::Edit => v1::ToolKind::Edit,
+                            Kind::Execute => v1::ToolKind::Execute,
+                            Kind::Search => v1::ToolKind::Search,
+                            Kind::Fetch => v1::ToolKind::Fetch,
+                            Kind::Other => v1::ToolKind::Other,
+                        })
                         .status(v1::ToolCallStatus::Pending)
                         .locations(locations)
                         .raw_input(input)
@@ -459,7 +449,6 @@ pub(crate) fn hook_notice_v1(
             state_after.errors.len()
         )),
         message,
-        None,
     ))
 }
 

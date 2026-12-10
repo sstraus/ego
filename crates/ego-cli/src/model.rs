@@ -81,8 +81,8 @@ pub const ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 ///
 /// It sets a versioned base, not a request endpoint: a row carries a base and the
 /// mapping joins its own path onto it
-/// (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-/// §2). Both variables name a *server*, which is what a base is, so this is
+/// (`ARCHITECTURE.md`
+/// ). Both variables name a *server*, which is what a base is, so this is
 /// also the spelling an operator already has in them.
 fn base(var: &str, fallback: &str) -> Result<Url, ResolveError> {
     base_from(var, std::env::var(var).ok().as_deref(), fallback)
@@ -146,7 +146,7 @@ pub(crate) fn selected_protocol_filter<'a>(
 ///
 /// Every row, unconditionally. A row names the variable its credential lives
 /// in and never reads it
-/// (`docs/internals/decisions/2026-08-21-a-profile-is-not-a-protocol.md` §3), so a
+/// (`docs/guides/providers.md`), so a
 /// machine with no `OPENAI_API_KEY` still *has* an OpenAI row — it simply
 /// cannot authenticate against it yet, which is a different sentence and a
 /// different error.
@@ -160,7 +160,7 @@ pub(crate) fn selected_protocol_filter<'a>(
 /// that subscription contract without collapsing its metering into the API
 /// key row. Gemini used to be absent for want of acceptance evidence and is
 /// now present:
-/// `docs/internals/decisions/2026-09-07-a-published-contract-is-enough-to-offer-a-row.md`.
+/// `ARCHITECTURE.md`.
 pub(crate) fn rows(
     auth: &std::collections::HashMap<String, ego_core::config::AuthProviderLayer>,
 ) -> Result<Vec<ProviderRow>, ResolveError> {
@@ -348,8 +348,8 @@ pub(crate) fn judge_thinking(
 /// place a credential is read. What comes back beside the model is the
 /// resolved value itself, so the check here and the header sent later cannot
 /// disagree about whether a key exists — they are the same read
-/// (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-/// §6).
+/// (`ARCHITECTURE.md`
+/// ).
 ///
 /// Returned beside the [`ResolvedModel`] rather than inside it, and that is
 /// the point of the pair: a resolved model is `Clone` and `Debug` and travels
@@ -535,6 +535,7 @@ impl GenerationSelection {
         instance_reference: Option<Option<&str>>,
         captured: Option<&str>,
         connections: &'a std::collections::BTreeMap<String, ego_core::config::ConnectionConfig>,
+        account_numbers: &ego_core::config::AccountNumbers,
     ) -> Result<Option<(&'a str, &'a ego_core::config::ConnectionConfig)>, String> {
         let pinned = self.connection().or(captured);
         if let Some(reference) = instance_reference {
@@ -557,6 +558,7 @@ impl GenerationSelection {
         } else {
             ego_core::config::select_connection(
                 connections,
+                account_numbers,
                 pinned,
                 Some(crate::auth::connection_vendor(route)),
             )?
@@ -643,6 +645,7 @@ pub struct CliGenerationModelSource {
     connection: Option<String>,
     connection_binding: Option<String>,
     connections: std::collections::BTreeMap<String, ego_core::config::ConnectionConfig>,
+    account_numbers: ego_core::config::AccountNumbers,
     cache_ttl_seconds: Option<std::num::NonZeroU64>,
     selection: Arc<GenerationSelection>,
     initial_identity: ModelRef,
@@ -672,6 +675,7 @@ impl CliGenerationModelSource {
             connection: None,
             connection_binding: None,
             connections: std::collections::BTreeMap::new(),
+            account_numbers: ego_core::config::AccountNumbers::new(),
             catalogue,
             selection: Arc::new(GenerationSelection::unresolved()),
             initial_identity: identity,
@@ -693,7 +697,20 @@ impl CliGenerationModelSource {
         snapshot: Option<&ego_ai::catalogue::ModelCatalogueSnapshot>,
     ) -> Self {
         if let Some(snapshot) = snapshot {
-            self.catalogue = crate::models::catalogue_snapshot_view(snapshot, &self.auth);
+            let accounts = self
+                .catalogue
+                .as_ref()
+                .map(|catalogue| catalogue.accounts.clone())
+                .unwrap_or_default();
+            self.catalogue = crate::models::catalogue_snapshot_view(snapshot, &self.auth).map(
+                |mut catalogue| {
+                    catalogue.accounts = accounts;
+                    catalogue.snapshot = ego_core::digest::sha256_hex(
+                        &serde_json::to_vec(&catalogue).expect("catalogue serializes"),
+                    );
+                    catalogue
+                },
+            );
         }
         self
     }
@@ -712,9 +729,11 @@ impl CliGenerationModelSource {
         mut self,
         selected: Option<String>,
         connections: std::collections::BTreeMap<String, ego_core::config::ConnectionConfig>,
+        account_numbers: ego_core::config::AccountNumbers,
     ) -> Self {
         self.connection = selected;
         self.connections = connections;
+        self.account_numbers = account_numbers;
         self.refresh_captured_catalogue();
         self
     }
@@ -730,6 +749,7 @@ impl CliGenerationModelSource {
             &self.ceilings,
             self.connection.as_deref(),
             &self.connections,
+            &self.account_numbers,
             self.initial_identity
                 .0
                 .split_once('/')
@@ -942,6 +962,7 @@ impl CliGenerationModelSource {
                 instance.map(|instance| instance.credential_ref.as_ref().map(|id| id.as_str())),
                 self.connection.as_deref(),
                 &self.connections,
+                &self.account_numbers,
             )
             .map_err(|message| {
                 GenerationModelError::new(GenerationModelErrorClass::Usage, message)
@@ -1201,7 +1222,7 @@ fn auth_generation_error(error: crate::auth::AuthError) -> GenerationModelError 
 
 /// Whether a resolution failure is the network's fault or the caller's.
 ///
-/// `CLI.md` §4.3 gives them different exit codes on purpose — a script retries
+/// `CLI.md`  gives them different exit codes on purpose — a script retries
 /// a 4 and never retries a 2 — and this is the only place the distinction is
 /// drawn. A model that is not installed is a 2 however long the daemon took to
 /// say so.
@@ -1402,7 +1423,11 @@ mod tests {
             Ceilings::default(),
             Default::default(),
         )
-        .with_connections(Some("work".into()), [("work".into(), account)].into())
+        .with_connections(
+            Some("work".into()),
+            [("work".into(), account)].into(),
+            ego_core::config::AccountNumbers::new(),
+        )
         .with_connection_binding(Some(binding));
         source.credential_commands = Arc::new(NoRefresh);
         let bound = Arc::new(source).bind(Arc::new(NoHttp), CancelToken::new(), None);
@@ -1538,7 +1563,11 @@ mod tests {
                 Ceilings::default(),
                 Default::default(),
             )
-            .with_connections(Some("account_b".into()), config.connections),
+            .with_connections(
+                Some("account_b".into()),
+                config.connections,
+                config.account_numbers,
+            ),
         );
         let bound = source.bind(Arc::new(NoHttp), CancelToken::new(), None);
         bound
@@ -2001,7 +2030,11 @@ mod tests {
                 Ceilings::default(),
                 Default::default(),
             )
-            .with_connections(Some("fixture".into()), layer.connections),
+            .with_connections(
+                Some("fixture".into()),
+                layer.connections,
+                layer.account_numbers,
+            ),
         )
         .bind(http, CancelToken::new(), None);
         let id = SessionId::new();
@@ -2265,8 +2298,8 @@ mod tests {
 
     /// The API-key candidate is still not runnable.
     ///
-    /// `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-    /// §9 draws the line at selectability: a provider assembled from a
+    /// `ARCHITECTURE.md`
+    ///  draws the line at selectability: a provider assembled from a
     /// published document has offline evidence and no acceptance evidence, and
     /// its legacy endpoint is now vendor-deprecated. Adding that candidate to
     /// [`rows`] is one line and looks like progress, so the current-contract

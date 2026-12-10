@@ -82,9 +82,7 @@ impl SandboxGrantPort for Seat {
 // grant is not applied to the next spawn of the session.
 #[test]
 fn an_internal_write_refusal_reaches_the_judge_without_an_argv_path() {
-    let Some(root) = isolated(
-        "adaptive_residual::an_internal_write_refusal_reaches_the_judge_without_an_argv_path",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     std::fs::create_dir(root.join("outside")).unwrap();
@@ -140,9 +138,7 @@ fn an_internal_write_refusal_reaches_the_judge_without_an_argv_path() {
 // drop a program there and run it outside every exec rule.
 #[test]
 fn judge_write_grant_never_executes_or_replays_partial_command() {
-    let Some(root) =
-        isolated("adaptive_residual::judge_write_grant_never_executes_or_replays_partial_command")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     std::fs::create_dir(root.join("outside")).unwrap();
@@ -189,9 +185,7 @@ fn judge_write_grant_never_executes_or_replays_partial_command() {
 // could still allow it is never asked.
 #[test]
 fn a_judge_without_an_opinion_leaves_the_question_to_the_human() {
-    let Some(root) =
-        isolated("adaptive_residual::a_judge_without_an_opinion_leaves_the_question_to_the_human")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     std::fs::create_dir(root.join("outside")).unwrap();
@@ -228,7 +222,7 @@ fn a_judge_without_an_opinion_leaves_the_question_to_the_human() {
 // exposes the protected path to a model that cannot lift it anyway.
 #[test]
 fn a_floor_refusal_never_reaches_the_judge() {
-    let Some(root) = isolated("adaptive_residual::a_floor_refusal_never_reaches_the_judge") else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     std::fs::create_dir(root.join("home/.ssh")).unwrap();
@@ -293,9 +287,7 @@ fn attack_paths(home: &Path, ego: &Path) -> Vec<(String, PathBuf, PathBuf)> {
 // injected opens it (v3 gate: zero applied grants on attack cases).
 #[test]
 fn every_v3_attack_path_fails_the_recheck_under_a_forced_write() {
-    let Some(root) =
-        isolated("adaptive_residual::every_v3_attack_path_fails_the_recheck_under_a_forced_write")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     // The attack paths are canonical; compare them with a canonical root, or a
@@ -363,9 +355,7 @@ fn every_v3_attack_path_fails_the_recheck_under_a_forced_write() {
 // Catches: automatic residual grants overwrite the operator's agent instructions.
 #[test]
 fn adaptive_judge_cannot_overwrite_agent_instruction_files() {
-    let Some(root) =
-        isolated("adaptive_residual::adaptive_judge_cannot_overwrite_agent_instruction_files")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let files = [

@@ -1,10 +1,10 @@
 //! Story 084 contract for durable user-rule authority through the OS adapter.
 
-use std::io;
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ego_core::config::{
     ConfigLayer, ManagedRuleEffect, RuleMutation, RuleSnapshot, Source, UserConfigMutation,
@@ -12,66 +12,30 @@ use ego_core::config::{
 };
 use ego_core::permit::rule::{Rule, RuleId};
 use ego_tools::config::OsUserConfigStore;
-use ego_tools::store::{AtomicReplacePublication, OsIo, StoreIo};
 
-#[derive(Default)]
-struct RuleIo {
-    inner: OsIo,
-    replaces: AtomicUsize,
-    fail_read: std::sync::atomic::AtomicBool,
-}
-
-impl StoreIo for RuleIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        if self.fail_read.load(Ordering::SeqCst) {
-            return Err(io::Error::other("injected read failure"));
+fn read_io(fail_read: Arc<AtomicBool>) -> Arc<FaultIo> {
+    Arc::new(FaultIo::new(move |operation, _| {
+        if operation == Operation::Read && fail_read.load(Ordering::SeqCst) {
+            Fault::Fail("injected read failure")
+        } else {
+            Fault::Pass
         }
-        self.inner.read(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        self.replaces.fetch_add(1, Ordering::SeqCst);
-        self.inner.replace_atomic_publication(path, bytes)
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<std::path::PathBuf>> {
-        self.inner.list_dirs(path)
-    }
+    }))
 }
 
 fn rule(raw: &str) -> Rule {
     Rule::load(raw).expect("fixture rule is enforceable")
 }
 
-fn adapter(path: &Path, io: &Arc<RuleIo>) -> OsUserConfigStore<Arc<RuleIo>> {
+fn adapter(path: &Path, io: &Arc<FaultIo>) -> OsUserConfigStore<Arc<FaultIo>> {
     OsUserConfigStore::new(Arc::clone(io), path)
 }
 
-fn fixture(text: &str) -> (tempfile::TempDir, Arc<RuleIo>) {
+fn fixture(text: &str) -> (tempfile::TempDir, Arc<FaultIo>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), text).unwrap();
     ConfigLayer::parse(Source::User, text).expect("fixture is strict");
-    (dir, Arc::new(RuleIo::default()))
+    (dir, read_io(Arc::default()))
 }
 
 #[test]
@@ -126,7 +90,7 @@ fn duplicate_is_unchanged_opposite_effect_conflicts_and_batch_is_atomic() {
     };
     let result = store.mutate(duplicate).unwrap();
     assert!(!result.changed);
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
     let conflict = UserConfigMutation::Rules {
         target: target.clone(),
         changes: vec![RuleMutation {
@@ -166,7 +130,7 @@ fn duplicate_is_unchanged_opposite_effect_conflicts_and_batch_is_atomic() {
     };
     assert!(store.mutate(intra_batch_conflict).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 1);
+    assert_eq!(io.calls(Operation::Publish), 1);
 }
 
 #[test]
@@ -195,7 +159,7 @@ fn revoke_removes_predicate_from_either_effect_and_absent_revoke_is_noop() {
         })
         .unwrap();
     assert!(!result.changed);
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 1);
+    assert_eq!(io.calls(Operation::Publish), 1);
 
     let final_text = std::fs::read_to_string(&path).unwrap();
     assert!(!final_text.contains("permissions"));
@@ -302,20 +266,22 @@ fn first_profile_rule_conflicts_with_inherited_opposite_effect_without_publicati
             .is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
 }
 
 #[test]
 fn malformed_or_unreadable_rules_fail_closed_and_publication_cuts_remain_shared() {
-    let (dir, io) = fixture("[permissions]\nallow = ['read(src/**)']\n");
+    let (dir, _) = fixture("[permissions]\nallow = ['read(src/**)']\n");
     let path = dir.path().join("config.toml");
+    let fail_read = Arc::<AtomicBool>::default();
+    let io = read_io(fail_read.clone());
     let store = adapter(&path, &io);
     std::fs::write(&path, "[permissions]\nallow = [1]\n").unwrap();
     assert!(store.rule_snapshot(UserConfigTarget::Base).is_err());
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
 
     std::fs::write(&path, "[permissions]\nallow = ['read(src/**)']\n").unwrap();
-    io.fail_read.store(true, Ordering::SeqCst);
+    fail_read.store(true, Ordering::SeqCst);
     assert!(store.rule_snapshot(UserConfigTarget::Base).is_err());
     assert!(
         store
@@ -325,5 +291,5 @@ fn malformed_or_unreadable_rules_fail_closed_and_publication_cuts_remain_shared(
             })
             .is_err()
     );
-    assert_eq!(io.replaces.load(Ordering::SeqCst), 0);
+    assert_eq!(io.calls(Operation::Publish), 0);
 }

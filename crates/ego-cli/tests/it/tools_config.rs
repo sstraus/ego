@@ -4,6 +4,8 @@ use crate::support;
 
 use support::{MODEL, Places, Plan, Reply, Stub};
 
+// These fixtures inspect the tool declarations on a loopback request. The
+// stub returns text, never a tool call; process-level offline proof is unrelated.
 fn plan() -> Plan {
     Plan {
         installed: vec![MODEL.to_owned()],
@@ -37,10 +39,10 @@ fn explicit_search_recipient_survives_resume_and_model_change_with_external_cred
         let session = "0198c7f4-9c1f-7a2b-8c3d-4e5f60718293";
         let first = places
             .ego(&stub)
-            .platform_sandbox()
             .env("EXA_API_KEY", "owned-unused-external-search-key")
             .args([
-                "--offline",
+                "--sandbox",
+                "off",
                 "--session-id",
                 session,
                 "--tools",
@@ -51,12 +53,12 @@ fn explicit_search_recipient_survives_resume_and_model_change_with_external_cred
         assert_eq!(first.code, Some(0), "{selector}: {}", first.stderr);
         let resumed = places
             .ego(&stub)
-            .platform_sandbox()
             .env("EXA_API_KEY", "owned-unused-external-search-key")
             .subcommand("resume")
             .args([
                 session,
-                "--offline",
+                "--sandbox",
+                "off",
                 "--model",
                 "ollama/other",
                 "Reply again.",
@@ -83,12 +85,12 @@ fn explicit_search_recipient_survives_resume_and_model_change_with_external_cred
         }
         let overridden = places
             .ego(&stub)
-            .platform_sandbox()
             .env("EXA_API_KEY", "owned-unused-external-search-key")
             .subcommand("resume")
             .args([
                 session,
-                "--offline",
+                "--sandbox",
+                "off",
                 "--tools",
                 "read",
                 "Reply with new tools.",
@@ -115,9 +117,9 @@ fn search_selectors_without_external_credentials_do_not_substitute_recipients() 
         let places = Places::new();
         let run = places
             .ego(&stub)
-            .platform_sandbox()
             .args([
-                "--offline",
+                "--sandbox",
+                "off",
                 "--model",
                 "ollama/qwen3",
                 "--tools",
@@ -189,10 +191,8 @@ fn restored_external_search_without_its_backend_fails_before_generation() {
     let session = "0198c7f4-9c1f-7a2b-8c3d-4e5f60718294";
     let first = places
         .ego(&stub)
-        .platform_sandbox()
         .env("EXA_API_KEY", "unused-restored-search-fixture-key")
         .args([
-            "--offline",
             "--model",
             "ollama/qwen3",
             "--sandbox",
@@ -208,9 +208,8 @@ fn restored_external_search_without_its_backend_fails_before_generation() {
     assert_eq!(stub.generations().len(), 1);
     let resumed = places
         .ego(&stub)
-        .platform_sandbox()
         .subcommand("resume")
-        .args([session, "--offline", "Reply again."])
+        .args([session, "--sandbox", "off", "Reply again."])
         .run();
     assert_ne!(resumed.code, Some(0));
     assert!(

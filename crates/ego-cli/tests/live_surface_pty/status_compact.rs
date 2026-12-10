@@ -71,6 +71,9 @@ fn compact_status_contract(cols: u16) {
         CostAttribution, CostDelta, CurrencyCode, MeteringRevision, Money, PricingRevision,
         SubscriptionEquivalent,
     };
+    let attempt =
+        ego_core::generator::attempt::AttemptRef::first(ego_core::event::id::GenerationId::new());
+    let turn = TurnId::new();
     store
         .append(
             &id,
@@ -78,7 +81,31 @@ fn compact_status_contract(cols: u16) {
                 env: Envelope {
                     seq,
                     id: EventId::new(),
-                    turn: TurnId::new(),
+                    turn,
+                    item: None,
+                    parent: None,
+                    ts: Timestamp::from_millis(3),
+                    producer: Producer::Main,
+                },
+                kind: EventKind::GenerationStarted {
+                    profile: None,
+                    attempt,
+                    role: ego_core::event::domain::GenerationRole::Main,
+                    cache: None,
+                    snapshot: None,
+                },
+            },
+        )
+        .unwrap();
+    seq.next();
+    store
+        .append(
+            &id,
+            &DomainEvent {
+                env: Envelope {
+                    seq,
+                    id: EventId::new(),
+                    turn,
                     item: None,
                     parent: None,
                     ts: Timestamp::from_millis(3),
@@ -102,7 +129,7 @@ fn compact_status_contract(cols: u16) {
                         },
                         fx: None,
                     },
-                    attempt: None,
+                    attempt,
                 },
             },
         )
@@ -130,7 +157,7 @@ fn compact_status_contract(cols: u16) {
     if cols == 120 {
         until_normalized(&reader, &mut output, start, "⎇ feat/compact●");
     }
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (ROWS, cols), "qwen3 · ");
     let mut parser = vt100::Parser::new(ROWS, cols, 0);
     parser.process(&output);
     let screen = parser.screen();
@@ -151,58 +178,14 @@ fn compact_status_contract(cols: u16) {
     assert!(status.contains("≈$0.66"), "{rows:?}");
     assert_eq!(status.contains("⎇ feat/compact●"), cols == 120, "{rows:?}");
     assert!(rows.iter().any(|row| row.starts_with('>')), "{rows:?}");
-    if let Some(directory) = std::env::var_os("EGO_STATUS_CAPTURE_DIR") {
-        let directory = std::path::PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join(format!("status-{cols}.html")),
-            terminal_html(screen, ROWS, cols),
-        )
-        .unwrap();
-        std::fs::write(directory.join(format!("status-{cols}.ansi")), &output).unwrap();
-    }
     let start = output.len();
     input.write_all(b"/statusline\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "subscription-equivalent");
     input.write_all(b"\x1b").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
-}
-
-/// Capture actual PTY cells, not a reconstructed status string, on a dark grid.
-fn terminal_html(screen: &vt100::Screen, rows: u16, cols: u16) -> String {
-    let mut html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Real PTY status {cols} columns</title><style>body{{background:#16181d;color:#eee}}pre{{font:16px/1.35 Menlo,monospace;white-space:pre}}</style><pre>"
-    );
-    for row in 0..rows {
-        for column in 0..cols {
-            let cell = screen.cell(row, column).unwrap();
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let text = cell.contents();
-            let escaped = text
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let colour = match cell.fgcolor() {
-                vt100::Color::Rgb(r, g, b) => format!("rgb({r},{g},{b})"),
-                vt100::Color::Idx(2 | 10) => "#50c850".into(),
-                vt100::Color::Idx(3 | 11) => "#e5c050".into(),
-                vt100::Color::Idx(1 | 9) => "#ff6b80".into(),
-                _ => "inherit".into(),
-            };
-            html.push_str(&format!(
-                "<span style=\"color:{colour}\">{}</span>",
-                if escaped.is_empty() { " " } else { &escaped }
-            ));
-        }
-        html.push('\n');
-    }
-    html.push_str("</pre>");
-    html
 }

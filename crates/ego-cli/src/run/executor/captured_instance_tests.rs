@@ -273,7 +273,13 @@ async fn acp_execution_and_resume_use_the_session_instance_capture_after_save() 
         continuation: false,
         origin: ego_core::run::RunOrigin::TopLevel,
     };
-    assert!(controls.execution_config(&compiled).unwrap().is_none());
+    assert!(
+        controls
+            .execution_config(&compiled)
+            .await
+            .unwrap()
+            .is_none()
+    );
     save(&home, &replacement, "office/other");
 
     // A new admission may observe B, but its absent declared key refuses before

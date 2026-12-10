@@ -1,6 +1,23 @@
 use super::*;
 use ego_core::permit::{AdaptivePerimeter, SandboxAccess};
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
+
+// Catches: preparing a Seatbelt profile with a symlink as the private scratch root.
+#[test]
+fn seatbelt_refuses_symlink_scratch() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let scratch = path.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&scratch, path.join("alias")).unwrap();
+    let policy = RunConfinement::new(Confinement::Ro, false, CanonPath::new(&path)).unwrap();
+    let result = SeatbeltBackend::prepare(&policy, &CanonPath::new(path.join("alias")), &[]);
+    assert!(
+        matches!(result, Err(ProcessError::Backend(message)) if message.contains("Seatbelt private scratch"))
+    );
+}
 
 fn run(backend: &SeatbeltBackend, program: &str, args: &[&std::ffi::OsStr]) -> Output {
     let prefix = backend.launch_prefix();
@@ -562,21 +579,55 @@ fn user_config_parent_component_does_not_refuse_sandboxed_work() {
     }
 }
 
-// Catches: static pnpm authority is omitted from Workspace or depends on the
-// command being pnpm, or system-info is widened beyond the two named selectors.
+// Catches: Workspace or Adaptive loses pnpm home or lock access, grants an
+// unrelated home write, or allows system-info beyond the named selectors.
 #[test]
 fn pnpm_static_profile_contains_home_locks_and_named_system_info() {
-    let root = tempfile::tempdir().unwrap();
-    let base = root.path().canonicalize().unwrap();
+    const CHILD: &str = "EGO_TEST_PNPM_HOME_CHILD";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::pnpm_static_profile_contains_home_locks_and_named_system_info"
+                )
+                .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+                .unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &home)
+            .env("HOME", &home)
+            .env("EGO_HOME", home.join(".ego"))
+            .env_remove("PNPM_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("pnpm sandbox effects verified"),
+            "{output:?}"
+        );
+        return;
+    };
+
+    let base = home.parent().unwrap();
     let workspace = base.join("workspace");
     let scratch = base.join("scratch");
-    fs::create_dir(&workspace).unwrap();
-    fs::create_dir(&scratch).unwrap();
-    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
-    let home =
-        super::super::adaptive::resolve(Path::new(&std::env::var_os("HOME").unwrap())).unwrap();
-    let expected = super::super::pnpm::roots(&home, &workspace).unwrap();
-    for level in [Confinement::Workspace, Confinement::Adaptive] {
+    let locks = base.join("pnpm-store-operation-locks");
+    let pnpm_home = home.join("Library/pnpm");
+    fs::create_dir_all(&pnpm_home).unwrap();
+    for path in [&workspace, &scratch, &locks] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for (level, marker) in [
+        (Confinement::Workspace, "workspace"),
+        (Confinement::Adaptive, "adaptive"),
+    ] {
         let policy = RunConfinement::new(level, false, CanonPath::new(&workspace))
             .unwrap()
             .with_adaptive_perimeter(AdaptivePerimeter {
@@ -585,32 +636,35 @@ fn pnpm_static_profile_contains_home_locks_and_named_system_info() {
                 credentials: vec![],
                 controls: vec![],
             });
-        let backend = SeatbeltBackend::prepare(
+        let backend = SeatbeltBackend::prepare_with_locks(
             &policy,
             &CanonPath::new(&scratch),
             &derived_runtime_roots().unwrap(),
+            &locks,
+            nix::unistd::getuid().as_raw(),
         )
         .unwrap();
-        for path in &expected {
-            let literal = profile::path_literal(path).unwrap();
-            assert!(
-                backend.profile.contains(&format!("(subpath {literal})")),
-                "{}",
-                backend.profile
-            );
-            assert!(
-                backend
-                    .base
-                    .roots
-                    .iter()
-                    .any(|root| root.path.as_path() == path && root.access == SandboxAccess::Write)
-            );
+        for dir in [&pnpm_home, &locks] {
+            let path = dir.join(marker);
+            let output = run(&backend, "/usr/bin/touch", &[path.as_os_str()]);
+            assert!(output.status.success(), "{level} {path:?}: {output:?}");
+            assert!(path.is_file(), "{level} {path:?}");
         }
-        assert!(backend.profile.contains(
-            "(allow system-info (info-type \"vfs.disk-space\") (info-type \"net.link.addr\"))"
-        ));
-        assert!(!backend.profile.contains("(allow system-info)"));
+        let outside = home.join("unrelated-write");
+        let output = run(&backend, "/usr/bin/touch", &[outside.as_os_str()]);
+        assert!(!output.status.success(), "{level}: {output:?}");
+        assert!(!outside.exists());
+        let system_info: Vec<_> = backend
+            .profile
+            .lines()
+            .filter(|line| line.starts_with("(allow system-info"))
+            .collect();
+        assert_eq!(
+            system_info,
+            [r#"(allow system-info (info-type "vfs.disk-space") (info-type "net.link.addr"))"#]
+        );
     }
+    println!("pnpm sandbox effects verified");
 }
 
 // Catches: a broad read root becomes an unconditional adaptive control and

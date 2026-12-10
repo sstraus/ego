@@ -1,11 +1,11 @@
 //! Reach that ordinary development work needs and the operator already owns.
 //!
-//! Derived once, from files the operator placed (the mbx shim and config, SSH
-//! public keys, the `tuic` binary), never from a model call. The Seatbelt
-//! backend turns it into grants beside the pnpm roots. Private keys and
-//! credentials are not here: their floors stay.
+//! Capture the operator's toolchain paths before launching a child. Seatbelt,
+//! Landlock and bwrap translate these grants into their native rules.
 
 use std::path::{Path, PathBuf};
+
+use ego_core::permit::Confinement;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct DevRoots {
@@ -24,36 +24,133 @@ pub(super) struct Toolchain {
     pub(super) rustup: PathBuf,
 }
 
-/// `tuic` is the resolved file of the CLI on `PATH`, only for a session that
-/// TUICommander manages.
-pub(super) fn derive(home: &Path, toolchain: &Toolchain, tuic: Option<&Path>) -> DevRoots {
-    let mut roots = DevRoots::default();
-    // Cargo and rustc run from here; the registry and git caches are what a
-    // build reads and locks. `bin`, `env`, `credentials*` stay as they are.
-    roots.exec.extend(
-        [
-            toolchain.cargo.join("bin"),
-            toolchain.rustup.join("toolchains"),
-        ]
-        .iter()
-        .filter_map(|path| canonical_dir(path)),
-    );
-    roots.read.extend(canonical_dir(&toolchain.rustup));
-    roots.read.extend(
-        ["config.toml", "config"]
-            .iter()
-            .filter_map(|name| canonical_file(&toolchain.cargo.join(name))),
-    );
-    for name in ["registry", "git"] {
-        roots
-            .write
-            .extend(canonical_dir(&toolchain.cargo.join(name)));
+impl Toolchain {
+    pub(super) fn capture(home: &Path) -> Self {
+        let env = |key| std::env::var_os(key).map(PathBuf::from);
+        Self {
+            cargo: env("CARGO_HOME").unwrap_or_else(|| home.join(".cargo")),
+            rustup: env("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup")),
+        }
     }
-    roots.write.extend(
-        [".package-cache", ".package-cache-mutate", ".global-cache"]
-            .iter()
-            .filter_map(|name| canonical_file(&toolchain.cargo.join(name))),
-    );
+
+    pub(super) fn writable(
+        level: Confinement,
+        cargo: Option<&Path>,
+        rustup: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let adaptive = level == Confinement::Adaptive;
+        let exact = |parent: &Path, name: &str, existing: fn(&Path) -> Option<PathBuf>| {
+            let path = parent.join(name);
+            let resolved = if adaptive {
+                match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Some(path.clone())
+                    }
+                    _ => existing(&path),
+                }
+            } else {
+                existing(&path)
+            };
+            resolved.filter(|canonical| *canonical == path)
+        };
+        let mut roots = Vec::new();
+        if let Some(cargo) = cargo {
+            roots.extend(
+                ["registry", "git"]
+                    .into_iter()
+                    .filter_map(|name| exact(cargo, name, canonical_dir)),
+            );
+            roots.extend(
+                [".package-cache", ".package-cache-mutate", ".global-cache"]
+                    .into_iter()
+                    .filter_map(|name| exact(cargo, name, canonical_file)),
+            );
+        }
+        // Workspace binds existing Cargo caches only. Adaptive also grants
+        // rustup staging paths, but never installed toolchains.
+        if let Some(rustup) = rustup.filter(|_| adaptive) {
+            roots.extend(
+                ["downloads", "tmp"]
+                    .into_iter()
+                    .filter_map(|name| exact(rustup, name, canonical_dir)),
+            );
+        }
+        roots
+    }
+}
+
+pub(super) fn capture(level: Confinement) -> DevRoots {
+    if !matches!(level, Confinement::Workspace | Confinement::Adaptive) {
+        return DevRoots::default();
+    }
+    let Ok(home) = crate::paths::user_home() else {
+        return DevRoots::default();
+    };
+    let toolchain = Toolchain::capture(&home);
+    let macos = cfg!(target_os = "macos");
+    let tuic = if macos {
+        super::tuic_binary(
+            crate::host::session_marker().as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    } else {
+        None
+    };
+    for_platform(level, &home, &toolchain, macos, tuic.as_deref())
+}
+
+fn for_platform(
+    level: Confinement,
+    home: &Path,
+    toolchain: &Toolchain,
+    macos: bool,
+    tuic: Option<&Path>,
+) -> DevRoots {
+    if !matches!(level, Confinement::Workspace | Confinement::Adaptive) {
+        return DevRoots::default();
+    }
+    let mut roots = DevRoots::default();
+    // Grant only the expected children of the selected Rust homes. An alias
+    // such as registry -> HOME would otherwise grant unrelated files.
+    let cargo = rust_home(home, &toolchain.cargo);
+    let rustup = rust_home(home, &toolchain.rustup);
+    if let Some(cargo) = &cargo {
+        roots.exec.extend(exact_child(cargo, "bin", canonical_dir));
+    }
+    if level == Confinement::Workspace {
+        roots.write = Toolchain::writable(level, cargo.as_deref(), rustup.as_deref());
+    }
+    if let Some(rustup) = rustup {
+        roots
+            .exec
+            .extend(exact_child(&rustup, "toolchains", canonical_dir));
+        roots.read.push(rustup);
+    }
+    if let Some(cargo) = cargo {
+        for name in ["config.toml", "config"] {
+            roots.read.extend(exact_child(&cargo, name, canonical_file));
+        }
+    }
+    if macos {
+        add_macos_roots(&mut roots, home, tuic);
+    }
+    roots
+}
+
+fn rust_home(home: &Path, path: &Path) -> Option<PathBuf> {
+    canonical_dir(path).filter(|path| !home.starts_with(path))
+}
+
+fn exact_child(
+    parent: &Path,
+    name: &str,
+    resolve: fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = parent.join(name);
+    resolve(&path).filter(|canonical| *canonical == path)
+}
+
+fn add_macos_roots(roots: &mut DevRoots, home: &Path, tuic: Option<&Path>) {
     let mbx = home.join("Library/Application Support/mbx");
     if let Some(shims) = canonical_dir(&mbx.join("bin")) {
         roots.exec.push(shims);
@@ -93,7 +190,96 @@ pub(super) fn derive(home: &Path, toolchain: &Toolchain, tuic: Option<&Path>) ->
         tuic.and_then(|path| std::fs::canonicalize(path).ok())
             .filter(|path| path.is_file()),
     );
-    roots
+}
+
+/// How bwrap mounts one perimeter path. The order matters at equal paths: a
+/// later mount hides an earlier one.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Mount {
+    Read,
+    Write,
+    /// A read root that subtracts writes from a writable ancestor
+    /// (`ProfileRoot::restricts_writes`). It is never dropped.
+    RestrictWrite,
+}
+
+/// bwrap perimeter binds as `(path, writable)` pairs in mount order: policy
+/// roots, operator dev roots, the workspace and the scratch directory.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn perimeter(
+    policy: &ego_core::permit::RunConfinement,
+    scratch: &ego_core::permit::CanonPath,
+    dev: &DevRoots,
+) -> Vec<(PathBuf, bool)> {
+    use ego_core::permit::RootAccess;
+    let workspace = policy.level() == Confinement::Workspace;
+    let directory = if workspace { Mount::Write } else { Mount::Read };
+    let binds = policy
+        .roots()
+        .iter()
+        .map(|root| {
+            let mount = if !workspace {
+                Mount::Read
+            } else if root.access() == RootAccess::ReadWrite {
+                Mount::Write
+            } else if root.restricts_writes(policy.workspace(), policy.roots()) {
+                Mount::RestrictWrite
+            } else {
+                Mount::Read
+            };
+            (root.path().as_path().to_path_buf(), mount)
+        })
+        .chain(dev.read.iter().map(|path| (path.clone(), Mount::Read)))
+        .chain(dev.write.iter().map(|path| (path.clone(), Mount::Write)))
+        .chain(
+            [policy.workspace().as_path(), scratch.as_path()]
+                .map(|path| (path.to_path_buf(), directory)),
+        )
+        .collect();
+    mount_order(binds)
+}
+
+/// Mount order for a backend whose later mounts hide earlier ones (bwrap), as
+/// `(path, writable)` pairs. Ancestors come first and a plain read-only path
+/// inside a writable one is dropped, so the effective access is the union of
+/// the grants, as with Landlock's additive rules. A write restriction stays
+/// and mounts after its writable ancestor.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn mount_order(mut binds: Vec<(PathBuf, Mount)>) -> Vec<(PathBuf, bool)> {
+    binds.sort();
+    binds.dedup();
+    let writable: Vec<PathBuf> = binds
+        .iter()
+        .filter(|(_, mount)| *mount == Mount::Write)
+        .map(|(path, _)| path.clone())
+        .collect();
+    binds
+        .into_iter()
+        .filter(|(path, mount)| {
+            *mount != Mount::Read || !writable.iter().any(|root| path.starts_with(root))
+        })
+        .map(|(path, mount)| (path, mount == Mount::Write))
+        .collect()
+}
+
+impl DevRoots {
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_identity(
+        &self,
+        hash: &mut sha2::Sha256,
+    ) -> Result<(), ego_core::permit::ProcessError> {
+        for (access, paths) in [
+            (b"dev_exec".as_slice(), &self.exec),
+            (b"dev_read", &self.read),
+            (b"dev_write", &self.write),
+        ] {
+            for path in paths {
+                super::update_path_field(hash, access, path.as_os_str())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn canonical_file(path: &Path) -> Option<PathBuf> {
