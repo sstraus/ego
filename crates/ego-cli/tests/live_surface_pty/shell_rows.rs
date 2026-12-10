@@ -58,13 +58,13 @@ fn shell_rows_contract(plain: bool) {
     input.write_all(b"run commands\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "SHELL-LAST");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let live = screen_rows(&output, 50, 160).join("\n");
     let completion_start = output.len();
     gate.release();
     until_normalized(&reader, &mut output, completion_start, "SHELL-DONE");
     until_prompt_from(&reader, &mut output, completion_start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let settled = screen_rows(&output, 50, 160).join("\n");
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();

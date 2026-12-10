@@ -1,6 +1,6 @@
 //! `PreparedCall` / `Permit` / `GuardedIo`: enforced, not declared, effects.
 //!
-//! See `ARCHITECTURE.md` §3.2 and §3.4, and `plans/m0a-contracts.md` Step 11.
+//! See `ARCHITECTURE.md` , and `plans/m0a-contracts.md` Step 11.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -273,7 +273,7 @@ mod permit {
     }
 
     // --- policy: what a `PreparedCall` is actually authorised to do ---
-    // `docs/internals/decisions/2026-08-21-the-turn-loop.md` §1.
+    // `ARCHITECTURE.md`.
 
     /// The engine an operator gets when they configure nothing: `default`
     /// mode, no rules of their own.
@@ -602,7 +602,7 @@ mod permit {
 
     // --- the evaluation order ---------------------------------------------
     //
-    // `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6. The order
+    // `docs/guides/permissions.md`. The order
     // is the whole security property: what each step decides matters less
     // than which step gets asked first, so every test below pins a *pair* of
     // steps against each other rather than one step on its own.
@@ -652,7 +652,7 @@ mod permit {
     #[test]
     fn permit_step0_the_workspace_boundary_is_not_lifted_by_yolo() {
         // The bypass mode bypasses *asking*. Where ego may reach is
-        // `ARCHITECTURE.md` §3.4 axis 4 — the sandbox — and it is a separate
+        // `ARCHITECTURE.md`  axis 4 — the sandbox — and it is a separate
         // control, so a mode that turned the boundary off would be one axis
         // silently doing another's job.
         let engine = engine(Mode::Yolo, &["read(**)"], &[]);
@@ -1038,7 +1038,7 @@ mod permit {
     }
 
     // --- what a denial tells the operator about lifting it ---
-    // `docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md` §3, §5a.
+    // `docs/guides/permissions.md`.
 
     /// An engine denying `raw`, with that rule carried by `origins`.
     fn denying(raw: &str, origins: &[Source]) -> PolicyEngine {
@@ -1130,7 +1130,7 @@ mod permit {
 
     // --- listing and searching: looking without reading -------------------
     //
-    // See `docs/internals/decisions/2026-08-21-reading-without-reading-everything.md`.
+    // See `docs/guides/sessions.md`.
 
     fn list_call(root: &str, pattern: &str) -> PreparedCall {
         PreparedCall::new(
@@ -1656,7 +1656,7 @@ mod permit {
 
     // --- Leg 2 of Invariant W: containment ------------------------------
     //
-    // `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` calls this leg
+    // `docs/guides/permissions.md` calls this leg
     // **evidence, and not proof**, and that framing is load-bearing. Leg 1 is
     // decided by the compiler and is total. This is a check over a domain
     // somebody chose, and it is true of the domain it generated and silent

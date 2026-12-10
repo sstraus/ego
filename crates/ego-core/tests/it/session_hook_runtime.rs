@@ -1,5 +1,8 @@
 //! contracts for the borrow-scoped shared session hook runtime.
 
+use crate::support::{fixed_clock::FixedClock, hook_journal::HookJournal};
+
+use crate::common::pending_hook_deadline;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -13,7 +16,6 @@ use ego_core::event::hook::{
 };
 use ego_core::event::id::{Producer, Seq, SessionId, TurnId};
 use ego_core::event::skill::{SkillInvocationId, SkillSourceAuthority};
-use ego_core::event::time::{Clock, Timestamp};
 use ego_core::hook::{
     HookCatalogue, HookCausality, HookConfigEntry, HookEvent, HookFuture, HookHandlerConfig,
     HookInvocationPort, HookInvocationRequest, HookLifecycleDispatcher, HookRunner, HookSource,
@@ -33,7 +35,7 @@ use futures::stream::BoxStream;
 
 #[derive(Default)]
 struct Store {
-    events: Mutex<Vec<DomainEvent>>,
+    journal: HookJournal,
     append_failure: Mutex<Option<AppendFailure>>,
 }
 
@@ -44,12 +46,12 @@ enum AppendFailure {
 
 impl Store {
     fn events(&self) -> Vec<DomainEvent> {
-        self.events.lock().expect("journal events").clone()
+        self.journal.events()
     }
 }
 
 impl SessionStore for Store {
-    fn append(&self, _id: &SessionId, event: &DomainEvent) -> Result<(), StoreError> {
+    fn append(&self, id: &SessionId, event: &DomainEvent) -> Result<(), StoreError> {
         let failure = self.append_failure.lock().expect("append failure").take();
         if matches!(failure, Some(AppendFailure::WriteDenied)) {
             return Err(std::io::Error::new(
@@ -58,10 +60,7 @@ impl SessionStore for Store {
             )
             .into());
         }
-        self.events
-            .lock()
-            .expect("journal events")
-            .push(event.clone());
+        self.journal.append(id, event)?;
         if matches!(failure, Some(AppendFailure::SyncFailed)) {
             return Err(std::io::Error::other("injected session log sync failure").into());
         }
@@ -70,41 +69,27 @@ impl SessionStore for Store {
 
     fn read(
         &self,
-        _id: &SessionId,
+        id: &SessionId,
     ) -> Result<BoxStream<'static, Result<SessionEntry, StoreError>>, StoreError> {
-        let events = self
-            .events
-            .lock()
-            .expect("journal events")
-            .iter()
-            .cloned()
-            .map(|event| Ok(SessionEntry::Event(event)))
-            .collect::<Vec<_>>();
-        Ok(Box::pin(futures::stream::iter(events)))
+        self.journal.read(id)
     }
 
     fn compare_and_append_run(
         &self,
-        _session: &SessionId,
-        _expected_revision: Option<ego_core::run::RunRevision>,
-        _transaction: ego_core::run::RunTransaction,
+        session: &SessionId,
+        expected_revision: Option<ego_core::run::RunRevision>,
+        transaction: ego_core::run::RunTransaction,
     ) -> Result<ego_core::run::RunAppend, StoreError> {
-        panic!("run transactions are outside this hook fixture")
+        self.journal
+            .compare_and_append_run(session, expected_revision, transaction)
     }
 
     fn list(&self) -> Result<Vec<SessionMeta>, StoreError> {
-        panic!("session listing is outside this hook fixture")
+        self.journal.list()
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(79_000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(79_000);
 
 #[derive(Default)]
 struct RecordingPort {
@@ -187,7 +172,7 @@ fn runtime_fixture(
     let session = SessionId::new();
     let turn = TurnId::new();
     let store: &'static Store = Box::leak(Box::new(Store::default()));
-    let clock: &'static FixedClock = Box::leak(Box::new(FixedClock));
+    let clock: &'static FixedClock = Box::leak(Box::new(CLOCK));
     let sink: &'static NullSink = Box::leak(Box::new(NullSink));
     let journal = Journal::new(
         session,
@@ -205,7 +190,8 @@ fn runtime_fixture(
         (RecordingPort::default(), None)
     };
     let invocation = Arc::new(port);
-    let dispatcher = HookLifecycleDispatcher::new(HookRunner::new(), active_catalogue());
+    let dispatcher =
+        HookLifecycleDispatcher::new(HookRunner::new(pending_hook_deadline), active_catalogue());
     let state = SessionHookState::new(
         dispatcher,
         shared,

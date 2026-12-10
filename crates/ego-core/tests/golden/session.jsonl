@@ -1,6 +1,4 @@
 {"type":"item_completed","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000004","kind":"user_message","ok":true,"text":"list the files"}
-{"type":"item_delta","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000005","kind":"agent_message","text":"Sure"}
-{"type":"item_delta","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000005","kind":"agent_message","text":", one sec"}
 {"type":"item_completed","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000005","kind":"agent_message","ok":true,"text":"Sure, one sec"}
 {"type":"item_started","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000006","kind":"tool","name":"bash","text":"ls"}
 {"type":"item_delta","turn":"00000000-0000-0000-0000-000000000002","item":"00000000-0000-0000-0000-000000000006","kind":"tool","text":"file1\n"}

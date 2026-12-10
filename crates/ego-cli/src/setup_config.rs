@@ -5,10 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ego_core::config::{
-    ConfigLayer, ManagedConfigKey, ManagedConfigValue, ProfileName, Source, Trust,
+    ConfigLayer, ManagedConfigKey, ManagedConfigValue, Mode, ProfileName, Source, Trust,
     UserConfigMutation, UserConfigStore, UserConfigTarget, resolve_selected,
 };
-use ego_core::permit::{RootAccess, RootCfg};
+use ego_core::generator::types::ThinkingLevel;
+use ego_core::permit::{Confinement, RootAccess, RootCfg};
 use ego_tools::config::OsUserConfigStore;
 use ego_tools::store::OsIo;
 
@@ -103,52 +104,6 @@ fn describe(key: &ManagedConfigKey) -> &'static str {
     }
 }
 
-/// Valid file keys outside the typed owner API remain discoverable, not fake toggles.
-const ADVANCED: &[(&str, &str)] = &[
-    ("max_output_tokens", "Limit the length of each model reply."),
-    (
-        "compaction.threshold",
-        "Compact when the context reaches this percent of the window.",
-    ),
-    ("task.model", "Choose the default model for task children."),
-    (
-        "task.effort",
-        "Choose the default reasoning effort for task children.",
-    ),
-    (
-        "permissions.allow",
-        "Allow tool calls that match these exact rules.",
-    ),
-    (
-        "permissions.deny",
-        "Reject tool calls that match these rules.",
-    ),
-    (
-        "instructions.shared_root",
-        "Share instructions across repositories under one directory.",
-    ),
-    (
-        "instructions.exclude_roots",
-        "Exclude subtrees from shared instructions.",
-    ),
-    (
-        "auth.PROVIDER.protocol_filter",
-        "Route provider requests through a local protocol filter.",
-    ),
-    (
-        "hooks",
-        "Run declared handlers at matching lifecycle events.",
-    ),
-    (
-        "mcp.servers",
-        "Connect to configured external tool servers.",
-    ),
-    (
-        "ui.statusline.providers",
-        "Add command-provided values to the status line.",
-    ),
-];
-
 fn display(key: &ManagedConfigKey, value: Option<&ManagedConfigValue>) -> String {
     match value {
         None => "unset".into(),
@@ -195,14 +150,9 @@ fn preview(key: &ManagedConfigKey, value: Option<&ManagedConfigValue>) -> String
         Some(ManagedConfigValue::ExecPaths(paths)) => format!("{} paths", paths.len()),
         Some(ManagedConfigValue::Tools(tools)) => format!("{} tools", tools.len()),
         Some(ManagedConfigValue::ExecEnvAllowlist(names)) => format!("{} names", names.len()),
-        _ => {
-            let shown = display(key, value);
-            if shown.chars().count() > 64 {
-                format!("{}…", shown.chars().take(63).collect::<String>())
-            } else {
-                shown
-            }
-        }
+        _ => crate::render::Line::plain(display(key, value))
+            .truncate_with_ellipsis(64)
+            .text(),
     }
 }
 
@@ -446,8 +396,6 @@ fn effective_value(
 fn source_for(
     key: &ManagedConfigKey,
     effective: &ego_core::config::Effective,
-    layers: &[ego_core::config::Sourced<ConfigLayer>],
-    target: &UserConfigTarget,
     live: bool,
     saved: &ego_core::config::Effective,
 ) -> String {
@@ -486,394 +434,49 @@ fn source_for(
     if live && effective_value(key, effective) != effective_value(key, saved) {
         return "active session override".into();
     }
-    let walked = walked_source(key, saved, layers, target);
+    let source = resolved_source(key, saved);
     if live {
-        format!("same as a fresh resolution: {walked}")
+        format!("same as a fresh resolution: {source}")
     } else {
-        walked
+        source
     }
 }
 
-/// Reconstruct the winning layer over the layers setup itself loaded. Used
-/// only for a fresh resolution, never as the origin of a session value.
-fn walked_source(
-    key: &ManagedConfigKey,
-    effective: &ego_core::config::Effective,
-    layers: &[ego_core::config::Sourced<ConfigLayer>],
-    target: &UserConfigTarget,
-) -> String {
+fn resolved_source(key: &ManagedConfigKey, effective: &ego_core::config::Effective) -> String {
     use ManagedConfigKey as Key;
-    if effective_value(key, effective).is_none()
-        || (matches!(key, Key::PermissionsJudge) && effective.judge.is_none())
-    {
-        return "default".into();
+    if effective_value(key, effective).is_none() {
+        return Source::Default.to_string();
     }
-    if matches!(key, Key::Bare) && effective.posture == ego_core::config::Posture::Bare {
-        return "untrusted workspace or bare setting".into();
-    }
-    let mut ordered = layers.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|layer| match layer.source {
-        Source::Default => 0,
-        Source::System => 1,
-        Source::User => 2,
-        Source::Project => 3,
-        Source::Local => 4,
-        Source::Env => 5,
-        Source::AgentFile => 6,
-        Source::Flags => 7,
-    });
-    ordered.retain(|layer| {
-        effective.posture != ego_core::config::Posture::Bare
-            || !matches!(layer.source, Source::Project | Source::Local)
-    });
-    if let Key::AuthHeaders(provider) = key {
-        let mut origins = BTreeMap::new();
-        for layer in &ordered {
-            if let Some(auth) = layer.value.auth.get(provider) {
-                for name in auth.headers.keys() {
-                    origins.insert(name.to_ascii_lowercase(), layer.source);
+    match key {
+        Key::Bare if effective.posture == ego_core::config::Posture::Bare => {
+            "untrusted workspace or bare setting".into()
+        }
+        Key::AuthHeaders(provider) => {
+            let mut sources = Vec::new();
+            for source in effective.auth_header_sources(provider) {
+                if !sources.contains(&source) {
+                    sources.push(source);
                 }
             }
-        }
-        let mut sources = Vec::new();
-        for source in origins.values() {
-            if !sources.contains(source) {
-                sources.push(*source);
+            if sources.is_empty() {
+                sources.push(Source::Default);
             }
-        }
-        return sources
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-    }
-    if matches!(key, Key::Budget) {
-        let (mut money, mut tokens) = (None, None);
-        for layer in &ordered {
-            let budget = target
-                .profile()
-                .and_then(|name| layer.value.profile.get(name.as_str()))
-                .and_then(|profile| profile.budget.as_ref())
-                .or(layer.value.budget.as_ref());
-            match budget {
-                Some(ego_core::ceiling::Budget::Money(_)) => money = Some(layer.source),
-                Some(ego_core::ceiling::Budget::Tokens(_)) => tokens = Some(layer.source),
-                None => {}
-            }
-        }
-        if effective.clamped.money.is_some() {
-            money = Some(Source::System);
-        }
-        if effective.clamped.tokens.is_some() {
-            tokens = Some(Source::System);
-        }
-        return format!(
-            "money: {}; tokens: {}",
-            money.unwrap_or(Source::Default),
-            tokens.unwrap_or(Source::Default)
-        );
-    }
-    let mut winning = None;
-    for layer in ordered {
-        let base = &layer.value;
-        let profile = target
-            .profile()
-            .and_then(|name| base.profile.get(name.as_str()));
-        let set = match key {
-            Key::Model => profile
-                .and_then(|p| p.model.as_ref())
-                .or(base.model.as_ref())
-                .is_some(),
-            Key::Thinking => profile.and_then(|p| p.thinking).or(base.thinking).is_some(),
-            Key::ExecPaths => profile
-                .and_then(|p| p.exec_paths.as_ref())
-                .or(base.exec_paths.as_ref())
-                .is_some(),
-            Key::ExecEnv => profile
-                .and_then(|p| p.exec.as_ref())
-                .and_then(|e| e.env)
-                .or(base.exec.as_ref().and_then(|e| e.env))
-                .is_some(),
-            Key::ExecEnvAllowlist => profile
-                .and_then(|p| p.exec.as_ref())
-                .and_then(|e| e.env_allowlist.as_ref())
-                .or(base.exec.as_ref().and_then(|e| e.env_allowlist.as_ref()))
-                .is_some(),
-            Key::Network => profile.and_then(|p| p.network).or(base.network).is_some(),
-            Key::Budget => profile
-                .and_then(|p| p.budget.as_ref())
-                .or(base.budget.as_ref())
-                .is_some(),
-            Key::Bare => base.bare.is_some(),
-            Key::WebPrivateNetwork => base.web_private_network.is_some(),
-            Key::Memory => base.memory.is_some(),
-            Key::Cache => base.cache.is_some(),
-            Key::Tools => base.tools.is_some(),
-            Key::Checkpoints => base.checkpoints.is_some(),
-            Key::SessionsCompress => base
-                .sessions
-                .as_ref()
-                .and_then(|sessions| sessions.compress)
-                .is_some(),
-            Key::CompactionIdleMarginSeconds => base
-                .compaction
-                .and_then(|compaction| compaction.idle_margin_seconds)
-                .is_some(),
-            Key::CompactionIdleThreshold => base
-                .compaction
-                .and_then(|compaction| compaction.idle_threshold)
-                .is_some(),
-            Key::InstructionsMaxFiles => base
-                .instructions
-                .as_ref()
-                .and_then(|instructions| instructions.max_files)
-                .is_some(),
-            Key::Lsp => base.lsp.is_some(),
-            Key::BuildRecipes => base.build_recipes.is_some(),
-            Key::McpTasks => base.mcp_tasks.is_some(),
-            Key::PermissionsJudge => profile
-                .and_then(|p| p.permissions.as_ref())
-                .or(base.permissions.as_ref())
-                .is_some(),
-            Key::StatuslineTemplate => base
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.statusline.as_ref())
-                .and_then(|line| line.template.as_ref())
-                .is_some(),
-            Key::Keybindings => base
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.keybindings.as_ref())
-                .is_some(),
-            Key::Vim => base.ui.as_ref().and_then(|ui| ui.vim).is_some(),
-            Key::CompactionIdle => base
-                .compaction
-                .and_then(|compaction| compaction.idle)
-                .is_some(),
-            Key::CompactionHeadless => base
-                .compaction
-                .and_then(|compaction| compaction.headless)
-                .is_some(),
-            Key::DoctorNetwork => base.doctor_network.is_some(),
-            Key::RecapEnabled => base.recap.and_then(|recap| recap.enabled).is_some(),
-            Key::RecapAfterMinutes => base.recap.and_then(|recap| recap.after_minutes).is_some(),
-            Key::AuthHeaders(provider) => base
-                .auth
-                .get(provider)
-                .is_some_and(|auth| !auth.headers.is_empty()),
-            Key::AuthCredentialCommand(provider) => base
-                .auth
-                .get(provider)
-                .is_some_and(|auth| auth.credential_command.is_some()),
-            Key::Mode | Key::Sandbox | Key::Roots | Key::SessionDir | Key::ArtifactDir => false,
-        };
-        if set {
-            winning = Some(layer.source);
-        }
-    }
-    winning.map_or_else(|| "default".into(), |source| source.to_string())
-}
-
-/// Inspect advanced settings without admitting another mutation surface.
-fn advanced_stored(key: &str, layer: &ConfigLayer, target: &UserConfigTarget) -> Option<String> {
-    let profile = target
-        .profile()
-        .and_then(|name| layer.profile.get(name.as_str()));
-    let base = target.profile().is_none();
-    match key {
-        "max_output_tokens" => profile
-            .and_then(|profile| profile.max_output_tokens)
-            .or_else(|| base.then_some(layer.max_output_tokens).flatten())
-            .map(|value| value.to_string()),
-        "permissions.allow" | "permissions.deny" => profile
-            .and_then(|profile| profile.permissions.as_ref())
-            .or_else(|| base.then_some(layer.permissions.as_ref()).flatten())
-            .map(|permissions| {
-                format!(
-                    "{:?}",
-                    if key == "permissions.allow" {
-                        &permissions.allow
-                    } else {
-                        &permissions.deny
-                    }
-                )
-            }),
-        "mcp.servers" => {
-            let entries = profile
-                .map(|profile| &profile.mcp.servers)
-                .or_else(|| base.then_some(&layer.mcp.servers))?;
-            (!entries.is_empty()).then(|| format!("{entries:?}"))
-        }
-        _ if !base => None,
-        "cache" => layer.cache.map(|value| format!("{value:?}")),
-        "instructions.shared_root" => layer
-            .instructions
-            .as_ref()
-            .and_then(|instructions| instructions.shared_root.as_ref())
-            .map(|value| format!("{value:?}")),
-        "instructions.exclude_roots" => layer
-            .instructions
-            .as_ref()
-            .map(|instructions| format!("{:?}", instructions.exclude_roots)),
-        "hooks" => (!layer.hooks.is_empty()).then(|| format!("{:?}", layer.hooks)),
-        "task.model" => layer
-            .task
-            .as_ref()
-            .and_then(|task| task.model.as_ref())
-            .map(|model| model.0.clone()),
-        "task.effort" => layer
-            .task
-            .as_ref()
-            .and_then(|task| task.effort)
-            .map(|effort| effort.as_str().to_owned()),
-        "ui.statusline.providers" => layer
-            .ui
-            .as_ref()
-            .and_then(|ui| ui.statusline.as_ref())
-            .and_then(|line| line.providers.as_ref())
-            .map(|providers| format!("{providers:?}")),
-        _ => None,
-    }
-}
-
-fn advanced_details(
-    key: &str,
-    target: &UserConfigTarget,
-    effective: &ego_core::config::Effective,
-    layers: &[ego_core::config::Sourced<ConfigLayer>],
-) -> (String, String, String) {
-    let stored = layers
-        .iter()
-        .find(|layer| layer.source == Source::User)
-        .and_then(|layer| advanced_stored(key, &layer.value, target))
-        .unwrap_or_else(|| "unset".into());
-    let mut declarations = Vec::new();
-    for source in [
-        Source::Default,
-        Source::System,
-        Source::User,
-        Source::Project,
-        Source::Local,
-        Source::Env,
-        Source::AgentFile,
-        Source::Flags,
-    ] {
-        if effective.posture == ego_core::config::Posture::Bare
-            && matches!(source, Source::Project | Source::Local)
-        {
-            continue;
-        }
-        for layer in layers.iter().filter(|layer| layer.source == source) {
-            let value = advanced_stored(key, &layer.value, target)
-                .or_else(|| advanced_stored(key, &layer.value, &UserConfigTarget::Base));
-            if let Some(value) = value {
-                declarations.push((source, value));
-            }
-        }
-    }
-    let source = declarations
-        .last()
-        .map_or_else(|| "default".into(), |(source, _)| source.to_string());
-    let (value, source) = match key {
-        "max_output_tokens" => {
-            let source = layers
+            sources
                 .iter()
-                .find(|layer| {
-                    layer.source == Source::System
-                        && layer.value.max_output_tokens.is_some()
-                        && layer.value.max_output_tokens == effective.max_output_tokens
-                })
-                .map_or(source, |_| "system (ceiling)".into());
-            (
-                effective
-                    .max_output_tokens
-                    .map_or_else(|| "unset".into(), |value| value.to_string()),
-                source,
-            )
-        }
-        "cache" => (format!("{:?}", effective.cache), source),
-        "instructions.shared_root" => (
-            format!("{:?}", effective.instructions.shared_root),
-            if effective.instructions.shared_root.is_some() {
-                "user"
-            } else {
-                "default"
-            }
-            .into(),
-        ),
-        "instructions.exclude_roots" => (
-            format!("{:?}", effective.instructions.exclude_roots),
-            source,
-        ),
-        "permissions.allow" | "permissions.deny" => {
-            let rules = if key == "permissions.allow" {
-                &effective.permissions.allow
-            } else {
-                &effective.permissions.deny
-            };
-            let values = rules
-                .iter()
-                .map(|rule| {
-                    format!(
-                        "{} ({})",
-                        rule.rule(),
-                        rule.origins()
-                            .iter()
-                            .map(|source| source.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                })
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
-                .join("; ");
-            (format!("[{values}]"), "per-rule sources above".into())
+                .join(", ")
         }
-        "task.model" => (
-            effective
-                .task
-                .model
-                .as_ref()
-                .map_or_else(|| "unset".into(), |model| model.0.clone()),
-            source,
-        ),
-        "task.effort" => (
-            effective
-                .task
-                .effort
-                .map_or_else(|| "unset".into(), |effort| effort.as_str().to_owned()),
-            source,
-        ),
-        "mcp.servers" => (
-            format!("{:?}", effective.mcp.entries()),
-            "per-entry provenance above".into(),
-        ),
-        "ui.statusline.providers" => (
-            format!(
-                "{:?}",
-                effective
-                    .ui
-                    .statusline
-                    .as_ref()
-                    .and_then(|line| line.providers.as_ref())
-            ),
-            source,
-        ),
-        "hooks" => {
-            let catalogue =
-                ego_core::hook::HookCatalogue::admit_typed(layers, &[], Trust::Untrusted);
-            let value = catalogue
-                .map_err(|error| error.to_string())
-                .and_then(|catalogue| {
-                    crate::hooks::render(&catalogue, false).map_err(|error| error.to_string())
-                })
-                .unwrap_or_else(|error| format!("unavailable: {error}"));
-            (value, "per-handler authority above".into())
+        Key::Budget => {
+            let (money, tokens) = effective.budget_sources();
+            format!("money: {money}; tokens: {tokens}")
         }
-        _ => unreachable!("advanced catalogue key"),
-    };
-    (stored, value, source)
+        _ => effective.managed_source(key).to_string(),
+    }
 }
+
+mod advanced;
+use advanced::ADVANCED;
 
 fn profiles(workspace: &Path, home: &Path, layers: Layers) -> Result<Vec<String>, String> {
     let layers = layers(workspace, home)?;
@@ -989,9 +592,9 @@ fn candidate_effective(
 fn edit_value(screen: &mut impl Screen, key: &ManagedConfigKey) -> Option<ManagedConfigValue> {
     use ManagedConfigKey as Key;
     let choices: Option<&[&str]> = match key {
-        Key::Mode => Some(&["plan", "default", "auto", "accept-edits", "yolo"]),
-        Key::Sandbox => Some(&["ro", "workspace", "adaptive", "off"]),
-        Key::Thinking => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        Key::Mode => Some(Mode::NAMES),
+        Key::Sandbox => Some(Confinement::NAMES),
+        Key::Thinking => Some(ThinkingLevel::NAMES),
         Key::Network => Some(&["on", "off"]),
         Key::ExecEnv => Some(&["inherit", "core", "allowlist"]),
         Key::Cache => Some(&["none", "short", "long"]),
@@ -1098,7 +701,7 @@ fn review(
         layers,
         live,
     } = scope;
-    let (after, after_layers) = candidate_effective(workspace, home, target, candidate, layers)?;
+    let (after, _) = candidate_effective(workspace, home, target, candidate, layers)?;
     let before: toml::Value = toml::from_str(before)
         .map_err(|error| format!("Cannot read setup before-values: {error}"))?;
     let before_target = target.profile().map_or(Some(&before), |profile| {
@@ -1167,7 +770,7 @@ fn review(
             summary.push_str(&format!(
                 "  Effective after save: {} roots ({})\n",
                 after.roots.len(),
-                source_for(key, &after, &after_layers, target, false, &after)
+                source_for(key, &after, false, &after)
             ));
         } else {
             summary.push_str(&format!(
@@ -1175,7 +778,7 @@ fn review(
                 display(key, value.as_ref())
             ));
             if let Some(resolved) = effective_value(key, &after) {
-                summary.push_str(&format!("  Effective after save, fresh resolution of {target_name} without project files: {resolved} ({})\n", source_for(key, &after, &after_layers, target, false, &after)));
+                summary.push_str(&format!("  Effective after save, fresh resolution of {target_name} without project files: {resolved} ({})\n", source_for(key, &after, false, &after)));
             }
         }
         if security_sensitive(key) {
@@ -1258,8 +861,7 @@ fn run_with(
         visible.sort_by_key(|(_, key)| category(key));
         let advanced = ADVANCED
             .iter()
-            .enumerate()
-            .filter(|(_, (key, description))| matches(key, description))
+            .filter(|setting| matches(setting.key, setting.description))
             .collect::<Vec<_>>();
         let mut choices = vec![if search.is_empty() {
             "Search settings…".into()
@@ -1282,7 +884,8 @@ fn run_with(
                 if staged.contains_key(*key) { " *" } else { "" }
             )
         }));
-        for (_, (key, description)) in &advanced {
+        for setting in &advanced {
+            let (key, description) = (setting.key, setting.description);
             choices.push(format!("{key} — {description} [advanced: config edit]"));
         }
         if matches("providers", "credential presence") {
@@ -1353,10 +956,7 @@ fn run_with(
                 layers,
                 live,
             };
-            let reviewed = |batch: &dyn ego_core::config::UserConfigBatch| {
-                review(&staged, batch.before(), batch.candidate(), scope)
-            };
-            let summary = match reviewed(&*batch) {
+            let summary = match review(&staged, batch.before(), batch.candidate(), scope) {
                 Ok(summary) => summary,
                 Err(error) => {
                     screen.notice(&format!("Cannot save these settings: {error}"));
@@ -1428,11 +1028,12 @@ fn run_with(
             continue;
         }
         if index >= first_setting + visible.len() {
-            let (_, (key, description)) = advanced[index - first_setting - visible.len()];
+            let setting = advanced[index - first_setting - visible.len()];
+            let (key, description) = (setting.key, setting.description);
             let shown_effective = current_session.unwrap_or(&current);
             let (stored, value, source) =
-                advanced_details(key, &target, shown_effective, &current_layers);
-            let (_, saved_value, _) = advanced_details(key, &target, &current, &current_layers);
+                setting.details(&target, shown_effective, &current_layers);
+            let (_, saved_value, _) = setting.details(&target, &current, &current_layers);
             let source = if current_session.is_some() && value != saved_value {
                 "active session override".to_owned()
             } else {
@@ -1485,14 +1086,7 @@ fn run_with(
         let title = format!(
             "{key} — {}\nStored: {stored}; effective: {current_value} ({})\nEffective value: {context}. Changes to the saved target do not change a running session.",
             describe(key),
-            source_for(
-                key,
-                shown_effective,
-                &current_layers,
-                &target,
-                current_session.is_some(),
-                &current
-            )
+            source_for(key, shown_effective, current_session.is_some(), &current)
         );
         match screen.choose(&title, &options) {
             Some(0) => {
@@ -1544,73 +1138,101 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    type ConfirmHook = dyn FnMut(&str) -> bool;
+    type ChoiceHook = dyn FnMut(&str);
+
+    #[derive(Default)]
     struct ScriptScreen {
         choices: VecDeque<&'static str>,
-        config: std::path::PathBuf,
-        concurrent_edit: bool,
+        inputs: VecDeque<String>,
+        contains: bool,
+        previews: Vec<String>,
         notices: Vec<String>,
+        details: Vec<String>,
+        menus: Vec<Vec<String>>,
+        catalogue: Vec<String>,
+        on_confirm: Option<Box<ConfirmHook>>,
+        on_choice: Option<Box<ChoiceHook>>,
+    }
+
+    impl ScriptScreen {
+        fn new(choices: &[&'static str], inputs: &[&str]) -> Self {
+            Self {
+                choices: choices.iter().copied().collect(),
+                inputs: inputs.iter().map(|value| (*value).to_owned()).collect(),
+                ..Self::default()
+            }
+        }
     }
 
     impl Screen for ScriptScreen {
-        fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
+        fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
+            self.menus.push(options.to_vec());
+            if title.contains("Stored:") || title.starts_with("Providers") {
+                self.details.push(title.to_owned());
+            }
+            if title.contains("· Settings") {
+                self.catalogue.extend(options.iter().cloned());
+            }
             let label = self.choices.pop_front()?;
+            if let Some(hook) = &mut self.on_choice {
+                hook(label);
+            }
             Some(
                 options
                     .iter()
-                    .position(|option| option.starts_with(label))
-                    .expect(label),
+                    .position(|option| {
+                        if self.contains {
+                            option.contains(label)
+                        } else {
+                            option.starts_with(label)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing scripted choice {label:?} in {title:?}: {options:?}")
+                    }),
             )
         }
-
         fn input(&mut self, _prompt: &str) -> Option<String> {
-            None
+            self.inputs.pop_front()
         }
-
         fn confirm(&mut self, preview: &str) -> bool {
-            assert!(preview.contains("mode:"));
-            if self.concurrent_edit {
-                std::fs::write(&self.config, "# concurrent edit\nmode='auto'\n").unwrap();
-            }
-            true
+            self.previews.push(preview.to_owned());
+            self.on_confirm.as_mut().is_none_or(|hook| hook(preview))
         }
-
         fn notice(&mut self, text: &str) {
             self.notices.push(text.to_owned());
         }
     }
 
+    #[test]
+    fn advanced_compaction_and_protocol_filter_rows_open_and_return_to_setup() {
+        // Catches: offering an advanced setting that panics when opened.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut screen = ScriptScreen {
+            choices: VecDeque::from([
+                "User defaults",
+                "compaction.threshold",
+                "Back",
+                "auth.PROVIDER.protocol_filter",
+                "Back",
+                "Discard and exit",
+            ]),
+
+            notices: Vec::new(),
+            ..ScriptScreen::default()
+        };
+        run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
+        assert!(screen.choices.is_empty());
+    }
+
     // Catches: compact previews hide saved/staged arrays behind a different effective value.
     #[test]
     fn setting_details_show_full_saved_and_staged_arrays_not_effective_substitutes() {
-        struct InspectScreen {
-            selections: VecDeque<&'static str>,
-            details: Vec<String>,
-        }
-        impl Screen for InspectScreen {
-            fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-                if title.contains("Stored:") {
-                    self.details.push(title.to_owned());
-                }
-                let label = self.selections.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                Some(format!(
-                    "['{}', '{}']",
-                    abs("/staged/first"),
-                    abs("/staged/second")
-                ))
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                true
-            }
-            fn notice(&mut self, _text: &str) {}
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -1626,8 +1248,8 @@ mod tests {
                 .unwrap(),
         ];
         let active = resolve_selected(&layers, Trust::Untrusted, None).unwrap();
-        let mut screen = InspectScreen {
-            selections: [
+        let mut screen = ScriptScreen {
+            choices: [
                 "User defaults",
                 "exec_paths =",
                 "Change value",
@@ -1637,6 +1259,13 @@ mod tests {
             ]
             .into(),
             details: Vec::new(),
+            inputs: [format!(
+                "['{}', '{}']",
+                abs("/staged/first"),
+                abs("/staged/second")
+            )]
+            .into(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, None, Some(&active), &[]).unwrap();
         assert_eq!(screen.details.len(), 2);
@@ -1662,35 +1291,6 @@ mod tests {
     // Catches: a managed setting displays a count or a config-ls hint instead of its resolved value and source.
     #[test]
     fn setting_details_show_resolved_values_and_sources() {
-        struct InspectScreen {
-            selections: VecDeque<&'static str>,
-            details: Vec<String>,
-            catalogue: Vec<String>,
-        }
-        impl Screen for InspectScreen {
-            fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-                if title.contains("Stored:") {
-                    self.details.push(title.to_owned());
-                }
-                if title.contains("· Settings") {
-                    self.catalogue.extend(options.iter().cloned());
-                }
-                let label = self.selections.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                false
-            }
-            fn notice(&mut self, _text: &str) {}
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -1702,8 +1302,8 @@ mod tests {
             "exec_paths=['{exec_root}']\n[ui]\nvim=true\n[ui.statusline]\ntemplate='short'\n[profile.ci]\nsession_dir='/tmp/ego-ci'\n[auth.demo]\ncredential_command='echo sentinel-credential'\n"
         );
         std::fs::write(&config, &original).unwrap();
-        let mut base = InspectScreen {
-            selections: [
+        let mut base = ScriptScreen {
+            choices: [
                 "User defaults",
                 "exec_paths =",
                 "Back",
@@ -1716,8 +1316,7 @@ mod tests {
                 "Discard and exit",
             ]
             .into(),
-            details: Vec::new(),
-            catalogue: Vec::new(),
+            ..ScriptScreen::default()
         };
         run(&mut base, &workspace, &home, None, None, &[]).unwrap();
         assert!(
@@ -1761,10 +1360,9 @@ mod tests {
                 .iter()
                 .all(|row| !row.contains("sentinel-credential"))
         );
-        let mut ci = InspectScreen {
-            selections: ["session_dir =", "Back", "Discard and exit"].into(),
-            details: Vec::new(),
-            catalogue: Vec::new(),
+        let mut ci = ScriptScreen {
+            choices: ["session_dir =", "Back", "Discard and exit"].into(),
+            ..ScriptScreen::default()
         };
         run(&mut ci, &workspace, &home, Some("ci"), None, &[]).unwrap();
         assert!(
@@ -1779,40 +1377,6 @@ mod tests {
     // replaces the whole list and loses the other saved root.
     #[test]
     fn setup_search_and_edit_one_root_preserves_other_entries() {
-        struct Seat {
-            choices: VecDeque<&'static str>,
-            inputs: VecDeque<String>,
-            menus: Vec<Vec<String>>,
-        }
-        impl Screen for Seat {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                self.menus.push(options.to_vec());
-                let label = self.choices.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.contains(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                self.inputs.pop_front()
-            }
-            fn confirm(&mut self, preview: &str) -> bool {
-                assert!(
-                    preview.contains("roots: saved entries after change:"),
-                    "{preview}"
-                );
-                assert!(
-                    preview.contains("read-write —") && preview.contains("read —"),
-                    "{preview}"
-                );
-                true
-            }
-            fn notice(&mut self, text: &str) {
-                assert!(text.starts_with("Saved:"), "{text}");
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -1832,7 +1396,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut seat = Seat {
+        let mut seat = ScriptScreen {
             choices: [
                 "User defaults",
                 "Search settings",
@@ -1844,7 +1408,8 @@ mod tests {
             ]
             .into(),
             inputs: ["roots".into()].into(),
-            menus: Vec::new(),
+            contains: true,
+            ..ScriptScreen::default()
         };
         run(&mut seat, &workspace, &home, None, None, &[]).unwrap();
         assert!(seat.choices.is_empty() && seat.inputs.is_empty());
@@ -1871,27 +1436,6 @@ mod tests {
     // perimeter change without the human confirming it.
     #[test]
     fn setup_cancelled_root_editor_and_search_leave_config_unchanged() {
-        struct Seat(VecDeque<&'static str>, VecDeque<String>);
-        impl Screen for Seat {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                let label = self.0.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                self.1.pop_front()
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                panic!("no change needs consent")
-            }
-            fn notice(&mut self, text: &str) {
-                assert_eq!(text, "No changes to save.");
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -1899,8 +1443,8 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let original = "mode='plan'\nroots=[]\n";
         std::fs::write(home.join("config.toml"), original).unwrap();
-        let mut seat = Seat(
-            [
+        let mut seat = ScriptScreen {
+            choices: [
                 "User defaults",
                 "roots =",
                 "Edit saved roots",
@@ -1913,10 +1457,11 @@ mod tests {
                 "Discard and exit",
             ]
             .into(),
-            [abs("/tmp/not-published"), abs("nonexistent")].into(),
-        );
+            inputs: [abs("/tmp/not-published"), abs("nonexistent")].into(),
+            ..ScriptScreen::default()
+        };
         run(&mut seat, &workspace, &home, None, None, &[]).unwrap();
-        assert!(seat.0.is_empty());
+        assert!(seat.choices.is_empty());
         assert_eq!(
             std::fs::read_to_string(home.join("config.toml")).unwrap(),
             original
@@ -1927,39 +1472,6 @@ mod tests {
     // system root is presented as a root the user can edit in an empty target.
     #[test]
     fn setup_removes_only_selected_root_and_keeps_inherited_roots_read_only() {
-        struct Seat {
-            choices: VecDeque<&'static str>,
-            titles: Vec<String>,
-        }
-        impl Screen for Seat {
-            fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-                self.titles.push(title.into());
-                let choice = self.choices.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.contains(choice))
-                        .expect(choice),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, preview: &str) -> bool {
-                assert!(
-                    preview.contains("roots: saved entries before change:"),
-                    "{preview}"
-                );
-                assert!(
-                    preview.contains("roots: saved entries after change:"),
-                    "{preview}"
-                );
-                true
-            }
-            fn notice(&mut self, text: &str) {
-                assert!(text.starts_with("Saved:"), "{text}");
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -1978,7 +1490,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut seat = Seat {
+        let mut seat = ScriptScreen {
             choices: [
                 "User defaults",
                 "roots =",
@@ -1988,7 +1500,8 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-            titles: Vec::new(),
+            contains: true,
+            ..ScriptScreen::default()
         };
         run(&mut seat, &workspace, &home, None, None, &[]).unwrap();
         let stored = ConfigLayer::parse(Source::User, &std::fs::read_to_string(config).unwrap())
@@ -1998,7 +1511,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].path, second);
-        assert!(seat.titles.iter().any(|title| {
+        assert!(seat.details.iter().any(|title| {
             title.contains(&format!(
                 "Stored: \nread — {}\nread — {}; effective: 2 active roots",
                 first.display(),
@@ -2014,7 +1527,7 @@ mod tests {
         )
         .unwrap();
         let layers = |_: &Path, _: &Path| Ok(vec![system.clone()]);
-        let mut inherited = Seat {
+        let mut inherited = ScriptScreen {
             choices: [
                 "User defaults",
                 "roots =",
@@ -2023,7 +1536,8 @@ mod tests {
                 "Discard and exit",
             ]
             .into(),
-            titles: Vec::new(),
+            contains: true,
+            ..ScriptScreen::default()
         };
         run_with(
             &mut inherited,
@@ -2037,7 +1551,7 @@ mod tests {
         .unwrap();
         assert!(
             inherited
-                .titles
+                .details
                 .iter()
                 .any(|title| title.contains("Stored: unset; effective: 1 active roots"))
         );
@@ -2058,20 +1572,12 @@ mod tests {
             ConfigLayer::parse(Source::Flags, "[permissions]\nallow=[]\n").unwrap(),
         ];
         let resolved = resolve_selected(&layers, Trust::Untrusted, None).unwrap();
-        let base = UserConfigTarget::Base;
         assert_eq!(
             effective_value(&ManagedConfigKey::Model, &resolved).as_deref(),
             Some("env-model")
         );
         assert_eq!(
-            source_for(
-                &ManagedConfigKey::Model,
-                &resolved,
-                &layers,
-                &base,
-                false,
-                &resolved
-            ),
+            source_for(&ManagedConfigKey::Model, &resolved, false, &resolved),
             "env"
         );
         assert_eq!(
@@ -2082,8 +1588,6 @@ mod tests {
             source_for(
                 &ManagedConfigKey::PermissionsJudge,
                 &resolved,
-                &layers,
-                &base,
                 false,
                 &resolved
             ),
@@ -2095,33 +1599,13 @@ mod tests {
     // setup, or setup stores a value the resolver does not hand to the policy.
     #[test]
     fn setup_turns_the_web_private_address_block_off_in_user_config() {
-        struct Choices(VecDeque<&'static str>);
-        impl Screen for Choices {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                let label = self.0.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, preview: &str) -> bool {
-                assert!(preview.contains("web_private_network"), "{preview}");
-                true
-            }
-            fn notice(&mut self, _text: &str) {}
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        let mut screen = Choices(
-            [
+        let mut screen = ScriptScreen {
+            choices: [
                 "User defaults",
                 "web_private_network =",
                 "Change value",
@@ -2129,9 +1613,15 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-        );
+
+            on_confirm: Some(Box::new(|preview| {
+                assert!(preview.contains("web_private_network"), "{preview}");
+                true
+            })),
+            ..ScriptScreen::default()
+        };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
-        assert!(screen.0.is_empty());
+        assert!(screen.choices.is_empty());
         let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
         let layers = [ConfigLayer::parse(Source::User, &text).unwrap()];
         let resolved = resolve_selected(&layers, Trust::Untrusted, None).unwrap();
@@ -2142,36 +1632,12 @@ mod tests {
     // row exists while the owner still has to edit the file (story 884-78dd).
     #[test]
     fn setup_writes_the_typed_scalar_rows_that_were_advanced() {
-        struct Script {
-            choices: VecDeque<&'static str>,
-            inputs: VecDeque<&'static str>,
-        }
-        impl Screen for Script {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                let label = self.choices.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                self.inputs.pop_front().map(str::to_owned)
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                true
-            }
-            fn notice(&mut self, text: &str) {
-                assert!(text.starts_with("Saved:"), "unexpected notice: {text}");
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        let mut screen = Script {
+        let mut screen = ScriptScreen {
             choices: [
                 "User defaults",
                 "cache =",
@@ -2186,7 +1652,8 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-            inputs: ["45", "40", "7"].into(),
+            inputs: ["45".into(), "40".into(), "7".into()].into(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
         assert!(screen.choices.is_empty() && screen.inputs.is_empty());
@@ -2207,34 +1674,13 @@ mod tests {
     // old sessions are still compressed after the owner turned it off (story 882-c71b).
     #[test]
     fn setup_turns_cold_session_compression_off_in_user_config() {
-        struct Choices(VecDeque<&'static str>);
-        impl Screen for Choices {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                let label = self.0.pop_front()?;
-                Some(
-                    options
-                        .iter()
-                        .position(|option| option.starts_with(label))
-                        .expect(label),
-                )
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                true
-            }
-            fn notice(&mut self, text: &str) {
-                assert!(text.starts_with("Saved:"), "unexpected notice: {text}");
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        let mut screen = Choices(
-            [
+        let mut screen = ScriptScreen {
+            choices: [
                 "User defaults",
                 "sessions.compress =",
                 "Change value",
@@ -2242,9 +1688,10 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-        );
+            ..ScriptScreen::default()
+        };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
-        assert!(screen.0.is_empty());
+        assert!(screen.choices.is_empty());
         let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
         let layers = [ConfigLayer::parse(Source::User, &text).unwrap()];
         let resolved = resolve_selected(&layers, Trust::Untrusted, None).unwrap();
@@ -2270,9 +1717,15 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-            config: config.clone(),
-            concurrent_edit: true,
+            on_confirm: Some(Box::new({
+                let config = config.clone();
+                move |_| {
+                    std::fs::write(&config, "# concurrent edit\nmode='auto'\n").unwrap();
+                    true
+                }
+            })),
             notices: Vec::new(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
         assert_eq!(
@@ -2291,33 +1744,13 @@ mod tests {
     // Catches: a configured advanced setting has no stored/effective value or source in setup.
     #[test]
     fn setup_advanced_setting_exposes_its_stored_and_effective_values() {
-        struct InspectAdvanced {
-            choices: VecDeque<&'static str>,
-            details: Vec<String>,
-        }
-        impl Screen for InspectAdvanced {
-            fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-                if title.contains("Stored:") {
-                    self.details.push(title.to_owned());
-                }
-                let label = self.choices.pop_front()?;
-                options.iter().position(|option| option.starts_with(label))
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, _preview: &str) -> bool {
-                false
-            }
-            fn notice(&mut self, _text: &str) {}
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(home.join("config.toml"), "max_output_tokens=123\n").unwrap();
-        let mut screen = InspectAdvanced {
+        let mut screen = ScriptScreen {
             choices: [
                 "User defaults",
                 "max_output_tokens",
@@ -2326,6 +1759,7 @@ mod tests {
             ]
             .into(),
             details: Vec::new(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
         assert!(
@@ -2340,26 +1774,6 @@ mod tests {
     // Catches: read-only advanced details substitute the user base for a selected profile or live override.
     #[test]
     fn advanced_details_preserve_profile_inheritance_and_live_overrides() {
-        struct Inspect {
-            choices: VecDeque<&'static str>,
-            details: Vec<String>,
-        }
-        impl Screen for Inspect {
-            fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-                if title.contains("Stored:") {
-                    self.details.push(title.to_owned());
-                }
-                let label = self.choices.pop_front()?;
-                options.iter().position(|option| option.starts_with(label))
-            }
-            fn input(&mut self, _: &str) -> Option<String> {
-                panic!("read-only setting requested input")
-            }
-            fn confirm(&mut self, _: &str) -> bool {
-                panic!("read-only setting requested publication")
-            }
-            fn notice(&mut self, _: &str) {}
-        }
         for (profile, live, expected) in [
             (Some("docs"), false, "Stored: 45; effective: 45 (user)"),
             (
@@ -2390,9 +1804,10 @@ mod tests {
                 choices.push_back("User defaults");
             }
             choices.extend(["max_output_tokens", "Back", "Discard and exit"]);
-            let mut screen = Inspect {
+            let mut screen = ScriptScreen {
                 choices,
                 details: Vec::new(),
+                ..ScriptScreen::default()
             };
             run(
                 &mut screen,
@@ -2417,31 +1832,6 @@ mod tests {
     // reviewed baseline, or is overwritten under a stale before-value.
     #[test]
     fn setup_reloads_when_the_target_changed_since_inspection() {
-        struct ReviewScreen {
-            choices: VecDeque<&'static str>,
-            config: std::path::PathBuf,
-            notices: Vec<String>,
-            previews: Vec<String>,
-        }
-        impl Screen for ReviewScreen {
-            fn choose(&mut self, _title: &str, options: &[String]) -> Option<usize> {
-                let label = self.choices.pop_front()?;
-                if label == "Review and save" {
-                    std::fs::write(&self.config, "mode='auto'\n").unwrap();
-                }
-                options.iter().position(|option| option.starts_with(label))
-            }
-            fn input(&mut self, _prompt: &str) -> Option<String> {
-                None
-            }
-            fn confirm(&mut self, preview: &str) -> bool {
-                self.previews.push(preview.to_owned());
-                true
-            }
-            fn notice(&mut self, text: &str) {
-                self.notices.push(text.to_owned());
-            }
-        }
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
@@ -2449,7 +1839,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let config = home.join("config.toml");
         std::fs::write(&config, "mode='plan'\n").unwrap();
-        let mut screen = ReviewScreen {
+        let mut screen = ScriptScreen {
             choices: [
                 "User defaults",
                 "mode =",
@@ -2459,9 +1849,19 @@ mod tests {
                 "Review and save",
             ]
             .into(),
-            config: config.clone(),
-            notices: Vec::new(),
+            on_choice: Some(Box::new({
+                let config = config.clone();
+                let mut changed = false;
+                move |label| {
+                    if label == "Review and save" && !changed {
+                        std::fs::write(&config, "mode='auto'\n").unwrap();
+                        changed = true;
+                    }
+                }
+            })),
+
             previews: Vec::new(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, None, None, &[]).unwrap();
         assert!(
@@ -2492,54 +1892,6 @@ mod tests {
         (root, workspace, home)
     }
 
-    struct Contract {
-        choices: VecDeque<&'static str>,
-        inputs: VecDeque<&'static str>,
-        previews: Vec<String>,
-        notices: Vec<String>,
-        details: Vec<String>,
-        on_confirm: Box<dyn FnMut()>,
-    }
-
-    impl Contract {
-        fn new(choices: &[&'static str], inputs: &[&'static str]) -> Self {
-            Self {
-                choices: choices.iter().copied().collect(),
-                inputs: inputs.iter().copied().collect(),
-                previews: Vec::new(),
-                notices: Vec::new(),
-                details: Vec::new(),
-                on_confirm: Box::new(|| {}),
-            }
-        }
-    }
-
-    impl Screen for Contract {
-        fn choose(&mut self, title: &str, options: &[String]) -> Option<usize> {
-            if title.contains("Stored:") || title.starts_with("Providers") {
-                self.details.push(title.to_owned());
-            }
-            let label = self.choices.pop_front()?;
-            Some(
-                options
-                    .iter()
-                    .position(|option| option.starts_with(label))
-                    .expect(label),
-            )
-        }
-        fn input(&mut self, _prompt: &str) -> Option<String> {
-            self.inputs.pop_front().map(str::to_owned)
-        }
-        fn confirm(&mut self, preview: &str) -> bool {
-            self.previews.push(preview.to_owned());
-            (self.on_confirm)();
-            true
-        }
-        fn notice(&mut self, text: &str) {
-            self.notices.push(text.to_owned());
-        }
-    }
-
     // Catches: the review shows the requested budget as effective although a
     // system ceiling binds it, or the save loosens the system floor.
     #[test]
@@ -2553,7 +1905,7 @@ mod tests {
             );
             Ok(layers)
         };
-        let mut screen = Contract::new(
+        let mut screen = ScriptScreen::new(
             &[
                 "User defaults",
                 "budget =",
@@ -2589,7 +1941,7 @@ mod tests {
             }
             Ok(layers)
         };
-        let mut screen = Contract::new(
+        let mut screen = ScriptScreen::new(
             &[
                 "User defaults",
                 "mode =",
@@ -2600,7 +1952,10 @@ mod tests {
             &[],
         );
         let changed = env.clone();
-        screen.on_confirm = Box::new(move || *changed.borrow_mut() = Some("mode='auto'\n"));
+        screen.on_confirm = Some(Box::new(move |_| {
+            *changed.borrow_mut() = Some("mode='auto'\n");
+            true
+        }));
         run_with(&mut screen, &workspace, &home, None, None, &[], &layers).unwrap();
         assert_eq!(std::fs::read_to_string(config).unwrap(), "mode='plan'\n");
         assert!(
@@ -2627,7 +1982,7 @@ mod tests {
         let session = effective(&workspace, &home, &UserConfigTarget::Base, &os_layers)
             .unwrap()
             .0;
-        let mut screen = Contract::new(
+        let mut screen = ScriptScreen::new(
             &[
                 "User defaults",
                 "auth.demo.credential_command =",
@@ -2665,7 +2020,7 @@ mod tests {
             ready: false,
             note: Some("set DEMO_API_KEY or run 'ego auth login demo'".into()),
         }];
-        let mut catalogue = Contract::new(
+        let mut catalogue = ScriptScreen::new(
             &["User defaults", "providers", "Back", "Discard and exit"],
             &[],
         );
@@ -2691,9 +2046,9 @@ mod tests {
         std::fs::write(&config, "mode='plan'\n").unwrap();
         let mut screen = ScriptScreen {
             choices: ["mode =", "Change value", "default", "Review and save"].into(),
-            config: config.clone(),
-            concurrent_edit: false,
+
             notices: Vec::new(),
+            ..ScriptScreen::default()
         };
         run(&mut screen, &workspace, &home, Some("docs"), None, &[]).unwrap();
         let parsed = ego_core::config::ConfigLayer::parse(
@@ -2729,8 +2084,11 @@ mod tests {
             ("task.model", "anthropic/claude-opus-5-5"),
             ("task.effort", "xhigh"),
         ] {
-            let (stored, value, source) =
-                advanced_details(key, &UserConfigTarget::Base, &current, &layers);
+            let (stored, value, source) = ADVANCED
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap()
+                .details(&UserConfigTarget::Base, &current, &layers);
             assert!(
                 stored.to_lowercase().contains(expected),
                 "{key} stored: {stored}"

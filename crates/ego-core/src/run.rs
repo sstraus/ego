@@ -1,6 +1,6 @@
 //! Why an *invocation* ended, as opposed to why a turn did.
 //!
-//! See `docs/internals/decisions/2026-08-21-two-levels-of-ending.md` and `CLI.md` §4.3.
+//! See `ARCHITECTURE.md` and `CLI.md` .
 //!
 //! Two levels rather than one enum, because a turn and a run are not the same
 //! thing. `max_turns` fires *between* two completed turns: recording it as
@@ -74,7 +74,7 @@ impl SessionId {
 
 /// Who refused the call that ended the run — or that nobody did.
 ///
-/// The fifth case exit 3 could not express. `CLI.md` §4.4 offers three opt-ins
+/// The fifth case exit 3 could not express. `CLI.md`  offers three opt-ins
 /// — `--allow`, a stronger `--sandbox`, `--yolo` — and says they "act on
 /// different axes". Which of them applies is this value, and for one arm the
 /// answer is *none of them*: a deny rule sends an operator to the config layer
@@ -88,7 +88,7 @@ impl SessionId {
 /// `Option` is "absent or unknown", and this is neither: it is a stated fact
 /// about a run in which §6's order was exhausted. Same size, nothing to
 /// re-derive. See
-/// `docs/internals/decisions/2026-08-21-an-exit-code-that-names-who-refused.md` §2.
+/// `CLI.md`.
 ///
 /// There is deliberately no `Authority::Nobody` arm. That type is persisted
 /// through `EventKind::PermissionDecided`, and a *decision* event whose
@@ -117,7 +117,7 @@ pub enum DeniedBy {
 /// [`TurnOutcome`]: crate::turn::TurnOutcome
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
-    /// What was refused, rendered for a person. `CLI.md` §4.4's "denied
+    /// What was refused, rendered for a person. `CLI.md` 's "denied
     /// action".
     pub action: String,
     pub by: DeniedBy,
@@ -170,8 +170,8 @@ pub enum RunTermination {
     /// A budget ceiling stopped the run.
     BudgetExceeded,
     /// `--max-turns` stopped the run. Two variants rather than one
-    /// `LimitReached`, even though `CLI.md` §4.3 gives both exit 5, because
-    /// §4.1 spells them as two different words (`budget` and `max_turns`).
+    /// `LimitReached`, even though `CLI.md`  gives both exit 5, because
+    ///  spells them as two different words (`budget` and `max_turns`).
     /// Fusing them here would make one of those words unproducible, and a
     /// ratified word nothing can emit is a contract we only claim to meet.
     /// They differ in kind too: a budget ceiling interrupts a turn, and a
@@ -191,7 +191,7 @@ pub enum RunTermination {
     Signalled(Signal),
 }
 
-/// The signals with a defined exit code in `CLI.md` §4.3.
+/// The signals with a defined exit code in `CLI.md` .
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Int,
@@ -199,7 +199,7 @@ pub enum Signal {
 }
 
 impl RunTermination {
-    /// The process exit code, per `CLI.md` §4.3.
+    /// The process exit code, per `CLI.md` .
     ///
     /// The mapping lives here and not in the binary because it is the same
     /// mapping for every front end, and a second copy in an ACP host would be
@@ -231,7 +231,7 @@ impl RunTermination {
         }
     }
 
-    /// The `exit_reason` string of `CLI.md` §4.1.
+    /// The `exit_reason` string of `CLI.md` .
     ///
     /// Neither finer nor coarser than [`exit_code`](Self::exit_code) — just
     /// cut differently. §4.1 publishes six words and §4.3 nine codes, and the
@@ -285,12 +285,12 @@ impl RunTermination {
     /// class of it: the invocation and the *resolved* model disagree — a
     /// `--thinking` level the model does not accept — and nothing above the
     /// turn holds the resolved [`ModelCapabilities`] to compare against. See
-    /// `docs/internals/decisions/2026-08-21-a-request-the-model-will-not-take.md`.
+    /// `docs/guides/providers.md`.
     ///
     /// [`ModelCapabilities`]: crate::generator::capabilities::ModelCapabilities
     ///
     /// `denied` is what a [`ExitReason::PermissionRequired`] turn was refused
-    /// and who refused it, which `CLI.md` §4.1 and §4.4 require in the result.
+    /// and who refused it, which `CLI.md`  require in the result.
     /// A `PermissionRequired` turn that recorded no denial is reported as our
     /// own defect rather than as exit 3 with an empty subject: a script that
     /// gets 3 and cannot see what was denied has been told nothing, and
@@ -1742,7 +1742,7 @@ pub trait RunExecutor: Send + Sync {
     /// Returning `Ok` says the request was delivered, not that the boundary
     /// has been reached — only the log says that, and only once the turn has
     /// got there. See
-    /// `docs/internals/decisions/2026-09-03-acp-host-control-is-negotiated-per-session.md`.
+    /// `docs/integrations/acp.md`.
     fn pause<'a>(
         &'a self,
         handle: &'a RunHandle,
@@ -2214,7 +2214,7 @@ where
     ) -> Result<RunCommandOutcome, RunError> {
         let session_id = request.session_id;
         match self.read_folded(session_id).await {
-            Ok(folded) => return self.replay_start(&request, folded),
+            Ok(folded) => return self.replay_start(&request, folded).await,
             Err(RunError::Store(StoreError::NotFound)) => {}
             Err(error) => return Err(error),
         }
@@ -2253,10 +2253,14 @@ where
             observed_at: self.clock.now(),
             pruned_receipts: Vec::new(),
         };
-        match self
+        let liveness = self.reserve_admission(run_id, lease);
+        let appended = self
             .store
-            .compare_and_append_run(&session_id, None, transaction)?
-        {
+            .compare_and_append_run(&session_id, None, transaction);
+        if !matches!(&appended, Ok(RunAppend::Committed { .. })) {
+            self.finish_live_lease(run_id, lease, None);
+        }
+        match appended? {
             RunAppend::Committed { revision } => {
                 if revision != RunRevision::new(1) {
                     return Err(RunError::Integrity {
@@ -2291,11 +2295,12 @@ where
                     lease,
                     bindings,
                     mode,
+                    liveness,
                 )))
             }
             RunAppend::Conflict { .. } => {
                 let folded = self.read_folded(session_id).await?;
-                self.replay_start(&request, folded)
+                self.replay_start(&request, folded).await
             }
             RunAppend::CommittedDurabilityUncertain { diagnostic } => {
                 Err(RunError::PublishedDurabilityUncertain { run_id, diagnostic })
@@ -2309,7 +2314,7 @@ where
         bindings: RunExecutionBindings,
     ) -> Result<RunCommandOutcome, RunError> {
         let folded = self.read_exact(request.run_id).await?;
-        if let Some(outcome) = self.continuation_guard(&request, &folded)? {
+        if let Some(outcome) = self.continuation_guard(&request, &folded).await? {
             return Ok(outcome);
         }
         let writer = self
@@ -2322,7 +2327,7 @@ where
                 run_id: request.run_id,
             });
         }
-        if let Some(outcome) = self.continuation_guard(&request, &folded)? {
+        if let Some(outcome) = self.continuation_guard(&request, &folded).await? {
             return Ok(outcome);
         }
 
@@ -2381,11 +2386,16 @@ where
             observed_at: self.clock.now(),
             pruned_receipts: Vec::new(),
         };
+        let liveness = self.reserve_admission(request.run_id, lease);
         let appended = writer.writer.compare_and_append_run(
             &request.run_id.session_id,
             Some(folded.snapshot.revision),
             transaction,
-        )?;
+        );
+        if !matches!(&appended, Ok(RunAppend::Committed { .. })) {
+            self.finish_live_lease(request.run_id, lease, None);
+        }
+        let appended = appended?;
         drop(journal);
         drop(writer.writer);
         match appended {
@@ -2422,12 +2432,13 @@ where
                     lease,
                     bindings,
                     mode,
+                    liveness,
                 )))
             }
             RunAppend::Conflict { .. } => {
                 let winner = self.read_exact(request.run_id).await?;
                 if let Some(receipt) = self.retained_receipt(&winner, request.request_id) {
-                    self.replay_receipt(&request.digest, receipt, &winner)
+                    self.replay_receipt(&request.digest, receipt, &winner).await
                 } else {
                     Err(RunError::StaleRevision {
                         expected: request.expected_revision,
@@ -2444,7 +2455,7 @@ where
         }
     }
 
-    fn continuation_guard(
+    async fn continuation_guard(
         &self,
         request: &ContinueRequest,
         folded: &FoldedRun,
@@ -2452,6 +2463,7 @@ where
         if let Some(receipt) = self.retained_receipt(folded, request.request_id) {
             return self
                 .replay_receipt(&request.digest, receipt, folded)
+                .await
                 .map(Some);
         }
         if folded.snapshot.revision != request.expected_revision {
@@ -2735,32 +2747,36 @@ where
         ) {
             let lease = folded.last_lease()?;
             return Ok(RunRecoveryOutcome::Observed(
-                self.observation(&folded, lease),
+                self.observation(&folded, lease).await?,
             ));
         }
         let lease = folded.active_lease()?;
-        let live_execution = {
-            let mut live = self.live.lock().expect("run live state");
-            let key = (run_id, lease);
-            let liveness = live.executions.get(&key).and_then(Weak::upgrade);
-            if liveness.is_none() {
-                live.executions.remove(&key);
-            }
-            liveness
-        };
-        if let Some(_liveness) = live_execution {
+        let Some(liveness) = self.try_claim_execution(run_id, lease) else {
             return Ok(RunRecoveryOutcome::Observed(
-                self.observation(&folded, lease),
+                self.observation(&folded, lease).await?,
+            ));
+        };
+        // A settlement may have won between the read and the claim.
+        let current = self.read_exact(run_id).await?;
+        if current.active_lease().ok() != Some(lease) {
+            self.finish_live_lease(
+                run_id,
+                lease,
+                Some(Self::snapshot_for_lease(&current, lease)),
+            );
+            return Ok(RunRecoveryOutcome::Observed(
+                self.observation(&current, lease).await?,
             ));
         }
         match self.executor.recover(&run_id).await? {
             RecoveryEvidence::Running(handle) => {
                 self.bind_handle(run_id, &handle)?;
                 Ok(RunRecoveryOutcome::Reattached(self.reattachment(
-                    folded.snapshot,
+                    current.snapshot,
                     lease,
                     handle,
                     bindings,
+                    liveness,
                 )))
             }
             RecoveryEvidence::Terminal => {
@@ -2807,26 +2823,54 @@ where
         }
     }
 
+    fn try_claim_execution(
+        &self,
+        run_id: RunId,
+        lease: TurnLease,
+    ) -> Option<Arc<ExecutionLiveness>> {
+        let mut live = self.live.lock().expect("run live state");
+        let entry = live.executions.entry((run_id, lease)).or_default();
+        if entry.upgrade().is_some() {
+            return None;
+        }
+        let liveness = Arc::new(ExecutionLiveness);
+        *entry = Arc::downgrade(&liveness);
+        Some(liveness)
+    }
+
+    fn reserve_admission(&self, run_id: RunId, lease: TurnLease) -> Arc<ExecutionLiveness> {
+        self.try_claim_execution(run_id, lease)
+            .expect("new lease has a unique identity")
+    }
+
+    fn subscription_cell(
+        &self,
+        snapshot: &RunSnapshot,
+        lease: TurnLease,
+    ) -> Arc<Mutex<SubscriptionState>> {
+        let mut live = self.live.lock().expect("run live state");
+        Arc::clone(
+            live.subscriptions
+                .entry((snapshot.run_id, lease))
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(SubscriptionState {
+                        snapshot: snapshot.clone(),
+                        complete: false,
+                        wakers: Vec::new(),
+                    }))
+                }),
+        )
+    }
+
     fn admission(
         &self,
         snapshot: RunSnapshot,
         lease: TurnLease,
         bindings: RunExecutionBindings,
         mode: ExecutionMode,
+        liveness: Arc<ExecutionLiveness>,
     ) -> RunAdmission {
-        let state = Arc::new(Mutex::new(SubscriptionState {
-            snapshot: snapshot.clone(),
-            complete: false,
-            wakers: Vec::new(),
-        }));
-        let liveness = Arc::new(ExecutionLiveness);
-        {
-            let mut live = self.live.lock().expect("run live state");
-            live.subscriptions
-                .insert((snapshot.run_id, lease), Arc::clone(&state));
-            live.executions
-                .insert((snapshot.run_id, lease), Arc::downgrade(&liveness));
-        }
+        let state = self.subscription_cell(&snapshot, lease);
         let cancel_key = self.cancel_key(&snapshot, lease);
         RunAdmission {
             snapshot: snapshot.clone(),
@@ -2851,20 +2895,9 @@ where
         lease: TurnLease,
         handle: RunHandle,
         bindings: RunExecutionBindings,
+        liveness: Arc<ExecutionLiveness>,
     ) -> RunReattachment {
-        let state = Arc::new(Mutex::new(SubscriptionState {
-            snapshot: snapshot.clone(),
-            complete: false,
-            wakers: Vec::new(),
-        }));
-        let liveness = Arc::new(ExecutionLiveness);
-        {
-            let mut live = self.live.lock().expect("run live state");
-            live.subscriptions
-                .insert((snapshot.run_id, lease), Arc::clone(&state));
-            live.executions
-                .insert((snapshot.run_id, lease), Arc::downgrade(&liveness));
-        }
+        let state = self.subscription_cell(&snapshot, lease);
         RunReattachment {
             cancel_key: self.cancel_key(&snapshot, lease),
             snapshot: snapshot.clone(),
@@ -2914,15 +2947,17 @@ where
         lease: TurnLease,
         handle: &RunHandle,
     ) -> Result<(), RunError> {
-        if self.read_exact(run_id).await?.snapshot.status != RunStatus::Cancelling {
+        let folded = self.read_exact(run_id).await?;
+        if folded.snapshot.status != RunStatus::Cancelling
+            || folded.active_lease().ok() != Some(lease)
+        {
             return Ok(());
         }
-        let claimed = self
-            .live
-            .lock()
-            .expect("run live state")
-            .interrupted
-            .insert((run_id, lease));
+        let claimed = {
+            let mut live = self.live.lock().expect("run live state");
+            live.executions.contains_key(&(run_id, lease))
+                && live.interrupted.insert((run_id, lease))
+        };
         if !claimed {
             return Ok(());
         }
@@ -2963,63 +2998,57 @@ where
         self.settle(run_id, lease, settlement).await?;
         let folded = self.read_exact(run_id).await?;
         Ok(RunRecoveryOutcome::Observed(
-            self.observation(&folded, lease),
+            self.observation(&folded, lease).await?,
         ))
     }
 
-    fn observation(&self, folded: &FoldedRun, lease: TurnLease) -> RunObservation {
-        self.observation_of(folded, folded.snapshot.clone(), lease)
-    }
-
-    /// The observation a retained receipt deserves: the run as it was when
-    /// *that* receipt settled.
-    ///
-    /// A replay is an answer to a request that already happened, so answering
-    /// it from the current snapshot reports whatever turn ran most recently.
-    /// That is latent today only because the ACP adapter remembers one command
-    /// and so never replays anything older; widening that window without this
-    /// would make a stale answer reachable.
-    fn replayed_observation(
+    async fn observation(
         &self,
         folded: &FoldedRun,
-        receipt: &AdmissionReceipt,
-    ) -> RunObservation {
+        lease: TurnLease,
+    ) -> Result<RunObservation, RunError> {
+        let snapshot = Self::snapshot_for_lease(folded, lease);
+        let state = if folded.active_lease().ok() == Some(lease) {
+            let state = self.subscription_cell(&snapshot, lease);
+            let current = self.read_exact(snapshot.run_id).await?;
+            if current.active_lease().ok() != Some(lease) {
+                self.finish_live_lease(
+                    snapshot.run_id,
+                    lease,
+                    Some(Self::snapshot_for_lease(&current, lease)),
+                );
+            }
+            state
+        } else {
+            Arc::new(Mutex::new(SubscriptionState {
+                snapshot: snapshot.clone(),
+                complete: true,
+                wakers: Vec::new(),
+            }))
+        };
+        Ok(RunObservation {
+            snapshot,
+            subscription: RunSubscription { state },
+        })
+    }
+
+    // Replay the settlement of this lease, not the most recent turn of the run.
+    fn snapshot_for_lease(folded: &FoldedRun, lease: TurnLease) -> RunSnapshot {
         let mut snapshot = folded.snapshot.clone();
-        if let Some(settled) = receipt.settled {
+        if let Some(receipt) = folded
+            .admissions
+            .iter()
+            .find(|receipt| receipt.lease == lease)
+            && let Some(settled) = receipt.settled
+        {
             snapshot.revision = settled.revision;
             snapshot.status = settled.status;
             snapshot.settlement = receipt.settlement.clone();
         }
-        self.observation_of(folded, snapshot, receipt.lease)
+        snapshot
     }
 
-    fn observation_of(
-        &self,
-        folded: &FoldedRun,
-        snapshot: RunSnapshot,
-        lease: TurnLease,
-    ) -> RunObservation {
-        let state = self
-            .live
-            .lock()
-            .expect("run live state")
-            .subscriptions
-            .get(&(snapshot.run_id, lease))
-            .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(Mutex::new(SubscriptionState {
-                    snapshot: snapshot.clone(),
-                    complete: folded.active.is_none_or(|active| active.lease != lease),
-                    wakers: Vec::new(),
-                }))
-            });
-        RunObservation {
-            snapshot,
-            subscription: RunSubscription { state },
-        }
-    }
-
-    fn replay_start(
+    async fn replay_start(
         &self,
         request: &StartRequest,
         folded: FoldedRun,
@@ -3072,11 +3101,11 @@ where
             });
         }
         Ok(RunCommandOutcome::Replayed(
-            self.replayed_observation(&folded, receipt),
+            self.observation(&folded, receipt.lease).await?,
         ))
     }
 
-    fn replay_receipt(
+    async fn replay_receipt(
         &self,
         digest: &RequestDigest,
         receipt: &AdmissionReceipt,
@@ -3088,7 +3117,7 @@ where
             });
         }
         Ok(RunCommandOutcome::Replayed(
-            self.replayed_observation(folded, receipt),
+            self.observation(folded, receipt.lease).await?,
         ))
     }
 
@@ -3109,6 +3138,7 @@ where
                     run_id: request.run_id,
                 });
             }
+            self.deliver_cancel(&folded, lease).await?;
             return Ok(folded.snapshot);
         }
         if folded.snapshot.revision != request.expected_revision {
@@ -3155,18 +3185,7 @@ where
             transaction,
         )? {
             RunAppend::Committed { revision } => {
-                let handle = {
-                    self.live
-                        .lock()
-                        .expect("run live state")
-                        .handles
-                        .get(&request.run_id)
-                        .cloned()
-                };
-                if let Some(handle) = handle {
-                    self.interrupt_if_cancelling(request.run_id, active.lease, &handle)
-                        .await?;
-                }
+                self.deliver_cancel(&folded, active.lease).await?;
                 Ok(RunSnapshot {
                     run_id: request.run_id,
                     origin: folded.snapshot.origin,
@@ -3179,13 +3198,11 @@ where
             }
             RunAppend::Conflict { .. } => {
                 let winner = self.read_exact(request.run_id).await?;
-                if winner
-                    .cancel_receipt(request.request_id)
-                    .is_some_and(|(digest, lease)| {
-                        digest == &request.digest
-                            && required_lease.is_none_or(|required| required == lease)
-                    })
+                if let Some((digest, lease)) = winner.cancel_receipt(request.request_id)
+                    && digest == &request.digest
+                    && required_lease.is_none_or(|required| required == lease)
                 {
+                    self.deliver_cancel(&winner, lease).await?;
                     return Ok(winner.snapshot);
                 }
                 Err(RunError::StaleRevision {
@@ -3200,6 +3217,24 @@ where
                 })
             }
         }
+    }
+
+    async fn deliver_cancel(&self, folded: &FoldedRun, lease: TurnLease) -> Result<(), RunError> {
+        if folded.active_lease().ok() != Some(lease) {
+            return Ok(());
+        }
+        let run_id = folded.snapshot.run_id;
+        let handle = self
+            .live
+            .lock()
+            .expect("run live state")
+            .handles
+            .get(&run_id)
+            .cloned();
+        if let Some(handle) = handle {
+            self.interrupt_if_cancelling(run_id, lease, &handle).await?;
+        }
+        Ok(())
     }
 
     async fn settle(
@@ -3218,19 +3253,9 @@ where
                     .and_then(|receipt| receipt.settlement.as_ref())
                 {
                     if recorded == &settlement {
-                        let subscription = {
-                            let mut live = self.live.lock().expect("run live state");
-                            live.executions.remove(&(run_id, lease));
-                            live.subscriptions.get(&(run_id, lease)).cloned()
-                        };
-                        if let Some(subscription) = subscription {
-                            Self::publish_subscription(
-                                &subscription,
-                                folded.snapshot.clone(),
-                                true,
-                            );
-                        }
-                        return Ok(folded.snapshot);
+                        let snapshot = Self::snapshot_for_lease(&folded, lease);
+                        self.finish_live_lease(run_id, lease, Some(snapshot.clone()));
+                        return Ok(snapshot);
                     }
                     return Err(RunError::Integrity {
                         message: "one lease has conflicting settlements".to_owned(),
@@ -3270,14 +3295,7 @@ where
                         status,
                         settlement: Some(settlement.clone()),
                     };
-                    let subscription = {
-                        let mut live = self.live.lock().expect("run live state");
-                        live.executions.remove(&(run_id, lease));
-                        live.subscriptions.get(&(run_id, lease)).cloned()
-                    };
-                    if let Some(subscription) = subscription {
-                        Self::publish_subscription(&subscription, snapshot.clone(), true);
-                    }
+                    self.finish_live_lease(run_id, lease, Some(snapshot.clone()));
                     return Ok(snapshot);
                 }
                 RunAppend::Conflict { .. } => continue,
@@ -3297,14 +3315,7 @@ where
                             diagnostic: Some(diagnostic.clone()),
                         }),
                     };
-                    let subscription = {
-                        let mut live = self.live.lock().expect("run live state");
-                        live.executions.remove(&(run_id, lease));
-                        live.subscriptions.get(&(run_id, lease)).cloned()
-                    };
-                    if let Some(subscription) = subscription {
-                        Self::publish_subscription(&subscription, snapshot, true);
-                    }
+                    self.finish_live_lease(run_id, lease, Some(snapshot));
                     return Err(RunError::PublishedDurabilityUncertain { run_id, diagnostic });
                 }
             }
@@ -3346,6 +3357,8 @@ where
         Self::read_folded_from(self.store.as_ref(), session).await
     }
 
+    // O(all session entries): replays the authoritative stream and retains only
+    // run transactions. No receipt index or second persistence path is consulted.
     async fn read_folded_from(
         store: &dyn SessionStore,
         session: SessionId,
@@ -3399,15 +3412,20 @@ where
             .clone()
     }
 
-    fn publish_subscription(
-        state: &Arc<Mutex<SubscriptionState>>,
-        snapshot: RunSnapshot,
-        complete: bool,
-    ) {
+    fn finish_live_lease(&self, run_id: RunId, lease: TurnLease, snapshot: Option<RunSnapshot>) {
+        let state = {
+            let mut live = self.live.lock().expect("run live state");
+            live.executions.remove(&(run_id, lease));
+            live.interrupted.remove(&(run_id, lease));
+            live.subscriptions.remove(&(run_id, lease))
+        };
+        let (Some(state), Some(snapshot)) = (state, snapshot) else {
+            return;
+        };
         let wakers = {
             let mut state = state.lock().expect("run subscription");
             state.snapshot = snapshot;
-            state.complete = complete;
+            state.complete = true;
             std::mem::take(&mut state.wakers)
         };
         for waker in wakers {
@@ -3419,6 +3437,7 @@ where
         let mut live = self.live.lock().expect("run live state");
         live.executions.remove(&(run_id, lease));
         live.subscriptions.remove(&(run_id, lease));
+        live.interrupted.remove(&(run_id, lease));
         live.handles.remove(&run_id);
     }
 }

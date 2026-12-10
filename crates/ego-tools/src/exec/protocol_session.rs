@@ -215,7 +215,7 @@ pub fn start_protocol_session(
     })
 }
 
-// Same launch policy as run_protocol_child: native argv, no shell expansion.
+// Launch native argv without shell expansion.
 fn validate_request(
     request: &SecretChildRequest,
     max_frame: usize,

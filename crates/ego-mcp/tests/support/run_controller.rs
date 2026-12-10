@@ -1,34 +1,29 @@
 //! Minimal deterministic RunController adapters for the MCP contract tests.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Poll, Waker};
 use std::{future::Future, pin::Pin};
 
 use futures::future::{self, BoxFuture};
-use futures::stream::{self, BoxStream};
 
 use ego_core::compact::{
     CompactionCommand, CompactionFuture, CompactionReceipt, CompactionTransitionError,
     CompactionTransitionRequest,
 };
 use ego_core::config::ModelRef;
-use ego_core::event::domain::DomainEvent;
 use ego_core::event::id::{Seq, SessionId};
-use ego_core::event::time::{Clock, Timestamp};
 use ego_core::evidence::{EvidenceError, EvidenceWrite};
 use ego_core::generator::capabilities::ModelCapabilities;
 use ego_core::run::{
-    DeniedBy, EventSinkFactory, IdSource, RequestId, RunAppend, RunAttachment, RunController,
+    DeniedBy, EventSinkFactory, IdSource, RequestId, RunAttachment, RunController,
     RunExecutionBindings, RunExecutor, RunExecutorError, RunFuture, RunHandle, RunId,
-    RunPreparation, RunPrepared, RunRetention, RunRevision, RunRoot, RunSelections, RunSettlement,
-    RunTransaction,
+    RunPreparation, RunPrepared, RunRetention, RunRoot, RunSelections, RunSettlement,
 };
 use ego_core::session::TargetPublication;
+pub use ego_test_support::fixed_clock::FixedClock;
 
 use ego_core::sink::{EventSink, NullSink};
-use ego_core::store::session_store::{SessionEntry, SessionMeta, SessionStore, StoreError};
 use ego_mcp::{
     McpError, McpFuture, McpRunBindingsBuilder, McpRunExecutionSpawner, McpRunResourceReader,
     McpRunResourceRequest, McpRunRootResolver, McpRunServerPorts, McpServerToolCall,
@@ -36,8 +31,7 @@ use ego_mcp::{
 };
 use serde_json::{Map, json};
 
-#[path = "../../../ego-core/tests/support/session_writer.rs"]
-mod session_writer;
+pub use ego_test_support::memory_session_store::MemorySessionStore;
 
 pub const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/mcp-run-controller");
 
@@ -49,102 +43,6 @@ fn invalid_error() -> McpError {
     match McpServerToolCall::new(String::new(), Map::new(), None) {
         Ok(_) => panic!("invalid fixture call unexpectedly succeeded"),
         Err(error) => error,
-    }
-}
-
-#[derive(Default)]
-pub struct SessionStoreFixture {
-    writers: Mutex<BTreeSet<SessionId>>,
-    entries: Mutex<BTreeMap<SessionId, Vec<SessionEntry>>>,
-}
-
-impl SessionStore for SessionStoreFixture {
-    fn open_writer_lease(
-        &self,
-        id: &SessionId,
-        _: Timestamp,
-    ) -> Result<ego_core::store::session_store::SessionWriterLease<'_>, StoreError> {
-        session_writer::open(self, &self.writers, *id)
-    }
-
-    fn append(&self, id: &SessionId, event: &DomainEvent) -> Result<(), StoreError> {
-        self.entries
-            .lock()
-            .expect("entries")
-            .entry(*id)
-            .or_default()
-            .push(SessionEntry::Event(event.clone()));
-        Ok(())
-    }
-
-    fn read(
-        &self,
-        id: &SessionId,
-    ) -> Result<BoxStream<'static, Result<SessionEntry, StoreError>>, StoreError> {
-        let entries = self
-            .entries
-            .lock()
-            .expect("entries")
-            .get(id)
-            .cloned()
-            .ok_or(StoreError::NotFound)?;
-        Ok(Box::pin(stream::iter(
-            entries.into_iter().map(Ok::<_, StoreError>),
-        )))
-    }
-
-    fn list(&self) -> Result<Vec<SessionMeta>, StoreError> {
-        Ok(self
-            .entries
-            .lock()
-            .expect("entries")
-            .keys()
-            .map(|id| SessionMeta {
-                profiles: Default::default(),
-                id: *id,
-                workspace_root: PathBuf::from("/workspace"),
-                model: None,
-                created: Timestamp::EPOCH,
-                updated: Timestamp::EPOCH,
-                title: None,
-                summary: None,
-                summary_failures: 0,
-                lineage: None,
-            })
-            .collect())
-    }
-
-    fn compare_and_append_run(
-        &self,
-        session: &SessionId,
-        expected_revision: Option<RunRevision>,
-        transaction: RunTransaction,
-    ) -> Result<RunAppend, StoreError> {
-        let mut entries = self.entries.lock().expect("entries");
-        let current = entries.get(session).and_then(|items| {
-            items.iter().rev().find_map(|entry| match entry {
-                SessionEntry::RunTransaction(tx) => Some(tx.revision()),
-                SessionEntry::Event(_) => None,
-                SessionEntry::Evidence(_)
-                | SessionEntry::NoticeDelivered(_)
-                | SessionEntry::ModelSelected(_) => None,
-            })
-        });
-        if current != expected_revision {
-            return Ok(current.map_or(
-                RunAppend::Conflict {
-                    actual: RunRevision::new(0),
-                },
-                |actual| RunAppend::Conflict { actual },
-            ));
-        }
-        entries
-            .entry(*session)
-            .or_default()
-            .push(SessionEntry::RunTransaction(transaction));
-        Ok(RunAppend::Committed {
-            revision: current.map_or_else(|| RunRevision::new(1), RunRevision::next),
-        })
     }
 }
 
@@ -390,14 +288,6 @@ impl RunExecutor for ExecutorFixture {
 }
 
 #[derive(Default)]
-pub struct ClockFixture;
-impl Clock for ClockFixture {
-    fn now(&self) -> Timestamp {
-        Timestamp::EPOCH
-    }
-}
-
-#[derive(Default)]
 pub struct IdFixture {
     next: Mutex<u128>,
 }
@@ -417,22 +307,22 @@ impl EventSinkFactory for SinkFixture {
     }
 }
 
-pub type Controller = RunController<SessionStoreFixture, ExecutorFixture, ClockFixture, IdFixture>;
+pub type Controller = RunController<MemorySessionStore, ExecutorFixture, FixedClock, IdFixture>;
 
 pub fn controller() -> (Arc<Controller>, Arc<ExecutorFixture>) {
-    let store = Arc::new(SessionStoreFixture::default());
+    let store = Arc::new(MemorySessionStore::default());
     let executor = Arc::new(ExecutorFixture::default());
     (controller_from(store, executor.clone()), executor)
 }
 
 pub fn controller_from(
-    store: Arc<SessionStoreFixture>,
+    store: Arc<MemorySessionStore>,
     executor: Arc<ExecutorFixture>,
 ) -> Arc<Controller> {
     Arc::new(RunController::new(
         store,
         executor.clone(),
-        Arc::new(ClockFixture),
+        Arc::new(FixedClock::default()),
         Arc::new(IdFixture::default()),
         RunRetention::new(std::num::NonZeroUsize::new(2).expect("retention")).expect("retention"),
     ))

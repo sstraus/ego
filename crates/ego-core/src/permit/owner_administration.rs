@@ -152,7 +152,34 @@ fn is_assignment(word: &str) -> bool {
 }
 
 fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
+    word.rsplit(std::path::is_separator).next().unwrap_or(word)
+}
+
+// Catches: the backslashes in a native executable path hide an ego mutation
+// from the owner-administration floor even though bare ego.exe is recognized.
+#[cfg(all(test, windows))]
+#[test]
+fn direct_windows_paths_cannot_hide_owner_administration() {
+    for program in [
+        r"C:/t\x86_64-pc-windows-msvc\debug\ego.exe",
+        r"C:\t\x86_64-pc-windows-msvc\debug\ego.exe",
+        r"\\?\C:\t\x86_64-pc-windows-msvc\debug\ego.exe",
+    ] {
+        for (verb, expected) in [("add", true), ("ls", false)] {
+            let spec = SpawnSpec::new(
+                vec![program.into(), "roots".into(), verb.into()],
+                None,
+                None,
+                super::EnvPolicy::Inherited,
+            )
+            .unwrap();
+            assert_eq!(
+                is_owner_administration(&spec),
+                expected,
+                "{program} roots {verb}"
+            );
+        }
+    }
 }
 
 /// `ego`, a versioned copy such as `ego-0.4.3` or `ego.previous`, in any letter case

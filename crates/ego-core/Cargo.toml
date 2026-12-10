@@ -9,10 +9,14 @@ publish.workspace = true
 # ARCHITECTURE.md §2: ego-core opens no sockets and no files.
 # reqwest / rusqlite / rmcp are forbidden here — enforced by this manifest,
 # not by discipline.
+[features]
+test-support = []
+
 [dependencies]
 base64 = "0.22.1"
 tree-sitter = "0.25.10"
 tree-sitter-bash = "0.25"
+event-listener = "5.4.2"
 futures = "0.3.34"
 # `net(...)` host normalisation to A-labels (same ADR, §5): an ID that differed
 # by how an editor encoded a character would not be revocable from a config
@@ -38,12 +42,12 @@ sha2 = "0.10.9"
 # so serde_json is a normal dependency rather than a dev-dependency. It is a
 # pure data format: no sockets, no files. raw_value is what lets the codec
 # checksum a payload's literal on-line bytes instead of a re-serialisation.
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error = "0.1.20"
-toml = "1.1.4"
+toml.workspace = true
 tracing = "0.1.44"
 url = "2.5.9"
-uuid = { version = "1.24.1", features = ["v7", "serde"] }
+uuid = { workspace = true, features = ["v7", "serde"] }
 # Remote skill frontmatter (SEP-2640) is compared field by field with the
 # listed entry. Pure parsing: no sockets, no files.
 yaml-rust2.workspace = true
@@ -51,8 +55,10 @@ xxhash-rust = { version = "0.8.18", features = ["xxh64"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
-ego-ai = { path = "../ego-ai" }
-ego-tools = { path = "../ego-tools" }
+ego-test-support.workspace = true
+ego-core = { workspace = true, features = ["test-support"] }
+ego-ai.workspace = true
+ego-tools.workspace = true
 bytes = "1.10"
 trybuild = "1.0.121"
 

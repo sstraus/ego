@@ -13,6 +13,12 @@ fn whitespace_only_busy_composer_keeps_draft_and_history() {
 }
 
 fn whitespace_only_composer(busy: bool) {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_lock = paste_lock.write().expect("own native text pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let (first, gate) = gated_paced_line("BLANK-526-RUNNING");
     let stub = Stub::start(Plan {
         completions: if busy {
@@ -63,16 +69,26 @@ fn whitespace_only_composer(busy: bool) {
 
     // Paste preserves tabs and blank lines instead of invoking editor bindings.
     let blank = "  \t\n\n\u{2003}";
+    #[cfg(windows)]
+    {
+        let pasted = output.len();
+        paste.paste(&mut input, blank);
+        // Clipboard reads cross the driver boundary. The last pasted glyph
+        // must paint before Enter is allowed to overtake that insertion.
+        until_from(&reader, &mut output, pasted, "\u{2003}".as_bytes());
+    }
+    #[cfg(not(windows))]
     input
-        .write_all(format!("\x1b[200~{blank}\x1b[201~\r").as_bytes())
+        .write_all(format!("\x1b[200~{blank}\x1b[201~").as_bytes())
         .unwrap();
+    input.write_all(b"\r").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let requests_after_blank = stub.generations().len();
     let valid_start = output.len();
     input.write_all(b"BLANK-526-VALID\r").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     if busy {
         gate.release();
     }
@@ -84,7 +100,7 @@ fn whitespace_only_composer(busy: bool) {
     // multiline buffer end before appending the observable recall suffix.
     input.write_all(b"\x1b[A\x1b[A\x1b>").unwrap();
     input.flush().unwrap();
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let recall_start = output.len();
     input.write_all(b"-RECALL\r").unwrap();
     input.flush().unwrap();
@@ -100,7 +116,13 @@ fn whitespace_only_composer(busy: bool) {
     assert_eq!(
         count_exact_strings(&generations[1]["messages"], &expected),
         1,
-        "blank Enter must preserve the composer for the next real submission"
+        "blank Enter must preserve the composer for the next real submission; user messages: {:?}",
+        generations[1]["messages"]
+            .as_array()
+            .expect("provider messages")
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .collect::<Vec<_>>()
     );
     // Use an explicit previous user prompt: startup trust answers may also
     // be in editor history, so the oldest entry is not an empty-history oracle.

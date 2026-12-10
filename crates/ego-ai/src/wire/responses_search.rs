@@ -65,14 +65,7 @@ impl SearchItems {
         if !done {
             return false;
         }
-        let cited_message = item["type"] == "message"
-            && item["content"].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["annotations"]
-                        .as_array()
-                        .is_some_and(|annotations| !annotations.is_empty())
-                })
-            });
+        let cited_message = item["type"] == "message" && has_annotations(item);
         if !search && !cited_message {
             return false;
         }
@@ -103,18 +96,7 @@ impl SearchItems {
                 .unwrap_or_else(|| format!("search-{}", self.searches.len()));
             out.push(AiEvent::WebSearch { call_id, query });
         }
-        for part in item["content"].as_array().into_iter().flatten() {
-            for citation in part["annotations"].as_array().into_iter().flatten() {
-                if citation["type"] == "url_citation"
-                    && let Some(url) = citation["url"].as_str()
-                {
-                    out.push(AiEvent::Citation {
-                        url: url.into(),
-                        title: citation["title"].as_str().unwrap_or(url).into(),
-                    });
-                }
-            }
-        }
+        emit_annotations(item, out);
         out.push(AiEvent::ProviderContent {
             state: ReasoningState {
                 connection: None,
@@ -124,6 +106,31 @@ impl SearchItems {
             visible: cited_message,
         });
         false
+    }
+}
+
+pub(super) fn has_annotations(item: &Value) -> bool {
+    item["content"].as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["annotations"]
+                .as_array()
+                .is_some_and(|annotations| !annotations.is_empty())
+        })
+    })
+}
+
+pub(super) fn emit_annotations(item: &Value, out: &mut Vec<AiEvent>) {
+    for part in item["content"].as_array().into_iter().flatten() {
+        for citation in part["annotations"].as_array().into_iter().flatten() {
+            if citation["type"] == "url_citation"
+                && let Some(url) = citation["url"].as_str()
+            {
+                out.push(AiEvent::Citation {
+                    url: url.into(),
+                    title: citation["title"].as_str().unwrap_or(url).into(),
+                });
+            }
+        }
     }
 }
 

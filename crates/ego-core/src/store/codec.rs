@@ -28,12 +28,15 @@ use crate::event::id::{Seq, SessionId};
 use crate::event::time::Timestamp;
 
 /// The codec version written into every session's header line, and — since
-/// `docs/internals/decisions/2026-08-21-a-header-the-repair-must-not-delete.md` §3 —
+/// `ARCHITECTURE.md` —
 /// actually compared when one is read.
 ///
+/// v13 stops writing durable assistant chunks and always writes usage
+/// attribution, error classification, and complete judge inputs.
 /// v12 binds hook plans, starts, and settlements to explicit descriptor and
 /// activation identities, and makes admitted skill-hook snapshots sufficient
-/// for resume. It has no compatibility reader. v11 gives every durable
+/// for resume. ego 0.5.0 shipped v12, so this build still reads it — see
+/// [`OLDEST_READABLE_CODEC_VERSION`]. v11 and older have no reader. v11 gives every durable
 /// question a closed model-tool or foreign-continuation target. v10 binds
 /// every hook start and settlement to a durable real-owner lifecycle
 /// occurrence.
@@ -42,7 +45,26 @@ use crate::event::time::Timestamp;
 /// record in the single session stream. Event sequence numbers and run
 /// revisions remain semantic counters inside the payload and no longer
 /// compete for the record-order field.
-pub const CODEC_VERSION: u32 = 12;
+pub const CODEC_VERSION: u32 = 13;
+
+/// The oldest header version this build reads: v12, which ego 0.5.0 shipped.
+///
+/// One payload decoder reads both versions. A v12 log's legacy shapes decode
+/// into the current domain: an `AssistantDelta` chunk opens its message item
+/// like `AssistantMessageStarted` (the item's `AssistantMessage` carries the
+/// assembled text), and a `JudgeResponse` without its input or instructions
+/// records them as absent. A v12 `UsageUpdated` without an attempt or an
+/// `Error` without `error_kind` stays unreadable: 0.5.0 always wrote both.
+///
+/// Appending to a v12 log keeps its header: the bytes on disk are never
+/// rewritten, and every record a current build appends decodes with the same
+/// reader. ego 0.5.0 does not know record kinds added after it.
+pub const OLDEST_READABLE_CODEC_VERSION: u32 = 12;
+
+/// Whether this build reads a log whose header carries `version`.
+pub const fn is_readable_codec(version: u32) -> bool {
+    version >= OLDEST_READABLE_CODEC_VERSION && version <= CODEC_VERSION
+}
 
 /// The fixed xxhash64 seed for record checksums. Part of the codec v1
 /// contract: changing it would silently invalidate every checksum already
@@ -55,7 +77,7 @@ const CHECKSUM_SEED: u64 = 0;
 /// Named `Header` and not `HeaderV1`: [`CODEC_VERSION`] is the version, and a
 /// type suffix reading `V1` while `v` read `4` was already two numbers for one
 /// fact. There is exactly one header shape; the filesystem adapter decides
-/// whether a previous version can be migrated before current writers use it.
+/// whether the header version is supported before current writers use it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     /// The codec version this log was written with.

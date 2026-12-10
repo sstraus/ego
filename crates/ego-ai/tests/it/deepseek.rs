@@ -726,6 +726,7 @@ fn searching(tools: Vec<ToolDescriptor>, thinking: ThinkingLevel) -> GenRequest 
     req.thinking = thinking;
     req.web_search = Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(5).expect("five is not zero"),
+        used_in_turn: 0,
         allow_live_access: true,
     });
     req

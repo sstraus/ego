@@ -11,9 +11,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ego_a2a::auth::Credential;
+use ego_a2a::auth::TOKEN_VAR;
 use ego_a2a::serve::{WELL_KNOWN_AGENT_CARD_PATH, serve_on};
 use ego_core::endpoint::{Admitted, PublicBind, Requested, admit};
+use ego_listen::BearerCredential;
 use ego_listen::{ConnectionGate, ConnectionLimits};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -55,13 +56,13 @@ impl Running {
 }
 
 /// Serve `admitted`, and report the endpoint it actually got.
-async fn serving(admitted: Admitted, credential: Option<Credential>) -> Running {
+async fn serving(admitted: Admitted, credential: Option<BearerCredential>) -> Running {
     serving_with_limits(admitted, credential, ConnectionLimits::default()).await
 }
 
 async fn serving_with_limits(
     admitted: Admitted,
-    credential: Option<Credential>,
+    credential: Option<BearerCredential>,
     limits: ConnectionLimits,
 ) -> Running {
     let bound = ego_listen::bind(&admitted)
@@ -90,8 +91,8 @@ async fn listening() -> Running {
         PublicBind::Refused,
     )
     .expect("loopback is admitted");
-    let credential =
-        Credential::from_env(|_| Some(TOKEN.to_string())).expect("a non-empty token is admissible");
+    let credential = BearerCredential::from_env(TOKEN_VAR, |_| Some(TOKEN.to_string()))
+        .expect("a non-empty token is admissible");
     serving(admitted, Some(credential)).await
 }
 
@@ -373,7 +374,7 @@ async fn a_method_a2a_does_not_define_reads_as_no_such_method() {
 }
 
 #[tokio::test]
-async fn a_body_that_is_not_a_jsonrpc_envelope_is_a_parse_error() {
+async fn a_parse_error_has_an_explicit_null_id_not_an_invented_zero() {
     let running = listening().await;
     let answer = exchange(
         &running.address,
@@ -382,7 +383,9 @@ async fn a_body_that_is_not_a_jsonrpc_envelope_is_a_parse_error() {
     .await;
     running.shutdown().await;
 
-    assert_eq!(answer.json()["error"]["code"], -32700);
+    let body = answer.json();
+    assert_eq!(body["error"]["code"], -32700);
+    assert_eq!(body.get("id"), Some(&serde_json::Value::Null));
 }
 
 /// The unification, end to end: the same routes, the same card, over the
@@ -473,7 +476,7 @@ async fn an_idle_listener_shuts_down_without_aborting_its_task() {
 }
 
 #[tokio::test]
-async fn a_keepalive_connection_holds_its_gate_permit_until_disconnect() {
+async fn a_keepalive_connection_can_serve_again_before_the_next_client_takes_over() {
     let admitted = admit(
         Requested::Tcp("127.0.0.1:0".parse().unwrap()),
         PublicBind::Refused,
@@ -481,7 +484,7 @@ async fn a_keepalive_connection_holds_its_gate_permit_until_disconnect() {
     .unwrap();
     let running = serving_with_limits(
         admitted,
-        Some(Credential::from_env(|_| Some(TOKEN.to_owned())).unwrap()),
+        Some(BearerCredential::from_env(TOKEN_VAR, |_| Some(TOKEN.to_owned())).unwrap()),
         ConnectionLimits::new(1, Duration::from_secs(60), 2 * 1024 * 1024).unwrap(),
     )
     .await;
@@ -495,22 +498,15 @@ async fn a_keepalive_connection_holds_its_gate_permit_until_disconnect() {
     let second_request = request("GET", WELL_KNOWN_AGENT_CARD_PATH, Some(&bearer()), None);
     second.write_all(second_request.as_bytes()).await.unwrap();
     second.flush().await.unwrap();
-    let blocked =
-        tokio::time::timeout(Duration::from_millis(100), read_response_one(&mut second)).await;
-    assert!(
-        blocked.is_err(),
-        "the second keep-alive occupied a permit early"
-    );
-
+    let response = read_response_one(&mut second);
+    // The listener's gate contract is tested deterministically in ego-listen.
+    // Here the first HTTP connection remains usable after a complete response.
+    assert_eq!(exchange_one(&mut first, &keepalive).await.status, 200);
     drop(first);
-    let released = tokio::time::timeout(Duration::from_secs(1), async {
-        let mut raw = Vec::new();
-        second.read_to_end(&mut raw).await.unwrap();
-        raw
-    })
-    .await
-    .expect("the second connection proceeds after the first disconnects");
-    assert!(String::from_utf8_lossy(&released).starts_with("HTTP/1.1 200"));
+    let released = tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .expect("the second connection proceeds after the first disconnects");
+    assert_eq!(released.status, 200);
     running.shutdown().await;
 }
 
@@ -523,7 +519,7 @@ async fn a2a_rejects_bodies_over_one_mib_even_with_a_larger_connection_budget() 
     .unwrap();
     let running = serving_with_limits(
         admitted,
-        Some(Credential::from_env(|_| Some(TOKEN.to_owned())).unwrap()),
+        Some(BearerCredential::from_env(TOKEN_VAR, |_| Some(TOKEN.to_owned())).unwrap()),
         ConnectionLimits::new(1, Duration::from_secs(60), 2 * 1024 * 1024).unwrap(),
     )
     .await;

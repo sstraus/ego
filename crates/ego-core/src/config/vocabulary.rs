@@ -265,7 +265,9 @@ impl ManagedConfigKey {
     pub fn for_target(target: UserConfigTarget) -> &'static [Self] {
         match target {
             UserConfigTarget::Base => &Self::BASE,
-            UserConfigTarget::Profile(profile) if profile.as_str() == "ci" => &Self::CI_PROFILE,
+            UserConfigTarget::Profile(profile) if super::is_ci(Some(profile.as_str())) => {
+                &Self::CI_PROFILE
+            }
             UserConfigTarget::Profile(_) => &Self::PROFILE,
         }
     }

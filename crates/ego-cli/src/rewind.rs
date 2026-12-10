@@ -79,9 +79,6 @@ pub struct Recorded {
     pub unsaved: Vec<String>,
 }
 
-/// The builtin tools that write files through the checkpointing filesystem.
-const WRITERS: [&str; 3] = ["write", "edit", "notebook_edit"];
-
 /// Read the session's file writes, split at `boundary`.
 pub fn recorded(entries: &[SessionEntry], boundary: Seq) -> Recorded {
     let mut recorded = Recorded::default();
@@ -93,7 +90,10 @@ pub fn recorded(entries: &[SessionEntry], boundary: Seq) -> Recorded {
             continue;
         };
         match &event.kind {
-            EventKind::ToolCallStarted { name, args, .. } if WRITERS.contains(&name.as_str()) => {
+            EventKind::ToolCallStarted { name, args, .. }
+                if ego_core::tool_catalogue::by_name(name)
+                    .is_some_and(|tool| tool.legacy_rewind_writer) =>
+            {
                 if let Some(item) = event.env.item {
                     let path = serde_json::from_str::<serde_json::Value>(args)
                         .ok()
@@ -191,23 +191,25 @@ pub fn plan(
     Ok(order)
 }
 
-/// For each file, the newest checkpoint to restore: the one whose
-/// post-image must still be on disk, or the file changed outside ego.
-pub fn newest_per_file<'a>(order: &'a [String], chain: &[HistoryEntry]) -> Vec<&'a str> {
+/// Group checkpoints by file, preserving newest-first order.
+pub fn checkpoints_by_file<'a>(order: &'a [String], chain: &[HistoryEntry]) -> Vec<Vec<&'a str>> {
     let paths: HashMap<&str, &PathBuf> = chain
         .iter()
         .map(|entry| (entry.checkpoint.as_str(), &entry.path))
         .collect();
-    let mut seen = HashSet::new();
-    order
-        .iter()
-        .filter(|checkpoint| {
-            paths
-                .get(checkpoint.as_str())
-                .is_some_and(|path| seen.insert(*path))
-        })
-        .map(String::as_str)
-        .collect()
+    let mut positions = HashMap::new();
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for checkpoint in order {
+        let Some(&path) = paths.get(checkpoint.as_str()) else {
+            continue;
+        };
+        let position = *positions.entry(path).or_insert(groups.len());
+        if position == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[position].push(checkpoint.as_str());
+    }
+    groups
 }
 
 /// The files changed outside ego between two of the writes to restore.
@@ -246,6 +248,9 @@ pub fn changed_between(
 }
 
 #[cfg(test)]
+mod journal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -275,7 +280,10 @@ mod tests {
         ];
         let order = plan(&chain, &ids(&["c1"]), &ids(&["c2", "c3", "c4"])).unwrap();
         assert_eq!(order, ids(&["c4", "c3", "c2"]));
-        assert_eq!(newest_per_file(&order, &chain), vec!["c4", "c3"]);
+        assert_eq!(
+            checkpoints_by_file(&order, &chain),
+            vec![vec!["c4", "c2"], vec!["c3"]]
+        );
     }
 
     // Catches: a task child's write after the turn (in the chain, named by no

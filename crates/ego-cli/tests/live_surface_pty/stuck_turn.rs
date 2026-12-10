@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // reply closes the editor before the image draft or later input can run.
 #[test]
 fn image_staging_without_cursor_replies_keeps_the_prompt_live() {
+    #[cfg(windows)]
+    let mut paste_lock = native_paste::lock();
+    #[cfg(windows)]
+    let _paste_guard = paste_lock.write().expect("serialize native pasteboard");
+    #[cfg(windows)]
+    let mut paste = native_paste::TextPaste::new();
     let stub = Stub::start(Plan {
         completions: vec![
             Reply::Sse(text("BEFORE-IMAGE-807-COMPLETED")),
@@ -48,6 +54,9 @@ fn image_staging_without_cursor_replies_keeps_the_prompt_live() {
     until_mcp_composer_is_idle(&reader, &mut output);
     replies.store(false, Ordering::SeqCst);
     let staged = output.len();
+    #[cfg(windows)]
+    paste.paste(&mut input, path.to_str().expect("UTF-8 image fixture path"));
+    #[cfg(not(windows))]
     input
         .write_all(format!("\x1b[200~{}\x1b[201~", path.display()).as_bytes())
         .unwrap();

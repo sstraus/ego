@@ -233,8 +233,12 @@ impl SessionLogWriter for fs::File {
 
     fn append_line(&mut self, line: &[u8]) -> io::Result<()> {
         use io::Write as _;
-        self.write_all(line)?;
-        self.write_all(b"\n")
+        // Readers do not take the writer lease. Submit the record and its
+        // commit delimiter together so a normal append has no torn-tail window.
+        let mut record = Vec::with_capacity(line.len() + 1);
+        record.extend_from_slice(line);
+        record.push(b'\n');
+        self.write_all(&record)
     }
 
     fn fsync(&self) -> io::Result<()> {
@@ -253,6 +257,24 @@ pub struct FileRevision {
 }
 
 impl FileRevision {
+    /// Whether this revision can be a continuation of an already-read file.
+    pub(crate) fn may_append_to(&self, before: &Self) -> bool {
+        if self == before {
+            return true;
+        }
+        if self.length <= before.length {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.identity.0 == before.identity.0 && self.identity.1 == before.identity.1
+        }
+        #[cfg(not(unix))]
+        {
+            before.created.is_some() && self.created == before.created
+        }
+    }
+
     pub(crate) fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
         Ok(Self {
             modified: metadata.modified()?,
@@ -806,14 +828,11 @@ impl StoreIo for OsIo {
             fs::create_dir_all(parent)?;
         }
         cold_read::restore_before_write(path)?;
-        use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        file.write_all(line)?;
-        file.write_all(b"\n")?;
-        Ok(())
+        SessionLogWriter::append_line(&mut file, line)
     }
 
     fn fsync(&self, path: &Path) -> io::Result<()> {

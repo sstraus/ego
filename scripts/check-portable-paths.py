@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject personal filesystem literals in shipped source and templates, not test fixtures."""
+"""Reject personal filesystem literals in shipped source, templates, and test evidence."""
 import argparse
 import re
 import subprocess
@@ -45,6 +45,20 @@ def violations(text):
             yield text.count('\n', 0, token.start()) + 1, value[:160]
 
 
+def fixture_path_violations(root, git_ref):
+    # Synthetic homes and the captured pnpm scratch names are not user accounts.
+    neutral = re.compile(r'/Users/(?:fixture|example|operator|someone|u|x|_tmp_[0-9]+_[a-f0-9]{8})\Z')
+    matches = subprocess.run(
+        ['git', 'grep', '-InoE', '/Users/[[:alnum:]_.@-]+',
+         *([git_ref] if git_ref else []), '--', ':(glob)**/tests/**', ':(glob)**/fixtures/**'],
+        cwd=root, text=True, encoding='utf-8', stdout=subprocess.PIPE,
+    )
+    if matches.returncode not in (0, 1):
+        matches.check_returncode()
+    return [match for match in matches.stdout.splitlines()
+            if not neutral.fullmatch(match.rsplit(':', 1)[-1])]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-test', action='store_true', help='check scanner regression cases')
@@ -75,6 +89,7 @@ def main():
         text = subprocess.check_output(['git', 'show', f'{args.git_ref}:{name}'], cwd=root, text=True, encoding='utf-8') if args.git_ref else (root / path).read_text(encoding='utf-8')
         matches = violations(text) if path.suffix == '.rs' else ((number, line) for number, line in enumerate(text.splitlines(), 1) if PERSONAL.search(line))
         bad.extend(f'{name}:{line}: {value}' for line, value in matches)
+    bad.extend(fixture_path_violations(root, args.git_ref))
     if bad:
         print('\n'.join(bad))
         raise SystemExit(1)

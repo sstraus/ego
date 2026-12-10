@@ -5,17 +5,20 @@ mod backend;
 #[cfg(target_os = "linux")]
 mod bwrap;
 mod denial;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dev_roots;
 mod editor_process;
 mod identity;
 #[cfg(target_os = "linux")]
 mod landlock;
+mod lookup;
 mod maintenance;
 mod monitor;
 mod null;
 #[cfg(target_os = "macos")]
 mod pnpm;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod privacy_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod probe;
 pub(crate) mod process;
@@ -48,80 +51,11 @@ use null::NullBackend;
 
 pub use crate::store::SessionEvidenceStore;
 pub use adaptive::admit_confinement;
+#[cfg(unix)]
+pub use lookup::has_execute_permission;
+pub use lookup::{find_executable_on_path, is_executable, path_candidates, tuic_binary};
 pub use protocol_session::{ProtocolChild, start_protocol_session};
 pub use same_repository::same_repository_roots;
-
-/// Conservative setup write preview. This never constructs or launches a backend.
-/// Directory reach that overlaps operator configuration is not proposed, even on
-/// subtractive backends; Linux cannot subtract it at all.
-pub fn setup_write_root_safe(
-    directory: &std::path::Path,
-    target: &std::path::Path,
-) -> Result<bool, ProcessError> {
-    let protected = user_config::capture()?;
-    if protected
-        .iter()
-        .any(|path| path.starts_with(directory) || directory.starts_with(path))
-    {
-        return Ok(false);
-    }
-    if ["/System", "/Library", "/usr", "/bin", "/sbin", "/etc"]
-        .iter()
-        .any(|path| directory.starts_with(path))
-    {
-        return Ok(false);
-    }
-    // Setup cannot turn a control-file need into persistent directory authority.
-    for component in target.components() {
-        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            ".git" | ".codex" | ".claude" | "agents.md" | "claude.md"
-        ) {
-            return Ok(false);
-        }
-    }
-    Ok(!ego_core::config::Ruleset::is_credential_path(
-        &CanonPath::new(target),
-    ))
-}
-/// Policy-only write reach for setup, sharing Adaptive's captured floor contract.
-/// This does not construct a backend or prove a filesystem mutation will succeed.
-pub fn setup_write_reachable(
-    policy: &RunConfinement,
-    target: &CanonPath,
-) -> Result<bool, ProcessError> {
-    if !setup_write_root_safe(
-        target.as_path().parent().unwrap_or(target.as_path()),
-        target.as_path(),
-    )? {
-        return Ok(false);
-    }
-    if adaptive::floor::blocks(target.as_path(), policy) {
-        return Ok(false);
-    }
-    if policy.roots().iter().any(|root| {
-        root.access() == ego_core::permit::RootAccess::Read && target.is_or_under(root.path())
-    }) {
-        return Ok(false);
-    }
-    Ok(match policy.level() {
-        ego_core::permit::Confinement::Workspace | ego_core::permit::Confinement::Adaptive => {
-            target.is_or_under(policy.workspace())
-                || policy.roots().iter().any(|root| {
-                    root.access() == ego_core::permit::RootAccess::ReadWrite
-                        && target.is_or_under(root.path())
-                })
-                || policy.adaptive_perimeter().is_some_and(|perimeter| {
-                    perimeter
-                        .writable
-                        .iter()
-                        .any(|root| target.is_or_under(root))
-                })
-        }
-        _ => false,
-    })
-}
 
 /// Captured native executable reach only; no backend admission or subprocess.
 /// A successful answer is not proof of command policy or dependency health.
@@ -148,18 +82,38 @@ pub fn setup_exec_reachable(
         || runtime
             .iter()
             .chain(policy.exec_paths())
-            .any(|root| target.is_or_under(root)))
+            .any(|root| target.is_or_under(root))
+        || dev_roots::capture(policy.level())
+            .exec
+            .iter()
+            .any(|root| target.as_path().starts_with(root)))
 }
 
 pub use editor_process::{EditorProcessError, run_editor_process};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_private_scratch(backend: &str, path: &std::path::Path) -> Result<(), ProcessError> {
+    if !path.is_absolute() {
+        return Err(ProcessError::Backend(format!(
+            "{backend} private scratch is not absolute: {}",
+            path.display()
+        )));
+    }
+    crate::privacy::validate_private_path(path, crate::privacy::PrivatePathKind::Directory).map_err(
+        |error| {
+            ProcessError::Backend(format!(
+                "{backend} private scratch {}: {error}",
+                path.display()
+            ))
+        },
+    )
+}
+
 pub use ego_core::permit::{ProcessError, ProcessExecutor};
 #[cfg(target_os = "linux")]
 pub use landlock::dispatch_helper as dispatch_landlock_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use probe::dispatch_network_probe;
-pub use secret_child::{
-    SecretChildError, SecretChildOutput, SecretChildRequest, run_protocol_child, run_secret_child,
-};
+pub use secret_child::{SecretChildError, SecretChildOutput, SecretChildRequest, run_secret_child};
 
 pub(crate) fn runtime_handle() -> tokio::runtime::Handle {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
@@ -558,11 +512,12 @@ impl ProcessExecutor for GuardedExec {
         self.session_context().monitor_background(id, monitor)
     }
 
-    fn take_background_output(
+    fn deliver_background_output(
         &self,
         id: DetachedExecId,
-    ) -> Result<Option<ego_core::permit::DetachedExecLines>, ProcessError> {
-        self.session_context().take_background_output(id)
+        commit: &mut dyn FnMut(&ego_core::permit::DetachedExecLines) -> bool,
+    ) -> Result<bool, ProcessError> {
+        self.session_context().deliver_background_output(id, commit)
     }
 
     fn background_output_ready(&self, id: DetachedExecId) -> bool {
@@ -812,7 +767,6 @@ impl RunEffectPorts {
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn select_backend(
     policy: &RunConfinement,
     cancel: CancelToken,
@@ -820,9 +774,38 @@ async fn select_backend(
     log: &ProbeLog,
 ) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
     if policy.level() == ego_core::permit::Confinement::Off && !policy.offline() {
-        return MeasuredBackend::new(Arc::new(NullBackend), ExecCaps::empty(), None)
-            .map(|backend| (Arc::new(backend), Vec::new()));
+        return null_backend();
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        select_linux_backend(policy, cancel, limits, log).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        probe::measure_backend(probe::ProbeBackend::Seatbelt, policy, cancel, limits, log).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (cancel, limits, log);
+        null_backend()
+    }
+}
+
+fn null_backend() -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
+    MeasuredBackend::new(Arc::new(NullBackend), ExecCaps::empty(), None)
+        .map(|backend| (Arc::new(backend), Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+async fn select_linux_backend(
+    policy: &RunConfinement,
+    cancel: CancelToken,
+    limits: ExecLimits,
+    log: &ProbeLog,
+) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
+    use probe::{ProbeBackend, measure_backend};
+
     // A read-only bind mount permits execution. Landlock's read rights exclude
     // EXECUTE, so read roots must use that backend and fail closed if unavailable.
     if policy
@@ -830,9 +813,9 @@ async fn select_backend(
         .iter()
         .any(|root| root.access() == ego_core::permit::RootAccess::Read)
     {
-        return probe::landlock(policy, cancel, limits, log).await;
+        return measure_backend(ProbeBackend::Landlock, policy, cancel, limits, log).await;
     }
-    match probe::bwrap(policy, cancel.clone(), limits, log).await {
+    match measure_backend(ProbeBackend::Bwrap, policy, cancel.clone(), limits, log).await {
         Ok(selected)
             if selected
                 .0
@@ -851,38 +834,9 @@ async fn select_backend(
         Ok(_) => {}
     }
     if policy.level() == ego_core::permit::Confinement::Off {
-        return MeasuredBackend::new(Arc::new(NullBackend), ExecCaps::empty(), None)
-            .map(|backend| (Arc::new(backend), Vec::new()));
+        return null_backend();
     }
-    probe::landlock(policy, cancel, limits, log).await
-}
-
-#[cfg(target_os = "macos")]
-async fn select_backend(
-    policy: &RunConfinement,
-    cancel: CancelToken,
-    limits: ExecLimits,
-    log: &ProbeLog,
-) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
-    if policy.level() != ego_core::permit::Confinement::Off || policy.offline() {
-        return probe::seatbelt(policy, cancel, limits, log).await;
-    }
-    // Restricted platform backends plug into this private selection point.
-    // The null backend is permanent and truthful: its empty capability set
-    // admits only online `off`, and every stronger request fails above.
-    MeasuredBackend::new(Arc::new(NullBackend), ExecCaps::empty(), None)
-        .map(|backend| (Arc::new(backend), Vec::new()))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-async fn select_backend(
-    _policy: &RunConfinement,
-    _cancel: CancelToken,
-    _limits: ExecLimits,
-    _log: &ProbeLog,
-) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
-    MeasuredBackend::new(Arc::new(NullBackend), ExecCaps::empty(), None)
-        .map(|backend| (Arc::new(backend), Vec::new()))
+    measure_backend(ProbeBackend::Landlock, policy, cancel, limits, log).await
 }
 
 #[cfg(test)]
@@ -1034,17 +988,6 @@ fn update_path_field(
         hash.update(unit.to_le_bytes());
     }
     Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn update_path_field(
-    _hash: &mut Sha256,
-    _tag: &[u8],
-    _path: &std::ffi::OsStr,
-) -> Result<(), ProcessError> {
-    Err(ProcessError::Invariant(
-        "policy digest has no lossless path encoding for this platform".into(),
-    ))
 }
 
 #[cfg(test)]

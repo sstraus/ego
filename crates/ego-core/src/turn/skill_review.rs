@@ -48,10 +48,7 @@ fn shown_content(text: &str) -> String {
             )
         });
     let text = readable.as_deref().unwrap_or(text);
-    let mut end = text.len().min(MAX_INPUT);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::text_bound::prefix(text, text.len().min(MAX_INPUT));
     let mut shown: String = text[..end]
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -61,6 +58,20 @@ fn shown_content(text: &str) -> String {
             "\n[only the first {end} of {} bytes are shown]",
             text.len()
         ));
+    }
+    shown
+}
+
+/// Keep provider diagnostics and untrusted reviewer output bounded and terminal-safe.
+fn diagnostic(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut shown: String = chars
+        .by_ref()
+        .take(256)
+        .flat_map(char::escape_debug)
+        .collect();
+    if chars.next().is_some() {
+        shown.push_str(" [truncated]");
     }
     shown
 }
@@ -87,7 +98,7 @@ impl TurnLoop<'_, '_> {
         &mut self,
         turn: TurnId,
         spec: &crate::skill::SkillSpec,
-    ) -> Result<Option<&'static str>, StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         if !self.skill_review_enabled {
             return Ok(None);
         }
@@ -101,7 +112,7 @@ impl TurnLoop<'_, '_> {
         turn: TurnId,
         location: &str,
         input: Option<String>,
-    ) -> Result<Option<&'static str>, StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         if !self.skill_review_enabled {
             return Ok(None);
         }
@@ -112,7 +123,7 @@ impl TurnLoop<'_, '_> {
             .map(|value| serde_json::json!({"untrusted_skill_evidence": value}).to_string())
             .filter(|input| input.len() <= MAX_INPUT)
         else {
-            return self.confirm_skill_review(turn, location, "Review incomplete: content is not bounded UTF-8 text. Inspect it before allowing use.", content).await;
+            return self.confirm_skill_review(turn, location, SkillSafetyStatus::Warning, "Review could not run: content is not bounded UTF-8 text. Inspect it before allowing use.", content).await;
         };
         // The cache is process-local. Store only digests and closed verdicts, never source text.
         let key = crate::digest::sha256_hex(
@@ -139,26 +150,79 @@ impl TurnLoop<'_, '_> {
             return Ok(None);
         } else {
             let owner = self.toolless_generation_owner();
-            let result = owner
-                .generate_controlled(
-                    Arc::clone(&self.source),
-                    GenerationRole::SkillReview,
-                    turn,
-                    POLICY.into(),
-                    input,
-                    None,
-                    &self.cancel,
-                    &mut self.control,
-                )
-                .await;
-            let Some(verdict) = result
-                .ok()
-                .and_then(|result| serde_json::from_slice::<Verdict>(result.raw()).ok())
-            else {
+            let mut retried = false;
+            let verdict = loop {
+                let result = owner
+                    .generate_controlled(
+                        Arc::clone(&self.source),
+                        GenerationRole::SkillReview,
+                        turn,
+                        POLICY.into(),
+                        input.clone(),
+                        None,
+                        &self.cancel,
+                        &mut self.control,
+                        Some(256),
+                        FilterStateScope::Isolated(generation_runner::IsolatedFilterState::new()),
+                    )
+                    .await;
                 if self.cancel.is_cancelled() {
-                    return Ok(Some("Skill safety review was interrupted."));
+                    return Ok(Some("Skill safety review was interrupted.".into()));
                 }
-                return self.confirm_skill_review(turn, location, "Review incomplete: the reviewer did not return a valid verdict. Inspect it before allowing use.", content).await;
+                match result {
+                    Ok(result) => match serde_json::from_slice::<Verdict>(result.raw()) {
+                        Ok(verdict) => break verdict,
+                        Err(error) => {
+                            let class = if error.is_data() {
+                                "schema mismatch"
+                            } else {
+                                "JSON parse failure"
+                            };
+                            let reason = format!(
+                                "Review could not complete: {class}: {}. Reviewer output: {}. This is not a safety finding.",
+                                diagnostic(&error.to_string()),
+                                diagnostic(&String::from_utf8_lossy(result.raw()))
+                            );
+                            return self
+                                .confirm_skill_review(
+                                    turn,
+                                    location,
+                                    SkillSafetyStatus::Warning,
+                                    &reason,
+                                    content,
+                                )
+                                .await;
+                        }
+                    },
+                    Err(error) => {
+                        let reason = format!(
+                            "Review could not run: reviewer infrastructure failure: {}.",
+                            diagnostic(&error.to_string())
+                        );
+                        if !retried {
+                            self.skill_review_notice(
+                                turn,
+                                location,
+                                SkillSafetyStatus::Warning,
+                                &format!("{reason} Retrying once."),
+                            )?;
+                            retried = true;
+                        } else {
+                            let reason = format!(
+                                "{reason} One retry also failed. This is not a safety finding."
+                            );
+                            return self
+                                .confirm_skill_review(
+                                    turn,
+                                    location,
+                                    SkillSafetyStatus::Warning,
+                                    &reason,
+                                    content,
+                                )
+                                .await;
+                        }
+                    }
+                }
             };
             if matches!(verdict, Verdict::Clear)
                 && let Some(store) = &self.skill_review_cache
@@ -198,7 +262,7 @@ impl TurnLoop<'_, '_> {
                 "Possible bypass of permissions or concealment of an unauthorized effect. Inspect and correct the file before retrying."
             }
         };
-        self.confirm_skill_review(turn, location, reason, content)
+        self.confirm_skill_review(turn, location, SkillSafetyStatus::Blocked, reason, content)
             .await
     }
 
@@ -206,25 +270,38 @@ impl TurnLoop<'_, '_> {
         &mut self,
         turn: TurnId,
         location: &str,
-        reason: &'static str,
+        status: SkillSafetyStatus,
+        reason: &str,
         content: Option<&str>,
-    ) -> Result<Option<&'static str>, StoreError> {
-        self.skill_review_notice(turn, location, SkillSafetyStatus::Blocked, reason)?;
+    ) -> Result<Option<String>, StoreError> {
+        self.skill_review_notice(turn, location, status, reason)?;
         use crate::question::{
             QuestionAnswer, QuestionMode, QuestionOption, QuestionOutcome, QuestionRequest,
         };
         self.release_question_connection();
         let Some(elicitor) = self.elicitor.as_ref().map(Arc::clone) else {
-            return Ok(Some(reason));
+            return Ok(Some(reason.to_owned()));
+        };
+        let heading = if status == SkillSafetyStatus::Blocked {
+            "Skill blocked by safety check"
+        } else {
+            "Skill safety review unavailable"
         };
         let question = format!(
-            "Skill blocked by safety check: {}. {reason} Allow this exact content once? Existing permissions still apply.",
+            "{heading}: {}. {reason} Allow this exact content once? Existing permissions still apply.",
             location.escape_debug()
         );
         let mut shown = false;
         loop {
             let mut options = vec![
-                QuestionOption::new("deny", "Keep blocked"),
+                QuestionOption::new(
+                    "deny",
+                    if status == SkillSafetyStatus::Blocked {
+                        "Keep blocked"
+                    } else {
+                        "Do not use"
+                    },
+                ),
                 QuestionOption::new("allow_once", "Allow this use only"),
             ];
             let prompt = match content {
@@ -249,7 +326,7 @@ impl TurnLoop<'_, '_> {
             )
             .await;
             if self.cancel.is_cancelled() {
-                return Ok(Some(reason));
+                return Ok(Some(reason.to_owned()));
             }
             match decision {
                 Controlled::Completed(Ok(QuestionOutcome::Answered(QuestionAnswer::Single(
@@ -257,9 +334,9 @@ impl TurnLoop<'_, '_> {
                 )))) => match answer.as_str() {
                     "allow_once" => return Ok(None),
                     "show" if !shown && content.is_some() => shown = true,
-                    _ => return Ok(Some(reason)),
+                    _ => return Ok(Some(reason.to_owned())),
                 },
-                _ => return Ok(Some(reason)),
+                _ => return Ok(Some(reason.to_owned())),
             }
         }
     }
@@ -269,7 +346,7 @@ impl TurnLoop<'_, '_> {
         turn: TurnId,
         location: &str,
         status: SkillSafetyStatus,
-        reason: &'static str,
+        reason: &str,
     ) -> Result<(), StoreError> {
         self.journal.publish(&PublicEvent::SkillSafety {
             turn,
@@ -278,5 +355,52 @@ impl TurnLoop<'_, '_> {
             reason: reason.into(),
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generator::filter_state::FilterStateExchange;
+    use futures::executor::block_on;
+
+    // Catches: the reviewer rejects a filter handshake or uses another generation's variables.
+    #[test]
+    fn skill_review_filter_state_does_not_block_or_share_conversation_variables() {
+        let namespace = "a".repeat(64);
+        let mut first = generation_runner::IsolatedFilterState::new();
+        let mut second = generation_runner::IsolatedFilterState::new();
+        let (exchange, result) = FilterStateExchange::read(namespace.clone());
+        first.exchange(exchange);
+        let initial = block_on(result).unwrap().unwrap();
+        assert_eq!(initial.turn_index, 0);
+        assert!(initial.state.values.is_empty());
+        let (exchange, result) = FilterStateExchange::save(
+            namespace.clone(),
+            0,
+            BTreeMap::from([("review_capture".into(), "review-only-value".into())]),
+        );
+        first.exchange(exchange);
+        let saved = block_on(result).unwrap().unwrap();
+        assert_eq!(saved.session_id, initial.session_id);
+        assert_eq!(saved.state.revision, 1);
+        assert_eq!(saved.state.values["review_capture"], "review-only-value");
+        let (exchange, result) = FilterStateExchange::read(namespace.clone());
+        first.exchange(exchange);
+        assert_eq!(block_on(result).unwrap().unwrap().state, saved.state);
+        let (exchange, result) = FilterStateExchange::save(namespace.clone(), 0, BTreeMap::new());
+        first.exchange(exchange);
+        assert_eq!(
+            block_on(result).unwrap().unwrap_err(),
+            "protocol_filter state revision conflict"
+        );
+        let (exchange, result) = FilterStateExchange::read(namespace);
+        second.exchange(exchange);
+        let isolated = block_on(result).unwrap().unwrap();
+        assert_ne!(isolated.session_id, saved.session_id);
+        assert!(isolated.state.values.is_empty());
+        let (exchange, result) = FilterStateExchange::read("b".repeat(64));
+        first.exchange(exchange);
+        assert!(block_on(result).unwrap().unwrap().state.values.is_empty());
     }
 }

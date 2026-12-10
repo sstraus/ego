@@ -1,5 +1,7 @@
 //! Subscribe the model to new output lines of a session-owned exec.
 
+use std::sync::LazyLock;
+
 use ego_core::event::id::DetachedExecId;
 use ego_core::permit::{
     DetachedExecMonitor, GuardedIo, Op, PrepareCtx, PreparedCall, SessionProcessAction, ToolError,
@@ -19,9 +21,16 @@ pub struct ExecMonitorParams {
     /// delivers every new line.
     #[serde(default)]
     pub pattern: Option<String>,
-    /// Lines one delivery carries, from 1 to 100; omitted or null uses 20.
+    #[schemars(description = format!(
+        "Lines one delivery carries, from 1 to {}; omitted or null uses {}.",
+        DetachedExecMonitor::MAX_LINES,
+        DetachedExecMonitor::DEFAULT_LINES
+    ))]
     #[serde(default)]
     pub max_lines: Option<usize>,
+    /// Wake once if no line matches within this many milliseconds; never stops the exec.
+    #[serde(default)]
+    pub until_ms: Option<u64>,
 }
 
 impl ExecMonitorParams {
@@ -30,6 +39,7 @@ impl ExecMonitorParams {
         DetachedExecMonitor {
             pattern: self.pattern.clone(),
             max_lines: self.max_lines.unwrap_or(DetachedExecMonitor::DEFAULT_LINES),
+            until_ms: self.until_ms,
         }
     }
 }
@@ -40,11 +50,20 @@ impl TypedTool for ExecMonitorTool {
     type Params = ExecMonitorParams;
 
     fn name(&self) -> &str {
-        "exec_monitor"
+        ego_core::tool_catalogue::EXEC_MONITOR.name
     }
 
     fn description(&self) -> &str {
-        "Watch new complete output lines of a background exec ID owned by this session, without polling. Set pattern to a regular expression to receive only matching lines; omit it to receive every new line. Queued lines enter your context at the next step boundary, and wake an idle interactive session. Each delivery has at most max_lines lines (default 20, at most 100) and 4096 bytes; lines longer than 512 bytes are cut, and later lines are counted as omitted. An owned exec that has already settled returns a normal no-new-output receipt; use exec_status for its output and outcome. The monitor ends when the exec settles or is cancelled; calling exec_monitor again for the same ID replaces the pattern and limit, but only exec_cancel removes the monitor. Without a pattern, every delivery can start a new turn of an idle session until the exec settles; use a pattern for servers and long builds"
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "Watch new complete output lines of a background exec ID owned by this session, without polling. Set pattern to a regular expression to receive only matching lines; omit it to receive every new line. Queued lines enter your context at the next step boundary, and wake an idle interactive session. Each delivery has at most max_lines lines (default {}, at most {}) and {} bytes; lines longer than {} bytes are cut, and later lines are counted as omitted. An owned exec that has already settled returns a normal no-new-output receipt; use exec_status for its output and outcome. The monitor ends when the exec settles or is cancelled; calling exec_monitor again for the same ID replaces the pattern and limit, but only exec_cancel removes the monitor. Without a pattern, every delivery can start a new turn of an idle session until the exec settles; use a pattern for servers and long builds. Match failure lines too and set until_ms to detect hangs",
+                DetachedExecMonitor::DEFAULT_LINES,
+                DetachedExecMonitor::MAX_LINES,
+                DetachedExecMonitor::DELIVERY_BYTES,
+                DetachedExecMonitor::LINE_BYTES
+            )
+        });
+        &DESCRIPTION
     }
 
     fn prepare_typed(

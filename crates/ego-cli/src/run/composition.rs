@@ -153,7 +153,7 @@ pub(super) fn instructions(
                 },
             )?
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = ego_tools::paths::user_home().ok();
         let mut set = ego_core::config::load_with_home(
             &OsInstructionIo,
             &discovery_root,
@@ -280,6 +280,7 @@ pub(super) fn tools(
 /// The tools a run has only when the owner turned them on.
 #[derive(Default)]
 pub(super) struct OptInTools {
+    pub(super) subscription_image: Option<ego_tools::tools::ImageGen>,
     pub(super) memory: Option<Arc<dyn ego_core::memory::MemoryStore>>,
     /// The workspace whose language servers the `lsp` tool asks.
     pub(super) lsp: Option<std::path::PathBuf>,
@@ -288,6 +289,12 @@ pub(super) struct OptInTools {
 
 pub(super) fn opt_in_tools(effective: &Effective, args: &Args, root: &Path) -> OptInTools {
     OptInTools {
+        subscription_image: crate::image_access::for_run(
+            effective,
+            args,
+            crate::config::ego_home().as_deref(),
+            root,
+        ),
         memory: memory_store(effective, args, root),
         lsp: effective.lsp.then(|| root.to_path_buf()),
         build_recipes: crate::build_recipes::store(
@@ -366,6 +373,12 @@ pub(super) fn tools_with_mode(
         .into_iter()
         .map(RegisteredTool::Effect)
         .collect();
+    if let Some(image) = opt_in.subscription_image {
+        all.retain(|tool| tool.descriptor().name != "image_gen");
+        all.push(RegisteredTool::Effect(Arc::new(ego_core::permit::Typed(
+            image,
+        ))));
+    }
     configure_web_search(&mut all, selected);
     all.push(RegisteredTool::HumanInput(Arc::new(AskQuestionTool)));
     all.push(RegisteredTool::Task);
@@ -733,12 +746,12 @@ pub(super) fn ci_invocation(
     settings: &Settings,
     driver: &Driver<'_>,
 ) -> Result<Option<CiInvocation>, UsageError> {
-    if settings
+    let profile = settings
         .effective
         .active_profile
         .as_ref()
-        .is_none_or(|profile| profile.name != "ci")
-    {
+        .map(|profile| profile.name.as_str());
+    if !ego_core::config::is_ci(profile) {
         return Ok(None);
     }
     if !matches!(driver, Driver::Once) {
@@ -1009,13 +1022,11 @@ pub(super) fn finish_rooted_settings(
         ));
     }
 
-    if let Some(home) = std::env::var_os("HOME") {
-        for warning in super::profile_roots::defaults(&mut effective, Path::new(&home)) {
-            if args.plain || args.quiet {
-                diagnostics.note(&warning);
-            } else {
-                diagnostics.startup_detail(&warning);
-            }
+    for warning in super::profile_roots::confinement_warnings(&effective) {
+        if args.plain || args.quiet {
+            diagnostics.note(&warning);
+        } else {
+            diagnostics.startup_detail(&warning);
         }
     }
     if let Some(directory) = &args.read_only_dir {
@@ -1093,7 +1104,6 @@ pub(super) fn finish_rooted_settings(
     .with_exec_paths(exec_paths)
     .with_roots(roots);
 
-    crate::session::set_checkpoints(effective.checkpoints);
     Ok(Settings {
         run_deadline,
         root,
@@ -1137,15 +1147,15 @@ pub(super) fn materials(
     history: Arc<dyn ego_core::history::SessionHistory>,
     diagnostics: &dyn Diagnostics,
 ) -> Result<Materials, UsageError> {
-    let seeded = matches!(driver, Driver::Interactive { .. });
+    let seeded = matches!(driver, Driver::Interactive(_));
     let text = if args.stdin == crate::cli::Stdin::Jsonl {
         String::new()
     } else if matches!(
         driver,
-        Driver::Interactive {
+        Driver::Interactive(InteractiveDriver {
             seed_opening_prompt: false,
             ..
-        }
+        })
     ) {
         // Re-admission must not read stdin again or submit the argv/agent-file
         // body as another user request. Configuration and history stay intact.
@@ -1701,7 +1711,11 @@ pub(super) async fn generation_preflight_inner(
             effective.ceilings.clone(),
             effective.auth.clone(),
         )
-        .with_connections(effective.connection.clone(), effective.connections.clone())
+        .with_connections(
+            effective.connection.clone(),
+            effective.connections.clone(),
+            effective.account_numbers.clone(),
+        )
         .with_connection_binding(connection_binding.map(str::to_owned))
         .with_provider_instances(effective.providers.clone())
         .with_protocol_filter(effective.protocol_filter.clone())
@@ -1735,24 +1749,18 @@ pub(super) async fn generation_preflight_inner(
         let status = status
             .as_mut()
             .expect("a human interactive status was checked above");
-        status
-            .seat
-            .install_model_picker(
-                Arc::clone(&picker),
-                Arc::clone(&selection),
-                Arc::clone(&config_store),
-                mcp_registry
-                    .as_ref()
-                    .map(Arc::clone)
-                    .ok_or_else(|| RunTermination::Failed {
-                        message: "the MCP server registry is unavailable in this session"
-                            .to_owned(),
-                    })?,
-                native_tools.to_vec(),
-            )
-            .map_err(|error| RunTermination::Failed {
-                message: format!("interactive actions could not be installed: {error}"),
-            })?;
+        status.seat.install_model_picker(
+            Arc::clone(&picker),
+            Arc::clone(&selection),
+            Arc::clone(&config_store),
+            mcp_registry
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| RunTermination::Failed {
+                    message: "the MCP server registry is unavailable in this session".to_owned(),
+                })?,
+            native_tools.to_vec(),
+        );
         status.picker = Some(picker);
         status.model_config_store = Some(config_store);
         debug_assert!(

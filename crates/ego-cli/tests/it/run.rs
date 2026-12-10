@@ -1651,17 +1651,7 @@ fn a_flag_rule_that_is_not_a_rule_is_refused_before_the_run() {
 /// `-v` sits in the same `CLI.md` §3.1 row as `--no-color`, which spends four
 /// lines explaining that it was marked **yes** while being parsed and read by
 /// nothing. `-v` was beside it, still parsed and still read by nothing:
-/// `Args::verbose` has no reader anywhere in the workspace.
-///
-/// It is refused rather than implemented, and the distinction from `--sandbox`
-/// is worth having. `--sandbox` now has a complete runtime/configuration
-/// contract; `-v` still waits on a separate decision.
-/// `-v` waits on a **decision**: §4.7 says exactly what `-q` suppresses and
-/// nothing anywhere says what `-v` adds. The obvious candidate — turning up
-/// `tracing`, which the whole workspace is already instrumented for — is not
-/// obvious at all once R12 is read, because this build installs no subscriber
-/// and adding one puts a second writer on a stream `note` and `Announce`
-/// already own.
+/// The retired spellings must name the rejected flag and point to supported logging.
 #[test]
 fn the_flag_whose_meaning_was_never_decided_is_refused_by_name() {
     for spelling in ["-v", "--verbose"] {
@@ -1686,8 +1676,8 @@ fn the_flag_whose_meaning_was_never_decided_is_refused_by_name() {
         // that renames the flag makes them go looking for something they did
         // not write.
         assert!(
-            finished.stderr.contains(spelling) && finished.stderr.contains("waiting on"),
-            "`{spelling}` must be refused by name and say what it waits on: {}",
+            finished.stderr.contains(spelling) && finished.stderr.contains("EGO_LOG"),
+            "`{spelling}` must be refused by name and point to supported logging: {}",
             finished.stderr
         );
     }

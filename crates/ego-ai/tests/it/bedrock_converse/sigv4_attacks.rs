@@ -132,16 +132,8 @@ fn sigv4_signature_of_a_colon_model_id_is_the_aws_canonical_one() {
         .to_owned();
     let actual = authorization.split("Signature=").nth(1).unwrap().to_owned();
     let date = header("x-amz-date");
-    let when = time::PrimitiveDateTime::parse(
-        &date,
-        &time::format_description::parse_borrowed::<2>(
-            "[year][month][day]T[hour][minute][second]Z",
-        )
-        .unwrap(),
-    )
-    .unwrap()
-    .assume_utc();
-    let now = SystemTime::from(when);
+    let when = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", date).unwrap();
+    let now = SystemTime::from(jiff::tz::Offset::UTC.to_timestamp(when).unwrap());
     let encoded_path = asked[0].path.replace(':', "%3A");
     let url = format!("https://bedrock-runtime.us-east-2.amazonaws.com{encoded_path}");
     let signed_names: Vec<&str> = signed_list.split(';').collect();
@@ -330,6 +322,8 @@ fn sigv4_refuses_unusable_credential_documents_without_echoing_them() {
         r#"{"Version":1,"AccessKeyId":"AKID EXAMPLE","SecretAccessKey":"SECRETVALUE1234567890"}"#,
         r#"{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"SECRET VALUE"}"#,
         r#"{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"SECRETVALUE1234567890","Expiration":"not a time"}"#,
+        r#"{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"SECRETVALUE1234567890","Expiration":"2099-01-01T00:00Z"}"#,
+        r#"{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"SECRETVALUE1234567890","Expiration":"2099-01-01T00:00:00Z[UTC]"}"#,
         "SECRETVALUE1234567890",
     ] {
         let error = match row.credential.resolve(&FakeCredentials::holding(doc)) {

@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22.1"
-jiff = "0.2.39"
+jiff.workspace = true
 # Match reqwest's OS trust policy, including system-managed inspection CAs.
 async-tungstenite = { version = "=0.34.1", default-features = false, features = ["tokio-rustls-platform-verifier"] }
 ego-core.workspace = true
@@ -16,7 +16,7 @@ ego-mcp.workspace = true
 fd-lock = "4.0.4"
 futures = "0.3.34"
 getrandom = "0.3.4"
-# `0.4` and not `0.4.20`, the version `docs/internals/04-crates.md` names: a caret range
+# `0.4` and not `0.4.20`, the version `docs/crate-design.md` names: a caret range
 # lets the MSRV-aware resolver pick the newest release our declared floor
 # allows, instead of a number here having to be kept level with that floor by
 # hand. It held us at `0.4.19` while the workspace declared 1.86, because
@@ -41,15 +41,15 @@ rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10.9"
 similar = { version = "3.2.0", default-features = false, features = ["text"] }
 hmac = "0.12.1"
 html2text = "0.17"
-tempfile = "3.27.0"
+tempfile.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-toml = "1.1.4"
+toml.workspace = true
 toml_edit = "0.25.13"
 tracing = "0.1.44"
 url = "2.5.9"
@@ -75,7 +75,7 @@ process-wrap = { path = "../../vendor/process-wrap", default-features = false, f
     "job-object",
     "kill-on-drop",
 ] }
-windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
 windows-permissions = "0.2.4"
 winapi-util = "0.1.11"
 
@@ -92,14 +92,16 @@ winapi-util = "0.1.11"
 # Enabled for this crate's own tests by the self dev-dependency below, which
 # is the only supported way an integration test (a separate crate) can see a
 # gated item. No non-test build turns it on.
-test-support = []
+test-support = ["ego-core/test-support"]
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-ego-tools = { path = ".", features = ["test-support"] }
-uuid = { version = "1.24.1", features = ["v7"] }
+ego-test-support.workspace = true
+ego-tools = { workspace = true, features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31.3", features = ["resource"] }

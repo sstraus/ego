@@ -5,7 +5,7 @@
 //! result. [`compact`] applies terminal semantics (a carriage return
 //! overwrites the line), folds each run of progress lines into its last line
 //! and a count. Long output that remains after folding is shown as an explicit
-//! bounded tail excerpt. The complete bytes stay in the process evidence; this
+//! bounded head and tail excerpt with the omitted byte count. The complete bytes stay in the process evidence; this
 //! only changes the text shown.
 
 /// Words that open a pure progress line of cargo, nextest and similar tools.
@@ -21,6 +21,10 @@ const PROGRESS_WORDS: &[&str] = &[
     "Fetching",
     "Building [",
 ];
+
+/// Bytes kept from the start and from the end of a long output.
+pub const HEAD_BYTES: usize = 1536;
+pub const TAIL_BYTES: usize = 2560;
 
 fn is_progress(line: &str) -> bool {
     let line = line.trim_start();
@@ -68,17 +72,16 @@ pub fn compact(tail: &[u8]) -> String {
     }
     end_run(&mut shown, &mut folded);
     let shown = shown.join("\n");
-    const EXCERPT_BYTES: usize = 4096;
-    if shown.len() <= EXCERPT_BYTES {
+    if shown.len() <= HEAD_BYTES + TAIL_BYTES {
         return shown;
     }
-    let mut start = shown.len() - EXCERPT_BYTES;
-    while !shown.is_char_boundary(start) {
-        start += 1;
-    }
+    // Inspection commands put the useful lines first, builds put them last.
+    let (head_end, tail_start) = crate::text_bound::head_tail(&shown, HEAD_BYTES, TAIL_BYTES);
     format!(
-        "[bounded output excerpt; earlier output omitted]\n{}",
-        &shown[start..]
+        "{}\n[bounded output excerpt; {} bytes omitted between the first and last part shown]\n{}",
+        &shown[..head_end],
+        tail_start - head_end,
+        &shown[tail_start..]
     )
 }
 
@@ -121,6 +124,22 @@ mod tests {
         assert!(shown.len() < 8192, "{} bytes", shown.len());
         assert!(shown.contains("excerpt"), "{shown}");
         assert!(shown.contains("unrecognized build output"));
+    }
+
+    // Catches: tail-only truncation drops the first line that a head-style command selected on purpose.
+    #[test]
+    fn the_only_meaningful_first_line_survives_a_long_output() {
+        let input = format!(
+            "REPORT-HEAD-LINE\n{}",
+            "filler line of output\n".repeat(1000)
+        );
+        let shown = compact(input.as_bytes());
+        assert!(shown.starts_with("REPORT-HEAD-LINE\n"), "{shown}");
+        assert!(
+            shown.contains("bytes omitted between the first and last part shown"),
+            "{shown}"
+        );
+        assert!(shown.len() < 4400, "{} bytes", shown.len());
     }
 
     #[test]

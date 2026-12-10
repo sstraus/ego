@@ -6,6 +6,7 @@ use super::*;
 
 #[path = "native_events.rs"]
 mod native_events;
+pub(super) use native_events::NativeCompaction;
 
 /// The currency a session settles in.
 ///
@@ -124,6 +125,7 @@ impl<'s> RunModelSwitchOwner<'s> {
                     instance_ref(&target_route),
                     effective.connection.as_deref(),
                     &effective.connections,
+                    &effective.account_numbers,
                 )
                 .map_err(RunModelSwitchError::Account)?;
         }
@@ -431,7 +433,7 @@ pub(super) fn apply_model_resume_once(
     request_event: EventId,
 ) -> Result<QuestionContinuation, RunTermination> {
     let state = opened.state();
-    let Opened::Durable(open) = opened;
+    let Opened(open) = opened;
     let clock = SystemClock;
     let sink = NullSink;
     let mut journal = Journal::new(
@@ -507,6 +509,11 @@ pub enum SessionReadmission {
         root_resume: Option<TurnId>,
     },
     SwitchProvider(Box<ProviderSwitch>),
+    /// A fresh session that must not inherit the source's session roots.
+    New {
+        target: SessionId,
+        cleared_source: Option<SessionId>,
+    },
 }
 
 impl From<ego_core::store::session_store::SessionMeta> for SessionReadmission {
@@ -630,7 +637,16 @@ pub async fn interactive_with_mcp_registry(
     cancel: CancelToken,
     evidence: Arc<EvidenceAdmissionService>,
 ) -> Ended {
-    interactive_process(args, out, cancel, evidence).await
+    interactive_process(
+        args,
+        out,
+        cancel,
+        evidence,
+        None,
+        #[cfg(test)]
+        repl::SeatFixture::default(),
+    )
+    .await
 }
 
 pub(super) async fn interactive_process(
@@ -638,9 +654,11 @@ pub(super) async fn interactive_process(
     out: &Stdout,
     cancel: CancelToken,
     evidence: Arc<EvidenceAdmissionService>,
+    idle_wrap: Option<repl::IdleWrap>,
+    #[cfg(test)] seat_fixture: repl::SeatFixture,
 ) -> Ended {
     config::capture_profile(&mut args);
-    if args.profile.as_deref() == Some("ci") {
+    if ego_core::config::is_ci(args.profile.as_deref()) {
         return Ended::refused(RunTermination::UsageError {
             message: "profile 'ci' is available only through 'ego run' or 'ego resume'".to_owned(),
         });
@@ -686,7 +704,12 @@ pub(super) async fn interactive_process(
         Ok(preferences) => preferences,
         Err(error) => return Ended::refused(RunTermination::UsageError { message: error.0 }),
     };
-    let (seat, surface) = match repl::Seat::with_keyboard(cancel.clone(), &keyboard) {
+    let (seat, surface) = match repl::Seat::with_keyboard(
+        cancel.clone(),
+        &keyboard,
+        #[cfg(test)]
+        seat_fixture,
+    ) {
         Ok(built) => built,
         Err(err) => {
             let message = format!("could not start the terminal owner: {err}");
@@ -698,6 +721,9 @@ pub(super) async fn interactive_process(
         }
     };
     let seat = Arc::new(seat);
+    if let Some(wrap) = idle_wrap {
+        seat.set_idle_wrap(wrap);
+    }
     let services = InteractiveServices { evidence };
 
     if let Some(surface) = surface {
@@ -815,13 +841,13 @@ pub(super) async fn interactive_through(
             cancel.clone(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat: Arc::clone(&interactive_seat),
                     between: &between,
                     resume_after_root: root_resume.take(),
                     root_transition: Arc::clone(&root_transition),
                     seed_opening_prompt,
-                },
+                }),
                 elicitor: Some(Arc::clone(&elicitor)),
                 status: Some(status),
                 diagnostics: output,
@@ -919,6 +945,18 @@ pub(super) async fn interactive_through(
                 }
                 output.note(&format!("resumed session {}", meta.id));
             }
+            SessionReadmission::New {
+                target,
+                cleared_source,
+            } => {
+                prepare_fresh_session(&mut args, target, &ended.state);
+                if let Some(source) = cleared_source {
+                    output.note(&format!(
+                        "Conversation cleared; previous session remains available: ego resume {source}"
+                    ));
+                }
+                output.note("Session roots were not carried to the new session; it asks again when it needs them.");
+            }
         }
         args.accept_authority_delta = false;
     };
@@ -950,6 +988,16 @@ fn prepare_picked_session(
         args.thinking = selections.thinking();
     }
     args.tools = None;
+}
+
+/// A fresh session keeps the source's model choice, not its recorded authority:
+/// admission under a new ID restores no session roots.
+fn prepare_fresh_session(args: &mut Args, target: SessionId, source: &SessionState) {
+    args.session = crate::cli::SessionChoice::Id(target.to_string());
+    if let Some(selections) = &source.session_selections {
+        args.model = selections.model().map(|model| model.0.clone());
+        args.thinking = selections.thinking();
+    }
 }
 
 /// Keep the store location stable while normal admission resolves the selected project.
@@ -1048,8 +1096,7 @@ impl<'a> Announce<'a> {
             // Busy belongs to TurnStarted, not to opening a session that may not run a turn.
             // Indeterminate rather than a percentage: the number of turns is
             // not known in advance, and a bar that advances on a guess is a lie
-            // with a progress bar's authority. `--budget` would make a fraction
-            // meaningful; that is the story that gives `Progress::At` a caller.
+            // with a progress bar's authority.
             self.osc.progress(Progress::Indeterminate),
             self.osc.output_start(),
         ]
@@ -1104,7 +1151,9 @@ impl<'a> Announce<'a> {
             // A permission request is deliberately not a signal here: it is
             // raised before a judge or a stored rule may settle it, and the
             // terminal owner announces the wait when it puts the question.
-            PublicEvent::TurnCompleted { .. } => {
+            PublicEvent::TurnCompleted {
+                ok, exit_reason, ..
+            } => {
                 // A model turn can end before ego's own work does. The journal,
                 // not the child display or OS descendants, owns this lifetime.
                 let refusal = failure
@@ -1113,6 +1162,18 @@ impl<'a> Announce<'a> {
                 let activity = match (native_activity(state, false), &refusal) {
                     (State::Idle, Some(_)) => State::Error,
                     (activity, _) => activity,
+                };
+                // A context-limit turn is followed at once by the automatic
+                // compaction, whose turn starts busy, or by an explicit error
+                // from the driver. An idle edge between them lets a supervisor
+                // read a recovering session as stopped (1342-190c).
+                let overflow =
+                    !*ok && *exit_reason == ego_core::event::domain::ExitReason::ContextOverflow;
+                let activity = (!(overflow && activity == State::Idle)).then_some(activity);
+                let state = |osc: &crate::render::osc::Osc| {
+                    activity
+                        .map(|activity| osc.state(activity))
+                        .unwrap_or_default()
                 };
                 // Every refusal resends its message: the host clears it when the
                 // next turn starts, so a repeat after a retry needs it again.
@@ -1126,11 +1187,11 @@ impl<'a> Announce<'a> {
                         self.osc.progress(Progress::Failed),
                         self.osc.notify(crate::DISPLAY_NAME, &notice),
                         // The turn failed, but no question owns the composer.
-                        self.osc.state(activity),
+                        state(&self.osc),
                     ]
                     .concat()
                 } else {
-                    [self.clear_recovery(), message, self.osc.state(activity)].concat()
+                    [self.clear_recovery(), message, state(&self.osc)].concat()
                 }
             }
             _ => String::new(),
@@ -1385,15 +1446,12 @@ async fn run_with_registry_output<S: EventSink>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/live_surface_pty/held_permission_receipt.rs"]
 mod held_permission_receipt;
 
 #[cfg(all(test, unix))]
-#[path = "../../tests/live_surface_pty/image_symptoms.rs"]
 mod image_symptoms;
 
 #[cfg(all(test, unix))]
-#[path = "../../tests/live_surface_pty/modal_finish.rs"]
 pub(super) mod modal_finish;
 
 #[cfg(test)]

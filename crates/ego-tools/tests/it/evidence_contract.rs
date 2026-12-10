@@ -5,7 +5,7 @@
 //! addressed by the original-byte offset; no test in this module uses a
 //! whole-blob read compatibility method.
 
-use std::io;
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use ego_core::event::time::Timestamp;
 use ego_core::store::evidence::{
     EVIDENCE_PAGE_BYTES, EvidenceError, EvidenceRead, EvidenceRef, EvidenceStore,
 };
-use ego_tools::store::{JsonlStore, LeaseInputs, OsIo, SessionEvidenceStore, StoreIo};
+use ego_tools::store::{JsonlStore, LeaseInputs, SessionEvidenceStore};
 use futures::executor::block_on;
 use tempfile::{TempDir, tempdir};
 
@@ -22,78 +22,6 @@ struct Fixture {
     root: TempDir,
     session: SessionId,
     store: SessionEvidenceStore,
-}
-
-struct FaultIo {
-    inner: OsIo,
-    point: &'static str,
-}
-
-impl StoreIo for FaultIo {
-    fn create_new(&self, path: &Path) -> io::Result<()> {
-        self.inner.create_new(path)
-    }
-
-    fn append_bytes(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        if self.point == "append" {
-            return Err(io::Error::other("injected evidence append failure"));
-        }
-        self.inner.append_bytes(path, bytes)
-    }
-
-    fn visit_file(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.inner.visit_file(path, visitor)
-    }
-
-    fn publish_new(&self, staging: &Path, target: &Path) -> io::Result<bool> {
-        if self.point == "publish" {
-            return Err(io::Error::other("injected evidence publish failure"));
-        }
-        self.inner.publish_new(staging, target)
-    }
-
-    fn list_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_files(path)
-    }
-
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        if self.point == "fsync" {
-            return Err(io::Error::other("injected evidence fsync failure"));
-        }
-        self.inner.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
 }
 
 impl Fixture {
@@ -115,7 +43,16 @@ impl Fixture {
         let store = Box::leak(Box::new(JsonlStore::new(
             root.path(),
             workspace,
-            Box::new(FaultIo { inner: OsIo, point }),
+            Box::new(FaultIo::new(move |operation, _| match (operation, point) {
+                (Operation::AppendBytes, "append") => {
+                    Fault::Fail("injected evidence append failure")
+                }
+                (Operation::PublishNew, "publish") => {
+                    Fault::Fail("injected evidence publish failure")
+                }
+                (Operation::Fsync, "fsync") => Fault::Fail("injected evidence fsync failure"),
+                _ => Fault::Pass,
+            })),
         )));
         let id = SessionId::new();
         const ALIVE: &dyn Fn(u32) -> bool = &|_| true;

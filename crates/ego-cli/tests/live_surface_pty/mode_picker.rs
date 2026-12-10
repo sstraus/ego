@@ -30,7 +30,7 @@ fn mode_picker_keeps_the_effective_mode_on_enter() {
             let shown = session.screen().join("\n");
             session.press(b"\r");
             session.wait("mode `");
-            drain_until_quiet(&session.reader, &mut session.output);
+            settle_for_absence(&session.reader, &mut session.output);
             let accepted = normalized(&session.output[session.mark..]);
             let (generations, _) = session.finish();
             assert!(generations.is_empty(), "local picker started a model turn");

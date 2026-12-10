@@ -187,6 +187,7 @@ set edit:completion:arg-completer[ego] = {|@words|
         &'ego;resume'= {
             cand --answer 'Settle a pending question. Repeat for multiple sibling questions'
             cand --title 'Resume the session of this workspace whose title is exactly TITLE'
+            cand --rank 'Select the Nth session in this workspace''s `ego ls` order (1 = first)'
             cand --name 'Read or change the session title without starting a turn: show, set=TEXT, clear'
             cand --goal-operation 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON'
             cand --input-format 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session'
@@ -264,6 +265,7 @@ set edit:completion:arg-completer[ego] = {|@words|
         &'ego;continue'= {
             cand --answer 'Settle a pending question. Repeat for multiple sibling questions'
             cand --title 'Resume the session of this workspace whose title is exactly TITLE'
+            cand --rank 'Select the Nth session in this workspace''s `ego ls` order (1 = first)'
             cand --name 'Read or change the session title without starting a turn: show, set=TEXT, clear'
             cand --goal-operation 'Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON'
             cand --input-format 'Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session'
@@ -486,8 +488,8 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --no-skill-safety-check 'Skip the skill safety review for this launch without changing permissions'
             cand --exclusive-read-only 'Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list'
             cand --allow-public-bind 'Serve on an address reachable from outside this machine'
-            cand -h 'Print help'
-            cand --help 'Print help'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
         }
         &'ego;a2a'= {
             cand -C 'Run as if started in DIR. `ego a2a` keeps no sessions, so it takes no `--session-dir`'

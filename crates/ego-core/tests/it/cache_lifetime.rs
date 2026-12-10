@@ -125,7 +125,7 @@ impl Session {
         self.apply(
             self.at,
             EventKind::UsageUpdated {
-                attempt: Some(attempt),
+                attempt,
                 usage,
                 cost_delta: CostDelta::free(
                     ego_core::cost::CurrencyCode::new("USD").unwrap(),

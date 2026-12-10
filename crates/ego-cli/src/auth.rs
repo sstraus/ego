@@ -1,8 +1,7 @@
 //! Subscription credential storage and operator-provided login programs.
 //!
-//! The store deliberately has one shape and one lock. Login, refresh and
-//! logout all use the same read-modify-write operation, so rotating refresh
-//! tokens cannot be lost when two ego processes share an account.
+//! The store serializes file updates and independently serializes the exchanges
+//! that rotate a named slot, so remote refresh does not block unrelated slots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -30,6 +29,9 @@ use ego_tools::privacy::{PrivatePathKind, harden_private_path};
 
 mod key_input;
 pub(crate) mod startup;
+
+const OAUTH_REFRESH_WINDOW_MS: u64 = 300_000;
+const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// Default per-call limit; `auth.PROVIDER.credential_timeout_secs` overrides it.
 const PROGRAM_TIMEOUT: Duration = Duration::from_secs(120);
@@ -143,7 +145,7 @@ impl From<AuthEntryWire> for AuthEntry {
     }
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AuthEntryRef<'a> {
     OAuth {
@@ -194,6 +196,48 @@ pub(crate) fn connection_storage_key(id: &str) -> String {
 
 pub(crate) fn connection_id_from_storage_key(key: &str) -> Option<&str> {
     key.strip_prefix(CONNECTION_STORAGE_PREFIX)
+}
+
+pub(crate) fn named_stored_entries(
+    entries: &BTreeMap<String, AuthEntry>,
+) -> impl Iterator<Item = (&str, &str, &AuthEntry)> {
+    entries.iter().filter_map(|(key, entry)| {
+        Some((key.as_str(), connection_id_from_storage_key(key)?, entry))
+    })
+}
+
+/// A saved credential whose configured connection authorizes OAuth use.
+pub(crate) struct SavedOauthAccount<'a> {
+    pub key: &'a str,
+    pub id: &'a str,
+    pub vendor: &'a str,
+    pub route: String,
+    pub entry: &'a AuthEntry,
+}
+
+impl SavedOauthAccount<'_> {
+    pub fn attribute_rate_limit(&self, quota: &mut ego_core::quota::RateLimits) {
+        quota.provider = self.vendor.to_owned();
+        quota.connection = Some(self.id.to_owned());
+    }
+}
+
+pub(crate) fn saved_oauth_accounts<'a>(
+    entries: &'a BTreeMap<String, AuthEntry>,
+    connections: &'a BTreeMap<String, ego_core::config::ConnectionConfig>,
+) -> impl Iterator<Item = SavedOauthAccount<'a>> {
+    named_stored_entries(entries).filter_map(|(key, id, entry)| {
+        let connection = connections.get(id)?;
+        (connection.access == ego_core::config::ConnectionAccess::Oauth).then(|| {
+            SavedOauthAccount {
+                key,
+                id,
+                vendor: &connection.vendor,
+                route: connection_route(connection),
+                entry,
+            }
+        })
+    })
 }
 
 /// A named account never consults another saved account or an ambient token.
@@ -255,24 +299,37 @@ impl Credentials for ConnectionCredentials {
         if name != format!("oauth:{}", self.route) {
             return Err(missing());
         }
-        match self
-            .store
-            .read()
-            .map_err(|_| missing())?
-            .remove(&connection_storage_key(&self.id))
+        named_oauth_access(
+            self.store.read().map_err(|_| missing())?,
+            &self.id,
+            self.scope_binding.as_deref(),
+            None,
+        )
+        .ok_or_else(missing)
+    }
+}
+
+/// Resolve only the requested named slot, with the same scope policy for
+/// model and image requests. Image preparation also requires a fresh bearer.
+fn named_oauth_access(
+    mut entries: BTreeMap<String, AuthEntry>,
+    id: &str,
+    expected_scope: Option<&str>,
+    min_expiry: Option<u64>,
+) -> Option<Secret> {
+    match entries.remove(&connection_storage_key(id)) {
+        Some(AuthEntry::OAuth {
+            access,
+            scope_binding,
+            expires,
+            ..
+        }) if scope_binding.as_deref() == expected_scope
+            && (expected_scope.is_none() || expires.is_some_and(|at| at > now_ms()))
+            && min_expiry.is_none_or(|min| expires.is_none_or(|at| at > min)) =>
         {
-            Some(AuthEntry::OAuth {
-                access,
-                scope_binding,
-                expires,
-                ..
-            }) if scope_binding == self.scope_binding
-                && (scope_binding.is_none() || expires.is_some_and(|at| at > now_ms())) =>
-            {
-                Ok(access)
-            }
-            _ => Err(missing()),
+            Some(access)
         }
+        _ => None,
     }
 }
 
@@ -373,7 +430,7 @@ pub(crate) async fn connection_credentials(
             };
             let scope_binding = refresh_connection_at(
                 &home,
-                &connection_storage_key(id),
+                id,
                 &source_route,
                 source,
                 provider,
@@ -382,13 +439,7 @@ pub(crate) async fn connection_credentials(
                 cancel,
                 deadline,
             )
-            .await
-            .map_err(|mut error| {
-                if let AuthError::ReloginRequired { connection, .. } = &mut error {
-                    *connection = Some(id.to_owned());
-                }
-                error
-            })?;
+            .await?;
             (None, scope_binding)
         }
         None => {
@@ -457,7 +508,7 @@ pub enum AuthError {
     },
     ReloginRequired {
         provider: String,
-        connection: Option<String>,
+        connection: String,
         cause: oauth::TokenRefusal,
     },
     Temporary {
@@ -489,22 +540,11 @@ impl fmt::Display for AuthError {
                 provider,
                 connection,
                 cause,
-            } => {
-                if connection.is_some() {
-                    write!(
-                        f,
-                        "{provider} login expired ({cause}); {}",
-                        renewal_hint(provider)
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{provider} legacy login expired ({cause}); {} To repair an existing saved account instead, {}",
-                        legacy_login_remedy(provider),
-                        renewal_hint(provider)
-                    )
-                }
-            }
+            } => write!(
+                f,
+                "{provider} login expired for connection {connection} ({cause}); {}",
+                renewal_hint(provider)
+            ),
             Self::Temporary {
                 provider,
                 status,
@@ -690,6 +730,81 @@ impl AuthStore {
         Ok(RwLock::new(file))
     }
 
+    async fn lock_refresh_slot(
+        &self,
+        storage_id: &str,
+        cancel: &CancelToken,
+        deadline: Option<Instant>,
+    ) -> Result<File, AuthError> {
+        self.prepare()?;
+        let slot = ego_core::digest::sha256_hex(storage_id.as_bytes());
+        let path = self.home.join(format!("auth-refresh-{slot}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|source| AuthError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        // Keep the sidecar (including after logout): unlinking here could let
+        // another process lock a different inode while a waiter holds this one.
+        loop {
+            ensure_store_may_mutate(cancel, deadline)?;
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    wait_for_auth_lock(cancel, deadline).await?
+                }
+                Err(std::fs::TryLockError::Error(source)) => {
+                    return Err(AuthError::Io { path, source });
+                }
+            }
+        }
+    }
+
+    async fn commit_refresh(
+        &self,
+        storage_id: &str,
+        current: &AuthEntry,
+        refreshed: Result<AuthEntry, AuthError>,
+        cancel: &CancelToken,
+        deadline: Option<Instant>,
+    ) -> Result<(), AuthError> {
+        let mut lock = self.open_lock()?;
+        loop {
+            ensure_store_may_mutate(cancel, deadline)?;
+            match lock.try_write() {
+                Ok(_guard) => {
+                    let mut entries = self.read_unlocked()?;
+                    let unchanged = entries.get(storage_id).is_some_and(|latest| {
+                        matches!((encode_entry(latest), encode_entry(current)), (Ok(latest), Ok(previous)) if latest == previous)
+                    });
+                    if !unchanged {
+                        return Err(AuthError::InvalidConfig("saved credential changed during refresh; start a new run to use the current login".into()));
+                    }
+                    ensure_store_may_mutate(cancel, deadline)?;
+                    return apply_refresh_result_unlocked(
+                        self,
+                        &mut entries,
+                        storage_id,
+                        refreshed,
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(source) => {
+                    return Err(AuthError::Io {
+                        path: self.lock_path(),
+                        source,
+                    });
+                }
+            }
+            wait_for_auth_lock(cancel, deadline).await?;
+        }
+    }
+
     fn read_unlocked(&self) -> Result<BTreeMap<String, AuthEntry>, AuthError> {
         let path = self.path();
         let bytes = match fs::read(&path) {
@@ -745,19 +860,10 @@ impl AuthStore {
     /// this projection creates no home, lock, or store and refreshes nothing.
     pub(crate) fn observed_provider_ids(&self) -> Result<BTreeSet<String>, AuthError> {
         let connections = connection_layer_at(&self.home)?.connections;
-        Ok(self
-            .read_observed()?
-            .into_iter()
-            .filter(|(_, entry)| entry.has_oauth())
-            .filter_map(|(key, _)| match connection_id_from_storage_key(&key) {
-                Some(id) => connections
-                    .get(id)
-                    .filter(|connection| {
-                        connection.access == ego_core::config::ConnectionAccess::Oauth
-                    })
-                    .map(connection_route),
-                None => None,
-            })
+        let entries = self.read_observed()?;
+        Ok(saved_oauth_accounts(&entries, &connections)
+            .filter(|account| account.entry.has_oauth())
+            .map(|account| account.route)
             .collect())
     }
 
@@ -768,6 +874,60 @@ impl AuthStore {
             source,
         })?;
         self.read_unlocked()
+    }
+
+    pub(crate) fn subscription_image_headers(
+        &self,
+        id: &str,
+    ) -> Result<Vec<ego_core::permit::HttpHeader>, ImageLoginError> {
+        image_oauth_headers(self.read_image_entries()?, id)
+    }
+
+    fn read_image_entries(&self) -> Result<BTreeMap<String, AuthEntry>, ImageLoginError> {
+        self.read_unlocked()
+            .map_err(|_| ImageLoginError::Login("could not read the named OAuth credential store"))
+    }
+
+    pub(crate) async fn refresh_subscription_image_headers(
+        &self,
+        id: &str,
+        source: CredentialSource,
+        provider: Option<&ego_core::config::AuthProviderLayer>,
+        http: Option<&dyn ego_ai::http::Http>,
+        cancel: &CancelToken,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<ego_core::permit::HttpHeader>, ImageLoginError> {
+        let entries = self.read_image_entries()?;
+        if !entries
+            .get(&connection_storage_key(id))
+            .is_some_and(|entry| RefreshMode::Image.needs_refresh(entry))
+        {
+            return image_oauth_headers(entries, id);
+        }
+
+        let http = http.ok_or(ImageLoginError::Login(
+            "the login is expiring and OAuth refresh is offline",
+        ))?;
+        if !matches!(source, CredentialSource::BuiltIn(_)) {
+            return Err(ImageLoginError::Login(
+                "the login is expiring and uses a separate credential source",
+            ));
+        }
+        refresh_named_oauth(
+            &self.home,
+            id,
+            "openai-codex",
+            source,
+            provider,
+            http,
+            &OsCredentialCommand,
+            cancel,
+            deadline,
+            RefreshMode::Image,
+        )
+        .await
+        .map_err(ImageLoginError::from_refresh)?;
+        self.subscription_image_headers(id)
     }
 
     pub fn read_secret_material(&self, id: &str) -> Result<SecretMaterial, AuthError> {
@@ -914,8 +1074,15 @@ pub async fn execute(
                     | crate::cli::AuthAction::Usage { .. }
             ))
     {
-        ego_core::config::select_connection(&config.connections, args.connection.as_deref(), vendor)
-            .map_err(AuthError::InvalidConfig)?
+        // Account management never defaults to account 1: logout, renewal and
+        // usage act on an identity only when the owner names it.
+        ego_core::config::select_connection(
+            &config.connections,
+            &ego_core::config::AccountNumbers::new(),
+            args.connection.as_deref(),
+            vendor,
+        )
+        .map_err(AuthError::InvalidConfig)?
     } else {
         None
     };
@@ -959,11 +1126,8 @@ pub async fn execute(
                         output.push_str(&key_status(&store, id, connection));
                     }
                 }
-                for key in stored.keys() {
-                    if let Some(id) = connection_id_from_storage_key(key)
-                        && vendor.is_none()
-                        && !config.connections.contains_key(id)
-                    {
+                for (_, id, _) in named_stored_entries(&stored) {
+                    if vendor.is_none() && !config.connections.contains_key(id) {
                         output.push_str(&format!(
                             "orphan [{id}]: remove with ego auth --connection {id} logout\n"
                         ));
@@ -1208,7 +1372,7 @@ pub(crate) async fn session_login(
         token_entry(flow, token)
     };
     let entry = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(1200), login) =>
+        result = tokio::time::timeout(OAUTH_LOGIN_TIMEOUT, login) =>
             result.map_err(|_| AuthError::InvalidConfig("login timed out".into()))??,
         () = interruption.cancelled() => {
             cancel.cancel(CancelCause::User);
@@ -1223,15 +1387,9 @@ pub(crate) async fn session_login(
 }
 
 fn ego_home() -> Result<PathBuf, AuthError> {
-    optional_ego_home().ok_or_else(|| {
+    ego_tools::paths::ego_home().ok_or_else(|| {
         AuthError::InvalidConfig("no home directory for credentials: set EGO_HOME".to_string())
     })
-}
-
-fn optional_ego_home() -> Option<PathBuf> {
-    std::env::var_os("EGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ego")))
 }
 
 /// A local presence inventory, not an authentication or entitlement check.
@@ -1282,22 +1440,19 @@ fn status_json(
             },
         );
     }
-    for key in stored.keys() {
+    for (key, id, _) in named_stored_entries(&stored) {
         if selected_key.is_some_and(|wanted| wanted != key) {
             continue;
         }
-        match connection_id_from_storage_key(key) {
-            Some(id) if vendor.is_none() && !connections.contains_key(id) => {
-                records.insert(
-                    id.to_owned(),
-                    Presence {
-                        provider: None,
-                        connection: Some(id.to_owned()),
-                        present: true,
-                    },
-                );
-            }
-            _ => {}
+        if vendor.is_none() && !connections.contains_key(id) {
+            records.insert(
+                id.to_owned(),
+                Presence {
+                    provider: None,
+                    connection: Some(id.to_owned()),
+                    present: true,
+                },
+            );
         }
     }
     serde_json::to_string(&Inventory {
@@ -1328,6 +1483,37 @@ pub(crate) fn key_connection_present(
                     .is_some_and(AuthEntry::has_api_key)
             }),
     }
+}
+
+pub(crate) fn remembered_account(effective: &ego_core::config::Effective) -> Option<String> {
+    let route = effective
+        .model
+        .as_ref()
+        .and_then(|model| model.0.split_once('/'))
+        .map(|(route, _)| route)?;
+    let vendor = connection_vendor(route);
+    let id = effective.last_accounts.get(vendor)?;
+    let account = effective.connections.get(id)?;
+    if account.vendor != vendor || connection_route(account) != route {
+        return None;
+    }
+    let store = crate::config::ego_home().map(|home| AuthStore::new(&home));
+    let present = match account.access {
+        ego_core::config::ConnectionAccess::Key => key_connection_present(
+            id,
+            account,
+            store.as_ref(),
+            &crate::onboarding::ProcessEnvironment,
+        ),
+        ego_core::config::ConnectionAccess::Oauth => store
+            .and_then(|store| store.read_observed().ok())
+            .is_some_and(|entries| {
+                entries
+                    .get(&connection_storage_key(id))
+                    .is_some_and(AuthEntry::has_oauth)
+            }),
+    };
+    present.then(|| id.clone())
 }
 
 fn key_status(
@@ -1812,6 +1998,7 @@ async fn login(
                     device,
                     scope.http().as_ref(),
                     &headers,
+                    cancel,
                 )
                 .await?
             }
@@ -1875,18 +2062,17 @@ fn login_methods(flow: BuiltInFlow, tty: bool, force_device: bool) -> Vec<LoginM
     }
 }
 
-fn choose_login_method(methods: &[LoginMethod]) -> Result<LoginMethod, AuthError> {
+async fn choose_login_method(
+    methods: &[LoginMethod],
+    cancel: &CancelToken,
+) -> Result<LoginMethod, AuthError> {
     match methods {
         [method] => Ok(*method),
         [LoginMethod::Device, LoginMethod::Browser] => {
-            eprintln!("Choose login method: [1] device code (default), [2] browser callback");
-            match read_line()?.to_ascii_lowercase().as_str() {
-                "" | "1" | "device" => Ok(LoginMethod::Device),
-                "2" | "browser" => Ok(LoginMethod::Browser),
-                other => Err(AuthError::InvalidConfig(format!(
-                    "unknown login method `{other}`: enter 1 or 2"
-                ))),
-            }
+            Ok(match key_input::oauth_method(cancel).await? {
+                '2' => LoginMethod::Browser,
+                _ => LoginMethod::Device,
+            })
         }
         _ => Err(AuthError::InvalidConfig(
             "the selected provider does not support the requested login method".to_string(),
@@ -1900,17 +2086,26 @@ async fn built_in_login(
     force_device: bool,
     http: &dyn ego_ai::http::Http,
     headers: &LoginHeaders,
+    cancel: &CancelToken,
 ) -> Result<AuthEntry, AuthError> {
     let flow = oauth::built_in(id).ok_or_else(|| AuthError::MissingCredential {
         program: format!("ego built-in {id} login"),
         reason: "unknown built-in provider".to_string(),
     })?;
-    let method = choose_login_method(&login_methods(flow, tty, force_device))?;
+    let method = choose_login_method(&login_methods(flow, tty, force_device), cancel).await?;
     let output = |text: &str| eprintln!("{text}");
-    let token = match (flow, method) {
-        (BuiltInFlow::MiniMax, _) => minimax_login(flow, http, headers, &output).await?,
-        (_, LoginMethod::Browser) => browser_login(flow, http, headers).await?,
-        (_, LoginMethod::Device) => device_login(flow, http, headers, &output).await?,
+    let login = async {
+        match (flow, method) {
+            (BuiltInFlow::MiniMax, _) => minimax_login(flow, http, headers, &output).await,
+            (_, LoginMethod::Browser) => browser_login(flow, http, headers, tty, cancel).await,
+            (_, LoginMethod::Device) => device_login(flow, http, headers, &output).await,
+        }
+    };
+    let token = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AuthError::InvalidConfig("login cancelled".into())),
+        result = tokio::time::timeout(OAUTH_LOGIN_TIMEOUT, login) =>
+            result.map_err(|_| AuthError::InvalidConfig("login timed out".into()))??,
     };
     token_entry(flow, token)
 }
@@ -1931,14 +2126,19 @@ async fn device_login(
         .read_device_authorization(response)
         .map_err(login_flow_error)?;
     output(&format!(
-        "Open {} and enter code {}",
-        device.verification_uri, device.user_code
+        "Open {} (code {})",
+        device.verification_link, device.user_code
     ));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(device.expires_in);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(device.expires_in);
     let mut interval = device.interval_seconds.max(1);
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+    while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        let delay = Duration::from_secs(interval);
+        if delay >= remaining {
+            tokio::time::sleep_until(deadline).await;
+            break;
+        }
+        tokio::time::sleep(delay).await;
         let request = flow
             .device_poll_request(&device.device_code, Some(&device.user_code))
             .map_err(login_flow_error)?;
@@ -1991,17 +2191,21 @@ async fn browser_login(
     flow: BuiltInFlow,
     http: &dyn ego_ai::http::Http,
     headers: &LoginHeaders,
+    tty: bool,
+    cancel: &CancelToken,
 ) -> Result<OAuthToken, AuthError> {
     browser_login_with_input(
         flow,
         http,
         headers,
         &|text| eprintln!("{text}"),
-        true,
+        tty,
         || async {
-            tokio::task::spawn_blocking(read_line)
-                .await
-                .map_err(|error| AuthError::InvalidConfig(error.to_string()))?
+            if tty {
+                key_input::browser_code(cancel).await
+            } else {
+                std::future::pending().await
+            }
         },
     )
     .await
@@ -2196,8 +2400,8 @@ async fn minimax_login(
         .read_minimax_user_code(response, &state)
         .map_err(login_flow_error)?;
     output(&format!(
-        "Open {} and enter code {}",
-        code.verification_uri, code.user_code
+        "Open {} (code {})",
+        code.verification_link, code.user_code
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in.max(1));
     while std::time::Instant::now() < deadline {
@@ -2269,6 +2473,46 @@ fn verifier() -> String {
     )
 }
 
+pub(crate) enum ImageLoginError {
+    Login(&'static str),
+    RetryLater(&'static str),
+}
+
+impl ImageLoginError {
+    fn from_refresh(error: AuthError) -> Self {
+        match error {
+            AuthError::ReloginRequired { .. } => {
+                Self::Login("the OAuth server rejected the saved refresh token")
+            }
+            AuthError::Temporary { .. } => {
+                Self::RetryLater("the OAuth refresh service is temporarily unavailable")
+            }
+            _ => Self::RetryLater("could not refresh the saved OAuth login"),
+        }
+    }
+}
+
+fn image_oauth_headers(
+    entries: BTreeMap<String, AuthEntry>,
+    id: &str,
+) -> Result<Vec<ego_core::permit::HttpHeader>, ImageLoginError> {
+    if !entries.contains_key(&connection_storage_key(id)) {
+        return Err(ImageLoginError::Login("no saved login"));
+    }
+    let access = named_oauth_access(entries, id, None, Some(oauth_refresh_cutoff())).ok_or(
+        ImageLoginError::Login("the saved login is expired or unusable"),
+    )?;
+    let invalid = || ImageLoginError::Login("the saved login is invalid");
+    let token = std::str::from_utf8(access.expose_secret_bytes()).map_err(|_| invalid())?;
+    oauth::provider_auth("openai-codex", token)
+        .map(oauth::ProviderAuth::headers)
+        .map_err(|_| invalid())
+}
+
+fn oauth_refresh_cutoff() -> u64 {
+    now_ms().saturating_add(OAUTH_REFRESH_WINDOW_MS)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2276,17 +2520,6 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-fn read_line() -> Result<String, AuthError> {
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .map_err(|source| AuthError::Io {
-            path: PathBuf::from("stdin"),
-            source,
-        })?;
-    Ok(input.trim().to_string())
 }
 
 fn authorization_code(input: &str) -> Option<(String, Option<String>)> {
@@ -2318,19 +2551,8 @@ fn login_flow_error(error: oauth::FlowError) -> AuthError {
     }
 }
 
-pub(crate) fn legacy_login_remedy(provider: &str) -> String {
-    format!(
-        "'ego auth login {provider}' creates a new named connection, not a repair of this legacy identity. Existing unbound sessions cannot resume with that connection."
-    )
-}
-
 fn flow_error(error: oauth::FlowError) -> AuthError {
     match error {
-        oauth::FlowError::ReloginRequired { provider, cause } => AuthError::ReloginRequired {
-            provider,
-            connection: None,
-            cause,
-        },
         oauth::FlowError::Temporary {
             provider,
             status,
@@ -2347,21 +2569,6 @@ fn flow_error(error: oauth::FlowError) -> AuthError {
     }
 }
 
-#[cfg(test)]
-fn apply_refresh_failure(
-    store: &AuthStore,
-    id: &str,
-    error: oauth::FlowError,
-) -> Result<(), AuthError> {
-    let mut lock = store.open_lock()?;
-    let _guard = lock.write().map_err(|source| AuthError::Io {
-        path: store.lock_path(),
-        source,
-    })?;
-    let mut entries = store.read_unlocked()?;
-    apply_refresh_result_unlocked(store, &mut entries, id, Err(flow_error(error)))
-}
-
 fn apply_refresh_result_unlocked(
     store: &AuthStore,
     entries: &mut BTreeMap<String, AuthEntry>,
@@ -2370,9 +2577,7 @@ fn apply_refresh_result_unlocked(
 ) -> Result<(), AuthError> {
     match result {
         Ok(refreshed) => {
-            if connection_id_from_storage_key(id).is_some()
-                && !matches!(refreshed, AuthEntry::OAuth { .. })
-            {
+            if !matches!(refreshed, AuthEntry::OAuth { .. }) {
                 return Err(AuthError::InvalidConfig(
                     "named connection refresh requires OAuth credentials; configure a key connection with key_env instead".into(),
                 ));
@@ -2414,6 +2619,7 @@ pub(crate) async fn request_credentials_scoped(
     if !config.connections.is_empty() {
         let selected = ego_core::config::select_connection(
             &config.connections,
+            &config.account_numbers,
             config.connection.as_deref(),
             Some(connection_vendor(id)),
         )
@@ -2449,13 +2655,39 @@ pub(crate) async fn request_credentials_scoped(
     Ok(Arc::new(EnvCredentials))
 }
 
+#[derive(Clone, Copy)]
+enum RefreshMode {
+    Model,
+    Image,
+}
+
+impl RefreshMode {
+    fn needs_refresh(self, entry: &AuthEntry) -> bool {
+        if matches!(self, Self::Image)
+            && !matches!(
+                entry,
+                AuthEntry::OAuth {
+                    refresh: Some(_),
+                    scope_binding: None,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        entry
+            .expires()
+            .is_some_and(|expires| expires <= oauth_refresh_cutoff())
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "storage identity and protocol route have separate authority under one refresh lifetime"
 )]
 async fn refresh_connection_at(
     home: &Path,
-    storage_id: &str,
+    connection: &str,
     id: &str,
     source: CredentialSource,
     provider: Option<&ego_core::config::AuthProviderLayer>,
@@ -2463,6 +2695,37 @@ async fn refresh_connection_at(
     commands: &dyn CredentialCommandPort,
     cancel: &CancelToken,
     run_deadline: Option<Instant>,
+) -> Result<Option<String>, AuthError> {
+    refresh_named_oauth(
+        home,
+        connection,
+        id,
+        source,
+        provider,
+        http,
+        commands,
+        cancel,
+        run_deadline,
+        RefreshMode::Model,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the credential route and refresh authority belong to the same operation"
+)]
+async fn refresh_named_oauth(
+    home: &Path,
+    connection: &str,
+    id: &str,
+    source: CredentialSource,
+    provider: Option<&ego_core::config::AuthProviderLayer>,
+    http: &dyn ego_ai::http::Http,
+    commands: &dyn CredentialCommandPort,
+    cancel: &CancelToken,
+    run_deadline: Option<Instant>,
+    mode: RefreshMode,
 ) -> Result<Option<String>, AuthError> {
     let azure_binding = if id == ego_core::config::AZURE_OPENAI {
         let CredentialSource::Command(command) = &source else {
@@ -2481,7 +2744,7 @@ async fn refresh_connection_at(
     {
         return Ok(None);
     }
-    let connection = connection_id_from_storage_key(storage_id).unwrap_or(storage_id);
+    let storage_id = connection_storage_key(connection);
     let missing_entry = || {
         if vertex_adc {
             Err(google_cloud::missing_principal_binding(connection))
@@ -2493,14 +2756,22 @@ async fn refresh_connection_at(
     if !store.path().exists() {
         return missing_entry();
     }
-    let mut lock = store.open_lock()?;
-    let _guard = lock.write().map_err(|source| AuthError::Io {
-        path: store.lock_path(),
-        source,
-    })?;
-    let mut entries = store.read_unlocked()?;
-    let Some(current) = entries.remove(storage_id) else {
+    // Atomic replacements make the snapshot safe without taking the store
+    // lock. Only an expiring slot needs to queue behind another exchange.
+    let Some(mut current) = store.read_unlocked()?.remove(&storage_id) else {
         return missing_entry();
+    };
+    let _slot_lock = if mode.needs_refresh(&current) {
+        let lock = store
+            .lock_refresh_slot(&storage_id, cancel, run_deadline)
+            .await?;
+        let Some(latest) = store.read_unlocked()?.remove(&storage_id) else {
+            return missing_entry();
+        };
+        current = latest;
+        Some(lock)
+    } else {
+        None
     };
     let binding = match &current {
         AuthEntry::OAuth { scope_binding, .. } => scope_binding.as_deref(),
@@ -2519,11 +2790,11 @@ async fn refresh_connection_at(
     } else if binding != azure_binding.as_deref() {
         return Err(azure::changed_binding());
     }
-    let expires = current.expires();
-    if expires.is_none() || expires.is_some_and(|at| at > now_ms().saturating_add(300_000)) {
+    if _slot_lock.is_none() || !mode.needs_refresh(&current) {
         return Ok(binding.map(str::to_owned));
     }
 
+    ensure_store_may_mutate(cancel, run_deadline)?;
     let timeout = credential_timeout(provider);
     let headers = LoginHeaders::new(
         provider
@@ -2558,7 +2829,9 @@ async fn refresh_connection_at(
         CredentialSource::BuiltIn(_) if google_cloud => {
             google_cloud::token_entry(http, vertex_adc).await
         }
-        CredentialSource::BuiltIn(_) => refresh_built_in(id, &current, http, &headers).await,
+        CredentialSource::BuiltIn(_) => {
+            refresh_built_in(connection, id, &current, http, &headers).await
+        }
         CredentialSource::Environment(_) | CredentialSource::Missing(_) => {
             return Err(AuthError::MissingCredential {
                 program: format!("ego auth login {id}"),
@@ -2584,8 +2857,24 @@ async fn refresh_connection_at(
         Ok(entry)
     });
     ensure_store_may_mutate(cancel, run_deadline)?;
-    apply_refresh_result_unlocked(&store, &mut entries, storage_id, refreshed)?;
+    store
+        .commit_refresh(&storage_id, &current, refreshed, cancel, run_deadline)
+        .await?;
     Ok(binding)
+}
+
+async fn wait_for_auth_lock(
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+) -> Result<(), AuthError> {
+    let retry = Instant::now() + Duration::from_millis(25);
+    let retry = deadline.map_or(retry, |deadline| deadline.min(retry));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {},
+        () = tokio::time::sleep_until(retry.into()) => {},
+    }
+    ensure_store_may_mutate(cancel, deadline)
 }
 
 fn ensure_store_may_mutate(
@@ -2609,6 +2898,7 @@ fn ensure_store_may_mutate(
 }
 
 async fn refresh_built_in(
+    connection: &str,
     id: &str,
     current: &AuthEntry,
     http: &dyn ego_ai::http::Http,
@@ -2632,18 +2922,26 @@ async fn refresh_built_in(
         program: format!("ego auth login {id}"),
         reason: reason.to_string(),
     })?;
+    let refresh_error = |error| match error {
+        oauth::FlowError::ReloginRequired { provider, cause } => AuthError::ReloginRequired {
+            provider,
+            connection: connection.to_owned(),
+            cause,
+        },
+        error => flow_error(error),
+    };
     let request = if flow == BuiltInFlow::GitHubCopilot {
         flow.copilot_exchange_request(refresh)
     } else {
         flow.refresh_request(refresh)
     }
-    .map_err(flow_error)?;
+    .map_err(refresh_error)?;
     let response = oauth::execute(http, flow, request, headers)
         .await
-        .map_err(flow_error)?;
+        .map_err(refresh_error)?;
     let token = flow
         .read_token(response, now_ms(), Some(refresh))
-        .map_err(flow_error)?;
+        .map_err(refresh_error)?;
     token_entry(flow, token)
 }
 
@@ -2788,7 +3086,7 @@ fn known_and_discovered(
     let plugin_dir = home.join("plugins/auth");
     if let Ok(entries) = fs::read_dir(plugin_dir) {
         for entry in entries.flatten() {
-            if executable(&entry.path()) {
+            if ego_tools::exec::is_executable(&entry.path()) {
                 ids.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
@@ -2902,32 +3200,17 @@ pub fn select_source(
     }
 }
 
-#[cfg(unix)]
-fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn executable(path: &Path) -> bool {
-    path.is_file()
-}
-
 /// Discover `$EGO_HOME/plugins/auth/<id>`, then `ego-auth-<id>` on PATH.
 pub fn discover_plugin(id: &str, home: &Path, path: Option<&Path>) -> Option<PathBuf> {
     let local = home.join("plugins").join("auth").join(id);
-    if executable(&local) {
+    if ego_tools::exec::is_executable(&local) {
         return Some(local);
     }
     let name = format!("ego-auth-{id}");
     let search = path
         .map(|path| path.as_os_str().to_os_string())
-        .or_else(|| std::env::var_os("PATH"))?;
-    std::env::split_paths(&search)
-        .map(|dir| dir.join(&name))
-        .find(|candidate| executable(candidate))
+        .or_else(|| std::env::var_os("PATH"));
+    ego_tools::exec::find_executable_on_path(std::ffi::OsStr::new(&name), search.as_deref())
 }
 
 mod azure;
@@ -2976,10 +3259,14 @@ impl ego_acp_durable::auth::AuthPort for AcpAuth {
             let home = self.home.clone().ok_or_else(|| {
                 AuthRefusal::Failed("no home directory for credentials: set EGO_HOME".into())
             })?;
+            let config = connection_layer_at(&home)
+                .map_err(|error| AuthRefusal::Failed(error.to_string()))?;
             let entries = AuthStore::new(home)
                 .read_observed()
                 .map_err(|error| AuthRefusal::Failed(error.to_string()))?;
-            if entries.contains_key(&provider) {
+            if saved_oauth_accounts(&entries, &config.connections).any(|account| {
+                account.route == provider && matches!(account.entry, AuthEntry::OAuth { .. })
+            }) {
                 Ok(())
             } else {
                 Err(AuthRefusal::Required(format!(
@@ -2996,16 +3283,15 @@ mod tests {
 
     use std::future;
 
-    use ego_ai::oauth::{BuiltInFlow, FlowError, TokenRefusal, TokenStatus};
+    use ego_ai::oauth::{BuiltInFlow, TokenStatus};
     use ego_ai::provider::ProviderRow;
     use ego_core::turn::CancelToken;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        AuthEntry, AuthError, AuthStore, LoginMethod, StoredSecret, apply_refresh_failure,
-        authorization_code, login_methods, request_credentials, status, token_entry,
-        wait_for_browser_code,
+        AuthEntry, AuthError, AuthStore, LoginMethod, StoredSecret, authorization_code,
+        login_methods, request_credentials, status, token_entry, wait_for_browser_code,
     };
 
     fn account_entry(value: &str) -> AuthEntry {
@@ -3015,6 +3301,32 @@ mod tests {
             expires: None,
             scope_binding: None,
         }
+    }
+
+    // Catches: ACP treats a provider-keyed token as a saved OAuth connection.
+    #[tokio::test]
+    async fn acp_auth_requires_a_named_oauth_connection() {
+        use ego_acp_durable::auth::{AuthPort, AuthRefusal};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(home.path());
+        let provider = "openai-codex";
+        store.put(provider, account_entry("old")).unwrap();
+        let auth = super::AcpAuth::new(Some(home.path().to_path_buf()));
+
+        assert!(matches!(
+            auth.login(provider).await,
+            Err(AuthRefusal::Required(_))
+        ));
+        super::publish_login(
+            &store,
+            home.path(),
+            provider,
+            None,
+            account_entry("current"),
+        )
+        .unwrap();
+        auth.login(provider).await.unwrap();
     }
 
     // Catches: interrupted new-login publication loses an existing account or
@@ -3346,6 +3658,7 @@ mod tests {
             for id in [a, b] {
                 let selected = ego_core::config::select_connection(
                     &config.connections,
+                    &config.account_numbers,
                     Some(id),
                     Some(vendor),
                 )
@@ -4028,6 +4341,82 @@ credential_command = {}
         println!("ran Azure scope scenario");
     }
 
+    // Catches: an exchange holds auth.lock and freezes unrelated store reads
+    // or a completed exchange resurrects a credential removed during refresh.
+    #[tokio::test]
+    async fn pending_refresh_does_not_lock_store_or_resurrect_removed_slot() {
+        struct PausedRefresh(tokio::sync::Notify, tokio::sync::Notify);
+        impl super::CredentialCommandPort for PausedRefresh {
+            fn run<'a>(
+                &'a self,
+                _: super::CredentialCommandRequest,
+            ) -> futures::future::BoxFuture<'a, Result<StoredSecret, super::CredentialCommandFailure>>
+            {
+                Box::pin(async move {
+                    self.0.notify_one();
+                    self.1.notified().await;
+                    Ok(r#"{"access":"rotated","refresh":"rotated-refresh","expires":4102444800000}"#.into())
+                })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(home.path());
+        store
+            .put("connection:other", account_entry("unrelated-access"))
+            .unwrap();
+        store
+            .put(
+                "connection:paused",
+                AuthEntry::OAuth {
+                    access: "expired-access".into(),
+                    refresh: Some("former-refresh".into()),
+                    expires: Some(0),
+                    scope_binding: None,
+                },
+            )
+            .unwrap();
+        let command = PausedRefresh(tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let cancel = CancelToken::new();
+        let refresh = super::refresh_connection_at(
+            home.path(),
+            "paused",
+            "anthropic",
+            super::CredentialSource::Command("owned-refresh".into()),
+            None,
+            &UnexpectedHttp,
+            &command,
+            &cancel,
+            None,
+        );
+        tokio::pin!(refresh);
+        tokio::select! {
+            _ = command.0.notified() => {},
+            result = &mut refresh => panic!("refresh completed before release: {result:?}"),
+        }
+        let mut lock = store.open_lock().unwrap();
+        drop(
+            lock.try_write()
+                .expect("provider wait must not hold auth.lock"),
+        );
+        assert_eq!(
+            store
+                .read_secret_material("connection:other")
+                .unwrap()
+                .expose_secret_bytes(),
+            b"unrelated-access"
+        );
+        assert!(store.remove("connection:paused").unwrap());
+        command.1.notify_one();
+        assert!(
+            refresh
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed during refresh")
+        );
+        assert!(!store.read().unwrap().contains_key("connection:paused"));
+    }
+
     // Catches: refresh reads or replaces the provider-keyed account instead of the selected storage ID.
     #[tokio::test]
     async fn named_connections_refresh_reads_and_rotates_only_the_selected_account() {
@@ -4074,7 +4463,7 @@ credential_command = {}
             .unwrap();
         super::refresh_connection_at(
             home.path(),
-            &super::connection_storage_key("account_b"),
+            "account_b",
             "anthropic",
             super::CredentialSource::Command("owned-refresh".into()),
             None,
@@ -4109,7 +4498,7 @@ credential_command = {}
     }
 
     // Catches: a key-returning refresh replaces a named OAuth slot, or its refusal
-    // changes another account. Legacy credential-program key output remains valid.
+    // changes another account.
     #[tokio::test]
     async fn named_connections_refresh_refuses_key_material_without_persistence() {
         struct KeyRefreshCommand;
@@ -4129,66 +4518,53 @@ credential_command = {}
                 })
             }
         }
-        for (storage_id, named) in [("connection:account_b", true), ("anthropic", false)] {
-            let home = tempfile::tempdir().unwrap();
-            let store = AuthStore::new(home.path());
-            store
-                .put("connection:account_a", account_entry("other-account"))
-                .unwrap();
-            store
-                .put("openai-codex", account_entry("legacy-other-account"))
-                .unwrap();
-            store
-                .put(
-                    storage_id,
-                    AuthEntry::OAuth {
-                        access: StoredSecret::from("original-access"),
-                        refresh: Some(StoredSecret::from("original-refresh")),
-                        expires: Some(1),
-                        scope_binding: None,
-                    },
-                )
-                .unwrap();
-            let before = std::fs::read(store.path()).unwrap();
-            let result = super::refresh_connection_at(
-                home.path(),
-                storage_id,
-                "anthropic",
-                super::CredentialSource::Command("owned-refresh".into()),
-                None,
-                &UnexpectedHttp,
-                &KeyRefreshCommand,
-                &CancelToken::new(),
-                None,
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(home.path());
+        store
+            .put("connection:account_a", account_entry("other-account"))
+            .unwrap();
+        store
+            .put("openai-codex", account_entry("legacy-other-account"))
+            .unwrap();
+        store
+            .put(
+                "connection:account_b",
+                AuthEntry::OAuth {
+                    access: StoredSecret::from("original-access"),
+                    refresh: Some(StoredSecret::from("original-refresh")),
+                    expires: Some(1),
+                    scope_binding: None,
+                },
             )
-            .await;
-            if named {
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains("requires OAuth credentials"));
-                assert!(!error.to_string().contains("replacement-api-key"));
-                assert_eq!(std::fs::read(store.path()).unwrap(), before);
-            } else {
-                result.unwrap();
-                assert_eq!(
-                    store
-                        .read_secret_material(storage_id)
-                        .unwrap()
-                        .expose_secret_bytes(),
-                    b"replacement-api-key"
-                );
-            }
-            for (id, expected) in [
-                ("connection:account_a", b"other-account".as_slice()),
-                ("openai-codex", b"legacy-other-account".as_slice()),
-            ] {
-                assert_eq!(
-                    store
-                        .read_secret_material(id)
-                        .unwrap()
-                        .expose_secret_bytes(),
-                    expected
-                );
-            }
+            .unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        let result = super::refresh_connection_at(
+            home.path(),
+            "account_b",
+            "anthropic",
+            super::CredentialSource::Command("owned-refresh".into()),
+            None,
+            &UnexpectedHttp,
+            &KeyRefreshCommand,
+            &CancelToken::new(),
+            None,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("requires OAuth credentials"));
+        assert!(!error.to_string().contains("replacement-api-key"));
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        for (id, expected) in [
+            ("connection:account_a", b"other-account".as_slice()),
+            ("openai-codex", b"legacy-other-account".as_slice()),
+        ] {
+            assert_eq!(
+                store
+                    .read_secret_material(id)
+                    .unwrap()
+                    .expose_secret_bytes(),
+                expected
+            );
         }
     }
 
@@ -4975,59 +5351,10 @@ credential_command = {}
         }
     }
 
-    #[test]
-    fn invalid_grant_removes_dead_state_but_429_preserves_retryable_state() {
-        let root = tempfile::tempdir().unwrap();
-        let store = AuthStore::new(root.path());
-        let first_entry = AuthEntry::OAuth {
-            access: StoredSecret::from("access"),
-            refresh: Some(StoredSecret::from("refresh")),
-            expires: Some(1),
-            scope_binding: None,
-        };
-        store.put("openai-codex", first_entry).unwrap();
-
-        let invalid = FlowError::ReloginRequired {
-            provider: "openai-codex".to_string(),
-            cause: TokenRefusal::GrantInvalidated,
-        };
-        let err = apply_refresh_failure(&store, "openai-codex", invalid).unwrap_err();
-        assert!(matches!(&err, AuthError::ReloginRequired { .. }));
-        // Catches: legacy recovery silently presents a new identity as an in-place repair.
-        let legacy_remedy = err.to_string();
-        assert!(
-            legacy_remedy.contains("'ego auth login openai-codex' creates a new named connection")
-        );
-        assert!(legacy_remedy.contains("not a repair of this legacy identity"));
-        assert!(
-            legacy_remedy.contains("Existing unbound sessions cannot resume with that connection")
-        );
-        assert!(!store.read().unwrap().contains_key("openai-codex"));
-
-        store
-            .put(
-                "openai-codex",
-                AuthEntry::OAuth {
-                    access: StoredSecret::from("access"),
-                    refresh: Some(StoredSecret::from("refresh")),
-                    expires: Some(1),
-                    scope_binding: None,
-                },
-            )
-            .unwrap();
-        let limited = FlowError::Temporary {
-            provider: "openai-codex".to_string(),
-            status: 429,
-            cause: TokenRefusal::RateLimited,
-        };
-        let err = apply_refresh_failure(&store, "openai-codex", limited).unwrap_err();
-        assert!(matches!(err, AuthError::Temporary { status: 429, .. }));
-        assert!(store.read().unwrap().contains_key("openai-codex"));
-    }
-    // Catches: a refused login exchange is presented as legacy expiry, or refresh loses expiry handling.
+    // Catches: a refused login exchange is presented as saved account expiry, or named refresh loses expiry handling.
     #[tokio::test]
-    async fn login_refusal_is_not_legacy_expiry_but_refresh_refusal_is() {
-        use super::{built_in_login, refresh_built_in};
+    async fn login_refusal_and_named_refresh_refusal_have_distinct_remedies() {
+        use super::{CancelToken, built_in_login, refresh_connection_at};
         use ego_ai::http::{Http, HttpCall, PreparedHttpCall};
         use ego_ai::oauth::LoginHeaders;
         use ego_core::permit::{OneHopResponse, TransportError};
@@ -5053,16 +5380,23 @@ credential_command = {}
         }
 
         let headers = LoginHeaders::new(Default::default());
-        let login = built_in_login("openai-codex", false, true, &Refusal(401), &headers)
-            .await
-            .err()
-            .unwrap();
+        let cancel = CancelToken::new();
+        let login = built_in_login(
+            "openai-codex",
+            false,
+            true,
+            &Refusal(401),
+            &headers,
+            &cancel,
+        )
+        .await
+        .err()
+        .unwrap();
         let message = login.to_string();
         assert!(
             matches!(login, AuthError::MissingCredential { .. }),
             "{message}"
         );
-        assert!(!message.contains("legacy"), "{message}");
         assert!(
             !message.contains("creates a new named connection"),
             "{message}"
@@ -5072,27 +5406,49 @@ credential_command = {}
             "{message}"
         );
 
-        let current = AuthEntry::OAuth {
-            access: StoredSecret::from("owned-access"),
-            refresh: Some(StoredSecret::from("owned-refresh")),
-            expires: Some(1),
-            scope_binding: None,
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(home.path());
+        let key = super::connection_storage_key("work");
+        store
+            .put(
+                &key,
+                AuthEntry::OAuth {
+                    access: StoredSecret::from("owned-access"),
+                    refresh: Some(StoredSecret::from("owned-refresh")),
+                    expires: Some(1),
+                    scope_binding: None,
+                },
+            )
+            .unwrap();
+        let refresh = |http| {
+            refresh_connection_at(
+                home.path(),
+                "work",
+                "openai-codex",
+                super::CredentialSource::BuiltIn("openai-codex".into()),
+                None,
+                http,
+                &super::OsCredentialCommand,
+                &cancel,
+                None,
+            )
         };
-        let refresh = refresh_built_in("openai-codex", &current, &Refusal(401), &headers)
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(refresh, AuthError::ReloginRequired { .. }));
-        assert!(refresh.to_string().contains("legacy login expired"));
 
-        let retryable = built_in_login("openai-codex", false, true, &Refusal(429), &headers)
-            .await
-            .err()
-            .unwrap();
+        let retryable = refresh(&Refusal(429)).await.unwrap_err();
         assert!(matches!(
             retryable,
             AuthError::Temporary { status: 429, .. }
         ));
+        assert!(store.read().unwrap().contains_key(&key));
+
+        let expired = refresh(&Refusal(401)).await.unwrap_err();
+        assert!(matches!(expired, AuthError::ReloginRequired { .. }));
+        assert!(
+            expired
+                .to_string()
+                .contains("login expired for connection work")
+        );
+        assert!(!store.read().unwrap().contains_key(&key));
     }
 
     // Catches: successful cloud publication is rejected by named request assembly,

@@ -22,6 +22,7 @@ use agent_client_protocol_schema::v2;
 use ego_core::event::domain::ExitReason;
 use ego_core::permit::{HumanApprover, PermissionDecision, PermissionRequest};
 use ego_core::public::{ItemKind, PublicEvent};
+use tokio::sync::watch;
 
 use crate::project::{V2Live, idle_v2, item_id_string, requires_action_v2, running_v2};
 
@@ -31,10 +32,7 @@ const REMEMBERED_KEYS: usize = 1024;
 
 /// Live v2 turn state and the idempotency keys already answered.
 #[derive(Clone, Default)]
-pub(crate) struct V2Turns(
-    Arc<Mutex<HashMap<v1::SessionId, V2Session>>>,
-    Arc<tokio::sync::Notify>,
-);
+pub(crate) struct V2Turns(Arc<Mutex<HashMap<v1::SessionId, V2Session>>>);
 
 #[derive(Default)]
 struct V2Session {
@@ -42,10 +40,8 @@ struct V2Session {
     order: VecDeque<String>,
     /// The live projection state: running tools, execs and children.
     live: V2Live,
-    /// How many turns have sent their final `idle` on this connection.
-    settled: u64,
-    /// A turn reported `running` and has not sent its final `idle` yet.
-    open: bool,
+    /// The latest turn, completed when its final `idle` has been sent.
+    completion: Option<watch::Receiver<bool>>,
 }
 
 impl V2Turns {
@@ -103,48 +99,29 @@ impl V2Turns {
         send_update(connection, session, v2::SessionUpdate::StateUpdate(state));
     }
 
-    /// How many turns of `session` have sent their final `idle`.
-    pub(crate) fn settled(&self, session: &v1::SessionId) -> u64 {
-        self.lock().get(session).map_or(0, |state| state.settled)
+    /// Keep a receiver for the running turn. Its completion remains visible
+    /// to this caller even if another teardown forgets the session.
+    pub(crate) fn pending_completion(
+        &self,
+        session: &v1::SessionId,
+    ) -> Option<watch::Receiver<bool>> {
+        self.lock()
+            .get(session)?
+            .completion
+            .as_ref()
+            .filter(|completion| !*completion.borrow())
+            .cloned()
     }
 
-    /// Whether a turn of `session` reported `running` and still owes its
-    /// final `idle`, whether or not its run was admitted yet.
-    pub(crate) fn turn_open(&self, session: &v1::SessionId) -> bool {
-        self.lock().get(session).is_some_and(|state| state.open)
-    }
-
-    fn open_turn(&self, session: &v1::SessionId) {
-        self.lock().entry(session.clone()).or_default().open = true;
-    }
-
-    /// Wait until a turn of `session` sends its final `idle` after `seen`
-    /// ([`V2Turns::settled`]) were counted.
-    pub(crate) async fn settled_after(&self, session: &v1::SessionId, seen: u64) {
-        loop {
-            let changed = self.1.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.settled(session) > seen {
-                return;
-            }
-            changed.await;
-        }
+    pub(crate) fn open_turn(&self, session: &v1::SessionId) -> watch::Sender<bool> {
+        let (sender, receiver) = watch::channel(false);
+        self.lock().entry(session.clone()).or_default().completion = Some(receiver);
+        sender
     }
 
     /// Drop what this connection remembers of `session` once it closed it.
     pub(crate) fn forget(&self, session: &v1::SessionId) {
         self.lock().remove(session);
-        self.1.notify_waiters();
-    }
-
-    fn mark_settled(&self, session: &v1::SessionId) {
-        let mut sessions = self.lock();
-        let state = sessions.entry(session.clone()).or_default();
-        state.settled += 1;
-        state.open = false;
-        drop(sessions);
-        self.1.notify_waiters();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<v1::SessionId, V2Session>> {
@@ -200,7 +177,6 @@ impl V2Ack {
         if let Some(key) = &self.key {
             self.turns.remember(&self.session, key, message);
         }
-        self.turns.1.notify_waiters();
         responder.respond(v2::PromptResponse::new(message.to_owned()))
     }
 
@@ -226,8 +202,8 @@ pub(crate) struct V2Reply {
     /// The command an unkeyed prompt names: fresh, so it never replays.
     fresh: String,
     ticket: super::sessions::QueuedV2Prompt,
-    /// This prompt's turn reported `running`, so it owes one final `idle`.
-    running: std::sync::atomic::AtomicBool,
+    /// Held until this prompt has sent the `idle` it owes for `running`.
+    completion: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl V2Reply {
@@ -251,37 +227,41 @@ impl V2Reply {
             exit: Arc::default(),
             fresh,
             ticket,
-            running: std::sync::atomic::AtomicBool::new(false),
+            completion: Mutex::new(None),
         }
     }
 
-    /// Report `running` once per turn; `false` when it was already reported.
-    fn report_running(&self) -> bool {
-        if self.running.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return false;
+    /// Report `running` once per turn.
+    fn report_running(&self) {
+        let mut completion = self.completion.lock().expect("v2 completion lock poisoned");
+        if completion.is_some() {
+            return;
         }
-        self.turns().open_turn(self.session());
+        *completion = Some(self.turns().open_turn(self.session()));
         self.turns()
             .send_state(&self.connection, self.session(), running_v2());
-        true
     }
 
     /// End a turn that reported `running` but never reached a run: its one
     /// `idle`, with the stop reason the prompt's refusal names.
     fn end_unadmitted(&self, stop_reason: v2::StopReason) {
-        if !self
-            .running
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        let Some(completion) = self.take_completion() else {
             return;
-        }
+        };
         self.turns().live(self.session(), V2Live::end_turn);
         self.turns().send_state(
             &self.connection,
             self.session(),
             v2::StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(stop_reason)),
         );
-        self.turns().mark_settled(self.session());
+        completion.send_replace(true);
+    }
+
+    fn take_completion(&self) -> Option<watch::Sender<bool>> {
+        self.completion
+            .lock()
+            .expect("v2 completion lock poisoned")
+            .take()
     }
 
     fn session(&self) -> &v1::SessionId {
@@ -407,7 +387,9 @@ impl V2Reply {
             self.session(),
             idle_v2(snapshot.settlement(), exit, cancel_requested, message),
         );
-        self.turns().mark_settled(self.session());
+        if let Some(completion) = self.take_completion() {
+            completion.send_replace(true);
+        }
         Ok(())
     }
 }
@@ -554,7 +536,7 @@ impl EventSinkFactory for V2SinkFactory {
         self.connection
             .send_notification(v2::UpdateSessionNotification::new(
                 v2::SessionId::new(self.session.0.clone()),
-                crate::project::notice_v2(None, message, v2::NoticeSeverity::Warning, None),
+                crate::project::notice_v2(None, message, v2::NoticeSeverity::Warning),
             ))
             .map_err(|error| error.to_string())
     }

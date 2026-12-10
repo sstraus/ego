@@ -1,6 +1,6 @@
 //! The one place a `DomainEvent` is assembled, persisted and reduced.
 //!
-//! See `docs/internals/decisions/2026-08-21-the-turn-loop.md` §5. Before this existed,
+//! See `ARCHITECTURE.md`. Before this existed,
 //! eight test files built their own `Envelope`, and they disagreed with each
 //! other — `tests/public_golden.rs:167` gives a permission its own `ItemId`
 //! while `tests/reducer.rs:143` reuses the tool's. That is what a contract
@@ -42,13 +42,13 @@ use crate::store::session_store::{SessionStore, StoreError};
 /// moment of publication this journal holds the reduction *including* the
 /// event it is publishing, which is precisely what a consumer projecting
 /// cumulative figures needs and cannot obtain for itself in the right order.
-/// See `docs/internals/decisions/2026-08-21-what-a-sink-is-handed.md`.
+/// See `ARCHITECTURE.md`.
 pub struct Journal<'a> {
     session: SessionId,
     store: &'a dyn SessionStore,
     clock: &'a dyn Clock,
     /// Where the public projection goes the moment it is durable. Held rather
-    /// than accumulated: `CLI.md` §4.2 says *live*, and a `Vec` handed over
+    /// than accumulated: `CLI.md`  says *live*, and a `Vec` handed over
     /// at turn end is a different contract wearing the same flag — as well as
     /// a buffer that grows for the life of the session.
     sink: &'a dyn EventSink,
@@ -179,6 +179,19 @@ impl<'s> SharedJournal<'s> {
 
     pub(crate) fn clock(&self) -> &'s dyn Clock {
         self.lock().expect("journal clock").clock
+    }
+
+    pub(crate) fn entries(
+        &self,
+    ) -> Result<
+        futures::stream::BoxStream<
+            'static,
+            Result<crate::store::session_store::SessionEntry, StoreError>,
+        >,
+        SharedJournalError,
+    > {
+        let journal = self.lock()?;
+        Ok(journal.store.read(&journal.session)?)
     }
 
     pub fn session_id(&self) -> Result<SessionId, SharedJournalError> {
@@ -393,11 +406,7 @@ impl<'s> SharedJournal<'s> {
             writes,
         } = operation
         {
-            if expected_revision != current.revision {
-                let _ = reply.send(Err("protocol_filter state revision conflict"));
-                return Ok(());
-            }
-            let next = match current.proposed(&writes) {
+            let next = match current.apply(expected_revision, &writes) {
                 Ok(next) => next,
                 Err(error) => {
                     let _ = reply.send(Err(error));
@@ -820,50 +829,6 @@ impl<'s> SharedJournal<'s> {
             .map_err(Into::into)
     }
 
-    /// Durably freeze a lifecycle plan through the existing journal.
-    pub fn hook_reached(
-        &self,
-        turn: TurnId,
-        item: Option<ItemId>,
-        parent: Option<EventId>,
-        occurrence: HookOccurrenceKey,
-        subject: HookSubject,
-        plan: HookPlan,
-    ) -> Result<HookReachedEvidence, SharedJournalError> {
-        self.lock()?
-            .hook_reached(turn, item, parent, occurrence, subject, plan)
-            .map_err(Into::into)
-    }
-
-    /// Durably record one hook delivery boundary through the existing journal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hook_started(
-        &self,
-        turn: TurnId,
-        item: Option<ItemId>,
-        reached: &HookReachedEvidence,
-        hook: HookId,
-        invocation: HookInvocationId,
-        activation: HookActivation,
-    ) -> Result<HookStartedEvidence, SharedJournalError> {
-        self.lock()?
-            .hook_started(turn, item, reached, hook, invocation, activation)
-            .map_err(Into::into)
-    }
-
-    /// Durably settle one hook start through the existing journal.
-    pub fn hook_settled(
-        &self,
-        turn: TurnId,
-        item: Option<ItemId>,
-        started: HookStartedEvidence,
-        result: HookResult,
-    ) -> Result<EventId, SharedJournalError> {
-        self.lock()?
-            .hook_settled(turn, item, started, result)
-            .map_err(Into::into)
-    }
-
     /// Settle attempts inherited from a previous process through the sole journal.
     pub(crate) fn recover_interrupted_attempts(
         &self,
@@ -1249,7 +1214,7 @@ impl<'a> Journal<'a> {
                     EventKind::UsageUpdated {
                         usage: Usage::IDENTITY,
                         cost_delta: CostDelta::Unknown(UnknownCost::ProviderReportedNoUsage),
-                        attempt: Some(attempt),
+                        attempt,
                     },
                 )?;
             }

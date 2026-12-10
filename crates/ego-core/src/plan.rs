@@ -293,7 +293,7 @@ impl Plan {
 
 /// Non-plan tool calls without a plan update after which an unfinished plan is flagged.
 ///
-/// Measured on 4304 stored sessions (docs/internals/2026-11-09-plan-reminder-threshold.md):
+/// Measured on 4304 stored sessions:
 /// active use leaves 0 to 5 calls between updates, abandonment leaves 13 or more, and
 /// nothing falls between 6 and 12, so 10 has the widest margin on both sides.
 pub const STALE_PLAN_AFTER_CALLS: u32 = 10;
@@ -302,7 +302,7 @@ pub const STALE_PLAN_AFTER_CALLS: u32 = 10;
 /// [`STALE_PLAN_AFTER_CALLS`] tool calls. The text depends only on the plan, so it stays
 /// identical while the condition holds. The wording is a statement of fact, because host
 /// context is data and not instructions; it lives in `model_prompts.rs`, a surface that
-/// `evals/harness/manifest.toml` tracks.
+/// `the maintainer harness manifest` tracks.
 pub fn stale_plan_reminder(plan: &Plan, calls_since_update: u32) -> Option<String> {
     if calls_since_update < STALE_PLAN_AFTER_CALLS {
         return None;

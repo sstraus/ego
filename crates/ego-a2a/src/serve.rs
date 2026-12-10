@@ -28,11 +28,11 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
-#[cfg(test)]
-use crate::auth::BEARER;
-use crate::auth::Credential;
 use crate::card::{Served, card};
 use ego_core::endpoint::Admitted;
+#[cfg(test)]
+use ego_listen::BEARER_SCHEME;
+use ego_listen::BearerCredential;
 use ego_listen::{Bound, ConnectionGate, GuardedAccepted, Peer, serve_connections};
 
 /// The discovery path, pinned to the constant the reference server publishes.
@@ -55,7 +55,7 @@ struct Listener {
     /// "anonymous mode": the authority came from the transport instead, and
     /// [`ego_core::endpoint::Admitted::authentication`] decided which before a
     /// socket existed.
-    credential: Option<Credential>,
+    credential: Option<BearerCredential>,
     served: Served,
 }
 
@@ -67,7 +67,7 @@ struct Listener {
 pub async fn serve_on(
     bound: Bound,
     admitted: &Admitted,
-    credential: Option<Credential>,
+    credential: Option<BearerCredential>,
     gate: ConnectionGate,
     shutdown: impl Future<Output = ()> + Send,
 ) -> std::io::Result<()> {
@@ -174,14 +174,24 @@ async fn answer(
 /// is a different answer from "no such method" and is the honest one: the
 /// caller's request was valid and this build has no route for it yet.
 async fn rpc(request: Request<Incoming>) -> Response<Full<Bytes>> {
-    let Ok(body) = read_body(request.into_body()).await else {
-        return empty(StatusCode::PAYLOAD_TOO_LARGE);
+    let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY_BYTES as usize)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Err(error) => {
+            tracing::debug!(%error, "could not read A2A request body");
+            return empty(StatusCode::BAD_REQUEST);
+        }
     };
     // An envelope that does not parse has no id to answer against, so this is
     // the one JSON-RPC error that has to be reported without one.
     let Ok(envelope) = serde_json::from_slice::<JsonRpcRequest>(&body) else {
         return rpc_error(
-            JsonRpcId::Number(0),
+            JsonRpcId::Null,
             -32700,
             "the request body is not a JSON-RPC 2.0 envelope",
         );
@@ -206,23 +216,6 @@ async fn rpc(request: Request<Incoming>) -> Response<Full<Bytes>> {
     };
     rpc_error(envelope.id, code, &message)
 }
-
-/// Read at most [`MAX_BODY_BYTES`], refusing anything longer.
-///
-/// The refusal is a unit rather than the response to send: this reads a body,
-/// and how a refusal is phrased on the wire is the router's decision. Returning
-/// a built `Response` here would also make the error arm of every call site
-/// carry a response-sized value for the overwhelmingly common success case.
-async fn read_body(body: Incoming) -> Result<Bytes, TooLarge> {
-    http_body_util::Limited::new(body, MAX_BODY_BYTES as usize)
-        .collect()
-        .await
-        .map(|collected| collected.to_bytes())
-        .map_err(|_| TooLarge)
-}
-
-/// The only way [`read_body`] refuses: the caller wrote past [`MAX_BODY_BYTES`].
-struct TooLarge;
 
 /// `401` with the scheme named and nothing else said.
 ///
@@ -281,7 +274,7 @@ mod tests {
         assert_eq!(WELL_KNOWN_AGENT_CARD_PATH, "/.well-known/agent-card.json");
     }
 
-    /// `BEARER` is what the card declares and what `Credential::admits`
+    /// `BEARER_SCHEME` is what the card declares and what `BearerCredential::admits`
     /// enforces; this is the `WWW-Authenticate` end of the same value.
     #[test]
     fn the_challenge_names_the_scheme_the_card_declares() {
@@ -293,6 +286,6 @@ mod tests {
             .expect("a 401 carries a challenge")
             .to_str()
             .expect("the challenge is ASCII");
-        assert!(challenge.eq_ignore_ascii_case(BEARER), "{challenge}");
+        assert!(challenge.eq_ignore_ascii_case(BEARER_SCHEME), "{challenge}");
     }
 }

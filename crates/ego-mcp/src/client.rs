@@ -780,6 +780,13 @@ struct AcpConnection {
     bridge: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for AcpConnection {
+    fn drop(&mut self) {
+        self.bridge.abort();
+        self.effects.disconnect(&self.id);
+    }
+}
+
 enum ClientState {
     Pending(PendingTransport),
     Running {
@@ -909,6 +916,7 @@ impl McpClient {
         effects: Arc<dyn McpAcpEffects>,
     ) -> Result<Self, McpError> {
         if connection_id.is_empty() {
+            effects.disconnect(&connection_id);
             return Err(McpError::new(
                 McpFailure::InvalidValue,
                 "empty ACP MCP connection id",
@@ -1897,10 +1905,7 @@ impl McpClient {
                 ));
             }
         }
-        if let Some(acp) = self.acp.take() {
-            acp.bridge.abort();
-            acp.effects.disconnect(acp.id).await?;
-        }
+        drop(self.acp.take());
         Ok(McpClientSettlement {
             http: self.control.settlements(),
             duplex: duplex_settlement,

@@ -401,7 +401,6 @@ pub(super) fn busy_dispatch_refusal(dispatch: &Dispatch) -> Option<&'static str>
         Dispatch::History(_) | Dispatch::Resume(_) => {
             Some("history is unavailable while a turn is running")
         }
-        Dispatch::Skill(_) => Some("a skill cannot be invoked while a turn is running"),
         Dispatch::Sleep(_) => Some("/sleep requires an idle session"),
         Dispatch::Skills(
             SkillSurfaceAction::List | SkillSurfaceAction::Details | SkillSurfaceAction::Diagnose,
@@ -469,7 +468,7 @@ fn submit_busy_line(
     if refuse_busy_dispatch(status, &dispatch) {
         return None;
     }
-    match dispatch {
+    let skill = match dispatch {
         Dispatch::Mode(mode) => {
             editor.run_edit_commands(&[EditCommand::Clear]);
             status.lock().expect("surface status lock").origin = InputOrigin::Typed;
@@ -578,7 +577,6 @@ fn submit_busy_line(
         }
         Dispatch::History(_)
         | Dispatch::Resume(_)
-        | Dispatch::Skill(_)
         | Dispatch::Fork(_)
         | Dispatch::McpContext(_)
         | Dispatch::Login(Some(_))
@@ -586,14 +584,26 @@ fn submit_busy_line(
         | Dispatch::Setup(_)
         | Dispatch::Sleep(_)
         | Dispatch::Init(_) => unreachable!("busy commands were refused before dispatch"),
-        Dispatch::Prompt | Dispatch::Immediate | Dispatch::InteractiveIngress => {}
-    }
+        Dispatch::Prompt | Dispatch::Immediate | Dispatch::InteractiveIngress => None,
+        // A skill keeps its FIFO position and runs as its own turn.
+        Dispatch::Skill(operation) => Some(operation),
+    };
     status
         .lock()
         .expect("surface status lock")
         .stage_queue_preview(buffer.clone(), 0);
-    let result =
-        super::ingress_wait::wait(editor, status, ingress.submit(buffer.clone(), Vec::new()));
+    let result = match &skill {
+        Some(operation) => {
+            let queued = ego_core::event::domain::QueuedSkill {
+                name: operation.name().to_owned(),
+                arguments: operation.raw_arguments().to_owned(),
+            };
+            super::ingress_wait::wait(editor, status, ingress.submit_skill(buffer.clone(), queued))
+        }
+        None => {
+            super::ingress_wait::wait(editor, status, ingress.submit(buffer.clone(), Vec::new()))
+        }
+    };
     status
         .lock()
         .expect("surface status lock")
@@ -631,6 +641,9 @@ fn submit_busy_line(
             }
             status.lock().expect("surface status lock").origin = InputOrigin::Typed;
             restore_latest_draft(editor, status, drafts);
+            if let Some(operation) = skill {
+                return Some((Line::HostCommand(HostCommand::Skill(operation)), false));
+            }
             return Some((
                 Line::HostCommand(HostCommand::SubmittedDraft {
                     text: buffer,
@@ -837,14 +850,16 @@ pub(super) fn surface_line(
         {
             editor.run_edit_commands(&[EditCommand::Clear]);
         }
-        // Hold only the isolated PTY child at the real suspended-read boundary.
         #[cfg(test)]
-        if asked_for_image.load(Ordering::Relaxed) && std::env::var_os("EGO_464_HOLD").is_some() {
-            std::fs::write("paste-inspected", "ready").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !Path::new("paste-release").exists() {
-                assert!(Instant::now() < deadline, "paste suspension release");
-                std::thread::sleep(Duration::from_millis(10));
+        if asked_for_image.load(Ordering::Relaxed) {
+            let callback = status
+                .lock()
+                .expect("surface status lock")
+                .fixture
+                .after_image_read
+                .clone();
+            if let Some(callback) = callback {
+                callback();
             }
         }
         let failed = signal.is_err();
@@ -887,7 +902,7 @@ pub(super) fn surface_line(
                     .session_picker_open
             {
                 if let Some(line) =
-                    apply_surface_effect(editor, phase, status, SurfaceActionEffect::Quit, false)
+                    apply_surface_effect(editor, phase, status, ActionId::Quit, false)
                 {
                     return (line, failed);
                 }
@@ -1194,6 +1209,11 @@ pub(super) fn surface_line(
             HostCommand::BusyRecall => {
                 match super::ingress_wait::wait(editor, status, ingress.recall()) {
                     Ok(Some(ego_core::turn::RecalledPrompt {
+                        prompt: recalled, ..
+                    })) if recalled.command().is_some() => {
+                        commit_to_transcript(status, "queued compaction withdrawn");
+                    }
+                    Ok(Some(ego_core::turn::RecalledPrompt {
                         prompt: recalled,
                         queue,
                         pending,
@@ -1395,10 +1415,16 @@ fn execute_action(
     };
     let current = actions.registry.snapshot();
     let dispatch = {
-        let mut sink = actions.sink.lock().expect("local action sink lock");
+        let mut sink = {
+            let status = status.lock().expect("surface status lock");
+            SeatActionSink {
+                picker: status.model_picker.clone(),
+                pending: status.surface_effect.clone(),
+            }
+        };
         actions
             .registry
-            .dispatch_to(selection, &current, busy, &mut *sink)
+            .dispatch_to(selection, &current, busy, &mut sink)
     };
     let (handled, completed, notice) = match dispatch {
         ActionDispatch::Local(LocalActionOutcome::Completed) => (true, true, None),
@@ -1443,8 +1469,24 @@ fn execute_action_and_modal(
                 .expect("surface status lock")
                 .surface_effect
                 .clone();
-            effects.lock().expect("surface action effect lock").take()
+            effects.and_then(|effects| effects.lock().expect("surface action effect lock").take())
         };
+        if effect == Some(ActionId::Compact) && busy {
+            let command = ego_core::event::domain::QueuedHostCommand::Compact;
+            match super::ingress_wait::wait(editor, status, ingress.submit_host_command(command)) {
+                Ok(_) => commit_to_transcript(
+                    status,
+                    "compaction queued; it runs after accepted prompts drain",
+                ),
+                Err(error) => {
+                    status.lock().expect("surface status lock").notice = Some(error.to_string());
+                    repaint_status(status);
+                    return (false, None);
+                }
+            }
+            repaint_status(status);
+            return (true, None);
+        }
         if let Some(line) =
             effect.and_then(|effect| apply_surface_effect(editor, phase, status, effect, busy))
         {
@@ -1489,50 +1531,48 @@ pub(super) fn apply_surface_effect(
     editor: &mut Reedline,
     phase: &SurfacePhase,
     status: &SharedStatus,
-    effect: SurfaceActionEffect,
+    effect: ActionId,
     busy: bool,
 ) -> Option<Line> {
     match effect {
-        SurfaceActionEffect::Mode => {
+        ActionId::Mode => {
             return choose_policy_mode(editor, phase, status, busy);
         }
-        SurfaceActionEffect::Plan => {
-            let mut controller = PolicyControlController::new();
-            return controller
-                .select_mode(Mode::Plan)
-                .map(|request| Line::HostCommand(HostCommand::Policy(request)));
+        ActionId::Plan => {
+            return Some(Line::HostCommand(HostCommand::Policy(
+                PolicyControlRequest::SetMode(Mode::Plan),
+            )));
         }
-        SurfaceActionEffect::Yolo => {
-            let mut controller = PolicyControlController::new();
-            return controller
-                .select_mode(Mode::Yolo)
-                .map(|request| Line::HostCommand(HostCommand::Policy(request)));
+        ActionId::Yolo => {
+            return Some(Line::HostCommand(HostCommand::Policy(
+                PolicyControlRequest::SetMode(Mode::Yolo),
+            )));
         }
-        SurfaceActionEffect::Permissions => {
+        ActionId::Permissions => {
             return choose_permission_action(editor, phase, status, busy);
         }
-        SurfaceActionEffect::Refresh => {
+        ActionId::Refresh => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Refresh)));
         }
-        SurfaceActionEffect::Compact => {
+        ActionId::Compact => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Compact)));
         }
-        SurfaceActionEffect::Fork => {
+        ActionId::Fork => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Fork)));
         }
-        SurfaceActionEffect::Sessions => {
+        ActionId::Sessions => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Sessions)));
         }
-        SurfaceActionEffect::Usage => {
+        ActionId::Usage => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Usage)));
         }
-        SurfaceActionEffect::Context => {
+        ActionId::Context => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Context)));
         }
-        SurfaceActionEffect::New => {
+        ActionId::New => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::New)));
         }
-        SurfaceActionEffect::Export => {
+        ActionId::Export => {
             // The shortcut and the menu carry no words, so they select the
             // default the slash grammar documents: sanitized markdown. Busy
             // or idle, the command reads only the committed prefix.
@@ -1540,21 +1580,21 @@ pub(super) fn apply_surface_effect(
                 crate::repl::actions::ExportSelection::default(),
             )));
         }
-        SurfaceActionEffect::Name => {
+        ActionId::Name => {
             return route_session_metadata(
                 status,
                 crate::cli::SessionMetadataOperation::Name(crate::cli::NameOperation::Show),
                 busy,
             );
         }
-        SurfaceActionEffect::Goal => {
+        ActionId::Goal => {
             return route_session_metadata(
                 status,
                 crate::cli::SessionMetadataOperation::Goal(crate::cli::GoalOperation::Show),
                 busy,
             );
         }
-        SurfaceActionEffect::Expand => {
+        ActionId::Expand => {
             // The driver can hold its output lock while finish waits for this
             // thread to drain the printer. Enqueue through the owner's pump,
             // just like help and permission receipts, never through diagnostics.
@@ -1567,7 +1607,7 @@ pub(super) fn apply_surface_effect(
                 ),
             }
         }
-        SurfaceActionEffect::Help if busy => {
+        ActionId::Help if busy => {
             let help = {
                 let current = status.lock().expect("surface status lock");
                 render_action_help(
@@ -1581,10 +1621,10 @@ pub(super) fn apply_surface_effect(
             };
             commit_to_transcript(status, &help);
         }
-        SurfaceActionEffect::Help => {
+        ActionId::Help => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Help)));
         }
-        SurfaceActionEffect::Clear => {
+        ActionId::Clear => {
             if busy {
                 status.lock().expect("surface status lock").notice = Some(
                     "cannot clear the conversation while work is pending; wait for it to finish"
@@ -1599,7 +1639,7 @@ pub(super) fn apply_surface_effect(
                 return Some(Line::HostCommand(HostCommand::Action(ActionId::Clear)));
             }
         }
-        SurfaceActionEffect::Statusline => {
+        ActionId::Statusline => {
             let segments = match choose_statusline_preset(editor, phase, status, busy) {
                 StatuslineChoice::Selected(segments) => segments,
                 StatuslineChoice::Cancelled => return None,
@@ -1608,77 +1648,77 @@ pub(super) fn apply_surface_effect(
             configure_statusline(status, segments);
             return None;
         }
-        SurfaceActionEffect::Login => {
+        ActionId::Login => {
             // The menu entry is the bare provider inventory, never a flow;
             // a running turn admits it through the concurrent inbox.
             return Some(Line::HostCommand(HostCommand::Login(None)));
         }
-        SurfaceActionEffect::Logout => {
+        ActionId::Logout => {
             // The menu entry lists saved accounts and the usage; it removes nothing.
             return Some(Line::HostCommand(HostCommand::Logout(String::new())));
         }
-        SurfaceActionEffect::Mcp if !busy => {
+        ActionId::Mcp if !busy => {
             return choose_mcp_control(editor, phase, status);
         }
-        SurfaceActionEffect::Mcp => {
+        ActionId::Mcp => {
             return Some(Line::HostCommand(HostCommand::Mcp(String::new())));
         }
-        SurfaceActionEffect::Pin => {
+        ActionId::Pin => {
             return Some(Line::HostCommand(HostCommand::Pins(
                 ego_core::compact::PinCommand::List,
             )));
         }
-        SurfaceActionEffect::Unpin => {
+        ActionId::Unpin => {
             return Some(Line::Refused(
                 "usage: /unpin NUMBER (use /pin to list pins)",
             ));
         }
-        SurfaceActionEffect::Tasks => {
+        ActionId::Tasks => {
             return Some(Line::HostCommand(HostCommand::Tasks(String::new())));
         }
-        SurfaceActionEffect::Sleep => {
+        ActionId::Sleep => {
             return Some(Line::Refused("usage: /sleep MINUTES (1–1440)"));
         }
-        SurfaceActionEffect::Side => {
+        ActionId::Side => {
             return Some(Line::Refused(crate::repl::actions::SIDE_GRAMMAR));
         }
-        SurfaceActionEffect::Tools => {
+        ActionId::Tools => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Tools)));
         }
-        SurfaceActionEffect::Skills if busy => {
+        ActionId::Skills if busy => {
             return Some(Line::HostCommand(HostCommand::Skills(
                 SkillSurfaceAction::List,
             )));
         }
-        SurfaceActionEffect::Skills => {
+        ActionId::Skills => {
             return choose_skill_control(editor, phase, status);
         }
-        SurfaceActionEffect::Hooks => {
+        ActionId::Hooks => {
             return Some(Line::HostCommand(HostCommand::Hooks));
         }
-        SurfaceActionEffect::Init => {
+        ActionId::Init => {
             if !busy {
                 return Some(Line::HostCommand(HostCommand::Init(String::new())));
             }
             refuse_busy_dispatch(status, &Dispatch::Init(String::new()));
         }
-        SurfaceActionEffect::Config => {
+        ActionId::Config => {
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Config)));
         }
-        SurfaceActionEffect::Setup => {
+        ActionId::Setup => {
             if !busy {
                 return Some(Line::HostCommand(HostCommand::Setup(String::new())));
             }
             refuse_busy_dispatch(status, &Dispatch::Setup(String::new()));
         }
-        SurfaceActionEffect::Doctor => {
+        ActionId::Doctor => {
             // The whole snapshot, not the MCP corner of one. `/doctor` and
             // `ego doctor` render the same value now, so an operator cannot be
             // told two different things about the same installation depending
             // on which surface they happened to ask from.
             return Some(Line::HostCommand(HostCommand::Action(ActionId::Doctor)));
         }
-        SurfaceActionEffect::Quit => {
+        ActionId::Quit => {
             let (drafts, queue) = {
                 let current = status.lock().expect("surface status lock");
                 (
@@ -1706,9 +1746,10 @@ pub(super) fn apply_surface_effect(
             }
             return Some(Line::Ended);
         }
-        SurfaceActionEffect::Version => {
+        ActionId::Version => {
             status.lock().expect("surface status lock").notice = Some(crate::build_info::summary());
         }
+        ActionId::Model | ActionId::Thinking | ActionId::Retry => return None,
     }
     repaint_status(status);
     None
@@ -1746,13 +1787,7 @@ mod integration_control_tests {
         let mut editor = Reedline::create();
         editor.run_edit_commands(&[EditCommand::InsertString("draft".into())]);
         let phase = SurfacePhase::new(EditPhase::Idle);
-        let selected = apply_surface_effect(
-            &mut editor,
-            &phase,
-            &status,
-            SurfaceActionEffect::Skills,
-            false,
-        );
+        let selected = apply_surface_effect(&mut editor, &phase, &status, ActionId::Skills, false);
         assert!(matches!(
             selected,
             Some(Line::HostCommand(HostCommand::Skills(
@@ -1780,7 +1815,7 @@ mod integration_control_tests {
         let status = Arc::new(Mutex::new(SurfaceStatus {
             printer_output: Some(rows),
             printer_cancel: Some(cancel.clone()),
-            printer_test_output: Some(Arc::clone(&written)),
+            printer_io: Some(TestOutput::printer(&written)),
             ..SurfaceStatus::default()
         }));
         let (ingress, control) = interactive_control();
@@ -1820,6 +1855,58 @@ mod integration_control_tests {
         );
     }
 
+    // Catches: a busy skill command is refused, or reaches the next turn as
+    // literal prompt text when busy admission closes at the turn boundary.
+    #[test]
+    fn busy_skill_is_admitted_and_closed_admission_runs_the_skill() {
+        use crate::skill::{SkillCatalogue, SkillDiscovery};
+        use ego_core::turn::interactive_control;
+
+        let dir = tempfile::tempdir().unwrap();
+        let [system, user, project] =
+            ["system", "user", "project"].map(|root| dir.path().join(root));
+        for root in [&system, &user, &project] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::create_dir_all(user.join("explain")).unwrap();
+        std::fs::write(
+            user.join("explain/SKILL.md"),
+            "---\nname: explain\ndescription: Explain evidence.\n---\nExplain.\n",
+        )
+        .unwrap();
+        let catalogue = SkillCatalogue::discover(
+            SkillDiscovery::new(system, user, project, false),
+            &["help", "skills", "hooks", "quit", "q"],
+        )
+        .unwrap();
+        let registry = Arc::new(ActionRegistry::final_surface());
+        registry.bind_skill_view(catalogue.view()).unwrap();
+        let status = Arc::new(Mutex::new(SurfaceStatus::with_registry(registry)));
+        let (ingress, control) = interactive_control();
+        drop(control);
+        let mut editor = Reedline::create();
+        editor.run_edit_commands(&[EditCommand::InsertString("/explain the raw tail".into())]);
+
+        let result = submit_busy_line(
+            &mut editor,
+            &Waiting::new(Arc::clone(&status)),
+            &SurfacePhase::new(EditPhase::Busy),
+            &status,
+            &ingress,
+            &mut DraftStash::new(SessionId::new()),
+            false,
+        );
+
+        let Some((Line::HostCommand(HostCommand::Skill(operation)), false)) = result else {
+            panic!(
+                "expected the skill operation, got {result:?} with notice {:?}",
+                status.lock().unwrap().notice
+            );
+        };
+        assert_eq!(operation.name(), "explain");
+        assert_eq!(operation.raw_arguments(), "the raw tail");
+    }
+
     // Catches: canceling a skill selector destroys the draft or runs the default action.
     #[test]
     fn skill_picker_escape_does_not_dispatch_or_destroy_draft() {
@@ -1832,14 +1919,7 @@ mod integration_control_tests {
         editor.run_edit_commands(&[EditCommand::InsertString("draft".into())]);
         let phase = SurfacePhase::new(EditPhase::Idle);
         assert!(
-            apply_surface_effect(
-                &mut editor,
-                &phase,
-                &status,
-                SurfaceActionEffect::Skills,
-                false,
-            )
-            .is_none()
+            apply_surface_effect(&mut editor, &phase, &status, ActionId::Skills, false,).is_none()
         );
         assert_eq!(editor.current_buffer_contents(), "draft");
         assert_eq!(phase.get(), EditPhase::Idle);

@@ -5,6 +5,7 @@ use super::error::ConfigError;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use super::ManagedConfigKey as Key;
 use super::layer::{
     AuthProviderLayer, ConfigLayer, McpLayerEntry, McpServerConfig, McpServerName, Mode, ModelRef,
     UiLayer,
@@ -16,7 +17,7 @@ use crate::generator::types::ThinkingLevel;
 use crate::permit::Confinement;
 use crate::permit::rule::Rule;
 
-/// Ambient-loading posture (`CLI.md` §4.5): whether project-local config,
+/// Ambient-loading posture (`CLI.md` ): whether project-local config,
 /// hooks, skills and MCP servers may load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Posture {
@@ -86,6 +87,7 @@ pub struct Effective {
     pub connection: Option<String>,
     pub connections: std::collections::BTreeMap<String, super::ConnectionConfig>,
     pub account_numbers: super::AccountNumbers,
+    pub last_accounts: std::collections::BTreeMap<String, String>,
     pub cache_ttl_seconds: Option<std::num::NonZeroU64>,
     pub residual_limits: crate::permit::residual::ResidualLimits,
     /// Owner-only compaction policy; idle compaction is opt-in.
@@ -178,6 +180,17 @@ pub struct Effective {
     /// it was discarded, and no surface anywhere said which. Empty when the
     /// posture is ambient, and empty when the discarded layers set nothing.
     pub discarded: Vec<Discarded>,
+    origins: Origins,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Origins {
+    managed: BTreeMap<Key, Source>,
+    advanced: BTreeMap<&'static str, Source>,
+    headers: BTreeMap<String, BTreeMap<String, Source>>,
+    money: Option<Source>,
+    tokens: Option<Source>,
+    output_ceiling: bool,
 }
 
 /// One layer the trust gate discarded, and the settings it was carrying.
@@ -216,6 +229,7 @@ fn settings_in(layer: &ConfigLayer) -> Vec<&'static str> {
         connection,
         connections,
         account_numbers,
+        last_accounts,
         residual_limits,
         compaction,
         recap,
@@ -260,6 +274,7 @@ fn settings_in(layer: &ConfigLayer) -> Vec<&'static str> {
         (connection.is_some(), "connection"),
         (!connections.is_empty(), "connections"),
         (!account_numbers.is_empty(), "account_numbers"),
+        (!last_accounts.is_empty(), "last_accounts"),
         (protocol_filter.is_some(), "protocol_filter"),
         (residual_limits.is_some(), "residual_limits"),
         (compaction.is_some(), "compaction"),
@@ -314,6 +329,51 @@ fn join(settings: &[&'static str]) -> String {
 }
 
 impl Effective {
+    /// Keep an implicit default distinct from an explicitly configured cache control.
+    pub fn configured_cache(&self) -> Option<crate::generator::capabilities::CacheRetention> {
+        (self.managed_source(&Key::Cache) != Source::Default).then_some(self.cache)
+    }
+
+    /// The layer that supplied a managed setting with one source.
+    pub fn managed_source(&self, key: &Key) -> Source {
+        self.origins
+            .managed
+            .get(key)
+            .copied()
+            .unwrap_or(Source::Default)
+    }
+
+    /// The contribution that supplied each effective identity header, in name order.
+    pub fn auth_header_sources(&self, provider: &str) -> impl Iterator<Item = Source> + '_ {
+        self.origins
+            .headers
+            .get(provider)
+            .into_iter()
+            .flat_map(|headers| headers.values().copied())
+    }
+
+    /// The money and token ceiling sources, after system clamping.
+    pub fn budget_sources(&self) -> (Source, Source) {
+        (
+            self.origins.money.unwrap_or(Source::Default),
+            self.origins.tokens.unwrap_or(Source::Default),
+        )
+    }
+
+    /// The layer that supplied a read-only setting with one source.
+    pub fn advanced_source(&self, key: &str) -> Source {
+        self.origins
+            .advanced
+            .get(key)
+            .copied()
+            .unwrap_or(Source::Default)
+    }
+
+    /// Whether the system output limit is binding.
+    pub fn system_output_ceiling_is_binding(&self) -> bool {
+        self.origins.output_ceiling
+    }
+
     /// Derive the built-in child environment from the admitted configuration.
     pub fn exec_policy(&self) -> Result<crate::permit::EnvPolicy, crate::permit::EnvNameError> {
         let signing_credentials: Vec<_> = self
@@ -337,7 +397,7 @@ impl Effective {
 /// applied — a profile changes what its own layer contributes, it does not
 /// change that layer's rank.
 ///
-/// **Trust gate** (`CLI.md` §4.5): ambient discovery is trust-gated, and
+/// **Trust gate** (`CLI.md` ): ambient discovery is trust-gated, and
 /// that includes project-local *config*, not just hooks/skills/MCP. When the
 /// resolved posture is [`Posture::Bare`] — because the workspace is
 /// [`Trust::Untrusted`], or because any layer's `bare` flag forced it even
@@ -348,7 +408,7 @@ impl Effective {
 /// for *more* restriction from an otherwise-excluded source is never a
 /// security problem.
 ///
-/// **System ceiling** (`ARCHITECTURE.md` §3.4): a `deny` entry from any
+/// **System ceiling** (`ARCHITECTURE.md` ): a `deny` entry from any
 /// `system`-sourced layer — its own base `permissions.deny`, and its active
 /// `[profile.NAME]` override's `permissions.deny` if one is selected — is
 /// collected into a ceiling *before* the ordinary precedence merge runs, and
@@ -452,6 +512,7 @@ fn resolve_inner(
     let active_profile_name = active_profile;
     let resolved_active_profile =
         resolve_active_profile(&eligible, active_profile_name, selected_by)?;
+    let mut origins = Origins::default();
     let mut cache_ttl_seconds = None;
     let mut max_output_tokens = None;
     let mut cache = crate::generator::capabilities::CacheRetention::Short;
@@ -485,6 +546,7 @@ fn resolve_inner(
     let mut connection = None;
     let mut connections = std::collections::BTreeMap::new();
     let mut account_numbers = super::AccountNumbers::new();
+    let mut last_accounts = std::collections::BTreeMap::new();
     let mut providers = super::ResolvedProviders::default();
     let mut ui = UiLayer::default();
     let mut mcp = ResolvedMcpConfig::default();
@@ -517,6 +579,7 @@ fn resolve_inner(
         }
         if sourced.source == Source::User {
             account_numbers.extend(sourced.value.account_numbers.clone());
+            last_accounts.extend(sourced.value.last_accounts.clone());
             for (id, value) in &sourced.value.connections {
                 value.validate(id).map_err(|message| ConfigError::Invalid {
                     source: sourced.source,
@@ -532,33 +595,73 @@ fn resolve_inner(
         }
         if let Some(value) = sourced.value.memory {
             memory = value;
+            origins.managed.insert(Key::Memory, sourced.source);
         }
         if let Some(value) = sourced.value.checkpoints {
             checkpoints = value;
+            origins.managed.insert(Key::Checkpoints, sourced.source);
         }
         if let Some(value) = sourced.value.deny_prompts {
             deny_prompts = value;
         }
         if let Some(value) = &sourced.value.tools {
             tools = Some(value.clone());
+            origins.managed.insert(Key::Tools, sourced.source);
         }
         if let Some(value) = sourced.value.lsp {
             lsp = value;
+            origins.managed.insert(Key::Lsp, sourced.source);
         }
         if let Some(value) = sourced.value.build_recipes {
             build_recipes = value;
+            origins.managed.insert(Key::BuildRecipes, sourced.source);
         }
         if sourced.source == Source::User {
             instructions = sourced.value.instructions.clone().unwrap_or_default();
             sessions = sourced.value.sessions.clone().unwrap_or_default();
+            if sessions.compress.is_some() {
+                origins
+                    .managed
+                    .insert(Key::SessionsCompress, sourced.source);
+            } else {
+                origins.managed.remove(&Key::SessionsCompress);
+            }
+            if instructions.max_files.is_some() {
+                origins
+                    .managed
+                    .insert(Key::InstructionsMaxFiles, sourced.source);
+            } else {
+                origins.managed.remove(&Key::InstructionsMaxFiles);
+            }
+            for (key, present) in [
+                (
+                    "instructions.shared_root",
+                    instructions.shared_root.is_some(),
+                ),
+                (
+                    "instructions.exclude_roots",
+                    sourced.value.instructions.is_some(),
+                ),
+            ] {
+                if present {
+                    origins.advanced.insert(key, sourced.source);
+                } else {
+                    origins.advanced.remove(key);
+                }
+            }
             if let Some(value) = sourced.value.web_private_network {
                 web_private_network = value;
+                origins
+                    .managed
+                    .insert(Key::WebPrivateNetwork, sourced.source);
             }
             if let Some(value) = sourced.value.doctor_network {
                 doctor_network = value;
+                origins.managed.insert(Key::DoctorNetwork, sourced.source);
             }
             if let Some(value) = sourced.value.mcp_tasks {
                 mcp_tasks = value;
+                origins.managed.insert(Key::McpTasks, sourced.source);
             }
         }
         let profile = active_profile_name.and_then(|name| sourced.value.profile.get(name));
@@ -591,6 +694,7 @@ fn resolve_inner(
             &mut cache,
             &mut model,
             &mut thinking,
+            &mut origins,
         );
         merge_confinement(
             sourced,
@@ -614,34 +718,75 @@ fn resolve_inner(
         ) && let Some(layer) = &sourced.value.compaction
         {
             compaction.merge(layer);
+            if layer.threshold.is_some() {
+                origins
+                    .advanced
+                    .insert("compaction.threshold", sourced.source);
+            }
+            for (key, present) in [
+                (Key::CompactionIdle, layer.idle.is_some()),
+                (Key::CompactionHeadless, layer.headless.is_some()),
+                (
+                    Key::CompactionIdleMarginSeconds,
+                    layer.idle_margin_seconds.is_some(),
+                ),
+                (Key::CompactionIdleThreshold, layer.idle_threshold.is_some()),
+            ] {
+                if present {
+                    origins.managed.insert(key, sourced.source);
+                }
+            }
         }
         // A recap spends a paid request; only the owner's files turn it on.
         if matches!(sourced.source, Source::User | Source::System)
             && let Some(layer) = &sourced.value.recap
         {
             recap.merge(layer);
+            if layer.enabled.is_some() {
+                origins.managed.insert(Key::RecapEnabled, sourced.source);
+            }
+            if layer.after_minutes.is_some() {
+                origins
+                    .managed
+                    .insert(Key::RecapAfterMinutes, sourced.source);
+            }
         }
         if let Some(layer) = &sourced.value.task {
             task.merge(layer);
+            if layer.model.is_some() {
+                origins.advanced.insert("task.model", sourced.source);
+            }
+            if layer.effort.is_some() {
+                origins.advanced.insert("task.effort", sourced.source);
+            }
         }
-        merge_exec_controls(&mut exec, sourced, profile);
+        merge_exec_controls(&mut exec, sourced, profile, &mut origins.managed);
         if let Some(value) = profile
             .and_then(|profile| profile.network)
             .or(sourced.value.network)
         {
             network = value;
+            origins.managed.insert(Key::Network, sourced.source);
         }
         if let Some(paths) = profile
             .and_then(|profile| profile.exec_paths.as_ref())
             .or(sourced.value.exec_paths.as_ref())
         {
             exec_paths = paths.clone();
+            origins.managed.insert(Key::ExecPaths, sourced.source);
         }
         if let Some(perm) = profile
             .and_then(|p| p.permissions.clone())
             .or_else(|| sourced.value.permissions.clone())
         {
             judge = perm.judge.clone();
+            if judge.is_some() {
+                origins
+                    .managed
+                    .insert(Key::PermissionsJudge, sourced.source);
+            } else {
+                origins.managed.remove(&Key::PermissionsJudge);
+            }
             // Still a replacement, not a merge: a layer that writes
             // `permissions` states the whole block. What changed is that the
             // rules now carry which layer stated them, so a later attribution
@@ -660,6 +805,10 @@ fn resolve_inner(
             // every metering class — and merging them into one slot would
             // make naming either a way to drop the other.
             ceilings.apply(budget);
+            match budget {
+                crate::ceiling::Budget::Money(_) => origins.money = Some(sourced.source),
+                crate::ceiling::Budget::Tokens(_) => origins.tokens = Some(sourced.source),
+            }
         }
         if let Some(path) = profile.and_then(|profile| profile.session_dir.clone()) {
             session_dir = Some(Sourced {
@@ -686,7 +835,20 @@ fn resolve_inner(
                 value: path,
             });
         }
-        merge_auth(&mut auth, &sourced.value.auth);
+        merge_auth(&mut auth, sourced, &mut origins);
+        // Bindings and Vim are loaded separately by the interactive host, but
+        // their eligible declarations remain visible in setup.
+        if let Some(ui) = &sourced.value.ui {
+            if ui.keybindings.is_some() {
+                origins.managed.insert(Key::Keybindings, sourced.source);
+            }
+            if ui.vim.is_some() {
+                origins.managed.insert(Key::Vim, sourced.source);
+            }
+        }
+        if sourced.value.bare.is_some() {
+            origins.managed.insert(Key::Bare, sourced.source);
+        }
         if sourced.source == Source::User {
             for (id, provider) in &sourced.value.auth {
                 let resolved = auth.entry(id.clone()).or_default();
@@ -702,6 +864,9 @@ fn resolve_inner(
             .and_then(|statusline| statusline.template.clone())
         {
             ui.statusline.get_or_insert_default().template = Some(template);
+            origins
+                .managed
+                .insert(Key::StatuslineTemplate, sourced.source);
         }
         // Installing executable status producers is operator authority, not project content.
         if matches!(
@@ -715,6 +880,9 @@ fn resolve_inner(
             .and_then(|line| line.providers.clone())
         {
             ui.statusline.get_or_insert_default().providers = Some(providers);
+            origins
+                .advanced
+                .insert("ui.statusline.providers", sourced.source);
         }
     }
 
@@ -734,7 +902,7 @@ fn resolve_inner(
     // already present, was skipped, and kept whichever origin the merge loop
     // happened to leave: the *user* copy, the one whose deletion changes
     // nothing. See
-    // `docs/internals/decisions/2026-08-21-a-deny-that-names-who-can-lift-it.md`.
+    // `docs/guides/permissions.md`.
     for entry in system_deny {
         Ruleset::merge(&mut permissions.deny, entry, Source::System);
     }
@@ -754,8 +922,8 @@ fn resolve_inner(
     // the push was allowed. No better comparison rescues it — those two rules
     // are neither equal nor unrelated, and the only place their relationship
     // is decidable is against an actual call. See
-    // `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §6 and
-    // `docs/internals/decisions/2026-08-21-a-rule-that-means-exactly-one-thing.md` §7.
+    // `docs/guides/permissions.md` and
+    // `docs/guides/permissions.md`.
     //
     // The system-deny ceiling above is a *different* job and stays: it
     // guarantees a `/etc/ego` entry is present in the list at all, which no
@@ -813,6 +981,12 @@ fn resolve_inner(
     // operator asking for less keeps their own.
     let system_ceiling = system_budget_ceiling(&eligible, active_profile_name);
     let clamped = ceilings.clamp(&system_ceiling);
+    if clamped.money.is_some() {
+        origins.money = Some(Source::System);
+    }
+    if clamped.tokens.is_some() {
+        origins.tokens = Some(Source::System);
+    }
 
     let mut profile_warnings = Vec::new();
     if let Some(ceiling) = profile_ceiling {
@@ -860,6 +1034,11 @@ fn resolve_inner(
             max_output_tokens = Some(max_output_tokens.map_or(limit, |value| value.min(limit)));
         }
     }
+    origins.output_ceiling = layers.iter().any(|layer| {
+        layer.source == Source::System
+            && layer.value.max_output_tokens.is_some()
+            && layer.value.max_output_tokens == max_output_tokens
+    });
     compaction
         .validate()
         .map_err(|message| ConfigError::Invalid {
@@ -867,12 +1046,12 @@ fn resolve_inner(
             message,
         })?;
     if let Some(id) = connection.as_deref() {
-        super::select_connection(&connections, Some(id), None).map_err(|message| {
-            ConfigError::Invalid {
+        super::select_connection(&connections, &account_numbers, Some(id), None).map_err(
+            |message| ConfigError::Invalid {
                 source: Source::User,
                 message,
-            }
-        })?;
+            },
+        )?;
     }
     let skill_safety_review = eligible
         .iter()
@@ -886,6 +1065,7 @@ fn resolve_inner(
         connection,
         connections,
         account_numbers,
+        last_accounts,
         cache_ttl_seconds,
         residual_limits,
         compaction,
@@ -939,6 +1119,7 @@ fn resolve_inner(
         ui,
         mcp,
         discarded,
+        origins,
     })
 }
 
@@ -1038,27 +1219,32 @@ fn merge_generation_fields(
     cache: &mut crate::generator::capabilities::CacheRetention,
     model: &mut Option<ModelRef>,
     thinking: &mut Option<ThinkingLevel>,
+    origins: &mut Origins,
 ) {
     if let Some(value) = profile
         .and_then(|p| p.max_output_tokens)
         .or(sourced.value.max_output_tokens)
     {
         *max_output_tokens = Some(value);
+        origins.advanced.insert("max_output_tokens", sourced.source);
     }
     if let Some(value) = sourced.value.cache {
         *cache = value;
+        origins.managed.insert(Key::Cache, sourced.source);
     }
     if let Some(m) = profile
         .and_then(|p| p.model.clone())
         .or_else(|| sourced.value.model.clone())
     {
         *model = Some(m);
+        origins.managed.insert(Key::Model, sourced.source);
     }
     if let Some(value) = profile
         .and_then(|profile| profile.thinking)
         .or(sourced.value.thinking)
     {
         *thinking = Some(value);
+        origins.managed.insert(Key::Thinking, sourced.source);
     }
 }
 
@@ -1175,6 +1361,7 @@ fn merge_exec_controls(
     exec: &mut super::ExecLayer,
     sourced: &Sourced<ConfigLayer>,
     profile: Option<&super::layer::ProfileLayer>,
+    origins: &mut BTreeMap<Key, Source>,
 ) {
     for controls in sourced
         .value
@@ -1184,21 +1371,27 @@ fn merge_exec_controls(
     {
         if controls.env.is_some() {
             exec.env = controls.env;
+            origins.insert(Key::ExecEnv, sourced.source);
         }
         if controls.env_allowlist.is_some() {
             exec.env_allowlist = controls.env_allowlist.clone();
+            origins.insert(Key::ExecEnvAllowlist, sourced.source);
         }
     }
 }
 
 fn merge_auth(
     auth: &mut std::collections::HashMap<String, AuthProviderLayer>,
-    providers: &std::collections::HashMap<String, AuthProviderLayer>,
+    sourced: &Sourced<ConfigLayer>,
+    origins: &mut Origins,
 ) {
-    for (id, provider) in providers {
+    for (id, provider) in &sourced.value.auth {
         let resolved = auth.entry(id.clone()).or_default();
         if provider.credential_command.is_some() {
             resolved.credential_command = provider.credential_command.clone();
+            origins
+                .managed
+                .insert(Key::AuthCredentialCommand(id.clone()), sourced.source);
         }
         if provider.credential_timeout_secs.is_some() {
             resolved.credential_timeout_secs = provider.credential_timeout_secs;
@@ -1208,6 +1401,11 @@ fn merge_auth(
                 .headers
                 .retain(|existing, _| !existing.eq_ignore_ascii_case(name));
             resolved.headers.insert(name.clone(), value.clone());
+            origins
+                .headers
+                .entry(id.clone())
+                .or_default()
+                .insert(name.to_ascii_lowercase(), sourced.source);
         }
     }
 }

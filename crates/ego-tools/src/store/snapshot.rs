@@ -1,13 +1,13 @@
 //! Snapshots: bounded replay, so resuming a long session does not mean
 //! reducing its entire log.
 //!
-//! See `plans/m0a-contracts.md` Step 7 and `ARCHITECTURE.md` §5. A snapshot
+//! See `plans/m0a-contracts.md` Step 7 and `ARCHITECTURE.md` . A snapshot
 //! is a serialised [`SessionState`] plus the `seq` it was taken at; resuming
 //! means loading it and applying only the events after that `seq`.
 //!
 //! ## The snapshot is a cache, and is treated like one
 //!
-//! The log is the authority (`ARCHITECTURE.md` §1: state is a reduction over
+//! The log is the authority (`ARCHITECTURE.md` : state is a reduction over
 //! an append-only log). A snapshot is derived data that merely saves work,
 //! so every failure to trust one — missing, unreadable, wrong version, wrong
 //! session, inconsistent with the log — degrades to a full replay rather
@@ -21,34 +21,30 @@
 //! deliberately discarded — a snapshot that is *ahead* of its log is the
 //! ordinary consequence of a crash, not a corrupt file.
 //!
-//! ## Why the caller drives the interval
-//!
-//! [`SnapshotPolicy`] decides *when* to snapshot but does not write
-//! anything itself, and `JsonlStore::append` does not snapshot behind the
-//! caller's back. The reason is structural: a snapshot serialises
-//! `SessionState`, and the store does not have one — it writes events, it
-//! does not reduce them. Only whoever holds the reduced state can produce a
-//! snapshot of it, so that is who owns the decision to write one.
+//! The leased writer checkpoints the reducer it already maintains for the
+//! manifest. The physical log offset and checksum bind the state to the exact
+//! prefix it reduced, including any non-semantic records interleaved with events.
 
-use std::num::NonZeroUsize;
+mod file;
 
-use ego_core::event::id::{Seq, SessionId};
-use ego_core::state::SessionState;
-use serde::{Deserialize, Serialize};
+pub(super) use file::{LogPrefix, encode, read_seed};
 
-/// The snapshot format version. Bumped when [`Snapshot`]'s shape or cursor
-/// interpretation changes; an unrecognised version is ignored rather than
+use ego_core::event::id::Seq;
+
+/// The snapshot format version. Bumped when the wire format, reduced state or cursor
+/// interpretation changes. The reducer's behavior is part of this contract.
+/// An unrecognised version is ignored rather than
 /// parsed optimistically, because a snapshot is a cache and replaying the log
 /// is always correct.
 ///
 /// v2: `SessionState` gained the attempt ledger and lifecycle
-/// (`docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`). A v1 snapshot
+/// (`ARCHITECTURE.md`). A v1 snapshot
 /// has no fields for them, so it is discarded and the log is replayed — a
 /// cache miss, not data loss, which is precisely what this constant buys.
 ///
 /// v3: `ItemState` gained `seq`, `kind`, `call_id` and `args`, so that a
 /// tool-use history can be rebuilt from the reduced state at all
-/// (`docs/internals/decisions/2026-08-21-tool-use-history.md`). They are required
+/// (`docs/guides/sessions.md`). They are required
 /// fields — an item with no author or no position is not a fact anything can
 /// default — so a v2 snapshot cannot be read, and does not need to be.
 ///
@@ -78,34 +74,35 @@ use serde::{Deserialize, Serialize};
 /// v12 retains the exact `ToolCallStarted` event for every tool item so
 /// continuation parent checks remain exact after bounded replay. A v11 cache
 /// is discarded and rebuilt from the authoritative v11 event log.
-pub const SNAPSHOT_VERSION: u32 = 15;
-
-/// A reduced [`SessionState`] plus the point in the log it reduces.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// The format version ([`SNAPSHOT_VERSION`]).
-    pub v: u32,
-    /// The session this reduces. Stored so a snapshot that has been copied
-    /// or misfiled cannot be applied to a different session's log.
-    pub session: SessionId,
-    /// The `seq` of the last event included in `state`. Replay resumes
-    /// strictly after this.
-    pub source_seq: Seq,
-    /// The reduction of every event up to and including `source_seq`.
-    pub state: SessionState,
-}
-
-impl Snapshot {
-    /// Capture `state` for `session` as of `source_seq`.
-    pub fn new(session: SessionId, source_seq: Seq, state: SessionState) -> Self {
-        Self {
-            v: SNAPSHOT_VERSION,
-            session,
-            source_seq,
-            state,
-        }
-    }
-}
+///
+/// v16 records the physical `log_end` and the checksum of the exact JSONL
+/// prefix followed by the raw state JSON. Earlier caches are rebuilt from
+/// the journal.
+///
+/// v17: the reducer no longer folds durable assistant deltas (story 1325,
+/// codec 13). Earlier caches are rebuilt from the journal.
+///
+/// v18 retains the foreign question settlement event index. Earlier caches
+/// are rebuilt from the journal.
+///
+/// v19: wake scope and goal continuation moved out of the reducer source
+/// (story 1331) with no change in persisted state or reduction; the bump only
+/// renews the source guard below.
+///
+/// v20 retains the marker that keeps custom-command capture receipts out of
+/// provider history. Earlier caches are rebuilt from the journal.
+///
+/// v21 renews the reducer contract after filter updates moved to a shared
+/// revision-checked transition. Earlier caches are rebuilt from the journal.
+///
+/// v22 persists host commands in the queued input ledger and reduces their
+/// acceptance, removal, and retraction. Earlier caches are rebuilt from the
+/// journal; the journal format is unchanged by this snapshot version bump.
+///
+/// v23 renews the conservative source guard after the runtime-only
+/// `DetachedExecMonitor` request gained a deadline. Persisted state and the
+/// reducer are unchanged; older caches are discarded and replayed as usual.
+pub const SNAPSHOT_VERSION: u32 = 23;
 
 /// Why a snapshot was not used, for the caller that wants to know whether
 /// a resume was bounded or a full replay.
@@ -120,102 +117,113 @@ pub enum SnapshotRejection {
     Unreadable(String),
     /// Written by a different format version.
     Version { found: u32 },
+    /// The checkpoint does not match the retained log prefix or its state checksum.
+    LogMismatch,
     /// Belongs to a different session — a copied or misfiled snapshot.
     WrongSession,
     /// The snapshot is ahead of the log: it includes events the log no
     /// longer has. The ordinary case is a tail repair (story 007) that
     /// truncated events a snapshot had already absorbed.
     AheadOfLog { snapshot: Seq, log: Seq },
-    /// The log does not contain the event immediately after `source_seq`,
-    /// so there is no suffix to bridge the gap between the snapshot and the
-    /// rest of the log.
-    Gap { snapshot: Seq, next_in_log: Seq },
 }
 
-/// How often to write a snapshot, in events applied.
-///
-/// A count rather than a duration deliberately: replay cost is bounded by
-/// the *number* of events to re-reduce, not by how long ago they happened,
-/// so a wall-clock interval would leave a burst-heavy session with an
-/// unbounded suffix and a quiet one writing snapshots of nothing.
-#[derive(Debug, Clone, Copy)]
-pub struct SnapshotPolicy {
-    every: NonZeroUsize,
-}
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest as _, Sha256};
 
-impl SnapshotPolicy {
-    /// Snapshot every `every` applied events.
-    ///
-    /// `NonZeroUsize` because "every 0 events" has no sensible reading: it
-    /// is either an infinite loop or a silent no-op, and making the caller
-    /// pick one at the type level is better than guessing here.
-    pub fn every(every: NonZeroUsize) -> Self {
-        Self { every }
+    use super::SNAPSHOT_VERSION;
+
+    /// Files outside `state.rs` that define a type serialized inside `SessionState`.
+    const SERIALIZED_TYPE_FILES: &[&str] = &[
+        "compact/constraints.rs",
+        "context.rs",
+        "cost.rs",
+        "event/domain.rs",
+        "event/hook.rs",
+        "event/id.rs",
+        "event/skill.rs",
+        "event/time.rs",
+        "generator/attempt.rs",
+        "generator/filter_state.rs",
+        "generator/types.rs",
+        "goal.rs",
+        "model_catalogue.rs",
+        "permit/roots.rs",
+        "permit/sandbox_grant.rs",
+        "permit/spawn.rs",
+        "permit/tool.rs",
+        "plan.rs",
+        "question.rs",
+        "question/round.rs",
+        "run.rs",
+        "session.rs",
+        "state/wake_scope.rs",
+        "store/blob.rs",
+        "usage.rs",
+        "usage/cache_lifetime.rs",
+    ];
+
+    fn code_lines(source: &str) -> impl Iterator<Item = &str> {
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
     }
 
-    /// Whether a snapshot is due, given how many events have been applied
-    /// since the last one was written.
-    pub fn is_due(&self, applied_since_last: usize) -> bool {
-        applied_since_last >= self.every.get()
-    }
-
-    /// The configured interval.
-    pub fn interval(&self) -> usize {
-        self.every.get()
-    }
-}
-
-impl Default for SnapshotPolicy {
-    /// Every 500 events.
-    ///
-    /// Chosen as a bound on replay work, not on file size: 500 events is
-    /// small enough that re-reducing them on resume is imperceptible, and
-    /// large enough that a streaming turn (which can emit deltas many times
-    /// a second) does not turn every burst into a state serialisation.
-    fn default() -> Self {
-        Self {
-            every: NonZeroUsize::new(500).expect("500 is not zero"),
+    /// Struct and enum definitions with their attributes: the serde shape of a
+    /// file, without the behavior around it.
+    fn type_definitions(source: &str) -> String {
+        let mut out = Vec::new();
+        let mut attributes: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut inside = false;
+        for line in code_lines(source) {
+            if !inside {
+                if line.starts_with("#[") {
+                    attributes.push(line);
+                    continue;
+                }
+                let head = line
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| line.strip_prefix("pub "))
+                    .unwrap_or(line);
+                if !(head.starts_with("struct ") || head.starts_with("enum ")) {
+                    attributes.clear();
+                    continue;
+                }
+                inside = true;
+                out.append(&mut attributes);
+            }
+            out.push(line);
+            depth += line.matches('{').count();
+            depth = depth.saturating_sub(line.matches('}').count());
+            if depth == 0 && (line.ends_with('}') || line.ends_with(';')) {
+                inside = false;
+            }
         }
+        out.join("\n")
     }
-}
 
-/// Decide whether `snapshot` may be used to resume a log whose records run
-/// from `first_log_seq` to `last_log_seq`, or why it may not.
-///
-/// Split out from any I/O so the whole trust decision is a pure function of
-/// four values, and can be tested without a filesystem.
-pub fn validate(
-    snapshot: &Snapshot,
-    session: &SessionId,
-    first_log_seq: Seq,
-    last_log_seq: Seq,
-) -> Result<(), SnapshotRejection> {
-    if snapshot.v != SNAPSHOT_VERSION {
-        return Err(SnapshotRejection::Version { found: snapshot.v });
+    // Covers SessionState and its reducer (state.rs whole), plus the serde shape of every
+    // type that SessionState embeds, so a change there cannot leave a stale cache accepted.
+    #[test]
+    fn snapshot_version_guards_session_state_schema_and_reducer() {
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ego-core/src");
+        let read = |name: &str| std::fs::read_to_string(core.join(name)).expect(name);
+        let mut contract = code_lines(&read("state.rs")).collect::<Vec<_>>().join("\n");
+        for name in SERIALIZED_TYPE_FILES {
+            contract.push_str(&format!("\n@{name}\n{}", type_definitions(&read(name))));
+        }
+        let digest = format!("{:x}", Sha256::digest(contract));
+        assert_eq!(
+            (SNAPSHOT_VERSION, digest.as_str()),
+            (
+                23,
+                // The added monitor deadline is runtime-only; the conservative
+                // type guard also covers this non-serialized request.
+                "79e6a8e7335a83607738d2d49414c7e2b946650c3a8ebf5a586e5020d341a857"
+            ),
+            "Review persisted state and reducer changes, bump SNAPSHOT_VERSION, and record the new contract"
+        );
     }
-    if snapshot.session != *session {
-        return Err(SnapshotRejection::WrongSession);
-    }
-    if snapshot.source_seq > last_log_seq {
-        return Err(SnapshotRejection::AheadOfLog {
-            snapshot: snapshot.source_seq,
-            log: last_log_seq,
-        });
-    }
-    // The suffix must reach back to the snapshot without a hole. A log
-    // whose earliest record is exactly `source_seq + 1` is *adjacent*, not
-    // gapped — that is a log trimmed to precisely the snapshot's suffix,
-    // and it resumes correctly. Only a log starting later than that leaves
-    // events present in neither place, which is worse than replaying
-    // because the resulting state would look valid while silently missing
-    // whatever fell in the hole.
-    let mut adjacent = snapshot.source_seq;
-    let adjacent = adjacent.next();
-    if first_log_seq > adjacent {
-        return Err(SnapshotRejection::Gap {
-            snapshot: snapshot.source_seq,
-            next_in_log: first_log_seq,
-        });
-    }
-    Ok(())
 }

@@ -39,7 +39,7 @@ impl StatusTemplate {
             .map(StatusSegmentName::from)
             .chain(values.iter().map(|(name, _)| name.clone()))
             .collect::<Vec<_>>();
-        let compact = StatusLine::render_with_values(snapshot, &configured, values, width);
+        let compact = StatusLine::render_with_values(snapshot, &configured, values, Some(width));
         match self.try_render(snapshot, &compact, values, width) {
             Ok(line) => (line, None),
             Err(error) => (
@@ -338,7 +338,7 @@ fn parse_blocks(mut text: &str) -> Result<Vec<Block>, Error> {
     Ok(blocks)
 }
 fn visible_width(text: &str) -> usize {
-    UnicodeWidthStr::width(
+    crate::render::line::cells(
         text.chars()
             .filter(|ch| !reserved(*ch))
             .collect::<String>()

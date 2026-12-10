@@ -33,15 +33,6 @@ def anchors(path):
         result.update(re.findall(r'(?:id|name)=["\']([^"\']+)["\']', line))
     return result
 
-def ignored(target):
-    try:
-        relative = target.resolve().relative_to(ROOT)
-    except ValueError:
-        return False
-    return subprocess.run(
-        ["git", "check-ignore", "-q", "--no-index", "--", str(relative)], cwd=ROOT,
-    ).returncode == 0
-
 def main():
     tracked = subprocess.check_output(
         ["git", "ls-files", "-z", "--", "README.md", "ARCHITECTURE.md", "CLI.md", "SPEC.md", "docs"],
@@ -62,9 +53,10 @@ def main():
             target = (ROOT / unquote(parsed.path).lstrip("/")) if parsed.path.startswith("/") else (path.parent / unquote(parsed.path))
             if not parsed.path:
                 target = path
-            if not target.exists():
-                if ignored(target) and not ignored(path):
-                    continue
+            target = target.resolve()
+            if target.is_relative_to(ROOT / "internals"):
+                errors.append(f"{path.relative_to(ROOT)}: {raw} (private path)")
+            elif not target.exists():
                 errors.append(f"{path.relative_to(ROOT)}: {raw} (missing path)")
             elif parsed.fragment and target.suffix == ".md" and unquote(parsed.fragment) not in anchors(target):
                 errors.append(f"{path.relative_to(ROOT)}: {raw} (missing fragment)")

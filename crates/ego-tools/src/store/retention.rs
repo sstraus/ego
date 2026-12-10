@@ -1,9 +1,9 @@
 //! Session retention: delete the sessions nobody opened for the retention
 //! period, with their rows in `history.sqlite`, then compact that file.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ego_core::event::id::SessionId;
@@ -22,7 +22,7 @@ pub struct RetentionReport {
     pub deleted: Vec<SessionId>,
     /// Bytes of the deleted session directories.
     pub freed_bytes: u64,
-    /// Expired sessions kept because they are open or held.
+    /// Expiry candidates kept because they are open, held, or recently active.
     pub kept_in_use: usize,
     pub history_bytes_before: u64,
     pub history_bytes_after: u64,
@@ -31,9 +31,10 @@ pub struct RetentionReport {
 impl JsonlStore {
     /// Delete every session not opened since `now - retain`. A session that is
     /// open (its writer lease is held), held (paused), or the source of a kept
-    /// session stays. With `daily`, a pass less than one day after the last
-    /// one does nothing. `None`: no pass ran, because it was not due or
-    /// another process runs one.
+    /// session stays. Unknown opening activity gets one retention interval
+    /// from the first pass that sees it. With `daily`, a pass less than one
+    /// day after the last one does nothing. `None`: no pass ran, because it
+    /// was not due or another process runs one.
     pub fn prune_expired_sessions(
         &self,
         retain: Duration,
@@ -63,12 +64,12 @@ impl JsonlStore {
                 PageError::Table(error) => table_error(error),
                 PageError::Store(error) => error,
             })?;
+        table.defer_unknown_activity(now).map_err(table_error)?;
         let cutoff = now
             .as_millis()
             .saturating_sub(u64::try_from(retain.as_millis()).unwrap_or(u64::MAX));
         let rows = table.retention_rows().map_err(table_error)?;
-        let sources: std::collections::HashMap<_, _> =
-            rows.iter().map(|row| (row.id, row.source)).collect();
+        let sources: HashMap<_, _> = rows.iter().map(|row| (row.id, row.source)).collect();
         let mut keep = HashSet::new();
         let protect = |keep: &mut HashSet<SessionId>, mut id: SessionId| {
             while keep.insert(id) {
@@ -87,9 +88,26 @@ impl JsonlStore {
             history_bytes_before: file_len(&path),
             ..RetentionReport::default()
         };
-        // Descendants come first, so a session found in use protects its
-        // sources before they are reached.
-        for row in &rows {
+        // A source is eligible only after all its direct descendants have been
+        // checked. Creation time cannot order forks when the clock steps back,
+        // and a cycle in the catalogue must not make any member deletable.
+        let mut children = HashMap::<_, usize>::new();
+        for source in sources.values().flatten() {
+            *children.entry(*source).or_default() += 1;
+        }
+        let by_id: HashMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
+        let mut ready: VecDeque<_> = rows
+            .iter()
+            .filter(|row| !children.contains_key(&row.id))
+            .collect();
+        while let Some(row) = ready.pop_front() {
+            if let Some(source) = row.source.and_then(|id| by_id.get(&id)) {
+                let remaining = children.get_mut(&source.id).expect("source has a child");
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ready.push_back(*source);
+                }
+            }
             if keep.contains(&row.id) {
                 continue;
             }
@@ -129,7 +147,7 @@ impl JsonlStore {
     }
 
     /// Delete one expired session under its writer lease, after checking its
-    /// manifest again. `None`: the session is open, held, or not expired.
+    /// manifest and open record again. `None`: open, held, or still recent.
     fn expire_session(&self, id: SessionId, cutoff: u64) -> Result<Option<u64>, StoreError> {
         let dir = self.session_dir(&id);
         if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
@@ -143,17 +161,53 @@ impl JsonlStore {
         let Some(meta) = self.listed_meta(id)? else {
             return Err(StoreError::NotFound);
         };
-        let held = self
-            .listed_facts(id)?
-            .is_some_and(|facts| facts.pause != PauseState::Running);
-        if held || meta.updated.as_millis() >= cutoff {
+        let facts = self.listed_facts(id)?.ok_or(StoreError::NotFound)?;
+        if facts.pause != PauseState::Running || meta.updated.as_millis() >= cutoff {
             return Ok(None);
         }
-        let mut lock = self.open_events_lock(&id)?;
+        let mut lock = self.open_events_lock_in_session(&id)?;
         let _guard = lock.write()?;
+        // Read-only attachments publish under the events lock and can finish
+        // after the catalogue snapshot, without taking the writer lease.
+        if self
+            .read_opened(&self.opened_path(&id))?
+            .is_some_and(|at| at.as_millis() >= cutoff)
+        {
+            return Ok(None);
+        }
         let bytes = dir_len(&dir);
         fs::remove_dir_all(&dir)?;
         Ok(Some(bytes))
+    }
+
+    pub(super) fn record_opened(&self, id: SessionId, at: Timestamp) -> Result<(), StoreError> {
+        let mut lock = self.open_events_lock_in_session(&id)?;
+        let _guard = lock.write()?;
+        // Expiry may have unlinked the directory while we waited on its lock.
+        // Atomic replacement must not recreate it.
+        if !fs::symlink_metadata(self.session_dir(&id))?.is_dir() {
+            return Err(StoreError::NotFound);
+        }
+        let path = self.opened_path(&id);
+        if self
+            .read_opened(&path)?
+            .is_none_or(|previous| at > previous)
+        {
+            let bytes = serde_json::to_vec(&at).expect("a timestamp always serialises");
+            self.io.replace_atomic(&path, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn opened_path(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("opened.json")
+    }
+
+    fn read_opened(&self, path: &Path) -> io::Result<Option<Timestamp>> {
+        self.io
+            .read(path)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+            .transpose()
     }
 }
 
@@ -178,3 +232,6 @@ fn dir_len(dir: &Path) -> u64 {
         })
         .sum()
 }
+
+#[cfg(test)]
+mod tests;

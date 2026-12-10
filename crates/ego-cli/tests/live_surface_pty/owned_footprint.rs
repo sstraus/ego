@@ -49,7 +49,7 @@ fn owned_footprint_tracks_rows_without_querying_the_terminal() {
                     "/help details — full command syntax and key descriptions".as_bytes(),
                 );
             until_prompt_from(&reader, &mut output, footer);
-            drain_until_quiet(&reader, &mut output);
+            settle_for_absence(&reader, &mut output);
         }
         replies.store(false, std::sync::atomic::Ordering::SeqCst);
         let submitted = output.len();
@@ -59,7 +59,7 @@ fn owned_footprint_tracks_rows_without_querying_the_terminal() {
         input.write_all(b"DRAFT-807-NEXT").unwrap();
         input.flush().unwrap();
         until_normalized(&reader, &mut output, submitted, "DRAFT-807-NEXT");
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let screen = screen_rows(&output, rows, 140);
         let receipt: Vec<_> = screen
             .iter()
@@ -85,7 +85,9 @@ fn owned_footprint_tracks_rows_without_querying_the_terminal() {
             "next prompt is below receipt: {screen:?}"
         );
         gate.release();
-        until_mcp_composer_is_idle(&reader, &mut output);
+        until_screen(&reader, &mut output, (rows, 140), |screen| {
+            !screen.contains("Working") && screen.contains("> DRAFT-807-NEXT")
+        });
         input.write_all(b"\x15/quit\r").unwrap();
         input.flush().unwrap();
         assert!(session.quit(input).success(), "{}", normalized(&output));

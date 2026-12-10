@@ -4,23 +4,11 @@ use std::thread;
 
 use super::*;
 
-#[derive(Default)]
-struct RecordingDiagnostics {
-    notes: Mutex<Vec<String>>,
-}
-
-impl Diagnostics for RecordingDiagnostics {
-    fn note(&self, message: &str) {
-        self.notes
-            .lock()
-            .expect("diagnostic notes mutex")
-            .push(message.to_owned());
-    }
-}
+use crate::diagnostics::RecordedNotes as RecordingDiagnostics;
 
 fn notes(diagnostics: &RecordingDiagnostics) -> Vec<String> {
     diagnostics
-        .notes
+        .0
         .lock()
         .expect("diagnostic notes mutex")
         .clone()

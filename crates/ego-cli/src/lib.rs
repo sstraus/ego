@@ -13,8 +13,7 @@
 //! inside the process that produces it.
 
 #[cfg(test)]
-#[path = "../../ego-ai/tests/support/mod.rs"]
-mod ai_test_support;
+use ego_test_support::provider as ai_test_support;
 
 /// The product name shown to a person. Machine-facing names remain `ego`.
 pub(crate) const DISPLAY_NAME: &str = "εgo";
@@ -46,6 +45,7 @@ pub mod facts;
 pub mod hook;
 pub mod hooks;
 pub mod host_ports;
+mod image_access;
 pub mod instruction_init;
 pub mod mcp;
 pub(crate) mod mcp_attention;
@@ -77,7 +77,6 @@ pub mod session;
 pub mod setup;
 pub(crate) mod setup_config;
 pub(crate) mod setup_terminal;
-#[allow(dead_code)] // Connected to the turn service by M4 S6 after admission is green.
 pub(crate) mod skill;
 mod skill_review_cache;
 pub mod status_provider;

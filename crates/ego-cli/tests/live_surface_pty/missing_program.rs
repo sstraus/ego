@@ -11,7 +11,7 @@ fn an_approved_exec_of_an_absent_program_is_refused_as_not_found() {
         "/tests/fixtures/absent-build-tool"
     );
     assert!(!Path::new(program).exists(), "{program} must be absent");
-    let args = format!(r#"{{"argv":["{program}","doctor"],"timeout_ms":5000}}"#);
+    let args = serde_json::json!({"argv": [program, "doctor"], "timeout_ms": 5000}).to_string();
     let mut session = modal_session(("exec", &args));
     session.press(b"use the tools\r");
     session.wait("[d] details");
@@ -28,7 +28,7 @@ fn an_approved_exec_of_an_absent_program_is_refused_as_not_found() {
         .and_then(|message| message["content"].as_str())
         .expect("the refused call's tool result");
     assert!(
-        result.contains("program not found") && result.contains(program),
+        result.contains("program not found") && result.contains(&format!("{program:?}")),
         "the refusal must name the missing program: {result}"
     );
     assert!(!result.contains("captured authority"), "{result}");

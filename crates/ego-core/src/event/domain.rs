@@ -1,6 +1,6 @@
 //! `DomainEvent`: the exhaustive internal reducer input.
 //!
-//! See `ARCHITECTURE.md` §1 for the variant set and the envelope fields.
+//! See `ARCHITECTURE.md`  for the variant set and the envelope fields.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,21 @@ use crate::store::blob::{BlobId, BlobRef};
 /// The full envelope every `DomainEvent` carries, per ARCH §1: a monotonic
 /// sequence number, stable session/turn/item identity, a causal parent, an
 /// observation timestamp and a producer identity.
+/// A user skill command accepted into the durable input queue. The skill is
+/// resolved by name against the catalogue current when it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSkill {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Host work that shares ingress and recall with queued prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedHostCommand {
+    Compact,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Position in the total order. Authoritative for ordering — see
@@ -62,7 +77,7 @@ pub struct Envelope {
 pub struct JudgeInputRecord {
     /// The facts JSON inside the request's `untrusted_action_json` block.
     pub facts: String,
-    /// Exact instructions when recorded by a version that supports replay.
+    /// Exact instructions sent to the judge. Absent only in codec v12 logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// SHA-256 of the judge instructions that accompanied `facts`.
@@ -146,7 +161,7 @@ pub enum SubagentTerminal {
 /// CLI printed `timeout`, and replay, JSONL and ACP would give three accounts
 /// of one fact. A limit applied *between* turns is not here — that is the run
 /// level's, where it is true. See
-/// `docs/internals/decisions/2026-08-21-two-levels-of-ending.md`.
+/// `ARCHITECTURE.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelCause {
     /// A human asked for it — `SIGINT`, or an interactive interrupt.
@@ -186,24 +201,24 @@ pub enum ExitReason {
     /// The turn was stopped by a budget limit.
     Budget,
     /// The run was asked for something it cannot do, and no retry will change
-    /// that: `CLI.md` §4.3's exit 2. Distinct from [`Provider`] because
+    /// that: `CLI.md` 's exit 2. Distinct from [`Provider`] because
     /// nothing was sent, and from [`Internal`] because nothing of ours
     /// failed — the invocation and the resolved model disagree, and the
     /// caller is the only party who can settle it. See
-    /// `docs/internals/decisions/2026-08-21-a-request-the-model-will-not-take.md`.
+    /// `docs/guides/providers.md`.
     ///
     /// [`Provider`]: ExitReason::Provider
     /// [`Internal`]: ExitReason::Internal
     Usage,
     /// A call needed a grant that nobody in this run could give. `CLI.md`
-    /// §4.4: a headless run never hangs on a prompt, so an unresolvable
+    /// : a headless run never hangs on a prompt, so an unresolvable
     /// permission ends it rather than being answered on the model's behalf.
     PermissionRequired,
     /// The provider explicitly reported that the model context window was
     /// exhausted. This is settled and never an automatic retry signal.
     ContextOverflow,
     /// The provider or the network failed. Distinct from [`Internal`] because
-    /// `CLI.md` §4.3 makes them different exits — a script retries 4 and does
+    /// `CLI.md`  makes them different exits — a script retries 4 and does
     /// not retry 1.
     ///
     /// [`Internal`]: ExitReason::Internal
@@ -257,9 +272,10 @@ pub struct ToolTiming {
 /// ProtocolFilterVariablesSaved |
 /// SessionPaused | SessionPauseObserved | SessionResumed | SessionSelectionsSelected | GoalSet |
 /// ContextRequested | ContextRequestConsumed | ContextCooldown |
-/// GoalAllowanceInherited | GoalTransitioned | GoalCheckConfigured | GoalContinuation | GoalUpdated | GoalCheckStopped | PlanUpdated | WorklistContinuation | PromptQueued | PromptDeliveryExpedited |
-/// PromptRetracted | UserPrompt | AssistantDelta | AssistantMessageStarted | AssistantMessage |
-/// ReasoningDelta | ReasoningState | ProviderContent | ContextCommandStarted | BatchMemberStarted | ToolCallStarted | ToolCallDelta |
+/// GoalAllowanceInherited | GoalTransitioned | GoalCheckConfigured | GoalContinuation | GoalUpdated | GoalCheckStopped | PlanUpdated | WorklistContinuation | PromptQueued | HostCommandQueued | QueuedHostCommandRemoved | PromptDeliveryExpedited |
+/// QueuedSkillStarted | PromptRetracted | UserPrompt | AssistantMessageStarted | AssistantMessage |
+/// ReasoningDelta | ReasoningState | ProviderContent | ContextCommandStarted | CommandCaptureStarted |
+/// BatchMemberStarted | ToolCallStarted | ToolCallDelta |
 /// ToolCallCompleted | ToolCallMeasured | DetachedExecStarted | DetachedExecOutput |
 /// DetachedExecSettled | QuestionRequested | QuestionSettled | QuestionMemberSettled |
 /// PermissionRequested | PermissionAmended | PermissionDecided |
@@ -278,18 +294,17 @@ pub struct ToolTiming {
 /// `PublicEvent` is the privacy-filtered, compatibility-governed projection
 /// of it. "Freely" has one hard limit, though — `SessionStore::append`
 /// serialises this type verbatim as the `StoreRecord` payload, so its serde
-/// shape *is* the durable format and a later build has to read what an
-/// earlier one wrote. `tests/codec.rs`'s committed `golden/store_log.jsonl`
+/// shape *is* the durable format. `tests/codec.rs`'s committed `golden/store_log.jsonl`
 /// pins those bytes.
 ///
 /// What is additive, precisely: a new variant, or a new field **that decodes
 /// when it is absent** (an `Option`, or `#[serde(default)]` on a type that
 /// has one). A required field is not — a record written before it existed
 /// has no value for it and fails to decode, which is the same break as a
-/// rename. Renaming or re-tagging an existing variant or field is a
-/// `CODEC_VERSION` bump plus a migration, not a fixture update. (This note
+/// rename. Renaming or re-tagging an existing variant or field requires a
+/// `CODEC_VERSION` bump. (This note
 /// used to say "adding a variant or a field is fine", which was overbroad;
-/// corrected in `docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`.)
+/// corrected in `ARCHITECTURE.md`.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum EventKind {
@@ -301,14 +316,18 @@ pub enum EventKind {
         state: crate::generator::filter_state::FilterVariables,
     },
     /// An authoritative plan replacement or step progress transition.
-    PlanUpdated { update: crate::plan::PlanUpdate },
+    PlanUpdated {
+        update: crate::plan::PlanUpdate,
+    },
     /// One natural-stop worklist continuation, including its durable progress boundary.
     WorklistContinuation {
         completed: Vec<String>,
         text: String,
     },
     /// Operator-facing metadata. The session identity and lineage do not change.
-    SessionTitleChanged { title: Option<String> },
+    SessionTitleChanged {
+        title: Option<String>,
+    },
     /// Durable soft deletion. Storage remains available to lineage replay.
     SessionDeleted,
     /// A host asked for this session's work to stop at its next safe
@@ -321,7 +340,9 @@ pub enum EventKind {
     /// more effects. `docs/decisions/2026-09-03-acp-host-control-is-\
     /// negotiated-per-session.md` names that window: the response reports
     /// `pending` until [`SessionPaused`](Self::SessionPaused) exists.
-    SessionPauseRequested { request: RequestId },
+    SessionPauseRequested {
+        request: RequestId,
+    },
     /// The safe boundary the request asked for was reached: the indivisible
     /// effect that was in flight settled truthfully, and nothing new was
     /// admitted after it.
@@ -330,7 +351,9 @@ pub enum EventKind {
     /// this boundary answers, so a host retrying the same request over a
     /// reconnected transport is told what its own request achieved rather
     /// than being served a boundary somebody else asked for.
-    SessionPaused { request: RequestId },
+    SessionPaused {
+        request: RequestId,
+    },
     /// A second request was told about a hold it did not establish.
     ///
     /// It answers the question [`SessionPaused`](Self::SessionPaused) cannot:
@@ -344,13 +367,17 @@ pub enum EventKind {
     /// Recorded only where the boundary exists. A request that finds a hold
     /// still walking to its boundary is told `pending`, and `pending` promises
     /// no durable record to replay.
-    SessionPauseObserved { request: RequestId },
+    SessionPauseObserved {
+        request: RequestId,
+    },
     /// A paused session was released to continue.
     ///
     /// Its own `request` and not the pause's: resume is idempotent by the id
     /// the host sent for *it*, and pairing them here would make a retried
     /// resume indistinguishable from a retried pause.
-    SessionResumed { request: RequestId },
+    SessionResumed {
+        request: RequestId,
+    },
     /// A persistent goal became the session's current goal.
     GoalSet {
         id: GoalId,
@@ -371,19 +398,30 @@ pub enum EventKind {
         continuation_turns: u32,
     },
     /// System-owned work admitted after an independent goal check.
-    GoalContinuation { id: GoalId, text: String },
+    GoalContinuation {
+        id: GoalId,
+        text: String,
+    },
     /// Model-authored request, serviced only by the idle session owner.
     ContextRequested {
         request: crate::context::ContextRequest,
     },
     /// Cross-session cooldown carried by the atomic target seed.
-    ContextCooldown { turns: u32 },
+    ContextCooldown {
+        turns: u32,
+    },
     /// The idle owner consumed a model request; never retry it implicitly.
     ContextRequestConsumed,
     /// A check could not continue safely or exhausted its allowance.
-    GoalCheckStopped { id: GoalId, reason: String },
+    GoalCheckStopped {
+        id: GoalId,
+        reason: String,
+    },
     /// The model updated its own objective.
-    GoalUpdated { id: GoalId, objective: String },
+    GoalUpdated {
+        id: GoalId,
+        objective: String,
+    },
     /// One observation was made against the current goal.
     GoalTransitioned {
         id: GoalId,
@@ -402,11 +440,30 @@ pub enum EventKind {
         images: Vec<ImageRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio: Vec<crate::generator::audio::AudioRef>,
+        /// A user skill command. It is never steered into a running turn: it
+        /// runs as its own turn after every earlier entry has been delivered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<QueuedSkill>,
+    },
+    HostCommandQueued {
+        id: QueuedPromptId,
+        command: QueuedHostCommand,
+    },
+    QueuedHostCommandRemoved {
+        id: QueuedPromptId,
+    },
+    /// A queued skill started its own turn and consumed its queue entry.
+    QueuedSkillStarted {
+        id: QueuedPromptId,
     },
     /// A durable request to expedite the FIFO prefix ending at `through`.
-    PromptDeliveryExpedited { through: QueuedPromptId },
+    PromptDeliveryExpedited {
+        through: QueuedPromptId,
+    },
     /// Withdraw the last unconsumed queued prompt before restoring its composer.
-    PromptRetracted { id: QueuedPromptId },
+    PromptRetracted {
+        id: QueuedPromptId,
+    },
     /// The user submitted a prompt.
     UserPrompt {
         text: String,
@@ -416,24 +473,28 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio: Vec<crate::generator::audio::AudioRef>,
         /// The queue acceptance this conversation item consumes. Absent on
-        /// ordinary direct prompts and on records written before queues.
+        /// direct prompts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queued_prompt: Option<QueuedPromptId>,
     },
-    /// A streamed increment of the assistant's message, in logs written
-    /// before story 842. New turns publish chunks live only and persist the
-    /// assembled [`EventKind::AssistantMessage`].
-    // TODO(2027-03-01): remove legacy AssistantDelta replay support (story 842).
-    AssistantDelta { text: String },
     /// The assistant's message item began before the generation opened
     /// another item. It carries no text: it only gives the item its place in
     /// the log, so the one [`EventKind::AssistantMessage`] written at the
     /// close is the item's only completion.
+    ///
+    /// A codec v12 log can hold `AssistantDelta` chunks. Each opens the item
+    /// the same way, and its text is dropped: the item's `AssistantMessage`
+    /// carries the assembled text.
+    #[serde(alias = "AssistantDelta")]
     AssistantMessageStarted,
     /// The assistant's final, assembled message.
-    AssistantMessage { text: String },
+    AssistantMessage {
+        text: String,
+    },
     /// A streamed increment of the model's reasoning/thinking.
-    ReasoningDelta { text: String },
+    ReasoningDelta {
+        text: String,
+    },
     /// One reasoning block's opaque continuation state, complete.
     ///
     /// The *close* of the block the preceding `ReasoningDelta`s opened, so it
@@ -443,14 +504,25 @@ pub enum EventKind {
     /// exactly, including blocks whose `thinking` field is empty — and a
     /// resumed session that reconstructed the order by guesswork would be
     /// reconstructing the one thing the provider checks.
-    ReasoningState { state: ReasoningState },
+    ReasoningState {
+        state: ReasoningState,
+    },
     /// Private provider output required for exact continuation.
     ProviderContent {
         state: ReasoningState,
         visible: bool,
     },
     /// An explicit user MCP context selection, not a provider-issued tool call.
-    ContextCommandStarted { name: String, args: String },
+    ContextCommandStarted {
+        name: String,
+        args: String,
+    },
+    /// A custom command's preprocessing effect. The expanded prompt carries
+    /// the captured text into provider history.
+    CommandCaptureStarted {
+        name: String,
+        args: String,
+    },
     /// One member of an `mcp_batch` call. It is an effect call of its own,
     /// with its own permission and result events, but it is never a provider
     /// call: `batch` names the outer provider-issued call and `index` its
@@ -469,33 +541,33 @@ pub enum EventKind {
         /// [`AiEvent::ToolCall`](crate::generator::port::AiEvent::ToolCall)
         /// carries in. Without it a resumed session cannot build a history
         /// the provider will accept: the id is opaque and provider-issued,
-        /// so nothing local can stand in for it.
-        ///
-        /// `Option` because a *required* field would break every record
-        /// written before ids were kept — see this type's own doc comment.
-        /// `None` means exactly that, and is not repairable: there is no rule
-        /// that reconstructs an opaque id, so the rebuild truncates the
-        /// history there rather than inventing one.
-        ///
-        /// The optionality is `Option`'s doing, not the attribute's: serde
-        /// decodes a missing `Option` field as `None` on its own. `default`
-        /// is written out anyway so the intent survives a future change of
-        /// this field's type, when it would start carrying weight.
+        /// so nothing local can stand in for it. Local commands have no provider id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
     },
     /// A streamed increment of a tool call's output.
-    ToolCallDelta { text: String },
+    ToolCallDelta {
+        text: String,
+    },
     /// A tool call finished, with its outcome and final evidence. This is a
     /// codec-v6 shape: replacing the old string is deliberately not decoded
     /// as a compatibility spelling.
-    ToolCallCompleted { ok: bool, result: ToolResult },
+    ToolCallCompleted {
+        ok: bool,
+        result: ToolResult,
+    },
     /// Measured before completion so live display and replay read the same facts.
-    ToolCallMeasured { timing: ToolTiming },
+    ToolCallMeasured {
+        timing: ToolTiming,
+    },
     /// The launch authority was admitted before the process starts.
-    DetachedExecStarted { id: DetachedExecId },
+    DetachedExecStarted {
+        id: DetachedExecId,
+    },
     /// Ego-owned append-only provider context; never an operator prompt.
-    HostContextAppended { text: String },
+    HostContextAppended {
+        text: String,
+    },
     /// An owned MCP task result accepted at the existing evidence publication boundary.
     McpTaskResultDelivered {
         text: String,
@@ -504,9 +576,13 @@ pub enum EventKind {
     },
     /// Monitored lines of a running process, delivered to the model at a
     /// generation boundary before the settlement of the same process.
-    DetachedExecOutput { output: DetachedExecLines },
+    DetachedExecOutput {
+        output: DetachedExecLines,
+    },
     /// One terminal observation, delivered to the model at a generation boundary.
-    DetachedExecSettled { snapshot: DetachedExecSnapshot },
+    DetachedExecSettled {
+        snapshot: DetachedExecSnapshot,
+    },
     /// A typed human-input request became durable before any host was asked.
     /// The envelope's item is the sole question identity; `target` names the
     /// closed consumer that can eventually settle the originating tool call.
@@ -516,7 +592,9 @@ pub enum EventKind {
     },
     /// The terminal human-input outcome, correlated by the same envelope item
     /// as [`QuestionRequested`](Self::QuestionRequested).
-    QuestionSettled { outcome: QuestionOutcome },
+    QuestionSettled {
+        outcome: QuestionOutcome,
+    },
     /// A correlated round member was completed; this does not authorize a retry.
     QuestionMemberSettled {
         key: String,
@@ -542,19 +620,16 @@ pub enum EventKind {
     /// minted. Raw parameters are intentionally absent: they may contain file
     /// contents. The following prepare result or decision records what the
     /// replacement became.
-    PermissionAmended { tool: String },
+    PermissionAmended {
+        tool: String,
+    },
     /// A permission decision was made, and who made it.
     PermissionDecided {
         /// `None` is the judge's durable escalation, not a denial.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed: Option<bool>,
         /// The rules, the mode, the boundary or the party that decided —
-        /// `docs/internals/decisions/2026-08-21-a-permit-nobody-can-widen.md` §7.
-        ///
-        /// `Option` because a required field would not decode from a record
-        /// written before it existed, which this type's own doc comment names
-        /// as the same break as a rename. `None` means the decision predates
-        /// the attribution, not that nobody decided.
+        /// absent for a headless readmission refusal without a deciding party.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<Authority>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -590,11 +665,17 @@ pub enum EventKind {
         decision: FallbackDecision,
     },
     /// Admitted direct-session selections retained across process restarts.
-    SessionSelectionsSelected { selections: RunSelections },
+    SessionSelectionsSelected {
+        selections: RunSelections,
+    },
     /// A terminal-approved root bound to this session's durable log.
-    SessionRootGranted { root: crate::permit::ProfileRoot },
+    SessionRootGranted {
+        root: crate::permit::ProfileRoot,
+    },
     /// An explicit owner path/access approval, never a judge verdict.
-    SandboxOwnerGranted { grant: crate::permit::SandboxGrant },
+    SandboxOwnerGranted {
+        grant: crate::permit::SandboxGrant,
+    },
     /// Durable intent before publishing the configured root; never grants authority.
     PermanentRootGrantPending {
         consent: crate::permit::PermanentRootConsent,
@@ -604,7 +685,9 @@ pub enum EventKind {
         consent: crate::permit::PermanentRootConsent,
     },
     /// A terminal revocation removes all saved consent for this exact canonical path.
-    RootRevoked { path: crate::permit::CanonPath },
+    RootRevoked {
+        path: crate::permit::CanonPath,
+    },
     /// The process backend evidence for an admitted execution authority.
     ExecutionObserved {
         observation: ExecObservation,
@@ -621,8 +704,8 @@ pub enum EventKind {
         attempt: AttemptRef,
         text: String,
         truncated: bool,
-        /// The exact input behind `text`, so the decision can be replayed offline.
-        /// Absent in sessions recorded before it existed.
+        /// The exact input behind `text`, so the decision can be replayed
+        /// offline. Absent only in codec v12 logs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<JudgeInputRecord>,
     },
@@ -644,7 +727,7 @@ pub enum EventKind {
     /// One attempt reached a terminal state.
     ///
     /// Carries no money. `UsageUpdated` is the single accounting fact
-    /// (`docs/internals/decisions/2026-08-21-attempt-accounting-ledger.md`); two events
+    /// (`ARCHITECTURE.md`); two events
     /// carrying the same figure are two events that can disagree once they
     /// are bytes on disk. The `UsageReport` inside `outcome` is the
     /// provider's own report, kept as *evidence* about the bookings rather
@@ -672,17 +755,8 @@ pub enum EventKind {
     UsageUpdated {
         usage: Usage,
         cost_delta: CostDelta,
-        /// Which attempt spent this, when it is known.
-        ///
-        /// `Option` because a *required* field would break every record
-        /// written before attempts were attributed — see this type's own doc
-        /// comment, and `ToolCallStarted::call_id` for why the `default`
-        /// attribute is not what makes it optional. `None` means written before
-        /// attribution. Once any `GenerationStarted` has been observed the
-        /// reducer refuses a `None`, so a producer cannot opt out of
-        /// attribution by omitting the field.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt: Option<AttemptRef>,
+        /// The attempt that incurred this usage.
+        attempt: AttemptRef,
     },
     /// A provider revised what one attempt actually used, after the fact.
     ///
@@ -718,12 +792,7 @@ pub enum EventKind {
         /// so the model that answered is not always the one a caller resolved
         /// before the loop — and a reader that paired this number with a
         /// separately held window would divide the fallback's occupancy by the
-        /// primary's ceiling.
-        ///
-        /// `Option` for two reasons that must not be collapsed: a record
-        /// written before this field existed says nothing, and a model whose
-        /// facts state no `max_context_tokens` also says nothing. Both mean
-        /// "ask elsewhere", and neither means zero.
+        /// primary's ceiling. Omitted when the answering model has no declared ceiling.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<u64>,
     },
@@ -734,7 +803,10 @@ pub enum EventKind {
         limits: Vec<crate::usage::ProviderLimit>,
     },
     /// A turn finished.
-    TurnCompleted { ok: bool, exit_reason: ExitReason },
+    TurnCompleted {
+        ok: bool,
+        exit_reason: ExitReason,
+    },
     /// User-owned standing constraints changed through a local pin command.
     PinsChanged {
         constraints: crate::compact::ConstraintLedger,
@@ -758,7 +830,9 @@ pub enum EventKind {
         constraints: crate::compact::ConstraintLedger,
     },
     /// The session log was compacted; `summary` replaces the compacted span.
-    Compacted { summary: String },
+    Compacted {
+        summary: String,
+    },
     /// This session was forked from `source` at `at_seq`.
     Forked {
         source: SessionId,
@@ -769,7 +843,9 @@ pub enum EventKind {
         snapshot: Option<crate::session::PromptSnapshot>,
     },
     /// One complete ordered hook catalogue was admitted atomically.
-    HookCatalogueAdmitted { descriptors: HookCatalogueEvidence },
+    HookCatalogueAdmitted {
+        descriptors: HookCatalogueEvidence,
+    },
     /// One real owner durably froze the ordered hook plan for its occurrence.
     HookLifecycleReached {
         occurrence: HookOccurrenceKey,
@@ -853,21 +929,11 @@ pub enum EventKind {
     },
     /// An error occurred.
     ///
-    /// `kind` is `#[serde(default)]`, which is
-    /// [`ErrorKind::Unclassified`] — what a record written before this field
-    /// existed actually proved, since no provider code was ever read for it.
-    /// Failing closed on an absent classification rather than guessing at one
-    /// is the same reading `ReasoningEffortSupport::Unknown` takes.
-    ///
-    /// Serialised as `error_kind` and not `kind`, because this enum is
-    /// internally tagged on `kind` and a field of that name would collide
-    /// with the discriminant. Renaming the *tag* instead would be a
-    /// re-tagging, which this module's own rule puts on the far side of a
-    /// `CODEC_VERSION` bump; renaming the field is free because no record
-    /// carrying it exists yet.
+    /// The classification is stored as `error_kind` because `kind`
+    /// identifies the event variant.
     Error {
         message: String,
-        #[serde(default, rename = "error_kind")]
+        #[serde(rename = "error_kind")]
         kind: ErrorKind,
     },
 }
@@ -982,16 +1048,19 @@ impl EventKind {
             EventKind::GoalTransitioned { .. } => "goal_transitioned",
             EventKind::CheckpointContinued => "checkpoint_continued",
             EventKind::PromptQueued { .. } => "prompt_queued",
+            EventKind::HostCommandQueued { .. } => "host_command_queued",
+            EventKind::QueuedHostCommandRemoved { .. } => "queued_host_command_removed",
             EventKind::PromptDeliveryExpedited { .. } => "prompt_delivery_expedited",
+            EventKind::QueuedSkillStarted { .. } => "queued_skill_started",
             EventKind::PromptRetracted { .. } => "prompt_retracted",
             EventKind::ProtocolFilterVariablesSaved { .. } => "protocol_filter_variables_saved",
             EventKind::UserPrompt { .. } => "user_prompt",
-            EventKind::AssistantDelta { .. } => "assistant_delta",
             EventKind::AssistantMessageStarted => "assistant_message_started",
             EventKind::AssistantMessage { .. } => "assistant_message",
             EventKind::ReasoningDelta { .. } => "reasoning_delta",
             EventKind::ReasoningState { .. } => "reasoning_state",
             EventKind::ContextCommandStarted { .. } => "context_command_started",
+            EventKind::CommandCaptureStarted { .. } => "command_capture_started",
             EventKind::BatchMemberStarted { .. } => "batch_member_started",
             EventKind::ProviderContent { .. } => "provider_content",
             EventKind::ToolCallStarted { .. } => "tool_call_started",

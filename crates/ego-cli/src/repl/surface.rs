@@ -8,9 +8,7 @@ use super::status::StatusLine;
 
 #[derive(Debug, Default)]
 struct PaintedSurface {
-    transcript: String,
     status: Option<StatusLine>,
-    capture_transcript: bool,
 }
 
 /// The sole logical writer for an interactive transcript and status row.
@@ -28,10 +26,7 @@ impl InteractivePainter {
     /// Build an ordinary inline painter.
     pub fn new() -> Self {
         Self {
-            painted: Mutex::new(PaintedSurface {
-                capture_transcript: true,
-                ..PaintedSurface::default()
-            }),
+            painted: Mutex::new(PaintedSurface::default()),
             repaint: None,
         }
     }
@@ -41,14 +36,6 @@ impl InteractivePainter {
         Self {
             painted: Mutex::new(PaintedSurface::default()),
             repaint: Some(repaint),
-        }
-    }
-
-    /// Append a durable transcript batch through the same writer.
-    pub fn paint_transcript(&self, text: &str) {
-        let mut painted = self.painted.lock().expect("interactive painter lock");
-        if painted.capture_transcript {
-            painted.transcript.push_str(text);
         }
     }
 
@@ -81,39 +68,6 @@ impl InteractivePainter {
         if let Some(repaint) = &self.repaint {
             repaint.request_repaint();
         }
-    }
-
-    /// There is exactly one serialized writer for both kinds of paint.
-    pub fn writer_count(&self) -> usize {
-        1
-    }
-
-    /// Snapshot the durable transcript for an adapter or diagnostic.
-    pub fn transcript(&self) -> String {
-        self.painted
-            .lock()
-            .expect("interactive painter lock")
-            .transcript
-            .clone()
-    }
-
-    /// Whether the current status is kept outside the transcript.
-    pub fn status_is_ephemeral(&self) -> bool {
-        self.painted
-            .lock()
-            .expect("interactive painter lock")
-            .status
-            .is_some()
-    }
-
-    /// Inline painting does not enter an alternate screen.
-    pub fn uses_alternate_screen(&self) -> bool {
-        false
-    }
-
-    /// Inline painting does not request mouse capture.
-    pub fn captures_mouse(&self) -> bool {
-        false
     }
 }
 

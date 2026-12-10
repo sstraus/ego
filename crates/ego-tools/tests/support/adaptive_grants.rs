@@ -27,9 +27,7 @@ impl SandboxGrantPort for Seat {
 // Exact Git control files can now be maintained by the owner (story 779).
 #[test]
 fn adaptive_floor_denials_never_offer_an_ineffective_grant() {
-    let Some(root) =
-        isolated("adaptive_grants::adaptive_floor_denials_never_offer_an_ineffective_grant")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let workspace = root.join("workspace");
@@ -112,8 +110,7 @@ fn adaptive_floor_denials_never_offer_an_ineffective_grant() {
 // Catches: a program-internal Adaptive hint is never put to the human.
 #[test]
 fn adaptive_unanchored_refusal_reaches_the_human() {
-    let Some(root) = isolated("adaptive_grants::adaptive_unanchored_refusal_reaches_the_human")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let cache = root.join("outside/cache");
@@ -178,9 +175,7 @@ impl SandboxGrantPort for AllowingSeat {
 // stores a useless grant) before the Write question that works.
 #[test]
 fn adaptive_internal_write_to_an_existing_file_is_asked_as_one_write() {
-    let Some(root) = isolated(
-        "adaptive_grants::adaptive_internal_write_to_an_existing_file_is_asked_as_one_write",
-    ) else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let target = root.join("outside/notes.txt");

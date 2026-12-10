@@ -1,6 +1,6 @@
 //! Real executable + owned loopback provider; no paid endpoints or credentials.
 #![cfg(unix)]
-mod support;
+ego_cli_test_support::cli_fixture!();
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::fs;
@@ -191,11 +191,19 @@ fn protocol_filter_first_value_survives_resume_and_is_isolated_and_immutable() {
 fn protocol_filter_default_allows_delayed_healthy_child() {
     let stub = Stub::start(Plan::default());
     let ego = Ego::against(&stub).env("ANTHROPIC_API_KEY", "filter-test-api-key");
-    let path = fixture(&ego, json!({"mode":"pass", "hello_mode":"delayed-pass"}));
+    let marker = ego.home_path().join("delayed-hello-request");
+    let path = fixture(
+        &ego,
+        json!({"mode":"pass", "hello_mode":"delayed-pass", "marker":marker}),
+    );
     configure(&ego, &path, "anthropic", "");
     let result = invocation(ego).run();
     assert_eq!(result.code, Some(0), "{result:?}");
     assert_eq!(stub.generations().len(), 1);
+    assert!(
+        marker.exists(),
+        "the slow filter must have received the provider request"
+    );
 }
 
 // Catches: sending uninterested request/response bytes to the executable,

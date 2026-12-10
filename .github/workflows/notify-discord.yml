@@ -1,0 +1,45 @@
+# Posts the CHANGELOG section of a stable release to the Discord changelog
+# channel. release.yml calls it after publishing, because a release published
+# with GITHUB_TOKEN emits no release.published event; the release trigger
+# covers a release that a person publishes by hand.
+
+name: notify discord
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      prerelease:
+        required: true
+        type: boolean
+    secrets:
+      DISCORD_CHANGELOG_WEBHOOK:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    # Announce stable releases only; prereleases and the rolling nightly stay out of the channel.
+    if: ${{ !inputs.prerelease && !github.event.release.prerelease && startsWith(inputs.tag || github.event.release.tag_name, 'v') }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts/changelog.py
+            scripts/discord-changelog.py
+          sparse-checkout-cone-mode: false
+      - name: Post changelog
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: python3 -B scripts/discord-changelog.py "$TAG"

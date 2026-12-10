@@ -173,7 +173,7 @@ struct ClipboardSeat {
     inserted: Mutex<Vec<String>>,
 }
 
-impl Reads for ClipboardSeat {
+impl InteractiveSeat for ClipboardSeat {
     fn read(&self) -> repl::Line {
         self.lines
             .lock()
@@ -181,9 +181,6 @@ impl Reads for ClipboardSeat {
             .pop_front()
             .unwrap_or(repl::Line::Ended)
     }
-}
-
-impl InteractiveSeat for ClipboardSeat {
     fn has_human(&self) -> bool {
         true
     }
@@ -234,6 +231,14 @@ impl InteractiveSeat for ClipboardSeat {
     }
     fn insert_paste_text(&self, text: String) {
         self.inserted.lock().unwrap().push(text);
+    }
+
+    fn confirm_compaction(&self, _source: SessionId) -> bool {
+        false
+    }
+
+    fn activate_session(&self, _target: SessionId) -> bool {
+        false
     }
 }
 
@@ -302,13 +307,13 @@ fn clipboard_ingress_preserves_image_limits_and_refusals_before_submission() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat: seat.clone(),
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -827,7 +832,7 @@ struct IdleExecSeat {
 }
 
 #[cfg(unix)]
-impl Reads for IdleExecSeat {
+impl InteractiveSeat for IdleExecSeat {
     fn read(&self) -> repl::Line {
         if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return repl::Line::Submitted(self.first_prompt.into());
@@ -844,10 +849,7 @@ impl Reads for IdleExecSeat {
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap_or(repl::Line::Ended)
     }
-}
 
-#[cfg(unix)]
-impl InteractiveSeat for IdleExecSeat {
     fn wake_background_exec(&self) {
         // Catches: a duplicate/stale notification buys a second continuation.
         for _ in 0..2 {
@@ -871,6 +873,14 @@ impl InteractiveSeat for IdleExecSeat {
     }
     fn permission(&self, _: &PermissionRequest) -> PermissionDecision {
         PermissionDecision::Deny
+    }
+
+    fn confirm_compaction(&self, _source: SessionId) -> bool {
+        false
+    }
+
+    fn activate_session(&self, _target: SessionId) -> bool {
+        false
     }
 }
 
@@ -945,13 +955,13 @@ fn idle_background_exec_settlement_starts_one_continuation() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat,
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -1055,7 +1065,7 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
         reads: AtomicUsize,
         release: Mutex<std::fs::File>,
     }
-    impl Reads for FollowupSeat {
+    impl InteractiveSeat for FollowupSeat {
         fn read(&self) -> repl::Line {
             match self.reads.fetch_add(1, Ordering::SeqCst) {
                 0 => repl::Line::Submitted(self.inner.first_prompt.into()),
@@ -1071,8 +1081,7 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
                 _ => self.inner.read(),
             }
         }
-    }
-    impl InteractiveSeat for FollowupSeat {
+
         fn wake_background_exec(&self) {
             self.inner.wake_background_exec();
         }
@@ -1091,6 +1100,14 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
         }
         fn permission(&self, request: &PermissionRequest) -> PermissionDecision {
             self.inner.permission(request)
+        }
+
+        fn confirm_compaction(&self, _source: SessionId) -> bool {
+            false
+        }
+
+        fn activate_session(&self, _target: SessionId) -> bool {
+            false
         }
     }
     assert!(
@@ -1130,7 +1147,7 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat,
                     between: &|| {
                         if turns.fetch_add(1, Ordering::SeqCst) == 2 {
@@ -1140,7 +1157,7 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -1163,13 +1180,13 @@ fn ordinary_worklist_resumes_once_after_human_followup_and_native_completion() {
     });
 }
 
-// Catches: held prompts start a generation before the deadline, disappear, or reorder.
+// Catches: a held fork leaves the source epoch and silently drops later held prompts.
 #[test]
 #[cfg(unix)]
-fn sleep_holds_interactive_submissions_in_order() {
+fn sleep_refuses_a_fork_before_releasing_held_prompts() {
     if std::env::var(CHILD).is_err() {
         let stub = child_case(
-            "sleep_holds_interactive_submissions_in_order",
+            "sleep_refuses_a_fork_before_releasing_held_prompts",
             "sleep-queue",
             Plan {
                 completions: vec![
@@ -1191,9 +1208,15 @@ fn sleep_holds_interactive_submissions_in_order() {
         reads: std::sync::atomic::AtomicUsize,
         held: std::sync::atomic::AtomicUsize,
         released: std::sync::atomic::AtomicBool,
+        notes: Mutex<Vec<String>>,
     }
     use std::sync::atomic::Ordering::SeqCst;
-    impl Reads for SleepSeat {
+    impl Diagnostics for SleepSeat {
+        fn note(&self, message: &str) {
+            self.notes.lock().unwrap().push(message.to_owned());
+        }
+    }
+    impl InteractiveSeat for SleepSeat {
         fn read(&self) -> repl::Line {
             if self.reads.fetch_add(1, SeqCst) == 0 {
                 repl::Line::HostCommand(repl::HostCommand::Sleep(std::time::Duration::from_secs(1)))
@@ -1202,8 +1225,7 @@ fn sleep_holds_interactive_submissions_in_order() {
                 repl::Line::Ended
             }
         }
-    }
-    impl InteractiveSeat for SleepSeat {
+
         fn has_human(&self) -> bool {
             false
         }
@@ -1222,8 +1244,11 @@ fn sleep_holds_interactive_submissions_in_order() {
         }
         fn read_before(&self, deadline: std::time::Instant) -> Option<repl::Line> {
             match self.held.fetch_add(1, SeqCst) {
-                0 => Some(repl::Line::Submitted("FIRST-HELD-PROMPT".into())),
-                1 => Some(repl::Line::Submitted("SECOND-HELD-PROMPT".into())),
+                0 => Some(repl::Line::HostCommand(repl::HostCommand::Action(
+                    repl::actions::ActionId::Fork,
+                ))),
+                1 => Some(repl::Line::Submitted("FIRST-HELD-PROMPT".into())),
+                2 => Some(repl::Line::Submitted("SECOND-HELD-PROMPT".into())),
                 _ => {
                     std::thread::sleep(
                         deadline.saturating_duration_since(std::time::Instant::now()),
@@ -1232,6 +1257,14 @@ fn sleep_holds_interactive_submissions_in_order() {
                     None
                 }
             }
+        }
+
+        fn confirm_compaction(&self, _source: SessionId) -> bool {
+            false
+        }
+
+        fn activate_session(&self, _target: SessionId) -> bool {
+            false
         }
     }
     let seat = Arc::new(SleepSeat::default());
@@ -1242,16 +1275,16 @@ fn sleep_holds_interactive_submissions_in_order() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat: seat.clone(),
                     between: &|| assert!(seat.released.load(SeqCst)),
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
-                diagnostics: &Stderr,
+                diagnostics: seat.as_ref(),
                 text_output: None,
                 evidence: Arc::new(EvidenceAdmissionService::new()),
             },
@@ -1259,6 +1292,13 @@ fn sleep_holds_interactive_submissions_in_order() {
         .await
         .unwrap();
         assert_eq!(ended.termination.exit_code(), 0);
+        assert!(
+            seat.notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|note| { note.contains("cannot fork the session while work is pending") })
+        );
     });
 }
 
@@ -1339,7 +1379,7 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
         idle_reads: std::sync::atomic::AtomicUsize,
         stop_goal: bool,
     }
-    impl Reads for GoalSeat {
+    impl InteractiveSeat for GoalSeat {
         fn read(&self) -> repl::Line {
             if self
                 .inner
@@ -1366,8 +1406,7 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap_or(repl::Line::Ended)
         }
-    }
-    impl InteractiveSeat for GoalSeat {
+
         fn wake_background_exec(&self) {
             self.inner.wake_background_exec();
         }
@@ -1386,6 +1425,14 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
         }
         fn permission(&self, _: &PermissionRequest) -> PermissionDecision {
             PermissionDecision::Deny
+        }
+
+        fn confirm_compaction(&self, _source: SessionId) -> bool {
+            false
+        }
+
+        fn activate_session(&self, _target: SessionId) -> bool {
+            false
         }
     }
     runtime().block_on(async {
@@ -1411,13 +1458,13 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat: seat.clone(),
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -1565,7 +1612,7 @@ fn idle_background_task_settlement_starts_one_continuation() {
                 CancelToken::new(),
                 None,
                 RunHost {
-                    driver: Driver::Interactive {
+                    driver: Driver::Interactive(InteractiveDriver {
                         seat,
                         between: &|| {
                             if completed_turns.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -1576,7 +1623,7 @@ fn idle_background_task_settlement_starts_one_continuation() {
                         resume_after_root: None,
                         root_transition: RootTransitionSlot::default(),
                         seed_opening_prompt: true,
-                    },
+                    }),
                     elicitor: None,
                     status: None,
                     diagnostics: &Stderr,
@@ -1664,13 +1711,13 @@ fn host_output_failure_cancels_the_active_interactive_turn() {
             cancel.clone(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat,
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -1701,6 +1748,107 @@ fn host_output_failure_cancels_the_active_interactive_turn() {
     });
 }
 
+// Catches: replayed queued input bypasses Turns' process-cancellation bridge,
+// so a failed host output owner leaves its durable turn successfully completed.
+#[test]
+fn queued_interactive_input_cancels_with_the_process_owner() {
+    if std::env::var_os(CHILD).is_none() {
+        let stub = child_case(
+            "queued_interactive_input_cancels_with_the_process_owner",
+            "queued-host-output-failure",
+            Plan {
+                completions: vec![support::paced(
+                    "QUEUED-HOST-FAILURE",
+                    std::time::Duration::from_millis(100),
+                )],
+                ..Plan::default()
+            },
+        );
+        assert_eq!(stub.generations().len(), 1);
+        return;
+    }
+    struct FailedOutput(CancelToken);
+    impl EventSink for FailedOutput {
+        fn publish(&self, event: &PublicEvent, _: &SessionState) {
+            if matches!(event, PublicEvent::ItemDelta { .. }) {
+                self.0.cancel(CancelCause::Host);
+            }
+        }
+    }
+    runtime().block_on(async {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let sessions = root.join("queued-sessions");
+        let store = session::jsonl(sessions.clone(), root);
+        let id = SessionId::new();
+        {
+            let opened = session::open(&store, &id, &SystemClock).unwrap();
+            let mut journal = Journal::new(
+                id,
+                &opened.writer,
+                &SystemClock,
+                &NullSink,
+                Producer::Main,
+                opened.state.clone(),
+            );
+            journal
+                .append(
+                    TurnId::new(),
+                    None,
+                    None,
+                    EventKind::PromptQueued {
+                        id: ego_core::event::id::QueuedPromptId::new(),
+                        text: "respond to this accepted queued input".into(),
+                        images: Vec::new(),
+                        audio: Vec::new(),
+                        skill: None,
+                    },
+                )
+                .unwrap();
+        }
+        let mut arguments = args("ollama/qwen3");
+        arguments.session =
+            crate::cli::SessionChoice::Resume(Some(crate::cli::ResumeTarget::Id(id.to_string())));
+        arguments.session_dir = Some(sessions);
+        let cancel = CancelToken::new();
+        let sink = FailedOutput(cancel.clone());
+        let ended = execute(
+            arguments,
+            |_| &sink,
+            cancel.clone(),
+            None,
+            RunHost {
+                driver: Driver::Interactive(InteractiveDriver {
+                    seat: Arc::new(tests::CompactionDecisionSeat {
+                        confirm: false,
+                        activate: true,
+                    }),
+                    between: &|| {},
+                    resume_after_root: None,
+                    root_transition: RootTransitionSlot::default(),
+                    seed_opening_prompt: false,
+                }),
+                elicitor: None,
+                status: None,
+                diagnostics: &Stderr,
+                text_output: None,
+                evidence: Arc::new(EvidenceAdmissionService::new()),
+            },
+        )
+        .await
+        .expect("admitted queued interactive driver");
+        assert_eq!(cancel.cause(), Some(CancelCause::Host));
+        assert!(
+            ended.state.turns.values().any(|turn| matches!(
+                turn.exit_reason,
+                Some(ego_core::event::domain::ExitReason::Cancelled(
+                    CancelCause::Host
+                ))
+            )),
+            "queued turn must durably settle with the process cause, not success"
+        );
+    });
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 struct PressureNativeSeat {
@@ -1711,7 +1859,6 @@ struct PressureNativeSeat {
     wake: crossbeam::channel::Receiver<repl::Line>,
     sender: crossbeam::channel::Sender<repl::Line>,
     case: String,
-    cancel: CancelToken,
 }
 
 #[cfg(unix)]
@@ -1722,86 +1869,79 @@ impl Diagnostics for PressureNativeSeat {
 }
 
 #[cfg(unix)]
-impl Reads for PressureNativeSeat {
-    fn read(&self) -> repl::Line {
-        let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(read < 8, "pressure hold must not busy retry");
-        if read == 0 {
-            let root = PathBuf::from(std::env::var_os("EGO_HOME").unwrap()).join("sessions");
-            let ids: Vec<SessionId> = std::fs::read_dir(root)
-                .unwrap()
-                .filter_map(|entry| {
-                    let entry = entry.unwrap();
-                    entry
-                        .path()
-                        .join("events.jsonl")
-                        .exists()
-                        .then(|| entry.file_name().to_str().unwrap().parse().unwrap())
-                })
-                .collect();
-            assert_eq!(ids.len(), 1, "fixture starts one actual source session");
-            self.sessions.lock().unwrap().extend(ids);
-            return repl::Line::Submitted("launch native work and wait for its receipt".into());
-        }
-        if read == 1 {
-            assert!(
-                self.notes
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|line| line
-                        .contains("compaction is waiting for background commands to finish")),
-                "the terminal must explain the context hold before waiting for input"
-            );
-            assert_eq!(
-                self.sessions.lock().unwrap().len(),
-                1,
-                "pressure replaced the command owner before settlement"
-            );
-            assert_eq!(
-                *self.availability.lock().unwrap(),
-                repl::actions::Availability::Enabled
-            );
-            // The process itself records its PID. This is not an injected task label.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !Path::new("native.pid").exists() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "native process never started"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            if self.case.ends_with("cancel") {
-                self.cancel.cancel(CancelCause::Host);
-                return repl::Line::Ended;
-            }
-            if self.case.ends_with("manual") {
-                return repl::Line::HostCommand(repl::HostCommand::Action(
-                    repl::actions::ActionId::Compact,
-                ));
-            }
-            if self.case.ends_with("quit") {
-                return repl::Line::Ended;
-            }
-            if self.case.ends_with("input") {
-                return repl::Line::Submitted("PRIORITY-INPUT-1144".into());
-            }
-        }
-        if let Ok(line) = self.wake.try_recv() {
-            return line;
-        }
-        if self.sessions.lock().unwrap().len() == 2 {
-            return repl::Line::Ended;
-        }
-        std::fs::write("release-native", "release").unwrap();
-        self.wake
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("native completion must wake the held driver")
-    }
+fn session_ids() -> Vec<SessionId> {
+    let root = PathBuf::from(std::env::var_os("EGO_HOME").unwrap()).join("sessions");
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .path()
+                .join("events.jsonl")
+                .exists()
+                .then(|| entry.file_name().to_str().unwrap().parse().unwrap())
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn native_alive() -> bool {
+    let Ok(pid) = std::fs::read_to_string("native.pid") else {
+        return false;
+    };
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap()
+        .status
+        .success()
 }
 
 #[cfg(unix)]
 impl InteractiveSeat for PressureNativeSeat {
+    fn read(&self) -> repl::Line {
+        let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(read < 8, "compaction must not busy retry");
+        if read == 0 {
+            let ids = session_ids();
+            assert_eq!(ids.len(), 1, "fixture starts one actual source session");
+            self.sessions.lock().unwrap().extend(ids);
+            return repl::Line::Submitted("launch native work and wait for its receipt".into());
+        }
+        if read == 1 && self.case.ends_with("manual") {
+            assert!(native_alive(), "native process must run before /compact");
+            return repl::Line::HostCommand(repl::HostCommand::Action(
+                repl::actions::ActionId::Compact,
+            ));
+        }
+        if Path::new("release-native").exists() {
+            return repl::Line::Ended;
+        }
+        assert_eq!(
+            session_ids().len(),
+            2,
+            "compaction waited for the running command instead of creating the successor: {:?}",
+            self.notes.lock().unwrap()
+        );
+        assert!(
+            native_alive(),
+            "compaction ended the running command instead of handing it over"
+        );
+        assert!(
+            !self
+                .notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("waiting for background commands")),
+            "the terminal still reports a background hold"
+        );
+        std::fs::write("release-native", "release").unwrap();
+        self.wake
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the handed-over completion must wake the successor")
+    }
+
     fn has_human(&self) -> bool {
         true
     }
@@ -1838,60 +1978,69 @@ impl InteractiveSeat for PressureNativeSeat {
     }
 }
 
-// Catches: automatic pressure replaces the real native owner; a held hard-limit
-// turn calls the provider; queued input is lost; or explicit EOF stops cleaning up.
+// Catches: a compaction waits for a running background command, ends it with
+// the source epoch, or loses its settlement instead of handing it over.
 #[test]
 #[cfg(unix)]
-fn pressure_recovery_preserves_native_owner_until_real_settlement() {
-    const CHECKPOINT: &str = "# Objective\nCollect native work.\n# Binding constraints and preferences\nNone.\n# Completed work and evidence\nNative work settled.\n# Work in progress\nVerify completion.\n# Decisions and rationale\nNone.\n# Blockers and uncertainty\nNone.\n# Ordered next steps\nFinish.\n# Critical references\nNone.";
+fn compaction_hands_running_native_work_to_the_successor() {
+    const CHECKPOINT: &str = "# Objective\nCollect native work.\n# Binding constraints and preferences\nNone.\n# Completed work and evidence\nNative work launched.\n# Work in progress\nWait for the receipt.\n# Decisions and rationale\nNone.\n# Blockers and uncertainty\nNone.\n# Ordered next steps\nFinish.\n# Critical references\nNone.";
     let Ok(case) = std::env::var(CHILD) else {
         for (case, used) in [
             ("pressure-native-threshold", 115_200),
             ("pressure-native-hard", 128_000),
-            ("pressure-native-input", 128_000),
-            ("pressure-native-quit", 128_000),
-            ("pressure-native-cancel", 128_000),
-            ("pressure-native-manual", 128_000),
+            ("pressure-native-manual", 1_000),
         ] {
-            let stub = child_case(
-                "pressure_recovery_preserves_native_owner_until_real_settlement", case,
-                Plan { completions: vec![
-                    Reply::Sse(tool_call("launch-native", "exec", &serde_json::json!({
-                        "argv":["/bin/sh", "-c", "printf '%s' $$ > native.pid; while [ ! -f release-native ]; do sleep 0.01; done; printf NATIVE-1144-RECEIPT"],
+            let launch = Reply::Sse(
+                tool_call(
+                    "launch-native",
+                    "exec",
+                    &serde_json::json!({
+                        "argv":["/bin/sh", "-c", "printf '%s' $$ > native.pid; while [ ! -f release-native ]; do sleep 0.01; done; printf '%s-%s' NATIVE-1144 OUTPUT"],
                         "background":true, "timeout_ms":15000,
-                    }).to_string()).replace(
-                        "\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14",
-                        &format!("\"prompt_tokens\":{used},\"completion_tokens\":0,\"total_tokens\":{used}"),
-                    )),
+                    })
+                    .to_string(),
+                )
+                .replace(
+                    "\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14",
+                    &format!("\"prompt_tokens\":{used},\"completion_tokens\":0,\"total_tokens\":{used}"),
+                ),
+            );
+            let manual = case.ends_with("manual");
+            let completions = if manual {
+                vec![
+                    launch,
+                    Reply::Sse(text("native work launched")),
                     Reply::Sse(text(CHECKPOINT)),
-                    Reply::Sse(text("native recovery finished")),
-                ], ..Plan::default() },
+                    Reply::Sse(text("native receipt seen")),
+                ]
+            } else {
+                vec![
+                    launch,
+                    Reply::Sse(text(CHECKPOINT)),
+                    Reply::Sse(text("waiting for the native receipt")),
+                    Reply::Sse(text("native receipt seen")),
+                ]
+            };
+            let stub = child_case(
+                "compaction_hands_running_native_work_to_the_successor",
+                case,
+                Plan {
+                    completions,
+                    ..Plan::default()
+                },
             );
             let requests = stub.generations();
-            assert_eq!(
-                requests.len(),
-                if case.ends_with("quit") || case.ends_with("cancel") {
-                    1
-                } else if case.ends_with("manual") {
-                    2
-                } else {
-                    3
-                },
-                "{case}: extra generation while held or after duplicate wake"
+            assert_eq!(requests.len(), 4, "{case}: unexpected generation count");
+            let checkpoint = requests[if manual { 2 } else { 1 }].to_string();
+            assert!(
+                !checkpoint.contains("NATIVE-1144-OUTPUT"),
+                "{case}: compaction waited for the command result"
             );
-            if !case.ends_with("quit") && !case.ends_with("cancel") && !case.ends_with("manual") {
-                let summary = requests[1].to_string();
-                assert!(
-                    summary.contains("NATIVE-1144-RECEIPT"),
-                    "{case}: recovery did not receive the real command output: {summary}"
-                );
-                if case.ends_with("input") {
-                    assert!(
-                        summary.contains("PRIORITY-INPUT-1144"),
-                        "pending input vanished: {summary}"
-                    );
-                }
-            }
+            let woken = requests[3].to_string();
+            assert!(
+                woken.contains("NATIVE-1144-OUTPUT"),
+                "{case}: the successor never received the real command output: {woken}"
+            );
         }
         return;
     };
@@ -1906,7 +2055,6 @@ fn pressure_recovery_preserves_native_owner_until_real_settlement() {
             wake,
             sender,
             case: case.clone(),
-            cancel: cancel.clone(),
         });
         let mut arguments = args("anthropic/fixture-vision");
         arguments.mode = Some(ego_core::config::Mode::Yolo);
@@ -1916,13 +2064,13 @@ fn pressure_recovery_preserves_native_owner_until_real_settlement() {
             cancel.clone(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat: seat.clone(),
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: seat.as_ref(),
@@ -1932,72 +2080,51 @@ fn pressure_recovery_preserves_native_owner_until_real_settlement() {
         )
         .await
         .unwrap();
-        if case.ends_with("cancel") {
-            assert!(cancel.is_cancelled());
-        } else {
-            assert_eq!(
-                ended.termination.exit_code(),
-                0,
-                "{case}: {:?}",
-                ended.termination
-            );
-        }
-        let sessions = seat.sessions.lock().unwrap();
         assert_eq!(
-            sessions.len(),
-            if case.ends_with("quit") || case.ends_with("cancel") {
-                1
-            } else {
-                2
-            }
+            ended.termination.exit_code(),
+            0,
+            "{case}: {:?}",
+            ended.termination
         );
-        let journal = std::fs::read_to_string(
-            PathBuf::from(std::env::var_os("EGO_HOME").unwrap())
-                .join("sessions")
-                .join(sessions[0].to_string())
-                .join("events.jsonl"),
-        )
-        .unwrap();
-        let events: Vec<serde_json::Value> = journal
+        let sessions = seat.sessions.lock().unwrap();
+        assert_eq!(sessions.len(), 2, "{case}: one source and one successor");
+        let kinds = |session: SessionId| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(
+                PathBuf::from(std::env::var_os("EGO_HOME").unwrap())
+                    .join("sessions")
+                    .join(session.to_string())
+                    .join("events.jsonl"),
+            )
+            .unwrap()
             .lines()
             .map(|line| {
                 serde_json::from_str::<serde_json::Value>(line).unwrap()["payload"]["event"]["kind"]
                     .clone()
             })
-            .collect();
-        let started: Vec<_> = events
-            .iter()
-            .filter(|event| event["kind"] == "DetachedExecStarted")
-            .collect();
-        assert_eq!(
-            started.len(),
-            1,
-            "the real command was not registered exactly once"
-        );
-        let settled: Vec<_> = events
-            .iter()
-            .filter(|event| event["kind"] == "DetachedExecSettled")
-            .collect();
-        if !case.ends_with("quit") && !case.ends_with("cancel") && !case.ends_with("manual") {
-            assert_eq!(settled.len(), 1, "completion was lost or delivered twice");
-            assert_eq!(
-                started[0]["id"], settled[0]["snapshot"]["id"],
-                "recovery changed the actual command ID"
-            );
-            assert!(journal.contains("NATIVE-1144-RECEIPT"));
-        }
-        let pid = std::fs::read_to_string("native.pid").unwrap();
-        let probe = std::process::Command::new("/bin/kill")
-            .args(["-0", pid.trim()])
-            .output()
-            .unwrap();
+            .collect()
+        };
+        let named = |events: &[serde_json::Value], kind: &str| -> Vec<serde_json::Value> {
+            events
+                .iter()
+                .filter(|event| event["kind"] == kind)
+                .cloned()
+                .collect()
+        };
+        let source = kinds(sessions[0]);
+        let successor = kinds(sessions[1]);
+        let started = named(&source, "DetachedExecStarted");
+        assert_eq!(started.len(), 1, "the real command was not registered once");
+        assert!(named(&source, "DetachedExecSettled").is_empty());
+        let carried = named(&successor, "DetachedExecStarted");
+        assert_eq!(carried.len(), 1, "the successor did not adopt the command");
+        assert_eq!(carried[0]["id"], started[0]["id"]);
+        let settled = named(&successor, "DetachedExecSettled");
+        assert_eq!(settled.len(), 1, "completion was lost or delivered twice");
+        assert_eq!(settled[0]["snapshot"]["id"], started[0]["id"]);
+        assert!(settled[0].to_string().contains("NATIVE-1144-OUTPUT"));
         assert!(
-            !probe.status.success(),
+            !native_alive(),
             "owned native child survived driver cleanup"
-        );
-        assert_eq!(
-            Path::new("release-native").exists(),
-            !case.ends_with("quit") && !case.ends_with("cancel") && !case.ends_with("manual")
         );
     });
 }
@@ -2226,13 +2353,13 @@ fn codex_cache_transport_retains_only_the_current_native_input_phase() {
             CancelToken::new(),
             None,
             RunHost {
-                driver: Driver::Interactive {
+                driver: Driver::Interactive(InteractiveDriver {
                     seat,
                     between: &|| {},
                     resume_after_root: None,
                     root_transition: RootTransitionSlot::default(),
                     seed_opening_prompt: true,
-                },
+                }),
                 elicitor: None,
                 status: None,
                 diagnostics: &Stderr,
@@ -2322,4 +2449,32 @@ fn native_task_acknowledges_only_a_unique_explicit_foreign_account() {
                 if result.model_text().contains("background agent"))));
         }
     });
+}
+
+#[test]
+fn pending_busy_usage_does_not_stop_the_active_turn() {
+    use std::task::Poll;
+
+    let (release, released) = futures::channel::oneshot::channel();
+    let mut release = Some(release);
+    let driving = async {
+        released.await.expect("usage has started");
+        "turn finished"
+    };
+    let usage = std::future::poll_fn(|_| {
+        if let Some(release) = release.take() {
+            release.send(()).unwrap();
+        }
+        Poll::<String>::Pending
+    });
+    futures::pin_mut!(driving, usage);
+    let racing = super::driver_runtime::poll_turn_during_usage(driving, usage);
+    futures::pin_mut!(racing);
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(racing.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        racing.as_mut().poll(&mut cx),
+        Poll::Ready(Ok("turn finished"))
+    );
 }

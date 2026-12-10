@@ -1,4 +1,4 @@
-//! Wire formats: one module per API shape (`ARCHITECTURE.md` §3.1).
+//! Wire formats: one module per API shape (`ARCHITECTURE.md` ).
 //!
 //! A wire format turns a provider-neutral `GenRequest` into bytes and turns
 //! the bytes back into [`AiEvent`](ego_core::generator::port::AiEvent)s. It
@@ -10,7 +10,7 @@
 //!
 //! [`WireFormat`] is the seam, and it exists now because both conditions its
 //! absence was waiting on have been met.
-//! `docs/internals/decisions/2026-08-21-a-profile-is-not-a-protocol.md` §1 retired the
+//! `docs/guides/providers.md` retired the
 //! original reason — a trait extracted from one implementation invents the
 //! second one's requirements — when Boss set the target at six providers, and
 //! §6 put the extraction behind stories 032 and 035 because those move
@@ -21,6 +21,8 @@ pub mod anthropic_messages;
 pub mod bedrock_converse;
 mod cache;
 pub mod chat_max_tokens;
+#[cfg(test)]
+pub(crate) mod contract_fixtures;
 pub mod deepseek;
 mod failure_capture;
 pub mod gemini_interactions;
@@ -41,6 +43,7 @@ mod policy;
 #[cfg(test)]
 mod policy_contract;
 pub mod provider_cost;
+mod responses;
 mod responses_search;
 pub mod sse;
 pub mod xai_responses;
@@ -135,8 +138,8 @@ pub trait WireFormat: fmt::Debug + Send + Sync {
     /// mechanism for "no per-provider branch in shared code": the target
     /// carries a base and a list of headers and **no provider identity**, so
     /// a mapping that wanted to branch on who it serves has nothing to branch
-    /// on (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-    /// §2). A provider that needs a different body is a different value of
+    /// on (`ARCHITECTURE.md`
+    /// ). A provider that needs a different body is a different value of
     /// this trait — §4 allows a model fact, a transport fact or another
     /// mapping, and no fourth option and no flag.
     fn build_request(
@@ -191,8 +194,8 @@ pub trait WireFormat: fmt::Debug + Send + Sync {
 /// Deliberately carries no provider id: a mapping that cannot learn who it is
 /// serving cannot branch on it, and "no per-provider branch in shared code"
 /// stops being a rule anyone has to remember
-/// (`docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md`
-/// §2).
+/// (`ARCHITECTURE.md`
+/// ).
 ///
 /// The fields are private and the ADR's sketch has them public. The data and
 /// its visibility to a mapping are identical either way; what the accessors
@@ -220,7 +223,7 @@ impl<'a> RequestTarget<'a> {
     /// [`ProviderRow::base`](crate::provider::ProviderRow::base), which is
     /// where that is guaranteed. `headers` is the profile's contribution, the
     /// credential above all, and it is opaque here because a wire format is
-    /// not allowed to know a credential (`ARCHITECTURE.md` §3.1).
+    /// not allowed to know a credential (`ARCHITECTURE.md` ).
     pub fn new(base: &'a Url, headers: &'a [ego_core::permit::HttpHeader]) -> Self {
         RequestTarget { base, headers }
     }
@@ -252,7 +255,7 @@ impl<'a> RequestTarget<'a> {
     ///
     /// The two headers it adds are facts about *what is being sent and what is
     /// wanted back*, which is the only kind of header a mapping is allowed to
-    /// add (`ARCHITECTURE.md` §3.1). It lives here rather than in each mapping
+    /// add (`ARCHITECTURE.md` ). It lives here rather than in each mapping
     /// because it is the same two headers for every streaming JSON API, and a
     /// mapping that had to remember them is a mapping that can forget one.
     pub fn post_json(&self, path: &str, body: Vec<u8>) -> HttpRequest {
@@ -715,12 +718,12 @@ pub(crate) fn streamed_failure(message: String, class: FailureClass) -> [AiEvent
     ]
 }
 
-/// How much of a non-200 body is read before giving up on it.
+/// Maximum diagnostic prefix retained from a non-200 body.
 ///
 /// An error body is a small JSON object. A cap is here because the far side
 /// having gone wrong is exactly when "it will be small" stops being a
 /// guarantee.
-const MAX_ERROR_BODY: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// `{"error": {"message": …}}` — the envelope OpenAI defined, which
 /// OpenRouter copied and which Anthropic's typed error body also satisfies.
@@ -883,7 +886,7 @@ impl ErrorBody {
 /// a hint that displaced the body would hide the case where the vendor *did*
 /// explain itself.
 const IDENTITY_HINT: &str = "if this provider gates on a client identity ego \
-     does not ship, `docs/internals/16-subscription-login.md` §7.8 is the \
+     does not ship, see Operator-supplied identity headers in CLI.md for the \
      `[auth.<provider>.headers]` recipe";
 
 async fn read_error_body(

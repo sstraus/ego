@@ -1,9 +1,10 @@
-//! Direct owner input for explicit API-key registration, never a program result.
+//! Direct owner input for login and explicit API-key registration.
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ego_core::credentials::SecretMaterial;
+use ego_core::event::domain::CancelCause;
 use ego_core::turn::CancelToken;
 
 use super::AuthError;
@@ -41,47 +42,67 @@ pub(super) async fn read(
 }
 
 pub(super) async fn method(cancel: &CancelToken) -> Result<crate::cli::AuthLoginMethod, AuthError> {
+    digit(
+        "Login method: 1) API key  2) OAuth (choose 1 or 2, then Enter): ",
+        false,
+        cancel,
+    )
+    .await
+    .map(|digit| match digit {
+        '1' => crate::cli::AuthLoginMethod::ApiKey,
+        _ => crate::cli::AuthLoginMethod::Oauth,
+    })
+}
+
+pub(super) async fn oauth_method(cancel: &CancelToken) -> Result<char, AuthError> {
+    digit(
+        "Choose login method: [1] device code (default), [2] browser callback\r\n",
+        true,
+        cancel,
+    )
+    .await
+}
+
+async fn digit(
+    prompt: &'static str,
+    first_is_default: bool,
+    cancel: &CancelToken,
+) -> Result<char, AuthError> {
     if !std::io::stdin().is_terminal() {
         return Err(AuthError::InvalidConfig(
-            "login-method selection requires an interactive terminal".into(),
+            "login-method selection requires an interactive terminal; use --method or --device"
+                .into(),
         ));
     }
     let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || read_method(&cancel))
+    tokio::task::spawn_blocking(move || read_digit(prompt, first_is_default, &cancel))
         .await
         .map_err(|_| AuthError::InvalidConfig("login-method selection failed".into()))?
 }
 
-fn read_method(cancel: &CancelToken) -> Result<crate::cli::AuthLoginMethod, AuthError> {
-    let previously_raw = crossterm::terminal::is_raw_mode_enabled().map_err(io_error)?;
-    if !previously_raw {
-        crossterm::terminal::enable_raw_mode().map_err(io_error)?;
-    }
-    let _terminal = HiddenInput { previously_raw };
-    crossterm::execute!(std::io::stderr(), crossterm::event::EnableBracketedPaste)
-        .map_err(io_error)?;
-    eprint!("Login method: 1) API key  2) OAuth (choose 1 or 2, then Enter): ");
+fn read_digit(
+    prompt: &str,
+    first_is_default: bool,
+    cancel: &CancelToken,
+) -> Result<char, AuthError> {
+    let _terminal = TerminalInput::open()?;
+    eprint!("{prompt}");
     std::io::stderr().flush().map_err(io_error)?;
     let mut choice = None;
     loop {
-        if cancel.is_cancelled() {
-            return Err(method_cancelled());
-        }
-        let selected = match next_event(cancel).map_err(|error| {
-            if cancel.is_cancelled() {
-                method_cancelled()
-            } else {
-                error
-            }
-        })? {
+        let selected = match next_event(cancel)?.ok_or_else(method_cancelled)? {
             Event::Key(event) if event.kind != KeyEventKind::Release => match event.code {
                 KeyCode::Enter => match choice {
-                    Some('1') => return Ok(crate::cli::AuthLoginMethod::ApiKey),
-                    Some('2') => return Ok(crate::cli::AuthLoginMethod::Oauth),
+                    Some(digit) => return Ok(digit),
+                    None if first_is_default => return Ok('1'),
                     _ => continue,
                 },
                 KeyCode::Esc => return Err(method_cancelled()),
-                KeyCode::Char('c' | 'd') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    cancel.cancel(CancelCause::User);
+                    return Err(method_cancelled());
+                }
+                KeyCode::Char('d') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Err(method_cancelled());
                 }
                 KeyCode::Backspace => None,
@@ -127,6 +148,53 @@ fn method_cancelled() -> AuthError {
     AuthError::InvalidConfig("login-method selection cancelled; no credential saved".into())
 }
 
+/// The callback can win at any time, so never start a blocking line read.
+/// Dropping this future also restores the terminal before the exchange starts.
+pub(super) async fn browser_code(cancel: &CancelToken) -> Result<String, AuthError> {
+    let _terminal = TerminalInput::open()?;
+    let mut input = String::new();
+    loop {
+        if !crossterm::event::poll(std::time::Duration::ZERO).map_err(io_error)? {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            continue;
+        }
+        match crossterm::event::read().map_err(io_error)? {
+            Event::Key(event) if event.kind != KeyEventKind::Release => match event.code {
+                KeyCode::Enter => return Ok(input),
+                KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    cancel.cancel(CancelCause::User);
+                    return Err(AuthError::InvalidConfig("login cancelled".into()));
+                }
+                KeyCode::Esc | KeyCode::Char('d')
+                    if event.code == KeyCode::Esc
+                        || event.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    return Err(AuthError::InvalidConfig("login cancelled".into()));
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(character)
+                    if !character.is_control()
+                        && !event
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && input.len() < 8192 =>
+                {
+                    input.push(character)
+                }
+                _ => {}
+            },
+            Event::Paste(text) if text.len() <= 8192 - input.len().min(8192) => {
+                input.extend(text.chars().filter(|ch| !ch.is_control()))
+            }
+            _ => {}
+        }
+        // Bound each poll even when a paste or key repeat keeps the input ready.
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn hidden(prompt: String, cancel: &CancelToken) -> Result<SecretMaterial, AuthError> {
     // A pipe can block indefinitely and encourages shell commands containing
     // secrets. This owner-input surface intentionally requires a real terminal.
@@ -141,26 +209,18 @@ async fn hidden(prompt: String, cancel: &CancelToken) -> Result<SecretMaterial, 
         })?
 }
 
-fn next_event(cancel: &CancelToken) -> Result<Event, AuthError> {
-    loop {
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
+fn next_event(cancel: &CancelToken) -> Result<Option<Event>, AuthError> {
+    while !cancel.is_cancelled() {
         if crossterm::event::poll(std::time::Duration::from_millis(100)).map_err(io_error)? {
-            return crossterm::event::read().map_err(io_error);
+            return crossterm::event::read().map(Some).map_err(io_error);
         }
     }
+    Ok(None)
 }
 
 fn read_terminal(prompt: &str, cancel: &CancelToken) -> Result<SecretMaterial, AuthError> {
     // Set no-echo before the prompt; a caller waiting for it can paste safely.
-    let previously_raw = crossterm::terminal::is_raw_mode_enabled().map_err(io_error)?;
-    if !previously_raw {
-        crossterm::terminal::enable_raw_mode().map_err(io_error)?;
-    }
-    let _terminal = HiddenInput { previously_raw };
-    crossterm::execute!(std::io::stderr(), crossterm::event::EnableBracketedPaste)
-        .map_err(io_error)?;
+    let _terminal = TerminalInput::open()?;
     eprint!("{prompt}");
     std::io::stderr().flush().map_err(io_error)?;
 
@@ -168,7 +228,7 @@ fn read_terminal(prompt: &str, cancel: &CancelToken) -> Result<SecretMaterial, A
     let mut key = SecretMaterial::new(Vec::with_capacity(MAX_KEY_BYTES));
     let mut invalid = false;
     loop {
-        match next_event(cancel)? {
+        match next_event(cancel)?.ok_or_else(cancelled)? {
             Event::Key(event) if event.kind != KeyEventKind::Release => match event.code {
                 KeyCode::Enter => return if invalid { Err(invalid_key()) } else { Ok(key) },
                 KeyCode::Esc => return Err(cancelled()),
@@ -220,11 +280,24 @@ fn cancelled() -> AuthError {
     AuthError::InvalidConfig("API key entry cancelled; no credential saved".into())
 }
 
-struct HiddenInput {
+struct TerminalInput {
     previously_raw: bool,
 }
 
-impl Drop for HiddenInput {
+impl TerminalInput {
+    fn open() -> Result<Self, AuthError> {
+        let previously_raw = crossterm::terminal::is_raw_mode_enabled().map_err(io_error)?;
+        if !previously_raw {
+            crossterm::terminal::enable_raw_mode().map_err(io_error)?;
+        }
+        let terminal = Self { previously_raw };
+        crossterm::execute!(std::io::stderr(), crossterm::event::EnableBracketedPaste)
+            .map_err(io_error)?;
+        Ok(terminal)
+    }
+}
+
+impl Drop for TerminalInput {
     fn drop(&mut self) {
         // Before restoring echo, discard the immediately queued tail of typed
         // or unbracketed pasted input on every exit (including cancellation).

@@ -31,7 +31,7 @@ fn slash_setup_opens_settings_without_model_generation_and_esc_keeps_config() {
     input.write_all(b"2").unwrap();
     input.flush().unwrap();
     until_from(&reader, &mut output, selection, b"> 2.");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     assert!(
         !normalized(&output[selection..]).contains("effective: yolo"),
         "a setup digit opened the setting before Enter"
@@ -88,7 +88,10 @@ fn ego_setup_review_defaults_to_no_and_saves_only_on_yes() {
             until_normalized(&reader, &mut output, start, "mode = \"default\"");
         } else {
             // The notice is drawn above the list it precedes.
-            drain_until_quiet(&reader, &mut output);
+            until_screen(&reader, &mut output, (24, 100), |screen| {
+                screen.contains("Not saved. Your edits are still staged.")
+                    && screen.contains("Search settings")
+            });
         }
         start = output.len();
         // End selects "Discard and exit"; one Up selects "Review and save".
@@ -151,20 +154,17 @@ fn slash_setup_prints_the_whole_review_and_saves_only_on_yes() {
         if attempt == 0 {
             send(&mut input, b"\x1b[B\r");
         }
-        until_normalized(&reader, &mut output, round, "User defaults · 1–10 of ");
+        until_screen(&reader, &mut output, (40, 100), |screen| {
+            screen.contains("User defaults · 1–10 of ") && screen.contains("1 pending")
+        });
         // Catches: page keys are swallowed by the session selector, or save
         // remains reachable only on the last page.
         send(&mut input, b"\x1b[6~");
-        until_normalized(&reader, &mut output, round, "11–20 of ");
+        until_screen_has(&reader, &mut output, (40, 100), "11–20 of ");
         send(&mut input, b"\x1b[5~");
-        until_normalized(&reader, &mut output, round, "1–10 of ");
+        until_screen_has(&reader, &mut output, (40, 100), "1–10 of ");
         send(&mut input, b"\x1b[F");
-        drain_until_quiet(&reader, &mut output);
-        assert!(
-            screen_rows(&output, 40, 100)
-                .join("\n")
-                .contains("Discard and exit")
-        );
+        until_screen_has(&reader, &mut output, (40, 100), "Discard and exit");
         send(&mut input, b"\x1b[H\x1b[6~s");
         until_normalized(&reader, &mut output, round, "Save these changes? [y/N]");
         let shown = normalized(&output[round..]);
@@ -215,8 +215,7 @@ fn setup_pty(
     let mut output = Vec::new();
     until_normalized(&reader, &mut output, 0, "Choose where to save");
     send(&mut input, b"\r");
-    until_normalized(&reader, &mut output, 0, "Setup · Settings");
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (rows, 100), "Setup · Settings");
     (session, input, reader, output, path, stub, places)
 }
 
@@ -247,9 +246,9 @@ fn a_setup_notice_survives_the_next_redraw() {
     // End selects "Discard and exit"; one Up selects "Review and save".
     send(&mut input, b"\x1b[F\x1b[A\r");
     until_normalized(&reader, &mut output, start, "No changes to save.");
-    until_normalized(&reader, &mut output, start, "Setup · Settings");
-    drain_until_quiet(&reader, &mut output);
-    let screen = screen_rows(&output, 24, 100).join("\n");
+    let screen = until_screen(&reader, &mut output, (24, 100), |screen| {
+        screen.contains("No changes to save.") && screen.contains("Setup · Settings")
+    });
     assert!(
         screen.contains("No changes to save."),
         "notice erased: {screen}"
@@ -270,39 +269,66 @@ fn every_review_line_is_on_screen_on_some_page() {
     until_normalized(&reader, &mut output, 0, "Change value");
     send(&mut input, b"\r");
     until_normalized(&reader, &mut output, 0, "Choose mode");
-    drain_until_quiet(&reader, &mut output);
-    let mut start = output.len();
+    let start = output.len();
     send(&mut input, b"\x1b[B\r");
     until_normalized(&reader, &mut output, start, "mode = \"default\"");
-    drain_until_quiet(&reader, &mut output);
-    start = output.len();
     send(&mut input, b"\x1b[F\x1b[A\r");
-    until_normalized(&reader, &mut output, start, "scroll text");
-    drain_until_quiet(&reader, &mut output);
-    let mut seen = String::new();
-    for _ in 0..12 {
-        seen.push_str(&screen_rows(&output, 8, 100).join("\n"));
-        seen.push('\n');
-        let at = output.len();
-        send(&mut input, b"\x1b[C");
-        let _ = at;
-        drain_until_quiet(&reader, &mut output);
-    }
-    for needle in [
+    let mut screen = until_screen_has(&reader, &mut output, (8, 100), "scroll text");
+    const NEEDLES: [&str; 4] = [
         "Review:",
         "mode: \"plan\" -> \"default\"",
         "Security-sensitive",
         "Save these changes?",
-    ] {
+    ];
+    let page = |screen: &str| {
+        screen.lines().find_map(|line| {
+            let (_, page) = line.split_once("scroll text ")?;
+            let (range, total) = page.trim().split_once('/')?;
+            let (first, last) = range.split_once('-')?;
+            Some((
+                first.parse::<usize>().ok()?,
+                last.parse::<usize>().ok()?,
+                total.parse::<usize>().ok()?,
+            ))
+        })
+    };
+    let mut seen = String::new();
+    for _ in 0..12 {
+        seen.push_str(&screen);
+        seen.push('\n');
+        if NEEDLES.iter().all(|needle| seen.contains(needle)) {
+            break;
+        }
+        let (first, last, total) = page(&screen).expect("review scrollbar range");
+        if last == total {
+            break;
+        }
+        send(&mut input, b"\x1b[C");
+        screen = until_screen(&reader, &mut output, (8, 100), |next| {
+            page(next).is_some_and(|(next_first, next_last, next_total)| {
+                // A partially painted screen is not a new page. Require the
+                // footer's coherent range, without skipping any review line;
+                // the final page may overlap its predecessor.
+                next_total == total
+                    && next_first > first
+                    && next_first <= last + 1
+                    && next_last > last
+                    && next_last <= total
+                    && next_first <= next_last
+            })
+        });
+    }
+    for needle in NEEDLES {
         assert!(seen.contains(needle), "never on screen: {needle}\n{seen}");
     }
     send(&mut input, b"\x1b");
-    drain_until_quiet(&reader, &mut output);
+    until_screen(&reader, &mut output, (8, 100), |next| {
+        !next.contains("Review:")
+    });
     // "Discard and exit", then Yes to discard the staged edit.
     send(&mut input, b"\x1b[F\r");
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (8, 100), "Discard unsaved changes?");
     send(&mut input, b"\x1b[B\r");
-    drain_until_quiet(&reader, &mut output);
     assert!(session.quit(input).success());
     assert_eq!(std::fs::read_to_string(config).unwrap(), "mode='plan'\n");
 }
@@ -332,23 +358,18 @@ fn setup_page_keys_save_from_a_middle_page() {
     let start = output.len();
     send(&mut input, b"\x1b[F\x1b[H\x1b[B\r");
     until_normalized(&reader, &mut output, start, "mode = \"default\"");
-    drain_until_quiet(&reader, &mut output);
     let start = output.len();
     send(&mut input, b"\x1b[6~");
-    drain_until_quiet(&reader, &mut output);
-    let frame = screen_rows(&output, 24, 100).join("\n");
+    let frame = until_screen(&reader, &mut output, (24, 100), |screen| {
+        screen.contains("S review/save") && !screen.contains("> Search settings")
+    });
     assert!(frame.contains("PgUp/PgDn page"), "{frame}");
     assert!(frame.contains("Home/End first/last"), "{frame}");
     assert!(frame.contains("S review/save"), "{frame}");
     assert!(!frame.contains("> Search settings"), "{frame}");
     assert!(!frame.contains("> Discard and exit"), "{frame}");
     send(&mut input, b"\x1b[5~");
-    drain_until_quiet(&reader, &mut output);
-    assert!(
-        screen_rows(&output, 24, 100)
-            .join("\n")
-            .contains("> Search settings")
-    );
+    until_screen_has(&reader, &mut output, (24, 100), "> Search settings");
     send(&mut input, b"\x1b[6~s");
     until_normalized(&reader, &mut output, start, "Save these changes?");
     send(&mut input, b"\x1b[B\r");

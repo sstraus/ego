@@ -165,9 +165,10 @@ pub(crate) async fn admit_session_mcp(
         None => false,
         Some(serde_json::Value::Bool(value)) => *value,
         Some(_) => {
-            return Err(
-                Error::invalid_params().data("_meta[it.straus.ego/mcpRetry] must be a boolean")
-            );
+            return Err(Error::invalid_params().data(format!(
+                "{} must be a boolean",
+                ego_acp::ns::field("mcpRetry")
+            )));
         }
     };
     validate_mcp_servers(&servers).map_err(refused_params)?;

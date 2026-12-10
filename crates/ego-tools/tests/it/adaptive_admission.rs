@@ -9,54 +9,38 @@ use ego_core::permit::{CanonPath, Confinement};
 use ego_tools::exec::admit_confinement;
 
 use crate::admission_support as admission_fixture;
+use crate::macos_fixture_git::binary as git_binary;
 use crate::reexec;
 
 fn isolated(name: &str) -> Option<PathBuf> {
-    if std::env::var("EGO_ADMISSION_CASE").as_deref() == Ok(name) {
-        // CanonPath is canonical by construction, and the process edge resolves
-        // the workspace before admission; a root under a symlinked TMPDIR
-        // (/var -> /private/var) must be resolved the same way.
-        return Some(
-            std::fs::canonicalize(std::env::var_os("EGO_ADMISSION_ROOT").unwrap()).unwrap(),
-        );
-    }
-    let root = admission_fixture::root();
-    for dir in [
-        "home",
-        "workspace",
-        "tmp",
-        "cargo",
-        "rustup",
+    crate::reexec::run_isolated(
+        name,
+        ("EGO_ADMISSION_CASE", "EGO_ADMISSION_ROOT"),
+        admission_fixture::root,
+        &[
+            "home",
+            "workspace",
+            "tmp",
+            "cargo",
+            "rustup",
+            "ego",
+            "github",
+        ],
         "ego",
-        "github",
-    ] {
-        std::fs::create_dir(root.path().join(dir)).unwrap();
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("adaptive_admission::{name}"),
-            "--nocapture",
-        ])
-        .env("EGO_ADMISSION_CASE", name)
-        .env("EGO_ADMISSION_ROOT", root.path())
-        .env("HOME", root.path().join("home"))
-        .env("TMPDIR", root.path().join("tmp"))
-        .env("CARGO_HOME", root.path().join("cargo"))
-        .env("RUSTUP_HOME", root.path().join("rustup"))
-        .env("EGO_HOME", root.path().join("ego"))
-        .env("GH_CONFIG_DIR", root.path().join("github"))
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("PNPM_HOME")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("npm_config_cache")
-        .env_remove("NPM_CONFIG_CACHE")
-        .output()
-        .unwrap();
-    reexec::assert_one_child_test(&output);
-    None
+        |command, root| {
+            command
+                .env("CARGO_HOME", root.join("cargo"))
+                .env("RUSTUP_HOME", root.join("rustup"))
+                .env("GH_CONFIG_DIR", root.join("github"))
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("PNPM_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("npm_config_cache")
+                .env_remove("NPM_CONFIG_CACHE");
+        },
+    )
 }
 
 fn admit(
@@ -105,8 +89,7 @@ mod pnpm_11_layout;
 #[test]
 fn adaptive_probe_uses_safe_outside_location_for_locked_workspace() {
     use std::os::unix::fs::PermissionsExt;
-    let Some(root) = isolated("adaptive_probe_uses_safe_outside_location_for_locked_workspace")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let locked = root.join("locked");
@@ -132,7 +115,7 @@ fn adaptive_probe_uses_safe_outside_location_for_locked_workspace() {
 // Catches: production admission omits validation and opens broad or dangling operator roots.
 #[test]
 fn adaptive_sources_reject_broad_roots_and_dangling_aliases() {
-    let Some(root) = isolated("adaptive_sources_reject_broad_roots_and_dangling_aliases") else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     if std::env::var_os("EGO_INVALID_SOURCE").is_some() {
@@ -150,25 +133,18 @@ fn adaptive_sources_reject_broad_roots_and_dangling_aliases() {
     // A valid environment must admit before each invalid source is tried.
     assert!(admit(&workspace).is_ok());
     for source in [root.join("home"), root.clone(), alias] {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "adaptive_admission::adaptive_sources_reject_broad_roots_and_dangling_aliases",
-                "--nocapture",
-            ])
-            .env("EGO_INVALID_SOURCE", "1")
-            .env("CARGO_HOME", source)
-            .output()
-            .unwrap();
-        reexec::assert_one_child_test(&output);
+        reexec::run_child(reexec::child_test!(), |command| {
+            command
+                .env("EGO_INVALID_SOURCE", "1")
+                .env("CARGO_HOME", source);
+        });
     }
 }
 
 // Catches: malformed linked-worktree metadata admits unrelated writable metadata.
 #[test]
 fn adaptive_git_sources_validate_the_real_worktree_back_pointer() {
-    let Some(root) = isolated("adaptive_git_sources_validate_the_real_worktree_back_pointer")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     let main = root.join("main");
@@ -197,7 +173,7 @@ fn adaptive_git_sources_validate_the_real_worktree_back_pointer() {
         admit(&linked).unwrap(),
         &root,
         vec![
-            "git".into(),
+            git_binary(),
             "-C".into(),
             linked.clone().into_os_string(),
             "add".into(),
@@ -226,8 +202,7 @@ fn adaptive_git_sources_validate_the_real_worktree_back_pointer() {
 // Catches: GH_CONFIG_DIR and the legacy Cargo store escape the credential floor.
 #[test]
 fn adaptive_denies_relocated_github_and_both_cargo_token_spellings() {
-    let Some(root) = isolated("adaptive_denies_relocated_github_and_both_cargo_token_spellings")
-    else {
+    let Some(root) = isolated(crate::reexec::child_test!()) else {
         return;
     };
     for (directory, relative, variable) in [
@@ -272,27 +247,3 @@ mod toolchains;
 
 #[path = "../support/adaptive_fixture_repositories.rs"]
 mod fixture_repositories;
-
-// Catches: a renamed child test silently succeeds without running any tests.
-#[test]
-#[should_panic(expected = "child must pass exactly one test")]
-fn reexec_rejects_missing_child_test() {
-    isolated("missing_child_test_359");
-}
-
-// Catches: a stricter child oracle rejects a real single-test run.
-#[test]
-fn reexec_accepts_one_successful_child_test() {
-    isolated("reexec_accepts_one_successful_child_test");
-}
-
-// Catches: child process failure is accepted based on its output alone.
-#[test]
-#[should_panic(expected = "child must pass exactly one test")]
-fn reexec_rejects_failed_child_process() {
-    let output = Command::new(std::env::current_exe().unwrap())
-        .arg("--invalid-libtest-option-359")
-        .output()
-        .unwrap();
-    reexec::assert_one_child_test(&output);
-}

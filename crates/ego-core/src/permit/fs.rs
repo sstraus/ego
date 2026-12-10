@@ -1,7 +1,7 @@
 //! `Fs`, the raw filesystem seam, and `GuardedIo`, the permit-checking
 //! facade tools actually receive.
 //!
-//! `ARCHITECTURE.md` §2/§3.3: `ego-core` opens no files itself — `Fs` is a
+//! `ARCHITECTURE.md` /: `ego-core` opens no files itself — `Fs` is a
 //! trait implemented elsewhere (a fake, in-memory one in this crate's
 //! tests; the real OS-backed one lives in `ego-tools`). `PathResolver` is the
 //! narrower slice of it exposed at `prepare` time, before any `Permit`
@@ -38,7 +38,7 @@ use crate::suspension::{ContinuationError, GuardedMcpResume};
 /// The distinction is the point: a tool that was refused and a tool that
 /// looked and found nothing are telling the model two different things, and a
 /// single "it didn't work" collapses them. See
-/// `docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` §6.
+/// `docs/guides/sessions.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsError {
     NotFound {
@@ -128,7 +128,7 @@ pub trait PathResolver: Send + Sync {
 }
 
 /// The raw filesystem seam. Unchecked: nothing here consults a `Permit`.
-/// Tools never hold this directly (`ARCHITECTURE.md` §3.2); it is held by
+/// Tools never hold this directly (`ARCHITECTURE.md` ); it is held by
 /// the loop and wrapped in [`GuardedEffects`] before a tool ever sees it.
 /// Evidence returned by one exact filesystem write attempt.
 #[derive(Debug)]
@@ -209,7 +209,7 @@ pub trait Fs: PathResolver {
 }
 
 /// The fs subset of the permit-checking facade a `Tool::execute` actually
-/// receives (`ARCHITECTURE.md` §3.2). Every method re-derives the current
+/// receives (`ARCHITECTURE.md` ). Every method re-derives the current
 /// canonical target before checking the permit: trusting a path resolved
 /// back at `prepare` time would let a symlink swapped in between `prepare`
 /// and `execute` slip a write through to a target that was never checked.
@@ -285,7 +285,7 @@ pub trait GuardedIo<'s>: Send + Sync {
     /// The seam reads the files; the caller supplies only the judgement and
     /// receives only the verdicts. That is what lets `grep` work without ever
     /// holding read authority over the subtree
-    /// (`docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` §2).
+    /// (`docs/guides/sessions.md`).
     fn search(&self, req: &ScanRequest, matcher: &dyn LineMatcher) -> Result<Found, IoDenied>;
 
     /// Execute the exact process specification admitted by this permit.
@@ -685,7 +685,9 @@ impl<'effects, 'resume> GuardedEffects<'effects, GuardedMcpResume<'resume>> {
                     )
                 });
             let owner_endpoint = self.permit.owner_private_network();
-            let browser_profile = call.tool() == "web_fetch" && route.scheme() == HttpScheme::Https;
+            let browser_profile = route.scheme() == HttpScheme::Https
+                && crate::tool_catalogue::by_name(call.tool())
+                    .is_some_and(|tool| tool.browser_https);
             let http = self.http.clone();
             let spent = self.foreign_spent.swap(true, Ordering::AcqRel);
             if checked.is_ok() && matches && !spent {

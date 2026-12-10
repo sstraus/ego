@@ -35,7 +35,7 @@ fn one_model(
 
 fn config() -> TurnConfig {
     TurnConfig {
-        cache: ego_core::generator::capabilities::CacheRetention::Short,
+        cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
         system: None,
         identity: None,
         token_ceiling: None,

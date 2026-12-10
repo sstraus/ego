@@ -29,7 +29,6 @@ fn busy_ctrl_c_keeps_the_terminal_raw_while_the_turn_cancels() {
     // The slave's line discipline, read through the master: ICANON is cooked.
     let cooked = || {
         session
-            .pair
             .master
             .get_termios()
             .expect("pty termios")

@@ -35,7 +35,7 @@ const USER_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:user_code";
 /// One constant rather than a literal per request, because the rule it carries
 /// is a single rule: ego names ego, on every flow and every provider, and a
 /// vendor's own client string is an operator's `[auth.<provider>.headers]`
-/// decision (`docs/internals/16-subscription-login.md` §7.8). A second spelling here is
+/// decision (`internals/16-subscription-login.md` §7.8). A second spelling here is
 /// how the first exception gets in.
 pub const EGO_USER_AGENT: &str = concat!("ego/", env!("CARGO_PKG_VERSION"));
 
@@ -279,9 +279,12 @@ impl BuiltInFlow {
                 message: "state mismatch".to_string(),
             });
         }
+        let user_code = required(&body, "user_code", self)?;
+        let verification_uri = required(&body, "verification_uri", self)?;
         Ok(MiniMaxUserCode {
-            user_code: required(&body, "user_code", self)?,
-            verification_uri: required(&body, "verification_uri", self)?,
+            verification_link: verification_link(&body, &verification_uri, &user_code),
+            user_code,
+            verification_uri,
             expires_in: body
                 .get("expired_in")
                 .and_then(Value::as_u64)
@@ -535,9 +538,11 @@ impl BuiltInFlow {
         } else {
             required(&body, "verification_uri", self)?
         };
+        let user_code = required(&body, "user_code", self)?;
         Ok(DeviceAuthorization {
             device_code,
-            user_code: required(&body, "user_code", self)?,
+            verification_link: verification_link(&body, &verification_uri, &user_code),
+            user_code,
             verification_uri,
             interval_seconds: body.get("interval").and_then(Value::as_u64).unwrap_or(5),
             expires_in: body
@@ -728,6 +733,8 @@ pub struct DeviceAuthorization {
     pub device_code: String,
     pub user_code: String,
     pub verification_uri: String,
+    /// Opens the verification page with the user code already entered.
+    pub verification_link: String,
     pub interval_seconds: u64,
     pub expires_in: u64,
 }
@@ -736,6 +743,8 @@ pub struct DeviceAuthorization {
 pub struct MiniMaxUserCode {
     pub user_code: String,
     pub verification_uri: String,
+    /// Opens the verification page with the user code already entered.
+    pub verification_link: String,
     pub expires_in: u64,
     pub interval_ms: u64,
 }
@@ -1198,6 +1207,25 @@ fn json_request(url: &str, body: Value) -> Result<HttpRequest, FlowError> {
         ],
         body: Some(serde_json::to_vec(&body).expect("a JSON value serialises")),
     })
+}
+
+/// RFC 8628 `verification_uri_complete` when the server sends it; otherwise the
+/// verification URI with the code as its `user_code` query parameter.
+fn verification_link(body: &Value, verification_uri: &str, user_code: &str) -> String {
+    if let Some(complete) = body
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return complete.to_string();
+    }
+    match url::Url::parse(verification_uri) {
+        Ok(mut url) => {
+            url.query_pairs_mut().append_pair("user_code", user_code);
+            url.into()
+        }
+        Err(_) => verification_uri.to_string(),
+    }
 }
 
 fn required(body: &Value, field: &str, flow: BuiltInFlow) -> Result<String, FlowError> {

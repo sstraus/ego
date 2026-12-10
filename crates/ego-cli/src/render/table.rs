@@ -1,7 +1,7 @@
 //! Tables laid out in cells, and a table that will not fit turned into
 //! something that will.
 //!
-//! `docs/internals/decisions/2026-08-22-two-axes-and-a-terminal-that-answers.md` §3. The
+//! `CLI.md`. The
 //! two decisions worth restating where the code is:
 //!
 //! **Width is measured, never assumed.** A model emits a markdown table with
@@ -124,11 +124,11 @@ impl Table {
                     if column > 0 {
                         line.push(Span::plain("  "));
                     }
-                    let mut cell = row.get(column).map(clean).unwrap_or_default();
-                    if cell.width() > *width {
-                        cell = cell.truncate_to(width.saturating_sub(1));
-                        cell.push(Span::plain("…"));
-                    }
+                    let cell = row
+                        .get(column)
+                        .map(clean)
+                        .unwrap_or_default()
+                        .truncate_with_ellipsis(*width);
                     for span in align(&cell, *width, self.align_of(column)).spans {
                         line.push(span);
                     }

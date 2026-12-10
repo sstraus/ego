@@ -11,6 +11,12 @@ use ego_core::permit::{
 };
 use sha2::{Digest as _, Sha256};
 
+use super::lookup::resolve_candidates;
+
+#[cfg(windows)]
+#[path = "identity_windows.rs"]
+mod windows;
+
 pub(super) fn capture(spec: &SpawnSpec) -> Result<SpawnSpec, ProcessError> {
     let snapshot = super::backend::environment(spec)?;
     let cwd = spec
@@ -49,7 +55,7 @@ pub(super) fn capture(spec: &SpawnSpec) -> Result<SpawnSpec, ProcessError> {
         failures: Vec::new(),
         dynamic_code: false,
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     identity.failures.push(IdentityFailure::UnsupportedPlatform);
     match resolve(&spec.argv()[0], &cwd, &snapshot) {
         Some(named) => {
@@ -121,64 +127,17 @@ fn not_found(program: &OsStr) -> ProcessError {
 }
 
 fn resolve(program: &OsStr, cwd: &Path, env: &[(OsString, OsString)]) -> Option<PathBuf> {
-    let path = Path::new(program);
-    if program.is_empty() {
-        return None;
-    }
-    if path.is_absolute() || path.components().count() > 1 {
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
-        return executable_candidate(candidate);
-    }
-    let path = env
-        .iter()
-        .find(|(name, _)| super::backend::env_name_eq(name, OsStr::new("PATH")))?
-        .1
-        .as_os_str();
-    std::env::split_paths(path)
-        .map(|root| {
-            let root = if root.is_absolute() {
-                root
-            } else {
-                cwd.join(root)
-            };
-            root.join(program)
-        })
-        .find_map(executable_candidate)
-}
-
-fn executable_candidate(candidate: PathBuf) -> Option<PathBuf> {
-    if executable(&candidate) {
-        return Some(candidate);
-    }
-    #[cfg(windows)]
-    {
-        if candidate.extension().is_none() {
-            let with_extension = candidate.with_extension("exe");
-            if executable(&with_extension) {
-                return Some(with_extension);
-            }
-        }
-    }
-    None
-}
-
-fn executable(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
+    let env_value = |key| {
+        env.iter()
+            .find(|(name, _)| super::backend::env_name_eq(name, OsStr::new(key)))
+            .map(|(_, value)| value.as_os_str())
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
-    }
+    let windows_extensions = cfg!(windows).then(|| {
+        env_value("PATHEXT")
+            .and_then(OsStr::to_str)
+            .unwrap_or(".exe")
+    });
+    resolve_candidates(program, cwd, env_value("PATH"), windows_extensions)
 }
 
 fn observe(path: &Path, identity: &mut ExecutionIdentity) {
@@ -197,15 +156,27 @@ fn observe(path: &Path, identity: &mut ExecutionIdentity) {
 
 fn metadata_only(named: &Path) -> Result<ExecutableFileIdentity, IdentityFailure> {
     let resolved = fs::canonicalize(named).map_err(|_| IdentityFailure::Resolution)?;
+    #[cfg(windows)]
+    let file = open_image(&resolved)?;
+    #[cfg(windows)]
+    let metadata = file.metadata().map_err(|_| IdentityFailure::Read)?;
+    #[cfg(not(windows))]
     let metadata = fs::metadata(&resolved).map_err(|_| IdentityFailure::Read)?;
     if !metadata.is_file() {
         return Err(IdentityFailure::Read);
+    }
+    #[cfg(windows)]
+    let platform = windows::stamp(&file)?;
+    #[cfg(not(windows))]
+    let platform = platform(&metadata)?;
+    if fs::canonicalize(named).ok().as_ref() != Some(&resolved) {
+        return Err(IdentityFailure::Changed);
     }
     Ok(ExecutableFileIdentity {
         named: CanonPath::new(named),
         resolved: CanonPath::new(resolved),
         content: None,
-        platform: platform(&metadata)?,
+        platform,
     })
 }
 
@@ -213,12 +184,12 @@ fn hash_file(named: &Path) -> Result<ExecutableFileIdentity, IdentityFailure> {
     #[cfg(test)]
     cost::hashing();
     let resolved = fs::canonicalize(named).map_err(|_| IdentityFailure::Resolution)?;
-    let mut file = File::open(&resolved).map_err(|_| IdentityFailure::Read)?;
+    let mut file = open_image(&resolved)?;
     let before = file.metadata().map_err(|_| IdentityFailure::Read)?;
     if !before.is_file() {
         return Err(IdentityFailure::Read);
     }
-    let before = platform(&before)?;
+    let before = image_stamp(&file, &before)?;
     let mut digest = Sha256::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -230,8 +201,10 @@ fn hash_file(named: &Path) -> Result<ExecutableFileIdentity, IdentityFailure> {
         #[cfg(test)]
         cost::bytes(count);
     }
-    let after = platform(&file.metadata().map_err(|_| IdentityFailure::Read)?)?;
-    let current = platform(&fs::metadata(named).map_err(|_| IdentityFailure::Changed)?)?;
+    let after = image_stamp(&file, &file.metadata().map_err(|_| IdentityFailure::Read)?)?;
+    let current = metadata_only(named)
+        .map_err(|_| IdentityFailure::Changed)?
+        .platform;
     if before != after
         || after != current
         || fs::canonicalize(named).ok().as_ref() != Some(&resolved)
@@ -244,6 +217,26 @@ fn hash_file(named: &Path) -> Result<ExecutableFileIdentity, IdentityFailure> {
         content: Some(digest.finalize().into()),
         platform: after,
     })
+}
+
+fn open_image(path: &Path) -> Result<File, IdentityFailure> {
+    #[cfg(windows)]
+    return windows::open(path);
+    #[cfg(not(windows))]
+    File::open(path).map_err(|_| IdentityFailure::Read)
+}
+
+fn image_stamp(file: &File, metadata: &Metadata) -> Result<Vec<u8>, IdentityFailure> {
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        windows::stamp(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        platform(metadata)
+    }
 }
 
 #[cfg(unix)]
@@ -265,7 +258,7 @@ fn platform(metadata: &Metadata) -> Result<Vec<u8>, IdentityFailure> {
     Ok(bytes)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn platform(metadata: &Metadata) -> Result<Vec<u8>, IdentityFailure> {
     // No stable file-id API is available through std on this target. Retain
     // observable content/metadata for one-shot validation, but capture marks
@@ -518,6 +511,33 @@ mod cost {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    // Catches: the Windows-style lookup ignores PATHEXT and chooses only .exe.
+    #[test]
+    fn windows_identity_lookup_honours_pathext_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        for program in ["npm", "pnpm"] {
+            let shim = dir.path().join(format!("{program}.CMD"));
+            for candidate in [&shim, &dir.path().join(format!("{program}.exe"))] {
+                fs::write(candidate, "").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(candidate, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            assert_eq!(
+                resolve_candidates(
+                    OsStr::new(program),
+                    dir.path(),
+                    Some(&path),
+                    Some(".COM;.CMD;.exe"),
+                ),
+                Some(shim),
+            );
+        }
+    }
 
     // Catches: a harmless git pipeline asks because an unrelated PATH entry
     // precedes the captured system tools, or their identities were never captured.
@@ -827,6 +847,7 @@ mod tests {
         file.seek(SeekFrom::Start(1500000)).unwrap();
         file.write_all(&[2]).unwrap();
         file.sync_all().unwrap();
+        drop(file);
         assert_ne!(original.content, hash_file(&path).unwrap().content);
         #[cfg(unix)]
         {
@@ -860,9 +881,9 @@ mod tests {
         .unwrap();
         let captured = capture(&spec).unwrap();
         assert!(matches!(captured.env_policy(), EnvPolicy::Exact { .. }));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(captured.identity().unwrap().complete());
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         assert!(!captured.identity().unwrap().complete());
         assert!(revalidate(&captured).is_ok());
         let mut unstable_identity = captured.identity().unwrap().clone();
@@ -883,3 +904,7 @@ mod tests {
 #[cfg(all(test, unix))]
 #[path = "identity_shell_tests.rs"]
 mod shell_tests;
+
+#[cfg(all(test, windows))]
+#[path = "identity_windows_tests.rs"]
+mod windows_tests;

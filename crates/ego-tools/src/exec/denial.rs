@@ -107,7 +107,7 @@ pub(super) fn analyze(
         && let Some(home) = confinement
             .adaptive_perimeter()
             .map(|perimeter| perimeter.home.as_path().to_path_buf())
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| crate::paths::user_home().ok())
         && let Some(path) = super::pnpm::custom_store(&home, confinement.workspace().as_path())
         && let Some(printed) = path.to_str()
         && !floor_refusal(printed, confinement)
@@ -253,16 +253,12 @@ fn explicit_script_read(spec: &SpawnSpec, printed: &Path) -> bool {
 }
 
 fn executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
+    if !super::is_executable(path) {
         return false;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        true
     }
     #[cfg(not(unix))]
     {
@@ -341,8 +337,8 @@ pub(super) fn too_broad(path: &CanonPath, confinement: &RunConfinement) -> bool 
         || above(confinement.workspace().as_path())
         || match confinement.adaptive_perimeter() {
             Some(perimeter) => above(perimeter.home.as_path()),
-            None => std::env::var_os("HOME")
-                .and_then(|home| std::fs::canonicalize(home).ok())
+            None => crate::paths::user_home()
+                .ok()
                 .is_none_or(|home| above(&home)),
         }
 }

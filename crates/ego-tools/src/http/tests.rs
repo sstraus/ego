@@ -515,7 +515,9 @@ async fn websocket_run_expiry_closes_idle_socket_and_refuses_late_request() {
         resolver.clone(),
         CancelToken::new(),
         HttpCallTimeout::default(),
-        Some(Instant::now() + Duration::from_millis(100)),
+        // The run expiry must follow the real TCP/WebSocket handshake. Native
+        // Windows setup exceeded the old 100 ms run budget before open returned.
+        Some(Instant::now() + Duration::from_secs(2)),
         confinement,
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -528,7 +530,7 @@ async fn websocket_run_expiry_closes_idle_socket_and_refuses_late_request() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), server)
+    tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
         .unwrap();

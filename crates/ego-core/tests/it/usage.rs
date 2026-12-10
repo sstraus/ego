@@ -8,7 +8,7 @@ use ego_core::event::id::{EventId, GenerationId, Producer, Seq, SessionId, TurnI
 use ego_core::event::time::Timestamp;
 use ego_core::generator::attempt::{AttemptRef, DeliveryCertainty, Outcome, UsageReport};
 use ego_core::generator::types::StopReason;
-use ego_core::state::{ChargeAttribution, RefusalReason, SessionState, Usage};
+use ego_core::state::{ChargeAttribution, SessionState, Usage};
 
 fn usage(input: u64, output: u64) -> Usage {
     Usage {
@@ -77,7 +77,7 @@ fn charged_log() -> (Vec<DomainEvent>, [AttemptRef; 3]) {
             EventKind::UsageUpdated {
                 usage: observed,
                 cost_delta: cost(currency, "0.10"),
-                attempt: Some(attempt),
+                attempt,
             },
         ));
         log.push(event(
@@ -151,9 +151,9 @@ fn one_reconciled_report_has_main_judge_compaction_and_total_lines_under_one_led
     let roles: Vec<_> = state
         .charges
         .iter()
-        .filter_map(|charge| match &charge.attribution {
-            ChargeAttribution::Generation { role, .. } => Some(*role),
-            ChargeAttribution::LegacyUnattributed => None,
+        .map(|charge| {
+            let ChargeAttribution::Generation { role, .. } = charge.attribution;
+            role
         })
         .collect();
     assert_eq!(
@@ -212,7 +212,7 @@ fn unpriced_cost_stays_unknown_and_context_occupancy_is_not_a_billed_total() {
                 cost_delta: CostDelta::Unknown(
                     ego_core::cost::UnknownCost::ProviderReportedNoUsage,
                 ),
-                attempt: Some(attempt),
+                attempt,
             },
         ),
         event(
@@ -238,61 +238,12 @@ fn unpriced_cost_stays_unknown_and_context_occupancy_is_not_a_billed_total() {
     );
 }
 
-#[test]
-fn pre_attribution_usage_is_explicitly_legacy_but_later_unattributed_usage_is_refused() {
-    let mut seq = Seq::default();
-    let first = event(
-        &mut seq,
-        900,
-        EventKind::UsageUpdated {
-            usage: usage(1, 0),
-            cost_delta: CostDelta::Unknown(ego_core::cost::UnknownCost::ProviderReportedNoUsage),
-            attempt: None,
-        },
-    );
-    let attempt = AttemptRef::first(GenerationId::new());
-    let started = event(
-        &mut seq,
-        1_000,
-        EventKind::GenerationStarted {
-            profile: None,
-            attempt,
-            role: GenerationRole::Main,
-            cache: None,
-            snapshot: None,
-        },
-    );
-    let after_attribution = event(
-        &mut seq,
-        1_001,
-        EventKind::UsageUpdated {
-            usage: usage(2, 0),
-            cost_delta: CostDelta::Unknown(ego_core::cost::UnknownCost::ProviderReportedNoUsage),
-            attempt: None,
-        },
-    );
-    let state = SessionState::replay([first, started, after_attribution]);
-    assert!(matches!(
-        state.charges.first().map(|charge| &charge.attribution),
-        Some(ChargeAttribution::LegacyUnattributed)
-    ));
-    assert_eq!(state.charges.len(), 1);
-    assert!(
-        state
-            .refusals
-            .iter()
-            .any(|refusal| refusal.reason == RefusalReason::UnattributedUsage)
-    );
-}
-
 mod report_service {
     use super::*;
     use ego_core::event::time::Clock;
     use ego_core::run::{RunAppend, RunRevision, RunTransaction};
     use ego_core::store::session_store::{SessionEntry, SessionMeta, SessionStore, StoreError};
-    use ego_core::usage::{
-        USAGE_REPORT_VERSION, UsagePeriod, UsageReportError, UsageReportService,
-    };
+    use ego_core::usage::{USAGE_REPORT_VERSION, UsagePeriod, UsageReportService};
     use futures::executor::block_on;
     use futures::stream::{self, BoxStream};
     use std::collections::BTreeMap;
@@ -587,7 +538,7 @@ mod report_service {
                     EventKind::UsageUpdated {
                         usage: usage(10, 2),
                         cost_delta: delta,
-                        attempt: Some(attempt),
+                        attempt,
                     },
                 )));
             }
@@ -685,7 +636,7 @@ mod report_service {
                 EventKind::UsageUpdated {
                     usage: usage(10, 2),
                     cost_delta: delta,
-                    attempt: Some(attempt),
+                    attempt,
                 },
             )));
         }
@@ -815,7 +766,7 @@ mod report_service {
                     EventKind::UsageUpdated {
                         usage: usage(10, 2),
                         cost_delta: delta,
-                        attempt: Some(attempt),
+                        attempt,
                     },
                 )));
             }
@@ -856,37 +807,6 @@ mod report_service {
         assert!(NonZeroU64::new(0).is_none());
     }
 
-    #[test]
-    fn legacy_charge_is_a_typed_service_error_before_period_projection() {
-        let session = SessionId::new();
-        let mut sequence = Seq::default();
-        let store = FixtureStore {
-            entries: BTreeMap::from([(
-                session,
-                vec![SessionEntry::Event(event(
-                    &mut sequence,
-                    1_000,
-                    EventKind::UsageUpdated {
-                        usage: usage(1, 0),
-                        cost_delta: cost("USD", "0.01"),
-                        attempt: None,
-                    },
-                ))],
-            )]),
-            metadata: vec![meta(session, None, 1_000)],
-            reads: Arc::new(AtomicUsize::new(0)),
-        };
-        let clock = CountingClock {
-            now: Timestamp::from_millis(1_000),
-            reads: Arc::new(AtomicUsize::new(0)),
-        };
-        let service = UsageReportService::new(&store, &clock);
-        assert!(matches!(
-            block_on(service.report(&store.metadata, UsagePeriod::All)),
-            Err(UsageReportError::UnattributedCharge { session: actual, charge_index: 0 })
-                if actual == session
-        ));
-    }
     // Catches: cache-hit reporting double-counting corrected usage or treating cache writes as reads.
     #[test]
     fn cache_hit_uses_corrected_input_and_both_write_categories() {
@@ -937,14 +857,8 @@ mod report_service {
 #[test]
 fn cache_countdown_refreshes_from_request_clock_and_unknown_clears_deadline() {
     use ego_core::event::time::Clock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    struct FakeClock(AtomicU64);
-    impl Clock for FakeClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(self.0.load(Ordering::SeqCst))
-        }
-    }
-    let clock = FakeClock(AtomicU64::new(1_000));
+    use ego_test_support::fixed_clock::AdvancingClock;
+    let clock = AdvancingClock::at_millis(1_000);
     let mut state = SessionState::default();
     let mut seq = Seq::default();
     for (at, ttl, expected) in [
@@ -952,7 +866,7 @@ fn cache_countdown_refreshes_from_request_clock_and_unknown_clears_deadline() {
         (121_000, Some(300), Some(421_000)),
         (122_000, None, None),
     ] {
-        clock.0.store(at, Ordering::SeqCst);
+        clock.set_millis(at);
         let kind = EventKind::GenerationStarted {
             profile: None,
             attempt: AttemptRef::first(GenerationId::new()),

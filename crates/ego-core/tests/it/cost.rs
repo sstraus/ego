@@ -1,7 +1,7 @@
 //! The accounting contract: exact decimal money, the `Known`/`Unknown` cost
 //! delta, and the rules that fold deltas into a cumulative session total.
 //!
-//! See `ARCHITECTURE.md` §3.1.
+//! See `ARCHITECTURE.md` .
 //!
 //! What these tests are really defending is a single claim: **a cumulative
 //! cost is either exactly right or explicitly unknown, and never quietly
@@ -284,7 +284,7 @@ mod cost {
     /// And the zero is attributed to the *policy* that produced it, not to a
     /// price list: there is no table saying "zero per token" here, and
     /// spelling one would be the confusion
-    /// `docs/internals/decisions/2026-08-21-how-a-model-is-metered.md` §4 exists to
+    /// `docs/guides/providers.md` exists to
     /// prevent.
     #[test]
     fn a_free_generation_is_known_zero_not_unknown() {

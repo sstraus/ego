@@ -1,4 +1,4 @@
-//! The argument grammar: `CLI.md` §3 and the parse half of §4.5.
+//! The argument grammar: `CLI.md`  and the parse half of .
 //!
 //! The literal `--` boundary is separated before command dispatch. Clap then
 //! owns option/value boundaries, including hidden diagnostic spellings. Only
@@ -49,7 +49,7 @@ pub enum Invocation {
     Checkpoint(CheckpointArgs),
     /// Keyboard-driven configuration for saved user settings and profiles.
     Setup(SetupArgs),
-    /// `ego run [PROMPT]` — the headless one-shot of `CLI.md` §2.
+    /// `ego run [PROMPT]` — the headless one-shot of `CLI.md` .
     Run(Box<Args>),
     /// `ego resume [ID] [PROMPT]` — the same run against a session that
     /// already exists. One [`Args`] and not a second shape: everything after
@@ -82,7 +82,7 @@ pub enum Invocation {
     /// `ego mcp-server` — serve scoped ego runs over MCP on stdio.
     McpServer(Box<McpServerArgs>),
     /// `ego [PROMPT]`, or promptless `ego resume [ID]` — the interactive
-    /// session of `CLI.md` §6.
+    /// session of `CLI.md` .
     ///
     /// One [`Args`] again, and for [`Invocation::Resume`]'s reason: a prompt
     /// given on the command line is the first thing said, not a different
@@ -94,14 +94,14 @@ pub enum Invocation {
     /// A success and not a [`UsageError`], which is what it used to be. clap
     /// reports both through `Err`, and treating every `Err` the same sent help
     /// to *stderr* behind an `ego:` prefix and exited 2 — the code `CLI.md`
-    /// §4.3 defines as "usage error". Asking what a command does is not
+    ///  defines as "usage error". Asking what a command does is not
     /// misusing it, and a script that pipes `--help` got an empty stdout.
     Answered(String),
 }
 
 /// A refusal decided before any turn exists.
 ///
-/// One type and not several, because every one of them is `CLI.md` §4.3's
+/// One type and not several, because every one of them is `CLI.md` 's
 /// exit 2 and the caller turns it into `RunTermination::UsageError` at a
 /// single place. The message is the whole product: a script that gets 2 and
 /// no sentence has been told nothing.
@@ -116,7 +116,7 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-/// A flag `CLI.md` §3 documents that this build cannot honour, and the
+/// A flag `CLI.md`  documents that this build cannot honour, and the
 /// subsystem it is waiting on.
 ///
 /// **Not a convenience.** Each entry names a component that does not exist —
@@ -128,97 +128,27 @@ struct Unavailable {
     waiting_on: &'static str,
 }
 
-/// The applicability matrix of `CLI.md` §4.5.
+/// The applicability matrix of `CLI.md` .
 ///
 /// `ARCHITECTURE.md`'s milestone table (line 424 onwards) is the source for
 /// every `waiting_on` here: these are subsystems, and the sentence says which.
 const UNAVAILABLE: &[Unavailable] = &[Unavailable {
     flags: &["-v", "--verbose"],
-    waiting_on: "nothing, and it is not coming. The capability it used to \
-                     wait on now exists — `EGO_LOG` installs a subscriber for \
-                     the `tracing` events this build emits, and `EGO_LOG_FILE` \
-                     collects them — but it is deliberately not a flag. \
-                     `CLI.md` §3 is the argument grammar of a *run*, and a \
-                     diagnostic level changes nothing a run does and is \
-                     recorded in none of its evidence; story 082 froze this \
-                     table with verbose excluded, and reading the environment \
-                     is what lets the capability ship without amending it. See \
-                     `docs/decisions/\
-                     2026-09-07-diagnostics-get-a-destination-before-a-switch.md`",
+    waiting_on: "no planned flag; use EGO_LOG to enable diagnostics and EGO_LOG_FILE to collect them",
 }];
 
-/// The commands of `CLI.md` §2 this build implements.
-///
-/// The dispatch below reads this rather than matching three literals, so the
-/// list is a value a test can hold — and the test it exists for is the one
-/// that says [`BUILT`] and [`UNBUILT`] are disjoint. Without it the two tables
-/// were only bound to the *document*: a command could be implemented and still
-/// listed as waiting on a subsystem, and since the `UNBUILT` check runs first
-/// the refusal would win, so a working command would answer that it does not
-/// exist. That is `every_waiting_on_reason_is_the_one_the_document_prints`'s
-/// defect moved one link along the chain — two surfaces agreeing perfectly
-/// about something that has stopped being true.
-pub const BUILT: &[&str] = &[
-    "run",
-    "resume",
-    "continue",
-    "fork",
-    "rewind",
-    "rm",
-    "compact",
-    "export",
-    "ls",
-    "usage",
-    "models",
-    "hooks",
-    "doctor",
-    "checkpoint",
-    "setup",
-    "acp",
-    "a2a",
-    "auth",
-    "mcp",
-    "config",
-    "roots",
-    "rules",
-    "mcp-server",
-    "worktree",
-    "build-recipes",
-];
+/// Canonical command names, in the same order as the root parser tree.
+pub fn built_commands() -> &'static [&'static str] {
+    static ROOT: std::sync::LazyLock<clap::Command> = std::sync::LazyLock::new(root_command);
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        ROOT.get_subcommands()
+            .map(clap::Command::get_name)
+            .collect()
+    });
+    &NAMES
+}
 
-/// A command `CLI.md` §2 documents that this build does not implement, and the
-/// subsystem it is waiting on.
-///
-/// Empty, because `ego doctor` was the last one and story `093-7088` built it.
-/// Every command `CLI.md` §2 documents is now in [`BUILT`].
-///
-/// It ships empty rather than being deleted, for the reason [`RETIRED`] ships
-/// empty. The subcommand twin of [`UNAVAILABLE`]: in the first availability
-/// table `run` was the only implemented named command, so every other
-/// documented command fell through to the *interactive* refusal below — which
-/// told someone who typed `ego resume` that the permission dialog was missing.
-/// True, and about a surface they had not asked for. `CLI.md` §3.1 states the
-/// standard for flags ("refused **by name**, with the subsystem it waits on")
-/// and nothing had applied it one level up. The next command documented before
-/// it is written wants that refusal already there, not invented under deadline.
-///
-/// A tuple rather than a struct, matching [`RETIRED`], because both halves are
-/// needed by the test that binds this table to the document.
-///
-/// `waiting_on` is sourced from `ARCHITECTURE.md` §8's milestone table where it
-/// places the work, and from the code where it does not — a subsystem that
-/// table does not place still gets a reason, never a milestone invented for it.
-pub const UNBUILT: &[(&str, &str)] = &[];
-
-/// A flag that was removed, and what replaced it.
-///
-/// Empty, because nothing has been retired yet. It ships anyway, with its own
-/// test: `CLI.md` §4.3 says a retired flag errors by name with its
-/// replacement, and the moment that rule is easiest to forget is the first
-/// retirement — when there is no mechanism, only a note in a changelog.
-pub const RETIRED: &[(&str, &str)] = &[];
-
-/// Every `CLI.md` §2 command as one clap tree.
+/// Every `CLI.md`  command as one clap tree.
 ///
 /// Argv is not parsed through this. The top level is a hand-written dispatch
 /// because `ego PROMPT` has to mean a prompt and not an unknown subcommand,
@@ -226,10 +156,6 @@ pub const RETIRED: &[(&str, &str)] = &[];
 /// *derived* from the grammar — the reference and the shell completions — so
 /// they come from the same definitions the parser uses instead of being a
 /// second description of it that can quietly stop being true.
-///
-/// The pairing with [`BUILT`] is the invariant, and a test holds it: a command
-/// this build offers and this tree omits would be missing from the reference
-/// and uncompletable, while the reverse would document one that does not exist.
 pub fn root_command() -> clap::Command {
     use clap::CommandFactory;
     // Each subcommand names itself `ego X` for its own `--help`; under a root
@@ -243,7 +169,7 @@ pub fn root_command() -> clap::Command {
         .name("ego")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Run an agent, from one command line.")
-        // `ego help` is not in the command inventory `CLI.md` §2 documents, and
+        // `ego help` is not in the command inventory `CLI.md`  documents, and
         // building the tree would otherwise invent it — putting a subcommand in
         // the reference and the completions that the real parser answers by
         // treating "help" as a prompt.
@@ -260,10 +186,10 @@ pub fn root_command() -> clap::Command {
         .subcommand(named("usage", UsageCommand::command()))
         .subcommand(named("models", ModelsCommand::command()))
         .subcommand(named("hooks", HooksCommand::command()))
-        .subcommand(named("doctor", DoctorCommand::command()))
+        .subcommand(named("doctor", DoctorArgs::command()))
         .subcommand(named("checkpoint", CheckpointArgs::command()))
-        .subcommand(named("setup", SetupCommand::command()))
-        .subcommand(named("acp", AcpCommand::command()))
+        .subcommand(named("setup", SetupArgs::command()))
+        .subcommand(named("acp", AcpArgs::command()))
         .subcommand(named("a2a", A2aCommand::command()))
         .subcommand(named("auth", AuthCommand::command()))
         .subcommand(named("mcp", McpCommand::command()))
@@ -309,39 +235,11 @@ struct WorktreeCommand {
     action: WorktreeAction,
 }
 
-/// The refusal a retired flag earns, if `name` names one in `table`.
-///
-/// The table is an argument and not [`RETIRED`] read directly, because
-/// `RETIRED` is empty. A rule whose only exercise is a loop over an empty
-/// slice is a rule that has never run, and the first retirement is exactly
-/// when nobody can afford to discover that. Same for [`unbuilt_refusal`], and
-/// for the same reason those two tables ship empty rather than being deleted.
-pub fn retired_refusal(name: &str, table: &[(&str, &str)]) -> Option<UsageError> {
-    table
-        .iter()
-        .find(|(retired, _)| *retired == name)
-        .map(|(_, replacement)| UsageError(format!("{name} has been retired; use {replacement}")))
-}
-
-/// The refusal a documented-but-unbuilt command earns, if `first` names one.
-pub fn unbuilt_refusal(program: &str, first: &str, table: &[(&str, &str)]) -> Option<UsageError> {
-    table
-        .iter()
-        .find(|(name, _)| *name == first)
-        .map(|(name, waiting_on)| {
-            UsageError(format!(
-                "`{program} {name}` is documented in CLI.md §2 and is not available \
-                 in this build: it is waiting on {waiting_on}"
-            ))
-        })
-}
-
 /// Let clap, not a token scan, decide whether a diagnostic flag was supplied.
 fn diagnostic_flags() -> impl Iterator<Item = &'static str> {
     UNAVAILABLE
         .iter()
         .flat_map(|entry| entry.flags.iter().copied())
-        .chain(RETIRED.iter().map(|(name, _)| *name))
 }
 
 fn with_diagnostic_flags(mut command: clap::Command) -> clap::Command {
@@ -368,13 +266,10 @@ fn with_diagnostic_flags(mut command: clap::Command) -> clap::Command {
 
 fn check_matrix(matches: &clap::ArgMatches) -> Result<(), UsageError> {
     for name in diagnostic_flags().filter(|name| matches.get_flag(name)) {
-        if let Some(refusal) = retired_refusal(name, RETIRED) {
-            return Err(refusal);
-        }
         if let Some(entry) = UNAVAILABLE.iter().find(|entry| entry.flags.contains(&name)) {
             return Err(UsageError(format!(
                 "{name} is documented in CLI.md §3 and is not available in this \
-                 build: it is waiting on {}",
+                 build: {}",
                 entry.waiting_on
             )));
         }
@@ -419,7 +314,7 @@ fn resume_command() -> clap::Command {
 
 /// Where the prompt comes from when it is not on the command line.
 ///
-/// `CLI.md` §2's stdin contract, which is Codex's: `-` reads the prompt from
+/// `CLI.md` 's stdin contract, which is Codex's: `-` reads the prompt from
 /// stdin, and with *both* an argv prompt and piped stdin, stdin is appended
 /// as a delimited context block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,7 +327,7 @@ pub enum Stdin {
     Ambient,
 }
 
-/// How the run reports itself (`CLI.md` §4).
+/// How the run reports itself (`CLI.md` ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lowercase")]
 pub enum Output {
@@ -453,7 +348,7 @@ impl std::fmt::Display for Output {
     }
 }
 
-/// Which durable session a run writes (`CLI.md` §3, "Session").
+/// Which durable session a run writes (`CLI.md` , "Session").
 ///
 /// One value rather than independent durable flags, because §4.5 calls them a
 /// mutually-exclusive group and a group is a thing the type can *be*, not a
@@ -476,17 +371,19 @@ pub enum SessionChoice {
     /// mistyped id succeed by silently starting an empty session, so the
     /// caller who asked to continue something would get a new thing wearing
     /// its name. See
-    /// `docs/internals/decisions/2026-08-21-the-two-commands-the-header-unblocked.md` §3.
+    /// `ARCHITECTURE.md`.
     Resume(Option<ResumeTarget>),
 }
 
-/// The session `ego resume` names: its id, or its exact title.
+/// The session `ego resume` selects explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeTarget {
     /// The text of an id, already checked to parse.
     Id(String),
     /// `--title TITLE`: the one session of this workspace with that title.
     Title(String),
+    /// `--rank N`: position in this workspace's catalogue, starting at one.
+    Rank(std::num::NonZeroUsize),
 }
 
 /// The parsed command line of `ego ls`.
@@ -498,7 +395,7 @@ pub enum ResumeTarget {
 /// and the command that lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LsArgs {
-    /// Every session in the store, not just this workspace's (`CLI.md` §2).
+    /// Every session in the store, not just this workspace's (`CLI.md` ).
     pub all: bool,
     pub session_dir: Option<PathBuf>,
     pub directory: Option<PathBuf>,
@@ -630,40 +527,6 @@ impl std::fmt::Display for ExportFormat {
     }
 }
 
-/// The exact `ego models [--connection ID] [--provider P] [--refresh] [--json]` grammar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelsArgs {
-    pub set_purpose: Option<(String, String)>,
-    pub connection: Option<String>,
-    pub account: Option<std::num::NonZeroU32>,
-    pub provider: Option<String>,
-    pub refresh: bool,
-    pub json: bool,
-}
-
-/// The exact `ego hooks ls [--json]` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HooksArgs {
-    pub json: bool,
-}
-
-/// The exact `ego doctor [--json]` request.
-///
-/// One field, because doctor takes no subject: it reports on this
-/// installation, and there is only one of those.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetupArgs {
-    pub profile: Option<String>,
-    pub directory: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DoctorArgs {
-    pub json: bool,
-    pub offline: bool,
-    pub probe_network: bool,
-}
-
 /// The parsed command line of `ego acp`.
 ///
 /// With no `listen`, `ego acp`'s stdout **is** the JSON-RPC stream, so there is
@@ -672,22 +535,64 @@ pub struct DoctorArgs {
 ///
 /// `sandbox` is a ceiling and not a default. A connected host picks its own
 /// confinement per session and can only pick something at least this strong
-/// (`docs/internals/decisions/2026-09-07-a-host-picks-confinement-under-a-ceiling-it-cannot-raise.md`).
+/// (`docs/guides/permissions.md`).
 /// `None` means the operator named none, and the resolved configuration
 /// stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "ego acp",
+    about = "Serve the Agent Client Protocol on stdio or an endpoint.",
+    disable_help_subcommand = true
+)]
 pub struct AcpArgs {
+    /// Override the store location.
+    #[arg(long)]
     pub session_dir: Option<PathBuf>,
+
+    /// Run as if started in DIR.
+    #[arg(short = 'C', value_name = "DIR")]
     pub directory: Option<PathBuf>,
+
+    /// The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included.
+    #[arg(long)]
     pub sandbox: Option<Confinement>,
+
+    #[command(flatten)]
+    shape_flags: Shape,
+
+    #[arg(skip)]
     pub shape: SessionShape,
-    /// Variable names kept in the cleared environment of an exclusive read-only session.
+
+    /// Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list.
+    #[arg(
+        long,
+        conflicts_with_all = ["tools", "no_tools", "allow", "deny", "profile"]
+    )]
+    pub exclusive_read_only: bool,
+
+    /// Keep this environment variable under --exclusive-read-only. Repeatable.
+    #[arg(long, value_name = "NAME", action = ArgAction::Append, requires = "exclusive_read_only")]
     pub env_allow: Vec<String>,
+
+    /// Serve on a socket path or address instead of stdio.
+    #[arg(long)]
     pub listen: Option<String>,
+
+    /// Serve on an address reachable from outside this machine.
+    #[arg(long, requires = "listen")]
     pub allow_public_bind: bool,
-    pub max_connections: u32,
-    pub connection_lifetime: Duration,
-    pub max_ingress_bytes: u64,
+
+    /// Maximum simultaneous listener connections (runtime default: 32).
+    #[arg(long, requires = "listen")]
+    pub max_connections: Option<NonZeroU32>,
+
+    /// Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h).
+    #[arg(long, requires = "listen", value_parser = positive_duration)]
+    pub connection_lifetime: Option<Duration>,
+
+    /// Maximum cumulative bytes read from one listener connection (runtime default: 134217728 bytes).
+    #[arg(long, requires = "listen")]
+    pub max_ingress_bytes: Option<NonZeroU64>,
 }
 
 /// The general shape of a session, resolved from the launch line.
@@ -948,7 +853,7 @@ pub struct Args {
     pub no_skill_safety_check: bool,
     pub trust_workspace: bool,
     pub trust_development_programs: bool,
-    /// The permission mode (`ARCHITECTURE.md` §3.4 axis 1).
+    /// The permission mode (`ARCHITECTURE.md`  axis 1).
     ///
     /// One field, not three, for the same reason [`SessionChoice`] is one
     /// field: `--plan` and `--yolo` are spellings of `--mode`, and three
@@ -1034,40 +939,27 @@ mod commands;
 mod proxy;
 mod resume_seat;
 use commands::*;
-pub use commands::{AuthAction, AuthArgs, AuthLoginMethod};
+pub use commands::{
+    AuthAction, AuthArgs, AuthLoginMethod, DoctorArgs, HooksArgs, ModelsArgs, SetupArgs,
+};
 
-/// The five modes, by the names an operator types.
-///
-/// Hand-written rather than a `clap::ValueEnum` derive on [`Mode`], for the
-/// reason `parse_thinking` below is hand-written: `Mode` lives in `ego-core`,
-/// which has no `clap` dependency and should not gain one to answer a
-/// question about spelling.
 fn parse_mode(value: &str) -> Result<Mode, String> {
-    match value {
-        "plan" => Ok(Mode::Plan),
-        "default" => Ok(Mode::Default),
-        "auto" => Ok(Mode::Auto),
-        "edits" | "accept-edits" => Ok(Mode::Edits),
-        "yolo" => Ok(Mode::Yolo),
-        other => Err(format!(
-            "`{other}` is not a permission mode: plan|default|auto|accept-edits|yolo (alias: edits)"
-        )),
-    }
+    Mode::parse_name(value).ok_or_else(|| {
+        format!(
+            "`{value}` is not a permission mode: {} (alias: {})",
+            Mode::NAMES.join("|"),
+            Mode::ALIASES.join("|"),
+        )
+    })
 }
 
 fn parse_thinking(value: &str) -> Result<ThinkingLevel, String> {
-    match value {
-        "off" => Ok(ThinkingLevel::Off),
-        "minimal" => Ok(ThinkingLevel::Minimal),
-        "low" => Ok(ThinkingLevel::Low),
-        "medium" => Ok(ThinkingLevel::Medium),
-        "high" => Ok(ThinkingLevel::High),
-        "xhigh" => Ok(ThinkingLevel::XHigh),
-        "max" => Ok(ThinkingLevel::Max),
-        other => Err(format!(
-            "`{other}` is not a thinking level: off|minimal|low|medium|high|xhigh|max"
-        )),
-    }
+    ThinkingLevel::parse_name(value).ok_or_else(|| {
+        format!(
+            "`{value}` is not a thinking level: {}",
+            ThinkingLevel::NAMES.join("|")
+        )
+    })
 }
 
 fn parse_model_ref(value: &str) -> Result<ModelRef, String> {
@@ -1390,7 +1282,7 @@ fn rules_clap_or_answer(tokens: &[String]) -> Result<Parsed<RulesCommand>, Usage
 
 /// `ego --help`: the command set, from the tables the refusals read.
 ///
-/// Deliberately short. It names what this build has and points at `CLI.md` §2
+/// Deliberately short. It names what this build has and points at `CLI.md`
 /// for the rest rather than reprinting every row of "waiting on", because a
 /// caller who types one of them is told which subsystem it waits on by
 /// the refusal itself — which is where that sentence is already maintained.
@@ -1399,8 +1291,13 @@ fn overview(program: &str) -> String {
         "ego {} — an agent you run from a terminal.\n\nUsage:\n  {program} [OPTIONS] [PROMPT]\n  {program} <COMMAND> [OPTIONS]\n\nInteractive:\n  {program} -m ollama/qwen3\n\nCommands:\n",
         env!("CARGO_PKG_VERSION")
     );
-    let width = BUILT.iter().map(|name| name.len()).max().unwrap_or(0) + 2;
-    for name in BUILT {
+    let width = built_commands()
+        .iter()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    for name in built_commands() {
         let about = match *name {
             "run" => "Run an agent from a prompt, headless",
             "resume" | "continue" => {
@@ -1443,9 +1340,6 @@ fn overview(program: &str) -> String {
     text.push_str(&format!(
         "\n`{program} <COMMAND> --help` describes one of them.\n"
     ));
-    if !UNBUILT.is_empty() {
-        text.push_str("CLI.md §2 documents the remaining commands; each is refused by name, with the subsystem it waits on.\n");
-    }
     text.push_str("Start Ollama and run `ollama pull qwen3` before the local example above.\n");
     text
 }
@@ -1460,21 +1354,11 @@ pub fn parse(argv: Vec<String>) -> Result<Invocation, UsageError> {
     };
     let (head, tail) = split_at_separator(argv);
 
-    // A documented command answers for itself, before the fallback below can
-    // answer for it. Only an exact first token counts: §2's first line is
-    // `ego [PROMPT]`, so a word that is not on this list is a prompt, and
-    // refusing every unrecognised token would turn a prompt into a typo.
-    if let Some(first) = head.first()
-        && let Some(refusal) = unbuilt_refusal(&program, first, UNBUILT)
-    {
-        return Err(refusal);
-    }
-
     // `ego --help` on its own, which reached the interactive refusal below and
     // therefore told someone looking for the command set about the permission
     // dialog. There is no top-level clap command to render — §2's first line is
-    // `ego [PROMPT]`, so the four built commands are dispatched by hand — so
-    // this is written out, from the same table the refusals read.
+    // `ego [PROMPT]`, so the built commands are dispatched by hand — so
+    // this is written out, from the command inventory.
     //
     // Exactly these argument vectors and no more. A `head` with anything else
     // in it may be a flag carrying `--help` as its value, which is clap's
@@ -1492,13 +1376,13 @@ pub fn parse(argv: Vec<String>) -> Result<Invocation, UsageError> {
         }
     }
 
-    // No subcommand is the interactive session of `CLI.md` §6, not an error.
+    // No subcommand is the interactive session of `CLI.md` , not an error.
     // What is left is parsed by exactly the `run` grammar, because a session
     // resolves a model, a workspace and a ruleset the same way a one-shot
     // does — the difference is who supplies the prompts, and that is a
     // difference in driver rather than in grammar.
     let subcommand = match head.first().map(String::as_str) {
-        Some(name) if BUILT.contains(&name) => Some(name.to_string()),
+        Some(name) if built_commands().contains(&name) => Some(name.to_string()),
         _ => None,
     };
     let mut tokens: Vec<String> = head;
@@ -1552,7 +1436,7 @@ fn parse_subcommand(
                 // explicit prompt escape (the grammar admits one positional).
                 if tail.as_ref().is_none_or(Vec::is_empty)
                     && let Some(name) = parsed.prompt.as_deref()
-                    && BUILT.contains(&name)
+                    && built_commands().contains(&name)
                 {
                     return Err(UsageError(format!(
                         "`{name}` is a subcommand and must come before flags; \
@@ -1590,7 +1474,7 @@ fn parse_subcommand(
                 }
             }
         }
-        Some("acp") => match clap_or_answer::<AcpCommand>(&tokens)? {
+        Some("acp") => match clap_or_answer::<AcpArgs>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
             Parsed::Command(parsed) => into_acp_invocation(parsed),
         },
@@ -1621,42 +1505,29 @@ fn parse_subcommand(
         }
         Some("models") => match clap_or_answer::<ModelsCommand>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
-            Parsed::Command(parsed) => Ok(Invocation::Models(Box::new(ModelsArgs {
-                set_purpose: parsed.action.map(|action| {
-                    let commands::ModelsSubcommand::SetPurpose { model, text } = action;
-                    (model, text)
-                }),
-                connection: parsed.connection,
-                account: parsed.account,
-                provider: parsed.provider,
-                refresh: parsed.refresh,
-                json: parsed.json,
-            }))),
+            Parsed::Command(ModelsCommand { action, mut args }) => {
+                args.set_purpose =
+                    action.map(|ModelsSubcommand::SetPurpose { model, text }| (model, text));
+                Ok(Invocation::Models(Box::new(args)))
+            }
         },
         Some("hooks") => match clap_or_answer::<HooksCommand>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
             Parsed::Command(parsed) => match parsed.action {
-                HooksSubcommand::Ls { json } => Ok(Invocation::Hooks(HooksArgs { json })),
+                HooksSubcommand::Ls(args) => Ok(Invocation::Hooks(args)),
             },
         },
-        Some("setup") => match clap_or_answer::<SetupCommand>(&tokens)? {
+        Some("setup") => match clap_or_answer::<SetupArgs>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
-            Parsed::Command(parsed) => Ok(Invocation::Setup(SetupArgs {
-                profile: parsed.profile,
-                directory: parsed.directory,
-            })),
+            Parsed::Command(parsed) => Ok(Invocation::Setup(parsed)),
         },
         Some("checkpoint") => match clap_or_answer::<CheckpointArgs>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
             Parsed::Command(parsed) => Ok(Invocation::Checkpoint(parsed)),
         },
-        Some("doctor") => match clap_or_answer::<DoctorCommand>(&tokens)? {
+        Some("doctor") => match clap_or_answer::<DoctorArgs>(&tokens)? {
             Parsed::Answered(text) => Ok(Invocation::Answered(text)),
-            Parsed::Command(parsed) => Ok(Invocation::Doctor(DoctorArgs {
-                json: parsed.json,
-                offline: parsed.offline,
-                probe_network: parsed.probe_network,
-            })),
+            Parsed::Command(parsed) => Ok(Invocation::Doctor(parsed)),
         },
         Some(command @ ("auth" | "roots" | "config" | "rules" | "mcp")) => {
             parse_management_command(command, &tokens, tail)
@@ -1851,33 +1722,15 @@ fn parse_management_command(
     }
 }
 
-fn into_acp_invocation(parsed: AcpCommand) -> Result<Invocation, UsageError> {
+fn into_acp_invocation(mut parsed: AcpArgs) -> Result<Invocation, UsageError> {
     ego_core::config::validate_prompt_options(
-        parsed.shape.bare,
-        parsed.shape.instructions.is_some(),
+        parsed.shape_flags.bare,
+        parsed.shape_flags.instructions.is_some(),
     )
     .map_err(|message| UsageError(message.to_owned()))?;
-    let defaults = ego_listen::ConnectionLimits::default();
-    let mut shape = SessionShape::from(parsed.shape);
-    shape.exclusive_read_only = parsed.exclusive_read_only;
-    Ok(Invocation::Acp(Box::new(AcpArgs {
-        session_dir: parsed.places.session_dir,
-        directory: parsed.places.directory,
-        sandbox: parsed.ceiling.sandbox,
-        shape,
-        env_allow: parsed.env_allow,
-        listen: parsed.listen,
-        allow_public_bind: parsed.allow_public_bind,
-        max_connections: parsed
-            .max_connections
-            .map_or(defaults.max_connections(), NonZeroU32::get),
-        connection_lifetime: parsed
-            .connection_lifetime
-            .unwrap_or(defaults.connection_lifetime()),
-        max_ingress_bytes: parsed
-            .max_ingress_bytes
-            .map_or(defaults.max_ingress_bytes(), NonZeroU64::get),
-    })))
+    parsed.shape = SessionShape::from(std::mem::take(&mut parsed.shape_flags));
+    parsed.shape.exclusive_read_only = parsed.exclusive_read_only;
+    Ok(Invocation::Acp(Box::new(parsed)))
 }
 
 fn into_rm_invocation(parsed: RmCommand) -> Result<Invocation, UsageError> {
@@ -2196,7 +2049,7 @@ fn managed_config_key(
 /// `ego resume [ID] [PROMPT]` becomes the same [`Args`] a run produces, with
 /// [`SessionChoice::Resume`] in place of the session group.
 ///
-/// **The first positional is an id only if it is one.** `CLI.md` §2 spells
+/// **The first positional is an id only if it is one.** `CLI.md`  spells
 /// both positionals optional, so `ego resume "next step"` has to mean the
 /// latest session and that prompt — deciding by position alone would make it a
 /// malformed-id complaint. When a *second* positional is present the first was
@@ -2213,6 +2066,7 @@ fn into_resume_args(command: ResumeCommand) -> Result<Args, UsageError> {
         fork_for_prompt,
         flags,
         title,
+        rank,
         name: _,
         goal_operation: _,
     } = command;
@@ -2235,20 +2089,18 @@ fn into_resume_args(command: ResumeCommand) -> Result<Args, UsageError> {
         }
     }
 
-    // With `--title` every positional is the prompt: the title names the session.
-    let (id, prompt) = match (id, prompt, &title) {
-        (Some(first), None, Some(_)) if SessionId::from_str(&first).is_err() => (None, Some(first)),
-        (Some(_), _, Some(_)) => {
-            return Err(UsageError(
-                "--title names the session to resume; pass either a session id or --title, not both"
-                    .into(),
-            ));
-        }
-        (id, prompt, Some(_)) => (id, prompt),
-        (Some(first), None, None) if SessionId::from_str(&first).is_err() => (None, Some(first)),
-        (Some(first), None, None) => (Some(first), None),
-        (first, second, None) => (first, second),
+    // A single non-ID positional is a prompt, even with an explicit selector.
+    let (id, prompt) = match (id, prompt) {
+        (Some(first), None) if SessionId::from_str(&first).is_err() => (None, Some(first)),
+        (first, second) => (first, second),
     };
+    if let Some(selector) = title.as_ref().map(|_| "--title").or(rank.map(|_| "--rank"))
+        && id.is_some()
+    {
+        return Err(UsageError(format!(
+            "{selector} names the session to resume; pass either a session id or {selector}, not both"
+        )));
+    }
     let title = match title.map(|title| title.trim().to_owned()) {
         Some(title) if title.is_empty() => {
             return Err(UsageError("--title needs the title of a session".into()));
@@ -2288,8 +2140,11 @@ fn into_resume_args(command: ResumeCommand) -> Result<Args, UsageError> {
     let implicit_retry = flags.retry.is_none();
     let mut args = into_args(RunCommand { prompt, flags }, retry_default)?;
     args.provider_recovery = implicit_retry;
-    args.session =
-        SessionChoice::Resume(title.map(ResumeTarget::Title).or(id.map(ResumeTarget::Id)));
+    args.session = SessionChoice::Resume(
+        rank.map(ResumeTarget::Rank)
+            .or_else(|| title.map(ResumeTarget::Title))
+            .or_else(|| id.map(ResumeTarget::Id)),
+    );
     if args.stdin == Stdin::Jsonl && !answers.is_empty() {
         return Err(UsageError(
             "--input-format jsonl cannot be combined with --answer; settle the question first"
@@ -2592,7 +2447,7 @@ mod overview_red {
     #[test]
     fn every_built_command_has_a_description_separated_from_its_name() {
         let text = overview("ego");
-        for name in BUILT {
+        for name in built_commands() {
             let row = text
                 .lines()
                 .find(|line| line.trim_start().starts_with(name) && line.starts_with("  "))

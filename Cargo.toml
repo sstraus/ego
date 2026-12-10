@@ -9,12 +9,14 @@ members = [
     "crates/ego-listen",
     "crates/ego-mcp",
     "crates/ego-cli",
+    "crates/ego-cli/tests/support",
+    "crates/ego-test-support",
 ]
 exclude = ["vendor/process-wrap", "vendor/reedline", "vendor/crossterm"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.2"
 edition = "2024"
 # Above edition 2024's own floor of 1.85 for three things, each of which was
 # the binding constraint in turn:
@@ -24,10 +26,9 @@ edition = "2024"
 # alternatives were an `as_resolver()` method on `Fs` that exists only to
 # launder a coercion, or storing both halves and letting them disagree.
 #
-# 1.88 for `agent-client-protocol` 5.6.1 (with schema `=1.22.0` and the
-# matching `-http` adapter), which `ego acp` connects through; all three
-# declare 1.88 as their floor. The first raise to 1.88 came with SDK 2.0.0
-# (commit df9e566), which Boss approved.
+# 1.88 for the ACP SDK, schema and HTTP adapter used by `ego acp`.
+# The first raise to 1.88 came with SDK 2.0.0 (commit df9e566), which Boss
+# approved.
 #
 # 1.88 again for let-chains, which the parser and the config loader use — see
 # `crates/ego-cli/src/cli.rs` and `src/config.rs`. Stabilised in the same
@@ -42,10 +43,25 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-minijinja = { version = "=2.12.0", default-features = false, features = ["builtins", "debug", "multi_template", "fuel", "serde"] }
+# Keep the SDK and the exact protocol schema in step with the HTTP adapter.
+agent-client-protocol = { version = "=5.6.1", features = ["unstable_mcp_over_acp", "unstable_protocol_v2", "unstable_session_fork"] }
+agent-client-protocol-schema = { version = "=1.22.0", features = ["unstable_mcp_over_acp", "unstable_protocol_v2", "unstable_session_fork"] }
+ego-a2a = { path = "crates/ego-a2a" }
+ego-acp = { path = "crates/ego-acp" }
+ego-acp-durable = { path = "crates/ego-acp-durable" }
+ego-ai = { path = "crates/ego-ai" }
+ego-cli = { path = "crates/ego-cli" }
 ego-core = { path = "crates/ego-core" }
 ego-listen = { path = "crates/ego-listen" }
 ego-mcp = { path = "crates/ego-mcp" }
+ego-test-support = { path = "crates/ego-test-support" }
+ego-tools = { path = "crates/ego-tools" }
+jiff = "0.2.39"
+minijinja = { version = "=2.12.0", default-features = false, features = ["builtins", "debug", "multi_template", "fuel", "serde"] }
+serde_json = "1.0.151"
+tempfile = "3.27.0"
+toml = "1.1.4"
+uuid = "1.24.1"
 yaml-rust2 = "0.12.0"
 
 [workspace.lints.rust]

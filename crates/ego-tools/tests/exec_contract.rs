@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use ego_core::config::{Mode, PermCfg, Ruleset, Source};
 use ego_core::event::domain::CancelCause;
-use ego_core::event::id::SessionId;
+use ego_core::event::id::{DetachedExecId, SessionId};
 use ego_core::permit::{
     BackendIdentity, CanonPath, Classification, Confinement, EnvName, EnvPolicy, ExecCaps,
-    ExecObservation, Op, PolicyDenied, PolicyDigest, RunConfinement, SpawnSpec, StreamProvenance,
-    ToolOutputProvenance, ToolResult,
+    ExecObservation, Op, PolicyDenied, PolicyDigest, ProcessExecutor, RunConfinement, SpawnSpec,
+    StreamProvenance, ToolOutputProvenance, ToolResult,
 };
 use ego_core::store::evidence::{EvidenceRef, EvidenceStore as _};
 use ego_core::turn::CancelToken;
@@ -1692,6 +1692,20 @@ fn detached_exec_output_is_bounded_and_cancel_preserves_the_settled_exit() {
     assert!(inspect(&id).contains("exited code 7"));
 }
 
+fn take_background_output(
+    process: &dyn ProcessExecutor,
+    id: DetachedExecId,
+) -> Option<ego_core::permit::DetachedExecLines> {
+    let mut output = None;
+    process
+        .deliver_background_output(id, &mut |batch| {
+            output = Some(batch.clone());
+            true
+        })
+        .unwrap();
+    output
+}
+
 /// Catches: completion before native monitor registration becoming an invariant error.
 #[test]
 fn monitor_after_owned_exec_settles_is_normal() {
@@ -1816,16 +1830,404 @@ fn monitor_after_owned_exec_settles_is_normal() {
         );
         let readable = call("exec_status", serde_json::json!({ "id": id })).unwrap();
         assert!(readable.contains("settled-output"), "{readable}");
-        assert_eq!(
-            run.ports.process().take_background_output(exec_id).unwrap(),
-            None
-        );
+        assert_eq!(take_background_output(run.ports.process(), exec_id), None);
     }
 }
 
 /// Catches: monitored lines that reach the model only through polling, a
 /// pattern that lets other lines through, lines printed before the
 /// subscription reported as new, and a monitor that outlives its process.
+#[test]
+fn deadline_notice_respects_delivery_limit_with_pending_output() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let marker = |name: &str| directory.path().join(name);
+    let root = cwd();
+    let executable = std::env::current_exe().unwrap();
+    let executable_text = executable.to_str().expect("test executable is UTF-8");
+    let policy = ego_core::permit::PolicyEngine::new(
+        root.clone(),
+        Mode::Yolo,
+        Ruleset::from_layer(
+            PermCfg {
+                allow: vec![exact_executable_rule(executable_text)],
+                deny: Vec::new(),
+                judge: None,
+            },
+            Source::Project,
+        ),
+    );
+    let run = open_run(Confinement::Off, false, root.clone(), 1024 * 1024, 64).unwrap();
+    let (wake, woken) = std::sync::mpsc::channel();
+    run.ports.set_background_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let fs = OsFs;
+    let registry = builtins();
+    let tools = TurnTools::new(
+        &registry,
+        ToolEffectPorts::new(
+            &fs,
+            run.ports.process(),
+            &run.evidence,
+            run.ports.resolver_handle(),
+            run.ports.one_hop_handle(),
+            run.ports.duplex_handle(),
+        ),
+        root,
+    );
+    let call = |name: &str, arguments: serde_json::Value| -> Result<String, String> {
+        let (tool, call) = tools.prepare(name, &arguments.to_string()).unwrap();
+        let Classification::Settled(Ok(authorized)) = tools.authorize(&policy, call) else {
+            panic!("{name} must be authorized");
+        };
+        match block_on(tools.execute(&policy, tool.as_ref(), authorized, None)) {
+            Ok(ego_core::mcp::ToolExecution::Complete(result)) => Ok(result.model_text()),
+            Ok(_) => panic!("{name} must complete"),
+            Err(error) => Err(error.into_failed_result().model_text()),
+        }
+    };
+    let started = call(
+        "exec",
+        serde_json::json!({
+            "argv": [executable_text, "--ignored", "--exact",
+                "exec_contract_fixture_prints_between_barriers", "--nocapture", "--",
+                marker("ready").to_string_lossy(), marker("go").to_string_lossy(),
+                marker("release").to_string_lossy()],
+            "background": true
+        }),
+    )
+    .unwrap();
+    let id = started.split_whitespace().last().unwrap().to_owned();
+    let exec_id: ego_core::event::id::DetachedExecId = id.parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        marker("ready").exists(),
+        "child did not reach its first barrier"
+    );
+    // The pipe reader runs on its own thread: the first line is "before the
+    // subscription" only once the status tail holds it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(
+        &run.ports
+            .process()
+            .background_status(exec_id)
+            .unwrap()
+            .stdout_tail,
+    )
+    .contains("booting")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "first line did not reach the tail"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let process = run.ports.process();
+    call(
+        "exec_monitor",
+        serde_json::json!({"id": id, "pattern": "server ready", "max_lines": 1}),
+    )
+    .unwrap();
+    std::fs::write(marker("go"), b"go").unwrap();
+    woken
+        .recv_timeout(Duration::from_secs(5))
+        .expect("matching output wakes host");
+    call(
+        "exec_monitor",
+        serde_json::json!({"id": id, "pattern": "never-matches", "max_lines": 1, "until_ms": 100}),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let notice = take_background_output(process, exec_id).expect("deadline delivery");
+    assert_eq!(notice.lines.len(), 1, "deadline must not exceed max_lines");
+    assert!(notice.lines[0].text.contains("no matching line"));
+    assert_eq!(notice.omitted, 1, "displaced output must be counted");
+    call("exec_cancel", serde_json::json!({"id": id})).unwrap();
+}
+
+#[test]
+fn deadline_is_disarmed_after_match_and_settlement() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let marker = |name: &str| directory.path().join(name);
+    let root = cwd();
+    let executable = std::env::current_exe().unwrap();
+    let executable_text = executable.to_str().expect("test executable is UTF-8");
+    let policy = ego_core::permit::PolicyEngine::new(
+        root.clone(),
+        Mode::Yolo,
+        Ruleset::from_layer(
+            PermCfg {
+                allow: vec![exact_executable_rule(executable_text)],
+                deny: Vec::new(),
+                judge: None,
+            },
+            Source::Project,
+        ),
+    );
+    let run = open_run(Confinement::Off, false, root.clone(), 1024 * 1024, 64).unwrap();
+    let (wake, woken) = std::sync::mpsc::channel();
+    run.ports.set_background_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let fs = OsFs;
+    let registry = builtins();
+    let tools = TurnTools::new(
+        &registry,
+        ToolEffectPorts::new(
+            &fs,
+            run.ports.process(),
+            &run.evidence,
+            run.ports.resolver_handle(),
+            run.ports.one_hop_handle(),
+            run.ports.duplex_handle(),
+        ),
+        root,
+    );
+    let call = |name: &str, arguments: serde_json::Value| -> Result<String, String> {
+        let (tool, call) = tools.prepare(name, &arguments.to_string()).unwrap();
+        let Classification::Settled(Ok(authorized)) = tools.authorize(&policy, call) else {
+            panic!("{name} must be authorized");
+        };
+        match block_on(tools.execute(&policy, tool.as_ref(), authorized, None)) {
+            Ok(ego_core::mcp::ToolExecution::Complete(result)) => Ok(result.model_text()),
+            Ok(_) => panic!("{name} must complete"),
+            Err(error) => Err(error.into_failed_result().model_text()),
+        }
+    };
+    let started = call(
+        "exec",
+        serde_json::json!({
+            "argv": [executable_text, "--ignored", "--exact",
+                "exec_contract_fixture_prints_between_barriers", "--nocapture", "--",
+                marker("ready").to_string_lossy(), marker("go").to_string_lossy(),
+                marker("release").to_string_lossy()],
+            "background": true
+        }),
+    )
+    .unwrap();
+    let id = started.split_whitespace().last().unwrap().to_owned();
+    let exec_id: ego_core::event::id::DetachedExecId = id.parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        marker("ready").exists(),
+        "child did not reach its first barrier"
+    );
+    // The pipe reader runs on its own thread: the first line is "before the
+    // subscription" only once the status tail holds it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(
+        &run.ports
+            .process()
+            .background_status(exec_id)
+            .unwrap()
+            .stdout_tail,
+    )
+    .contains("booting")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "first line did not reach the tail"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let process = run.ports.process();
+    call(
+        "exec_monitor",
+        serde_json::json!({"id": id, "pattern": "server ready", "until_ms": 600}),
+    )
+    .unwrap();
+    std::fs::write(marker("go"), b"go").unwrap();
+    woken
+        .recv_timeout(Duration::from_secs(5))
+        .expect("matching output wakes host");
+    let matched = take_background_output(process, exec_id).expect("matching output");
+    assert!(
+        matched
+            .lines
+            .iter()
+            .any(|line| line.text.contains("server ready on 3000"))
+    );
+    assert!(
+        woken.recv_timeout(Duration::from_millis(900)).is_err(),
+        "matched deadline must not wake later"
+    );
+    assert_eq!(
+        take_background_output(process, exec_id),
+        None,
+        "no expiry after a match"
+    );
+    assert!(
+        process
+            .background_status(exec_id)
+            .unwrap()
+            .outcome
+            .is_none()
+    );
+
+    call(
+        "exec_monitor",
+        serde_json::json!({"id": id, "pattern": "never-matches", "until_ms": 600}),
+    )
+    .unwrap();
+    std::fs::write(marker("release"), b"release").unwrap();
+    woken
+        .recv_timeout(Duration::from_secs(5))
+        .expect("settlement wakes host");
+    assert!(
+        process
+            .background_status(exec_id)
+            .unwrap()
+            .outcome
+            .is_some()
+    );
+    assert!(
+        woken.recv_timeout(Duration::from_millis(900)).is_err(),
+        "settled deadline must not wake later"
+    );
+    assert_eq!(
+        take_background_output(process, exec_id),
+        None,
+        "no expiry after settlement"
+    );
+}
+
+#[test]
+fn deadline_reports_silence_without_killing_the_exec() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let marker = |name: &str| directory.path().join(name);
+    let root = cwd();
+    let executable = std::env::current_exe().unwrap();
+    let executable_text = executable.to_str().expect("test executable is UTF-8");
+    let policy = ego_core::permit::PolicyEngine::new(
+        root.clone(),
+        Mode::Yolo,
+        Ruleset::from_layer(
+            PermCfg {
+                allow: vec![exact_executable_rule(executable_text)],
+                deny: Vec::new(),
+                judge: None,
+            },
+            Source::Project,
+        ),
+    );
+    let run = open_run(Confinement::Off, false, root.clone(), 1024 * 1024, 64).unwrap();
+    let (wake, woken) = std::sync::mpsc::channel();
+    run.ports.set_background_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let fs = OsFs;
+    let registry = builtins();
+    let tools = TurnTools::new(
+        &registry,
+        ToolEffectPorts::new(
+            &fs,
+            run.ports.process(),
+            &run.evidence,
+            run.ports.resolver_handle(),
+            run.ports.one_hop_handle(),
+            run.ports.duplex_handle(),
+        ),
+        root,
+    );
+    let call = |name: &str, arguments: serde_json::Value| -> Result<String, String> {
+        let (tool, call) = tools.prepare(name, &arguments.to_string()).unwrap();
+        let Classification::Settled(Ok(authorized)) = tools.authorize(&policy, call) else {
+            panic!("{name} must be authorized");
+        };
+        match block_on(tools.execute(&policy, tool.as_ref(), authorized, None)) {
+            Ok(ego_core::mcp::ToolExecution::Complete(result)) => Ok(result.model_text()),
+            Ok(_) => panic!("{name} must complete"),
+            Err(error) => Err(error.into_failed_result().model_text()),
+        }
+    };
+    let started = call(
+        "exec",
+        serde_json::json!({
+            "argv": [executable_text, "--ignored", "--exact",
+                "exec_contract_fixture_prints_between_barriers", "--nocapture", "--",
+                marker("ready").to_string_lossy(), marker("go").to_string_lossy(),
+                marker("release").to_string_lossy()],
+            "background": true
+        }),
+    )
+    .unwrap();
+    let id = started.split_whitespace().last().unwrap().to_owned();
+    let exec_id: ego_core::event::id::DetachedExecId = id.parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        marker("ready").exists(),
+        "child did not reach its first barrier"
+    );
+    // The pipe reader runs on its own thread: the first line is "before the
+    // subscription" only once the status tail holds it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(
+        &run.ports
+            .process()
+            .background_status(exec_id)
+            .unwrap()
+            .stdout_tail,
+    )
+    .contains("booting")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "first line did not reach the tail"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    call(
+        "exec_monitor",
+        serde_json::json!({"id": id, "pattern": "never-matches", "until_ms": 100}),
+    )
+    .unwrap();
+    woken
+        .recv_timeout(Duration::from_secs(5))
+        .expect("deadline wakes idle host");
+    let process = run.ports.process();
+    let notice = take_background_output(process, exec_id)
+        .expect("deadline delivery")
+        .model_text();
+    let elapsed: u128 = notice
+        .split("within ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(elapsed >= 100, "{notice}");
+    assert!(notice.contains("no matching line"), "{notice}");
+    assert!(notice.contains("still running"), "{notice}");
+    assert!(notice.contains("exec_status"), "{notice}");
+    assert!(
+        process
+            .background_status(exec_id)
+            .unwrap()
+            .outcome
+            .is_none()
+    );
+    assert!(
+        woken.recv_timeout(Duration::from_millis(250)).is_err(),
+        "deadline re-armed itself"
+    );
+    assert_eq!(take_background_output(process, exec_id), None);
+    call("exec_cancel", serde_json::json!({"id": id})).unwrap();
+}
+
 #[test]
 fn a_monitored_match_wakes_the_host_and_the_monitor_ends_at_settlement() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -1923,7 +2325,7 @@ fn a_monitored_match_wakes_the_host_and_the_monitor_ends_at_settlement() {
     assert!(subscribed.contains("monitoring"), "{subscribed}");
     let process = run.ports.process();
     assert_eq!(
-        process.take_background_output(exec_id).unwrap(),
+        take_background_output(process, exec_id),
         None,
         "a line printed before the subscription is not new output"
     );
@@ -1933,7 +2335,16 @@ fn a_monitored_match_wakes_the_host_and_the_monitor_ends_at_settlement() {
         .recv_timeout(Duration::from_secs(5))
         .expect("a matching line wakes the host without a status call");
     assert!(process.background_output_ready(exec_id));
-    let delivered = process.take_background_output(exec_id).unwrap().unwrap();
+    assert!(
+        !process
+            .deliver_background_output(exec_id, &mut |output| {
+                assert_eq!(output.lines[0].text, "server ready on 3000");
+                false // The journal rejected the append. Do not acknowledge delivery.
+            })
+            .unwrap()
+    );
+    assert!(process.background_output_ready(exec_id));
+    let delivered = take_background_output(process, exec_id).unwrap();
     assert_eq!(
         delivered.model_text(),
         format!("background exec {id} monitor: 1 new lines\nstdout: server ready on 3000")
@@ -1953,7 +2364,7 @@ fn a_monitored_match_wakes_the_host_and_the_monitor_ends_at_settlement() {
     // Catches: registering after settlement discards lines already queued by a live monitor.
     let settled = call("exec_monitor", serde_json::json!({ "id": id })).unwrap();
     assert!(settled.contains("settled"), "{settled}");
-    let last = process.take_background_output(exec_id).unwrap().unwrap();
+    let last = take_background_output(process, exec_id).unwrap();
     assert_eq!(
         last.lines
             .iter()
@@ -1962,7 +2373,7 @@ fn a_monitored_match_wakes_the_host_and_the_monitor_ends_at_settlement() {
         ["server ready again on 3001"],
         "a line queued before settlement is still delivered"
     );
-    assert_eq!(process.take_background_output(exec_id).unwrap(), None);
+    assert_eq!(take_background_output(process, exec_id), None);
     let settled = call("exec_monitor", serde_json::json!({ "id": id })).unwrap();
     assert!(settled.contains("settled"), "{settled}");
 }
@@ -3374,6 +3785,64 @@ fn macos_an_exec_path_the_backend_cannot_read_refuses_the_run_instead_of_being_d
     }
 }
 
+// Catches: policy-only Rust root tests pass while a real Linux Workspace build
+// still cannot read the home registry or write Cargo's cache locks (1289-d142).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "acceptance: needs Cargo and cfg-if cached in the operator's home registry"]
+fn linux_workspace_build_uses_the_home_cargo_registry() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".cargo"));
+    assert!(
+        cargo_home.join("registry").is_dir(),
+        "Cargo registry prerequisite"
+    );
+    let workspace = tempfile::tempdir().expect("canary workspace");
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"workspace-registry-canary\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\ncfg-if = \"1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("src/main.rs"),
+        "cfg_if::cfg_if! { if #[cfg(target_os = \"linux\")] { fn main() {} } }\n",
+    )
+    .unwrap();
+    let root = CanonPath::new(workspace.path().canonicalize().unwrap());
+    let run = open_run(
+        Confinement::Workspace,
+        false,
+        root.clone(),
+        1024 * 1024,
+        4096,
+    )
+    .expect("Linux Workspace confinement must be demonstrated");
+    let spec = SpawnSpec::new(
+        vec!["cargo".into(), "build".into(), "--offline".into()],
+        Some(root.clone()),
+        Some(Duration::from_secs(60)),
+        EnvPolicy::Inherited,
+    )
+    .unwrap();
+    if let Err(error) = block_on(run.ports.process().execute(&spec)) {
+        let compiler = SpawnSpec::new(
+            vec!["rustc".into(), "-vV".into()],
+            Some(root),
+            Some(Duration::from_secs(10)),
+            EnvPolicy::Inherited,
+        )
+        .unwrap();
+        let compiler = block_on(run.ports.process().execute(&compiler));
+        panic!(
+            "Workspace cargo build --offline ({}): {error:?}\nWorkspace rustc -vV: {compiler:?}",
+            run.observation.backend().name()
+        );
+    }
+}
+
 /// Whether the sandbox kept a child from starting, and what it reported.
 ///
 /// `sandbox-exec` reports a refused exec of the target as EX_OSERR (71). A
@@ -3395,7 +3864,9 @@ fn sandbox_blocked(run: &Run, spec: SpawnSpec) -> (bool, String) {
 /// An operator tool that reads a repository index (`EGO_ACCEPT_INDEX_TOOL`,
 /// run with the whitespace-separated `EGO_ACCEPT_INDEX_ARGS`) must exit 0
 /// inside ego where it exits 0 outside, in the repository that holds the index
-/// (`EGO_ACCEPT_INDEX_REPOSITORY`). Run by hand, like the test below.
+/// (`EGO_ACCEPT_INDEX_REPOSITORY`).
+/// Run manually with the variables above:
+/// `cargo nextest run -p ego-tools --test exec_contract --run-ignored only -E 'test(=macos_index_tool_exits_as_outside_ego_in_an_indexed_workspace)'`.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "acceptance: needs an index tool and an indexed repository on this machine"]
@@ -3451,7 +3922,8 @@ fn macos_index_tool_exits_as_outside_ego_in_an_indexed_workspace() {
 /// `EGO_ACCEPT_EXEC_PATHS` adds `:`-separated exec paths, and the optional
 /// `EGO_ACCEPT_SCRIPTS` names a directory whose executable `*.sh` scripts must
 /// answer `--help` without a sandbox refusal.
-/// Run by hand: `cargo nextest run -p ego-tools --test exec_contract --run-ignored only`.
+/// Run manually with the variables above:
+/// `cargo nextest run -p ego-tools --test exec_contract --run-ignored only -E 'test(=macos_operator_tools_run_under_workspace_with_profile_exec_paths)'`.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "acceptance: needs the operator toolchain installed on this machine"]

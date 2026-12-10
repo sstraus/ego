@@ -42,26 +42,7 @@ struct Forked {
     attachment: SessionAttachment,
 }
 
-/// The ports a fork reaches.
-struct ForkPorts<S, E, C, I>
-where
-    S: SessionStore + 'static,
-    E: RunExecutor + 'static,
-    C: Clock + 'static,
-    I: IdSource + 'static,
-{
-    controller: Arc<RunController<S, E, C, I>>,
-    lifecycle: Option<Arc<dyn LifecycleOperations>>,
-    roots: Arc<dyn RootResolver>,
-    ids: Arc<dyn IdSource>,
-    mcp_admitter: Arc<dyn McpSessionAdmitter>,
-    controls: Option<Arc<dyn SessionControls>>,
-    confinement: Option<Arc<dyn SessionConfinementAdmission>>,
-    sessions: Sessions,
-    unadmitted: UnadmittedSessions,
-}
-
-impl<S, E, C, I> ForkPorts<S, E, C, I>
+impl<S, E, C, I> DurableBackend<S, E, C, I>
 where
     S: SessionStore + 'static,
     E: RunExecutor + 'static,
@@ -70,48 +51,42 @@ where
 {
     /// Create the fork, admit it and open it on this connection. Every
     /// refusal after the child exists takes the child back.
-    async fn fork(self, inputs: ForkInputs, cx: &ConnectionTo<Client>) -> Result<Forked, Error> {
-        let Self {
-            controller,
-            lifecycle,
-            roots,
-            ids,
-            mcp_admitter,
-            controls,
-            confinement,
-            sessions,
-            unadmitted,
-        } = self;
-        if !inputs.additional_directories.is_empty() && confinement.is_none() {
+    async fn fork(&self, inputs: ForkInputs, cx: &ConnectionTo<Client>) -> Result<Forked, Error> {
+        if !inputs.additional_directories.is_empty() && self.confinement.is_none() {
             return Err(
                 Error::invalid_params().data("this agent does not support additionalDirectories")
             );
         }
-        let Some(lifecycle) = &lifecycle else {
+        let Some(lifecycle) = &self.lifecycle else {
             return Err(Error::method_not_found());
         };
         let mut source = parse_session(&inputs.source)?;
-        unadmitted.refuse(source)?;
+        self.unadmitted.refuse(source)?;
         if inputs.v2 {
-            refuse_child_session(controller.as_ref(), source).await?;
+            refuse_child_session(self.controller.as_ref(), source).await?;
             source = bound_session(lifecycle.as_ref(), source);
         }
-        if inputs.prompt.is_some() && confinement.is_none() {
+        if inputs.prompt.is_some() && self.confinement.is_none() {
             return Err(Error::invalid_params().data("systemPrompt is not supported by this agent"));
         }
-        let root = roots.resolve(&inputs.cwd).map_err(refused_params)?;
+        let root = self.roots.resolve(&inputs.cwd).map_err(refused_params)?;
         lifecycle
             .resume(source, root.as_path())
             .await
             .map_err(|error| lifecycle_error(&error))?;
-        let read_only_dir =
-            admit_read_directory(confinement.as_ref(), &root, &inputs.additional_directories)?;
+        let read_only_dir = admit_read_directory(
+            self.confinement.as_ref(),
+            &root,
+            &inputs.additional_directories,
+        )?;
         validate_mcp_servers(&inputs.mcp_servers).map_err(refused_params)?;
         let at_message = match ego_acp::ns::get(inputs.meta.as_ref(), AT_MESSAGE_ID) {
             Some(value) => Some(
                 serde_json::from_value::<ItemId>(value.clone()).map_err(|_| {
-                    Error::invalid_params()
-                        .data("_meta[it.straus.ego/atMessageId] must be a message UUID")
+                    Error::invalid_params().data(format!(
+                        "{} must be a message UUID",
+                        ego_acp::ns::field(AT_MESSAGE_ID)
+                    ))
                 })?,
             ),
             None => None,
@@ -119,7 +94,7 @@ where
         // Hidden before the fork publishes it, so no list or load can see the
         // child between publication and admission.
         let child = SessionId::new();
-        let hidden = unadmitted.hold(child);
+        let hidden = self.unadmitted.hold(child);
         // v2 forks a busy source at its last completed turn rather than
         // refusing it as busy; v1 keeps its frozen refusal.
         let forked = match at_message {
@@ -139,9 +114,9 @@ where
         // so the child exists first. An MCP refusal takes it back rather than
         // leaving an unexplained fork.
         if let Err(error) = restore_session_profiles(
-            controller.as_ref(),
+            self.controller.as_ref(),
             lifecycle.as_ref(),
-            confinement.as_ref(),
+            self.confinement.as_ref(),
             source,
             child,
             &root,
@@ -151,55 +126,42 @@ where
             return Err(hidden.discard(Some(lifecycle.as_ref()), error).await);
         }
         // The client's system prompt replaces the one the source carried.
-        if let Some(options) = inputs.prompt
-            && let Some(admission) = &confinement
-            && let Err(error) = admission.configure_prompt(child, options)
-        {
-            return Err(hidden
-                .discard(Some(lifecycle.as_ref()), control_error(&error))
-                .await);
+        if let Err(error) = self.configure_open_prompt(
+            child,
+            inputs.prompt,
+            "systemPrompt is not supported by this agent",
+        ) {
+            return Err(hidden.discard(Some(lifecycle.as_ref()), error).await);
         }
-        if let Some(directory) = &read_only_dir
-            && let Some(admission) = &confinement
-            && let Err(error) = admission.configure_read_directory(child, &root, directory)
+        let prepared = match self
+            .prepare_open(
+                child,
+                OpenRoot {
+                    root,
+                    read_only: read_only_dir,
+                },
+                inputs.mcp_servers,
+                // v2 reads no ego MCP metadata here.
+                if inputs.v2 {
+                    None
+                } else {
+                    inputs.meta.as_ref()
+                },
+                false,
+                false,
+                cx,
+            )
+            .await
         {
-            return Err(hidden
-                .discard(Some(lifecycle.as_ref()), control_error(&error))
-                .await);
-        }
-        let admitted = match initialize_confinement(confinement.as_ref(), child, &root).await {
-            Ok(()) => {
-                admit_session_mcp(
-                    mcp_admitter.as_ref(),
-                    inputs.mcp_servers,
-                    cx.clone(),
-                    controls.as_ref(),
-                    confinement.as_ref(),
-                    child,
-                    &root,
-                    // v2 `session/new` reads no ego `_meta` for MCP either.
-                    if inputs.v2 {
-                        None
-                    } else {
-                        inputs.meta.as_ref()
-                    },
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        let mcp = match admitted {
-            Ok(mcp) => mcp,
+            Ok(prepared) => prepared,
             Err(error) => return Err(hidden.discard(Some(lifecycle.as_ref()), error).await),
         };
         let id = v1::SessionId::new(child.to_string());
-        let _ = sessions.open(
+        let _ = prepared.open(
+            &self.sessions,
             id.clone(),
-            root,
-            Some(RequestId::from_uuid(ids.next_uuid())),
+            Some(RequestId::from_uuid(self.ids.next_uuid())),
             None,
-            mcp,
-            Arc::new(AtomicBool::new(false)),
         );
         drop(hidden);
         Ok(Forked {
@@ -227,22 +189,8 @@ where
             .session_fork
     }
 
-    fn fork_ports(&self) -> ForkPorts<S, E, C, I> {
-        ForkPorts {
-            controller: Arc::clone(&self.controller),
-            lifecycle: self.lifecycle.clone(),
-            roots: Arc::clone(&self.roots),
-            ids: Arc::clone(&self.ids),
-            mcp_admitter: Arc::clone(&self.mcp_admitter),
-            controls: self.controls.clone(),
-            confinement: self.confinement.clone(),
-            sessions: self.sessions.clone(),
-            unadmitted: self.unadmitted.clone(),
-        }
-    }
-
     pub(super) fn fork_session_v1(
-        &self,
+        self: &Arc<Self>,
         request: v1::ForkSessionRequest,
         responder: Responder<v1::ForkSessionResponse>,
         cx: ConnectionTo<Client>,
@@ -252,13 +200,7 @@ where
                 async move { responder.respond_with_error(Error::method_not_found()) },
             );
         }
-        let ports = self.fork_ports();
-        let lifecycle = self.lifecycle.clone();
-        let controls = self.controls.clone();
-        let confinement = self.confinement.clone();
-        let notices = self.notices.clone();
-        let sessions = self.sessions.clone();
-        let prompt_handler = Arc::clone(&self.prompt_handler);
+        let backend = Arc::clone(self);
         Box::pin(async move {
             let dispatcher = cx.clone();
             dispatcher.spawn(async move {
@@ -271,7 +213,7 @@ where
                     prompt: None,
                     v2: false,
                 };
-                let forked = match ports.fork(inputs, &cx).await {
+                let forked = match backend.fork(inputs, &cx).await {
                     Ok(forked) => forked,
                     Err(error) => return responder.respond_with_error(error),
                 };
@@ -282,22 +224,16 @@ where
                 // message.
                 responder.respond(
                     v1::ForkSessionResponse::new(forked.id.clone()).config_options(config_options(
-                        controls.as_ref(),
-                        confinement.as_ref(),
+                        backend.controls.as_ref(),
+                        backend.confinement.as_ref(),
                         forked.child,
                     )),
                 )?;
-                notices.register(
-                    forked.id.clone(),
-                    cx.clone(),
-                    sessions.clone(),
-                    Arc::clone(&prompt_handler),
-                );
                 emit_info(
                     &cx,
                     &forked.id,
                     &forked.attachment.meta,
-                    lifecycle.as_deref(),
+                    backend.lifecycle.as_deref(),
                 )
             })
         })
@@ -308,8 +244,8 @@ where
     /// since v2 has no standard client capability for it. The inputs are
     /// v2 `session/new`'s; `_meta["it.straus.ego/atMessageId"]` stops the
     /// fork at a message, as on v1.
-    pub(super) fn fork_session_v2_durable(
-        &self,
+    pub(super) fn fork_session_v2(
+        self: &Arc<Self>,
         request: agent_client_protocol_schema::v2::ForkSessionRequest,
         responder: Responder<agent_client_protocol_schema::v2::ForkSessionResponse>,
         cx: ConnectionTo<Client>,
@@ -320,10 +256,7 @@ where
                 async move { responder.respond_with_error(Error::method_not_found()) },
             );
         }
-        let ports = self.fork_ports();
-        let controls = self.controls.clone();
-        let confinement = self.confinement.clone();
-        let notices = self.notices.clone();
+        let backend = Arc::clone(self);
         Box::pin(async move {
             let dispatcher = cx.clone();
             dispatcher.spawn(async move {
@@ -349,19 +282,21 @@ where
                     prompt,
                     v2: true,
                 };
-                let forked = match ports.fork(inputs, &cx).await {
+                let forked = match backend.fork(inputs, &cx).await {
                     Ok(forked) => forked,
                     Err(error) => return responder.respond_with_error(error),
                 };
-                let options = config_options(controls.as_ref(), confinement.as_ref(), forked.child)
-                    .map(config_options_v2)
-                    .unwrap_or_default();
-                responder
-                    .respond(
-                        v2::ForkSessionResponse::new(v2::SessionId::new(forked.id.0.clone()))
-                            .config_options(options),
-                    )
-                    .map(|()| notices.register_v2(forked.id, cx))
+                let options = config_options(
+                    backend.controls.as_ref(),
+                    backend.confinement.as_ref(),
+                    forked.child,
+                )
+                .map(config_options_v2)
+                .unwrap_or_default();
+                responder.respond(
+                    v2::ForkSessionResponse::new(v2::SessionId::new(forked.id.0.clone()))
+                        .config_options(options),
+                )
             })
         })
     }

@@ -1,10 +1,11 @@
 //! Cross-consumer and attachment races for refused ACP sessions (#261-93fb).
 
+use crate::fixed_clock::FixedClock;
+
 use std::path::Path;
 use std::sync::Arc;
 
 use ego_core::event::id::SessionId;
-use ego_core::event::time::{Clock, Timestamp};
 use ego_core::run::RequestId;
 use ego_core::session_lifecycle::{
     ActivityFuture, CloseFuture, ClosedSession, HoldSignalFuture, LifecycleError, SessionActivity,
@@ -13,13 +14,7 @@ use ego_core::session_lifecycle::{
 use ego_core::store::session_store::SessionStore;
 use ego_tools::store::{JsonlStore, OsIo};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(1000)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(1000);
 
 struct Runs {
     quarantine_during_activity: Option<Arc<JsonlStore>>,
@@ -57,7 +52,7 @@ fn lifecycle(store: Arc<JsonlStore>) -> SessionLifecycle<JsonlStore> {
         Arc::new(Runs {
             quarantine_during_activity: None,
         }),
-        Arc::new(FixedClock),
+        Arc::new(CLOCK),
     )
 }
 
@@ -129,7 +124,7 @@ async fn attachment_case(replay: bool) {
             Arc::new(Runs {
                 quarantine_during_activity: Some(other_connection.clone()),
             }),
-            Arc::new(FixedClock),
+            Arc::new(CLOCK),
         );
         let result = if replay {
             sessions.load(id, dir.path()).await

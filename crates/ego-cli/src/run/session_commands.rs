@@ -29,6 +29,7 @@ use ego_core::state::SessionState;
 use ego_core::store::run_artifact::{ArtifactPublication, PublishedRunArtifact, RunArtifactStore};
 use ego_core::store::session_store::{SessionEntry, SessionMeta};
 use ego_tools::clock::SystemClock;
+use ego_tools::store::EntryCursor;
 use ego_tools::store::{AtomicReplacePublication, JsonlStore, OsIo, StoreIo};
 use serde_json::Value;
 
@@ -96,8 +97,8 @@ pub(super) fn exported(args: &ExportArgs) -> Result<String, RunTermination> {
     let store = export_store(args)?;
 
     if args.format == ExportFormat::Transcript {
-        return transcript_snapshot(&store, args.source, args.after.unwrap_or(0), true)
-            .map(|(bytes, _)| bytes);
+        return transcript_snapshot(&store, args.source, args.after.unwrap_or(0), true, None)
+            .map(|(bytes, _, _)| bytes);
     }
 
     if args.sanitize {
@@ -169,14 +170,20 @@ fn transcript_snapshot(
     session: SessionId,
     after: u64,
     header: bool,
-) -> Result<(String, u64), RunTermination> {
+    resume: Option<EntryCursor>,
+) -> Result<(String, u64, EntryCursor), RunTermination> {
     #[cfg(test)]
     follow_tests::REPLAYS.with(|count| count.set(count.get() + 1));
-    let entries = ReplaySource::entries(store, &session)
-        .map_err(local_replay_error)?
-        .ok_or_else(|| RunTermination::Failed {
-            message: format!("session {session} is missing"),
-        })?;
+    // A suffix read that fails is read again whole: the log may have been replaced.
+    let can_retry = resume.is_some();
+    let (entries, resume) = match store.entries_after(&session, resume) {
+        Err(_) if can_retry => store.entries_after(&session, None),
+        result => result,
+    }
+    .map_err(local_replay_error)?
+    .ok_or_else(|| RunTermination::Failed {
+        message: format!("session {session} is missing"),
+    })?;
     let mut rendered = String::new();
     if header {
         let lineage = ReplaySource::lineage(store, &session).map_err(local_replay_error)?;
@@ -198,11 +205,12 @@ fn transcript_snapshot(
             }
         }
     }
-    Ok((rendered, cursor))
+    Ok((rendered, cursor, resume))
 }
 
 struct TranscriptFollow {
     cursor: u64,
+    resume: Option<EntryCursor>,
     header: bool,
     revision: Option<ego_tools::store::FileRevision>,
 }
@@ -211,6 +219,7 @@ impl TranscriptFollow {
     fn new(after: u64) -> Self {
         Self {
             cursor: after,
+            resume: None,
             header: true,
             revision: None,
         }
@@ -229,11 +238,18 @@ impl TranscriptFollow {
         if revision.is_some() && revision == self.revision {
             return Ok(String::new());
         }
-        let (bytes, next) = transcript_snapshot(store, session, self.cursor, self.header)?;
+        let (bytes, next, resume) = transcript_snapshot(
+            store,
+            session,
+            self.cursor,
+            self.header,
+            self.resume.clone(),
+        )?;
         // Save the pre-read signature: a concurrent append will differ on the
         // next poll, even if it raced this coherent prefix read.
         self.revision = revision;
         self.cursor = next;
+        self.resume = Some(resume);
         self.header = false;
         Ok(bytes)
     }
@@ -948,6 +964,74 @@ mod follow_tests {
         assert!(follow.snapshot(&store, id).is_err());
         std::fs::remove_file(log).unwrap();
         assert!(follow.snapshot(&store, id).is_err());
+    }
+
+    #[test]
+    fn follow_rejects_replaced_logs_even_without_shrinkage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(home.path(), "/workspace", Box::new(OsIo));
+        let id = SessionId::new();
+        let mut seq = Seq::ZERO;
+        append(&store, id, seq.next(), "first");
+        let mut follow = TranscriptFollow::new(0);
+        assert!(!follow.snapshot(&store, id).unwrap().is_empty());
+        let log = home.path().join(id.to_string()).join("events.jsonl");
+        let length = std::fs::metadata(&log).unwrap().len() as usize;
+        let replacement = log.with_extension("replacement");
+        std::fs::write(&replacement, vec![b'x'; length]).unwrap();
+        std::fs::rename(replacement, log).unwrap();
+        assert!(follow.snapshot(&store, id).is_err());
+    }
+
+    // Catches: a changed follow poll decodes the whole journal again.
+    #[test]
+    fn a_changed_poll_decodes_only_the_appended_suffix() {
+        let home = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(home.path(), "/workspace", Box::new(OsIo));
+        let id = SessionId::new();
+        let mut seq = Seq::ZERO;
+        for text in ["one", "two", "three"] {
+            append(&store, id, seq.next(), text);
+        }
+        let mut follow = TranscriptFollow::new(0);
+        assert!(follow.snapshot(&store, id).unwrap().contains("three"));
+        append(&store, id, seq.next(), "four");
+
+        // Break the already consumed header in place, keeping the cursor and
+        // file identity intact. A whole-log read would reject this header.
+        use std::io::Write as _;
+        let log = home.path().join(id.to_string()).join("events.jsonl");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(log)
+            .unwrap()
+            .write_all(b"!")
+            .unwrap();
+        let suffix = follow.snapshot(&store, id).unwrap();
+        assert_eq!(suffix.lines().count(), 1);
+        assert!(suffix.contains("four"));
+    }
+
+    // Catches: a changed follow poll decodes the whole journal again.
+    #[test]
+    fn entries_after_cursor_advances_without_replaying_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(home.path(), "/workspace", Box::new(OsIo));
+        let id = SessionId::new();
+        let mut seq = Seq::ZERO;
+        for text in ["one", "two", "three"] {
+            append(&store, id, seq.next(), text);
+        }
+        let (all, cursor) = store.entries_after(&id, None).unwrap().unwrap();
+        append(&store, id, seq.next(), "four");
+        let (suffix, next) = store.entries_after(&id, Some(cursor)).unwrap().unwrap();
+        assert_eq!((all.len(), suffix.len()), (3, 1));
+        let (none, again) = store
+            .entries_after(&id, Some(next.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(again, next);
     }
 
     // Catches: idle export --follow replays the growing log every 250 ms.

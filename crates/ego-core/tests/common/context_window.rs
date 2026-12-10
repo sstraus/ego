@@ -35,7 +35,7 @@ fn run_window(
         "continue",
         source,
         TurnConfig {
-            cache: CacheRetention::Short,
+            cache: Some(CacheRetention::Short),
             system: None,
             identity: None,
             token_ceiling: None,
@@ -142,7 +142,7 @@ fn pressure_run(input: u64, percent: u8) -> (ExitReason, usize, Option<u64>) {
         "continue",
         source,
         TurnConfig {
-            cache: CacheRetention::Short,
+            cache: Some(CacheRetention::Short),
             system: None,
             identity: None,
             token_ceiling: None,
@@ -205,7 +205,7 @@ fn compaction_pressure_follows_the_configured_threshold() {
     assert!(at(1, 10));
 }
 
-// ---- Blocked session a16e5f9b (docs/internals/2026-11-26-blocked-session-context-overflow.md) ----
+// ---- Blocked session a16e5f9b (internals/2026-11-26-blocked-session-context-overflow.md) ----
 
 fn varied(len: usize) -> String {
     (0..len)
@@ -215,7 +215,7 @@ fn varied(len: usize) -> String {
 
 fn flood_config(retry: u32) -> TurnConfig {
     TurnConfig {
-        cache: CacheRetention::Short,
+        cache: Some(CacheRetention::Short),
         system: None,
         identity: None,
         token_ceiling: None,
@@ -285,10 +285,19 @@ fn degenerate_argument_flood_aborts_generation_retries_and_is_never_stored() {
             &trace,
         );
         let fx = Fixture::new(vec![]);
-        let (exit, _, _) = run_scripted(&fx, SessionState::default(), "go", source, flood_config(1));
-        assert_eq!(exit, ExitReason::Completed, "the flood is a retryable failure");
+        let (exit, _, _) =
+            run_scripted(&fx, SessionState::default(), "go", source, flood_config(1));
+        assert_eq!(
+            exit,
+            ExitReason::Completed,
+            "the flood is a retryable failure"
+        );
         assert_eq!(trace.requests.lock().unwrap().len(), 2);
-        assert_eq!(largest_journaled_args(&fx.store.events()), 0, "flood stored");
+        assert_eq!(
+            largest_journaled_args(&fx.store.events()),
+            0,
+            "flood stored"
+        );
         assert!(request_bytes(&trace, 1) < 20_000, "flood replayed");
     }
     // Adjacent: no retry budget -> the turn ends and still stores nothing.
@@ -301,7 +310,8 @@ fn degenerate_argument_flood_aborts_generation_retries_and_is_never_stored() {
         &trace,
     );
     let fx = Fixture::new(vec![]);
-    let (exit, _, state) = run_scripted(&fx, SessionState::default(), "go", source, flood_config(0));
+    let (exit, _, state) =
+        run_scripted(&fx, SessionState::default(), "go", source, flood_config(0));
     assert_ne!(exit, ExitReason::Completed);
     assert_eq!(largest_journaled_args(&fx.store.events()), 0);
     assert!(state.items.values().all(|item| item.args.len() < 1_000));
@@ -310,7 +320,10 @@ fn degenerate_argument_flood_aborts_generation_retries_and_is_never_stored() {
     let source = scripted_profiles(
         vec![
             vec![
-                call("big", format!("{{\"path\":\"/ws/a\",\"pad\":\"{}\"}}", varied(100_000))),
+                call(
+                    "big",
+                    format!("{{\"path\":\"/ws/a\",\"pad\":\"{}\"}}", varied(100_000)),
+                ),
                 AiEvent::Stop(StopReason::ToolUse),
             ],
             vec![AiEvent::Stop(StopReason::Stop)],
@@ -346,7 +359,11 @@ fn interrupted_call_arguments_replay_bounded_with_marker() {
     let source = scripted_profiles(vec![vec![AiEvent::Stop(StopReason::Stop)]], &next);
     let fx2 = Fixture::new(vec![]);
     let _ = run_scripted(&fx2, state, "next", source, flood_config(0));
-    assert!(request_bytes(&next, 0) < 20_000, "{}", request_bytes(&next, 0));
+    assert!(
+        request_bytes(&next, 0) < 20_000,
+        "{}",
+        request_bytes(&next, 0)
+    );
     let rendered = serde_json::to_string(&next.requests.lock().unwrap()[0].messages).unwrap();
     assert!(rendered.contains("ego_truncated_arguments"));
     assert!(rendered.contains(&format!("original_bytes\\\":{}", huge.len())));
@@ -391,7 +408,8 @@ fn projected_request_size_is_checked_before_sending() {
         let fx = Fixture::new(vec![]);
         let mut state = SessionState::default();
         state.context = measured(used);
-        let (exit, _, _) = run_scripted_mode(&fx, state, prompt, source, flood_config(0), automatic);
+        let (exit, _, _) =
+            run_scripted_mode(&fx, state, prompt, source, flood_config(0), automatic);
         let sent = trace.requests.lock().unwrap().len();
         (exit, sent, fx.store.events())
     };

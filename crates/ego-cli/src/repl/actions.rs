@@ -196,9 +196,6 @@ impl ActionSelection {
     pub fn id(&self) -> ActionId {
         self.id
     }
-    pub fn displayed_availability(&self) -> Availability {
-        self.displayed
-    }
 }
 
 /// Everything a local handler needs from the routing layer.
@@ -220,109 +217,6 @@ pub enum LocalActionOutcome {
 pub trait ActionSink {
     fn invoke(&mut self, action: LocalAction) -> LocalActionOutcome;
 }
-
-/// An adapter that lets a controller retain its identity while the composite
-/// owns the callable action port.
-pub struct SharedActionSink<T> {
-    inner: Arc<Mutex<T>>,
-}
-
-impl<T> SharedActionSink<T> {
-    pub fn new(inner: Arc<Mutex<T>>) -> Self {
-        Self { inner }
-    }
-
-    pub fn inner(&self) -> Arc<Mutex<T>> {
-        Arc::clone(&self.inner)
-    }
-}
-
-impl<T: ActionSink> ActionSink for SharedActionSink<T> {
-    fn invoke(&mut self, action: LocalAction) -> LocalActionOutcome {
-        self.inner
-            .lock()
-            .expect("shared action sink lock")
-            .invoke(action)
-    }
-}
-
-/// The one process-local dispatcher for independently owned local actions.
-///
-/// Each stable action ID has at most one handler. Missing routes refuse by
-/// name instead of silently treating an enabled registration as completed.
-pub struct CompositeActionSink {
-    routes: HashMap<ActionId, Box<dyn ActionSink + Send>>,
-}
-
-impl CompositeActionSink {
-    pub fn new() -> Self {
-        Self {
-            routes: HashMap::new(),
-        }
-    }
-
-    pub fn register(
-        &mut self,
-        id: ActionId,
-        sink: Box<dyn ActionSink + Send>,
-    ) -> Result<(), CompositeActionSinkError> {
-        if self.routes.contains_key(&id) {
-            return Err(CompositeActionSinkError::Duplicate(id));
-        }
-        self.routes.insert(id, sink);
-        Ok(())
-    }
-
-    pub fn handles(&self, id: ActionId) -> bool {
-        self.routes.contains_key(&id)
-    }
-
-    pub fn validate_for(&self, registry: &ActionRegistry) -> Result<(), CompositeActionSinkError> {
-        for registration in registry.iter() {
-            if registry.availability(registration.id()) == Availability::Enabled
-                && registry.kind(registration.id()) == ActionKind::Local
-                && !self.handles(registration.id())
-            {
-                return Err(CompositeActionSinkError::Missing(registration.id()));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Default for CompositeActionSink {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ActionSink for CompositeActionSink {
-    fn invoke(&mut self, action: LocalAction) -> LocalActionOutcome {
-        match self.routes.get_mut(&action.id) {
-            Some(sink) => sink.invoke(action),
-            None => LocalActionOutcome::Refused {
-                reason: "the local action handler is not installed",
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompositeActionSinkError {
-    Duplicate(ActionId),
-    Missing(ActionId),
-}
-
-impl std::fmt::Display for CompositeActionSinkError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate(id) => write!(formatter, "action handler for {id:?} is duplicated"),
-            Self::Missing(id) => write!(formatter, "action handler for {id:?} is missing"),
-        }
-    }
-}
-
-impl std::error::Error for CompositeActionSinkError {}
 
 /// A prompt-producing action is data for the existing interactive ingress.
 /// It is deliberately not a queue and cannot acknowledge durability itself.
@@ -430,6 +324,7 @@ impl ActionRegistration {
     pub fn shortcuts(&self) -> &[char] {
         &self.shortcuts
     }
+    #[cfg(feature = "test-support")]
     pub fn disabled_reason(&self) -> Option<&'static str> {
         match self.availability {
             Availability::Disabled { owner } => Some(owner),
@@ -716,6 +611,7 @@ impl ActionRegistry {
             .find(|a| a.aliases.contains(&alias))
             .map(|a| a.id)
     }
+    #[cfg(feature = "test-support")]
     pub fn resolve_shortcut(&self, shortcut: char) -> Option<ActionId> {
         self.resolve_key(KeyEvent::new(KeyCode::Char(shortcut), KeyModifiers::ALT))
     }
@@ -995,6 +891,7 @@ impl ActionRegistry {
                 displayed: availability,
             })
     }
+    #[cfg(feature = "test-support")]
     pub fn with_availability(mut self, id: ActionId, availability: Availability) -> Self {
         let action = self
             .registrations

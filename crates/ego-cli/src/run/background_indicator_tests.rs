@@ -5,15 +5,7 @@ use ego_core::event::id::DetachedExecId;
 use ego_core::permit::{EnvPolicy, SpawnSpec};
 
 #[cfg(unix)]
-#[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
-
-#[cfg(unix)]
-impl Diagnostics for Notes {
-    fn note(&self, message: &str) {
-        self.0.lock().unwrap().push(message.to_owned());
-    }
-}
+use crate::diagnostics::RecordedNotes as Notes;
 
 // Catches: counting launched/completed jobs instead of live ownership, emitting
 // human text into structured output, or consuming the normal completion delivery.

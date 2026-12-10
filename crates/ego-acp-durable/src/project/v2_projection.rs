@@ -13,25 +13,6 @@ use super::*;
 use ego_acp::errors::{KIND_CONTEXT_OVERFLOW, TURN_FAILED};
 use ego_core::run::RunSettlement;
 
-/// The stop reason a paused turn ends with: waiting for `_it.straus.ego/resume`, not
-/// over. ACP has no standard value for it, so it is ego's extension value.
-pub const PAUSED_STOP_REASON: &str = "_it.straus.ego/paused";
-
-/// The `error.data.kind` of a turn that ended because of `exit`, or `None`
-/// when `exit` is not a failure.
-pub fn turn_failure_kind(exit: ExitReason) -> Option<&'static str> {
-    match exit {
-        ExitReason::Completed | ExitReason::Cancelled(_) | ExitReason::Paused => None,
-        ExitReason::Budget => Some("budget"),
-        ExitReason::Guard => Some("guard"),
-        ExitReason::Provider => Some("provider"),
-        ExitReason::ContextOverflow => Some(KIND_CONTEXT_OVERFLOW),
-        ExitReason::Internal => Some("internal"),
-        ExitReason::Usage => Some("usage"),
-        ExitReason::PermissionRequired => Some("permission"),
-    }
-}
-
 /// The `state_update` a settled v2 turn ends with.
 ///
 /// - `settlement` is the run's terminal state;
@@ -64,10 +45,9 @@ pub fn idle_v2(
             ),
         )
     };
-    let exit_kind = exit.and_then(turn_failure_kind);
     let stop_reason = match settlement {
         Some(RunSettlement::Paused) => v2::StopReason::Other(v2::OtherStopReason::new(
-            PAUSED_STOP_REASON,
+            ego_acp::ns::PAUSED,
             IndexMap::new(),
         )),
         Some(RunSettlement::Cancelled { .. } | RunSettlement::CancelledBeforeStart) => {
@@ -76,140 +56,11 @@ pub fn idle_v2(
         Some(RunSettlement::PermissionRequired { .. }) if cancel_requested => {
             v2::StopReason::Cancelled
         }
-        Some(RunSettlement::PermissionRequired { .. }) => failed("permission"),
-        Some(RunSettlement::Completed) => match exit_kind {
-            Some(kind) => failed(kind),
-            None => v2::StopReason::EndTurn,
-        },
-        Some(RunSettlement::ContextOverflow) => failed(KIND_CONTEXT_OVERFLOW),
-        Some(RunSettlement::Interrupted { .. }) => failed(exit_kind.unwrap_or("internal")),
-        Some(RunSettlement::Uncertain { .. }) => failed("uncertain"),
-        None => failed("internal"),
+        // Without a settlement, v2 reports a missing run outcome even if an exit was seen.
+        _ => failure_kind(settlement, settlement.and(exit))
+            .map_or_else(|| v2::StopReason::EndTurn, failed),
     };
     v2::StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(stop_reason))
-}
-
-/// The custom session update that carries one durable card during a v2
-/// replay, for a client that opted in with `it.straus.ego/cardReplay`.
-pub const CARD_UPDATE: &str = "_it.straus.ego/card";
-
-/// The `_meta` capability a v2 client declares to receive durable cards in a
-/// replay.
-pub const CARD_REPLAY_CAPABILITY: &str = "it.straus.ego/cardReplay";
-
-fn card_v2(id: String, text: &str, severity: &str) -> v2::SessionUpdate {
-    v2::SessionUpdate::Other(v2::OtherSessionUpdate::new(
-        CARD_UPDATE,
-        IndexMap::from_iter([
-            ("id".to_owned(), serde_json::json!(id)),
-            ("text".to_owned(), serde_json::json!(text)),
-            ("severity".to_owned(), serde_json::json!(severity)),
-            ("action".to_owned(), serde_json::Value::Null),
-        ]),
-    ))
-}
-
-/// The history a v2 `session/resume` with `replayFrom: start` replays: the
-/// messages, thoughts and tool calls the frames record, in order.
-///
-/// Standard `notice` updates are live only and never replayed. The durable
-/// cards a v1 load shows as notices (a failed turn's diagnostic, a cost
-/// anomaly) are replayed as [`CARD_UPDATE`] when `cards` is set, and dropped
-/// otherwise. Child lifecycle facts are not transcript.
-pub fn project_replay_v2(frames: &[ReplayFrame], cards: bool) -> Vec<v2::SessionUpdate> {
-    prime_replayed_chunks(project_replay_frames_v2(frames, cards))
-}
-
-/// Put the whole-entity update with the chunked field emptied before the
-/// first replayed chunk of each entity, as `session-setup.mdx` (Replay
-/// contents) requires: a client may still hold content under that id, and
-/// chunks only append.
-fn prime_replayed_chunks(updates: Vec<v2::SessionUpdate>) -> Vec<v2::SessionUpdate> {
-    let mut primed = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(updates.len());
-    for update in updates {
-        let primer = match &update {
-            v2::SessionUpdate::AgentMessageChunk(chunk) => primed
-                .insert(("agent_message", chunk.message_id.0.to_string()))
-                .then(|| {
-                    v2::SessionUpdate::AgentMessage(
-                        v2::AgentMessage::new(chunk.message_id.clone()).content(Vec::new()),
-                    )
-                }),
-            v2::SessionUpdate::AgentThoughtChunk(chunk) => primed
-                .insert(("agent_thought", chunk.message_id.0.to_string()))
-                .then(|| {
-                    v2::SessionUpdate::AgentThought(
-                        v2::AgentThought::new(chunk.message_id.clone()).content(Vec::new()),
-                    )
-                }),
-            v2::SessionUpdate::ToolCallContentChunk(chunk) => primed
-                .insert(("tool_call", chunk.tool_call_id.0.to_string()))
-                .then(|| {
-                    v2::SessionUpdate::ToolCallUpdate(
-                        v2::ToolCallUpdate::new(chunk.tool_call_id.clone()).content(Vec::new()),
-                    )
-                }),
-            _ => None,
-        };
-        out.extend(primer);
-        out.push(update);
-    }
-    out
-}
-
-fn project_replay_frames_v2(frames: &[ReplayFrame], cards: bool) -> Vec<v2::SessionUpdate> {
-    frames
-        .iter()
-        .enumerate()
-        .filter_map(|(position, frame)| {
-            match &frame.event {
-                PublicEvent::Error {
-                    turn,
-                    item,
-                    message,
-                    ..
-                } => cards.then(|| {
-                    card_v2(
-                        format!("replay-error-{turn:?}-{item:?}-{position}"),
-                        message,
-                        "error",
-                    )
-                }),
-                PublicEvent::CostAnomaly {
-                    turn,
-                    model,
-                    estimated_upper_bound,
-                    cause,
-                } => cards.then(|| {
-                    card_v2(
-                        format!("cost-anomaly-{turn:?}-{model}"),
-                        &ego_core::public::cost_anomaly_message(
-                            model,
-                            estimated_upper_bound.as_ref(),
-                            *cause,
-                        ),
-                        "warning",
-                    )
-                }),
-                PublicEvent::ChildLifecycle { .. } => None,
-                PublicEvent::PlanUpdated { .. } => Some(project_plan_v2(&frame.state.plan)),
-                PublicEvent::ItemCompleted {
-                    item,
-                    kind: ItemKind::UserMessage,
-                    text: Some(text),
-                    ..
-                } => Some(user_message_v2(*item, text, &frame.images)),
-                event => project_v2(event),
-            }
-            .map(|mut update| {
-                if frame.inherited {
-                    mark_inherited_v2(&mut update);
-                }
-                update
-            })
-        })
-        .collect()
 }
 
 /// The `state_update` a turn reports while it works.
@@ -237,18 +88,30 @@ pub fn project_acp_v2(
         return project_v2(event);
     }
     let (used, size) = usage_figures(state_after, caps)?;
+    Some(usage_snapshot_v2(used, size, state_after.monetary_cost()))
+}
+
+pub(crate) fn usage_snapshot_v2(used: u64, size: u64, cost: Option<&Money>) -> v2::SessionUpdate {
     let mut update = v2::UsageUpdate::new(used, size);
-    if let Some(total) = acp_visible_cost(state_after) {
+    if let Some(total) = cost {
         let (amount, currency) = acp_cost(total);
         update = update.cost(Some(v2::Cost::new(amount, currency)));
     }
-    Some(v2::SessionUpdate::UsageUpdate(update))
+    v2::SessionUpdate::UsageUpdate(update)
 }
 
 /// Project one `PublicEvent` onto ACP protocol v2's `SessionUpdate`.
 ///
 /// See the module doc comment for the events with no v2 counterpart and why.
 pub fn project_v2(event: &PublicEvent) -> Option<v2::SessionUpdate> {
+    project_v2_with_history(event, None, None)
+}
+
+pub(super) fn project_v2_with_history(
+    event: &PublicEvent,
+    root: Option<&std::path::Path>,
+    state: Option<&SessionState>,
+) -> Option<v2::SessionUpdate> {
     match event {
         PublicEvent::CostAnomaly {
             turn,
@@ -259,7 +122,6 @@ pub fn project_v2(event: &PublicEvent) -> Option<v2::SessionUpdate> {
             Some(&format!("cost-anomaly-{turn:?}-{model}")),
             &ego_core::public::cost_anomaly_message(model, estimated_upper_bound.as_ref(), *cause),
             v2::NoticeSeverity::Warning,
-            None,
         )),
 
         PublicEvent::ChildLifecycle { .. } => project_child_v2(event),
@@ -279,14 +141,12 @@ pub fn project_v2(event: &PublicEvent) -> Option<v2::SessionUpdate> {
             text,
             ..
         } => match kind {
-            ItemKind::Tool => Some(v2::SessionUpdate::ToolCallUpdate(
-                v2::ToolCallUpdate::new(item_id_string(*item))
-                    .name(name.clone()?)
-                    .title(name.clone()?)
-                    .kind(tool_kind_v2(name.as_deref()?))
-                    .status(v2::ToolCallStatus::Pending)
-                    .raw_input(tool_raw_input(text.as_deref().unwrap_or(""))),
-            )),
+            ItemKind::Tool => Some(v2::SessionUpdate::ToolCallUpdate(tool_started_v2(
+                *item,
+                &ToolStart::new(name.as_deref()?, text.as_deref().unwrap_or_default()),
+                root,
+                ToolProjection::History,
+            ))),
             ItemKind::UserMessage
             | ItemKind::AgentMessage
             | ItemKind::Reasoning
@@ -339,11 +199,20 @@ pub fn project_v2(event: &PublicEvent) -> Option<v2::SessionUpdate> {
             ItemKind::AgentMessage => Some(v2::SessionUpdate::AgentMessage(
                 v2::AgentMessage::new(item_id_string(*item)).content(vec![text.clone()?.into()]),
             )),
-            ItemKind::Tool => Some(v2::SessionUpdate::ToolCallUpdate(
-                v2::ToolCallUpdate::new(item_id_string(*item))
-                    .status(tool_status_v2(*ok))
-                    .content(vec![text.clone().unwrap_or_default().into()]),
-            )),
+            ItemKind::Tool => {
+                // Replay state retains the tool input after completion.
+                let start = state
+                    .and_then(|state| state.items.get(item))
+                    .and_then(|tool| Some(ToolStart::new(tool.tool_name.as_deref()?, &tool.args)));
+                Some(v2::SessionUpdate::ToolCallUpdate(tool_completed_v2(
+                    *item,
+                    *ok,
+                    text.as_deref(),
+                    start.as_ref(),
+                    root,
+                    ToolProjection::History,
+                )))
+            }
             ItemKind::Reasoning
             | ItemKind::Permission
             | ItemKind::Subagent

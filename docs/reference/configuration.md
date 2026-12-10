@@ -69,8 +69,14 @@ characters without control characters and cannot be blank.
 
 `--account N` with the target model provider overrides the saved default for that invocation. An unknown ID,
 a vendor mismatch or an ambiguous choice refuses rather than borrowing another
-account. An unselected single matching account can be resolved automatically;
-multiple matching accounts require an explicit selection. Plain resume retains
+account. An unselected single matching account can be resolved automatically.
+If several accounts match the model vendor and nothing selects one, ego uses the
+account with the lowest number shown by `ego auth status VENDOR`, in interactive
+and headless launches. A launch with an unknown vendor, or a vendor with an
+unnumbered matching account, stays ambiguous.
+Without a configured connection, a fresh interactive launch can reuse the
+last account explicitly selected at interactive startup for that provider.
+Plain resume retains
 the admitted identity instead of silently adopting a changed default. An explicit
 CLI resume model from another provider resolves an account for that provider.
 

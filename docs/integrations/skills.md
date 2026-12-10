@@ -28,7 +28,9 @@ fixed slash commands/aliases.
 
 `/skills` lists admitted skills and failures. `/skills diagnose` diagnoses;
 `/skills rescan` prepares a fresh catalogue at an idle boundary. `/NAME arguments`
-or `/skills invoke NAME arguments` invokes a user-visible skill. The model invokes
+or `/skills invoke NAME arguments` invokes a user-visible skill. While a turn
+runs, the command is queued like a prompt and runs as its own turn after the
+input queued before it (CLI.md §6.3). The model invokes
 the typed `Skill` operation; prose mentioning a slash command is not invocation.
 
 ## Safety review

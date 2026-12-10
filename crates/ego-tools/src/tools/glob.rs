@@ -24,14 +24,14 @@ pub struct GlobParams {
 
 /// Finds files by name. Holds `list` authority and no `read` authority, so it
 /// cannot read what it found even if it wanted to
-/// (`docs/internals/decisions/2026-08-21-reading-without-reading-everything.md` §1).
+/// (`docs/guides/sessions.md`).
 pub struct GlobTool;
 
 impl TypedTool for GlobTool {
     type Params = GlobParams;
 
     fn name(&self) -> &str {
-        "glob"
+        ego_core::tool_catalogue::GLOB.name
     }
 
     fn description(&self) -> &str {
@@ -86,7 +86,9 @@ impl TypedTool for GlobTool {
                 .map(|entry| entry.relative.display().to_string())
                 .collect();
 
-            let mut content = if names.is_empty() {
+            let mut content = if names.is_empty() && scan.truncated {
+                format!("search under {root} is incomplete; files matching {pattern} may exist")
+            } else if names.is_empty() {
                 format!("no files under {root} match {pattern}")
             } else {
                 names.join("\n")

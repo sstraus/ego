@@ -141,13 +141,7 @@ fn portable(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::http::HttpResponse;
-    use crate::wire::{
-        WireFormat, anthropic_messages::AnthropicMessages, gemini_interactions::GeminiInteractions,
-        github_copilot_completions::GithubCopilotCompletions, nous_portal::NousPortal,
-        ollama::Ollama, openai_codex_responses::OpenAiCodexResponses,
-        openai_completions::OpenAiCompletions, openai_responses::OpenAiResponses,
-        xai_responses::XaiResponses,
-    };
+    use crate::wire::contract_fixtures::{adapters, transcript};
     use ego_core::generator::types::{Message, Role, ThinkingLevel, ToolDescriptor};
     use futures::StreamExt;
 
@@ -168,108 +162,40 @@ mod tests {
             max_output_tokens: Some(1024),
             parallel_tool_calls: false,
         };
-        let adapters: [(&str, &dyn WireFormat, &str); 9] = [
-            (
-                "completions",
-                &OpenAiCompletions,
-                include_str!("../tests/goldens/chat_completions/stream/tool_calls.sse"),
-            ),
-            (
-                "responses",
-                &OpenAiResponses,
-                include_str!("../tests/goldens/profile/openai/stream/tool_calls.sse"),
-            ),
-            (
-                "subscription",
-                &OpenAiCodexResponses,
-                include_str!("../tests/goldens/profile/openai-codex/stream/tool_calls.sse"),
-            ),
-            (
-                "xai",
-                &XaiResponses,
-                include_str!("../tests/goldens/xai_responses_tool.sse"),
-            ),
-            (
-                "anthropic",
-                &AnthropicMessages,
-                include_str!("../tests/goldens/profile/anthropic/stream/tool_calls.sse"),
-            ),
-            (
-                "gemini",
-                &GeminiInteractions,
-                include_str!("../tests/goldens/profile/gemini/stream/tool_calls.sse"),
-            ),
-            (
-                "ollama",
-                &Ollama,
-                include_str!("../tests/goldens/ollama_tool_call.sse"),
-            ),
-            (
-                "nous",
-                &NousPortal,
-                include_str!("../tests/goldens/profile/nous/stream/tool_calls.sse"),
-            ),
-            (
-                "copilot",
-                &GithubCopilotCompletions,
-                include_str!("../tests/goldens/profile/github-copilot/stream/tool_calls.sse"),
-            ),
-        ];
-        fn rewrite(value: &mut serde_json::Value, name: Option<&str>) {
-            match value {
-                serde_json::Value::Object(fields) => {
-                    if fields.contains_key("name") {
-                        match name {
-                            Some(name) => {
-                                fields.insert("name".into(), name.into());
-                            }
-                            None => {
-                                fields.remove("name");
+        for (adapter, fixture) in adapters() {
+            for name in [None, Some(""), Some("ls")] {
+                let body = transcript(
+                    fixture,
+                    |value| {
+                        let serde_json::Value::Object(fields) = value else {
+                            return;
+                        };
+                        if fields.contains_key("name") {
+                            match name {
+                                Some(name) => {
+                                    fields.insert("name".into(), name.into());
+                                }
+                                None => {
+                                    fields.remove("name");
+                                }
                             }
                         }
-                    }
-                    for value in fields.values_mut() {
-                        rewrite(value, name);
-                    }
-                }
-                serde_json::Value::Array(values) => {
-                    for value in values {
-                        rewrite(value, name);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (adapter, wire, fixture) in adapters {
-            for name in [None, Some(""), Some("ls")] {
-                let transcript = fixture
-                    .lines()
-                    .map(|line| {
-                        let Some(data) = line.strip_prefix("data: ") else {
-                            return line.to_owned();
-                        };
-                        let Ok(mut data) = serde_json::from_str::<serde_json::Value>(data) else {
-                            return line.to_owned();
-                        };
-                        rewrite(&mut data, name);
-                        format!("data: {data}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n\n";
+                    },
+                    "",
+                );
                 let response = HttpResponse {
                     status: 200,
                     headers: Vec::new(),
-                    body: Box::pin(futures::stream::iter(vec![Ok(bytes::Bytes::from(
-                        transcript,
-                    ))])),
+                    body: Box::pin(futures::stream::iter(vec![Ok(bytes::Bytes::from(body))])),
                 };
                 let names = ToolNames::new(&request);
-                let events: Vec<_> = wire
+                let events: Vec<_> = adapter
+                    .wire
                     .decode(Ok(response), None)
                     .flat_map(|event| futures::stream::iter(names.restore(event)))
                     .collect()
                     .await;
+                let adapter = adapter.name;
                 assert!(
                     !events.iter().any(|event| matches!(
                         event,

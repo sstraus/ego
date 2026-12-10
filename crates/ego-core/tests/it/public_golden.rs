@@ -203,7 +203,7 @@ mod public_golden {
     }
 
     /// A realistic two-turn log of 24 events covering 20 of the 26
-    /// `EventKind` variants: `UserPrompt`, `AssistantDelta`,
+    /// `EventKind` variants: `UserPrompt`,
     /// `AssistantMessage` and `TurnCompleted` each appear more than once.
     /// The first turn covers every public item kind (message, tool,
     /// permission, subagent), a `UsageUpdated` (public, as `usage_delta` —
@@ -243,22 +243,6 @@ mod public_golden {
                     text: "list the files".to_string(),
                     images: Vec::new(),
                     queued_prompt: None,
-                },
-            ),
-            ev(
-                seq.next(),
-                turn1,
-                Some(item_assistant_1),
-                EventKind::AssistantDelta {
-                    text: "Sure".to_string(),
-                },
-            ),
-            ev(
-                seq.next(),
-                turn1,
-                Some(item_assistant_1),
-                EventKind::AssistantDelta {
-                    text: ", one sec".to_string(),
                 },
             ),
             ev(
@@ -346,7 +330,9 @@ mod public_golden {
                 EventKind::UsageUpdated {
                     usage: tokens(120, 900, 60, 45),
                     cost_delta: priced("0.0027"),
-                    attempt: None,
+                    attempt: ego_core::generator::attempt::AttemptRef::first(
+                        ego_core::event::id::GenerationId::new(),
+                    ),
                 },
             ),
             ev(
@@ -813,7 +799,7 @@ mod public_golden {
             Seq::default(),
             turn,
             None,
-            EventKind::AssistantDelta {
+            EventKind::AssistantMessage {
                 text: "orphaned".to_string(),
             },
         );
@@ -836,7 +822,9 @@ mod public_golden {
             EventKind::UsageUpdated {
                 usage: tokens(10, 0, 0, 5),
                 cost_delta: priced("0.001"),
-                attempt: None,
+                attempt: ego_core::generator::attempt::AttemptRef::first(
+                    ego_core::event::id::GenerationId::new(),
+                ),
             },
         );
         assert_eq!(
@@ -921,7 +909,9 @@ mod public_golden {
             EventKind::UsageUpdated {
                 usage: tokens(10, 0, 0, 5),
                 cost_delta: CostDelta::Unknown(UnknownCost::NoPricingQuote),
-                attempt: None,
+                attempt: ego_core::generator::attempt::AttemptRef::first(
+                    ego_core::event::id::GenerationId::new(),
+                ),
             },
         );
         assert_eq!(

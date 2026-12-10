@@ -37,7 +37,7 @@ fn prose_and_command_are_visible_while_exec_is_held() {
     input.write_all(b"run held command\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, 0, "release-898");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let live = screen_rows(&output, 40, 160).join("\n");
     assert!(
         live.contains("PROSE-BEFORE-898"),
@@ -54,7 +54,7 @@ fn prose_and_command_are_visible_while_exec_is_held() {
     ego.file("release-898", "release");
     until_normalized(&reader, &mut output, 0, "AFTER-898");
     until_prompt_from(&reader, &mut output, 0);
-    drain_until_quiet(&reader, &mut output);
+    until_screen_has(&reader, &mut output, (40, 160), "exit 0");
     let settled = screen_rows(&output, 40, 160).join("\n");
     assert!(
         settled.contains("exit 0"),
@@ -103,7 +103,7 @@ fn cancelled_held_command_has_no_stale_running_row() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, cancel_start, "Interrupted by user");
     until_idle_status_ready(&reader, &mut output, cancel_start);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let settled = screen_rows(&output, 40, 160).join("\n");
     assert_eq!(
         settled.matches("release-cancel-898").count(),

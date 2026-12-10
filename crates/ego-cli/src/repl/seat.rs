@@ -21,14 +21,11 @@ use reedline::{
 };
 
 use super::actions::{
-    ActionDispatch, ActionId, ActionRegistry, ActionSink, Availability, CompositeActionSink,
-    CompositeActionSinkError, Dispatch, InputOrigin, LocalAction, LocalActionOutcome,
-    SharedActionSink, SkillSurfaceAction,
+    ActionDispatch, ActionId, ActionRegistry, ActionSink, Availability, Dispatch, InputOrigin,
+    LocalAction, LocalActionOutcome, SkillSurfaceAction,
 };
 use super::keys::{Intercept, intercept};
-use super::policy_controls::{
-    PermissionInput, PermissionRuleApplication, PolicyControlController, PolicyControlRequest,
-};
+use super::policy_controls::{PermissionInput, PolicyApplicationOwner, PolicyControlRequest};
 use super::selector::{Selector, SelectorKey, SelectorKind, SelectorOption, SelectorValue};
 use super::status::{
     GitFacts, GitFactsSource, SeatFacts, SelectionFacts, StatusSegmentName, SurfaceSnapshot,
@@ -90,46 +87,6 @@ struct StatusBase {
 #[derive(Clone)]
 struct Actions {
     registry: Arc<ActionRegistry>,
-    sink: Arc<Mutex<CompositeActionSink>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum SurfaceActionEffect {
-    Mode,
-    Export,
-    Plan,
-    Yolo,
-    Permissions,
-    Compact,
-    Pin,
-    Unpin,
-    Refresh,
-    Fork,
-    Sessions,
-    Usage,
-    Context,
-    New,
-    Name,
-    Goal,
-    Help,
-    Clear,
-    Statusline,
-    Mcp,
-    Login,
-    Logout,
-    Tasks,
-    Side,
-    Tools,
-    Expand,
-    Skills,
-    Hooks,
-    Doctor,
-    Setup,
-    Init,
-    Config,
-    Quit,
-    Sleep,
-    Version,
 }
 
 #[derive(Clone)]
@@ -139,59 +96,29 @@ struct McpSurfaceActions {
     servers: Vec<(ego_core::config::McpServerName, bool)>,
 }
 
-struct SurfaceActionSink {
-    pending: Arc<Mutex<Option<SurfaceActionEffect>>>,
+struct SeatActionSink {
+    picker: Option<Arc<Mutex<ModelPicker>>>,
+    pending: Option<Arc<Mutex<Option<ActionId>>>>,
 }
 
-impl ActionSink for SurfaceActionSink {
+impl ActionSink for SeatActionSink {
     fn invoke(&mut self, action: LocalAction) -> LocalActionOutcome {
-        let effect = match action.id {
-            ActionId::Mode => SurfaceActionEffect::Mode,
-            ActionId::Plan => SurfaceActionEffect::Plan,
-            ActionId::Yolo => SurfaceActionEffect::Yolo,
-            ActionId::Permissions => SurfaceActionEffect::Permissions,
-            ActionId::Compact => SurfaceActionEffect::Compact,
-            ActionId::Pin => SurfaceActionEffect::Pin,
-            ActionId::Unpin => SurfaceActionEffect::Unpin,
-            ActionId::Refresh => SurfaceActionEffect::Refresh,
-            ActionId::Export => SurfaceActionEffect::Export,
-            ActionId::Fork => SurfaceActionEffect::Fork,
-            ActionId::Sessions => SurfaceActionEffect::Sessions,
-            ActionId::Usage => SurfaceActionEffect::Usage,
-            ActionId::Context => SurfaceActionEffect::Context,
-            ActionId::New => SurfaceActionEffect::New,
-            ActionId::Name => SurfaceActionEffect::Name,
-            ActionId::Goal => SurfaceActionEffect::Goal,
-            ActionId::Help => SurfaceActionEffect::Help,
-            ActionId::Clear => SurfaceActionEffect::Clear,
-            ActionId::Statusline => SurfaceActionEffect::Statusline,
-            ActionId::Mcp => SurfaceActionEffect::Mcp,
-            ActionId::Login => SurfaceActionEffect::Login,
-            ActionId::Logout => SurfaceActionEffect::Logout,
-            ActionId::Tasks => SurfaceActionEffect::Tasks,
-            ActionId::Side => SurfaceActionEffect::Side,
-            ActionId::Tools => SurfaceActionEffect::Tools,
-            ActionId::Expand => SurfaceActionEffect::Expand,
-            ActionId::Skills => SurfaceActionEffect::Skills,
-            ActionId::Hooks => SurfaceActionEffect::Hooks,
-            ActionId::Setup => SurfaceActionEffect::Setup,
-            ActionId::Doctor => SurfaceActionEffect::Doctor,
-            ActionId::Init => SurfaceActionEffect::Init,
-            ActionId::Config => SurfaceActionEffect::Config,
-            ActionId::Quit => SurfaceActionEffect::Quit,
-            ActionId::Sleep => SurfaceActionEffect::Sleep,
-            ActionId::Version => SurfaceActionEffect::Version,
-            _ => {
-                return LocalActionOutcome::Refused {
-                    reason: "the seat does not own this local action",
-                };
-            }
+        let unavailable = LocalActionOutcome::Refused {
+            reason: "the local action handler is not installed",
         };
-        let mut pending = self.pending.lock().expect("surface action effect lock");
+        if matches!(action.id, ActionId::Model | ActionId::Thinking) {
+            return self.picker.as_ref().map_or(unavailable, |picker| {
+                picker.lock().expect("model picker lock").invoke(action)
+            });
+        }
+        let Some(pending) = &self.pending else {
+            return unavailable;
+        };
+        let mut pending = pending.lock().expect("surface action effect lock");
         if pending.is_some() {
             return LocalActionOutcome::InFlight;
         }
-        *pending = Some(effect);
+        *pending = Some(action.id);
         LocalActionOutcome::Completed
     }
 }
@@ -637,11 +564,20 @@ impl ActivityKind {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct SeatFixture {
+    pub(crate) pasteboard_image: bool,
+    pub(crate) after_image_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) permission_receipt: Option<fn(Option<&ExternalPrinterSender<String>>)>,
+}
+
 struct SurfaceStatus {
     details: Arc<crate::output::ExpansionHistory>,
     setup_cancel: Option<tokio::sync::watch::Sender<bool>>,
     queue: QueueStatus,
     queued_previews: std::collections::VecDeque<QueuedPreview>,
+    /// `/compact` typed during a running turn; the driver runs it when the turn settles.
     drafts: usize,
     activity: bool,
     activity_kind: ActivityKind,
@@ -696,7 +632,7 @@ struct SurfaceStatus {
     question_selector: Option<Arc<Mutex<Selector>>>,
     permission_modal: bool,
     permission_capabilities: crate::render::Capabilities,
-    permission_rules: Option<Arc<dyn PermissionRuleApplication>>,
+    permission_rules: Option<Arc<PolicyApplicationOwner>>,
     /// Rows committed straight to the transcript by the terminal owner, for
     /// receipts that have no run output to travel with. `None` without a live
     /// terminal.
@@ -704,12 +640,16 @@ struct SurfaceStatus {
     printer_output: Option<Receiver<String>>,
     printer_cancel: Option<CancelToken>,
     #[cfg(test)]
-    printer_test_output: Option<Arc<Mutex<ingress_wait::TestOutput>>>,
+    printer_io: Option<ingress_wait::FixturePrinter>,
+    #[cfg(test)]
+    fixture: SeatFixture,
+    #[cfg(test)]
+    fixture_printer: Option<ExternalPrinterSender<String>>,
     /// What the host is told around a modal wait, and whether `-q` is on.
     signals: Option<(Osc, bool)>,
     cursor_selectors: bool,
     mcp_actions: Option<McpSurfaceActions>,
-    surface_effect: Arc<Mutex<Option<SurfaceActionEffect>>>,
+    surface_effect: Option<Arc<Mutex<Option<ActionId>>>>,
 }
 
 impl SurfaceStatus {
@@ -968,11 +908,15 @@ impl Default for SurfaceStatus {
             printer_output: None,
             printer_cancel: None,
             #[cfg(test)]
-            printer_test_output: None,
+            printer_io: None,
+            #[cfg(test)]
+            fixture: SeatFixture::default(),
+            #[cfg(test)]
+            fixture_printer: None,
             signals: None,
             cursor_selectors: false,
             mcp_actions: None,
-            surface_effect: Arc::new(Mutex::new(None)),
+            surface_effect: None,
         }
     }
 }
@@ -980,10 +924,7 @@ impl Default for SurfaceStatus {
 impl SurfaceStatus {
     fn with_registry(registry: Arc<ActionRegistry>) -> Self {
         Self {
-            actions: Some(Actions {
-                registry,
-                sink: Arc::new(Mutex::new(CompositeActionSink::new())),
-            }),
+            actions: Some(Actions { registry }),
             ..Self::default()
         }
     }
@@ -1096,7 +1037,77 @@ enum GitWork {
 
 struct GitWorker {
     sender: Sender<GitWork>,
-    owner: std::thread::JoinHandle<()>,
+    #[cfg(test)]
+    join: std::thread::JoinHandle<()>,
+    /// Set when a newer worker or the exit owns the status.
+    retired: Arc<AtomicBool>,
+}
+
+impl GitWorker {
+    fn spawn(source: Arc<dyn GitFactsSource>, status: SharedStatus) -> std::io::Result<Self> {
+        let (sender, receiver) = bounded(CHANNEL_CAPACITY);
+        let retired = Arc::new(AtomicBool::new(false));
+        let stale = Arc::clone(&retired);
+        // Detached on purpose: `retire` must not wait for a slow collection.
+        let _join = std::thread::Builder::new()
+            .name("ego-status-git".to_string())
+            .spawn(move || {
+                while let Ok(work) = receiver.recv() {
+                    match work {
+                        GitWork::Shutdown => break,
+                        GitWork::Refresh => {
+                            let result = source.collect();
+                            {
+                                let mut status = status.lock().expect("surface status lock");
+                                // Checked under the status lock, so a retired worker never
+                                // writes the status its successor owns.
+                                if stale.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match result {
+                                    Ok(git) => {
+                                        if let Some(base) = status.status_base.as_mut() {
+                                            base.git = Some(git.clone());
+                                        }
+                                        if let Some(snapshot) = status.snapshot.as_mut() {
+                                            snapshot.set_git(git);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if let Some(base) = status.status_base.as_mut() {
+                                            base.git = None;
+                                        }
+                                        if let Some(snapshot) = status.snapshot.as_mut() {
+                                            snapshot.set_git_failed();
+                                        }
+                                    }
+                                }
+                            }
+                            repaint_status(&status);
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender,
+            retired,
+            #[cfg(test)]
+            join: _join,
+        })
+    }
+
+    /// Stop without waiting: a collection blocked on a slow filesystem ends on
+    /// its own and its result is dropped.
+    fn retire(self, status: &SharedStatus) {
+        self.request_retirement(status);
+    }
+
+    fn request_retirement(&self, status: &SharedStatus) {
+        // Set under the status lock the worker checks before writing, so no write follows.
+        let _guard = status.lock().expect("surface status lock");
+        self.retired.store(true, Ordering::Release);
+        let _ = self.sender.try_send(GitWork::Shutdown);
+    }
 }
 
 struct ActivityWorker {
@@ -1648,11 +1659,36 @@ enum SeatKind {
 
 /// The human input adapter. A real terminal uses the lifetime owner; piped
 /// stdin retains the sequential adapter and its existing byte behavior.
+/// Runs a seat's idle publication; a host that must order it against another
+/// event (a test driving a real driver) wraps it. `None` publishes directly.
+pub type IdleWrap = Arc<dyn Fn(&dyn Fn()) + Send + Sync>;
+
 pub struct Seat {
     kind: SeatKind,
     terminal: bool,
     registry: Arc<ActionRegistry>,
     coordinator: Mutex<Option<InteractiveControl>>,
+    idle_wrap: std::sync::OnceLock<IdleWrap>,
+}
+
+impl Seat {
+    /// Install the idle wrap once, before the first read.
+    pub fn set_idle_wrap(&self, wrap: IdleWrap) {
+        let _ = self.idle_wrap.set(wrap);
+    }
+
+    fn publish_idle(&self) {
+        if let SeatKind::Live(live) = &self.kind {
+            let mut status = live.status.lock().expect("surface status lock");
+            status.activity = false;
+            status.activity_kind = ActivityKind::Working;
+            live.phase.set_activity(EditPhase::Idle);
+            status.activity_since = None;
+            status.children.clear();
+            drop(status);
+            repaint_status(&live.status);
+        }
+    }
 }
 
 impl std::fmt::Debug for Seat {
@@ -1728,12 +1764,6 @@ fn composer_editor(vim: bool) -> Box<dyn EditMode> {
 
 impl Seat {
     fn start_activity(&self, kind: ActivityKind) {
-        self.registry.set_availability(
-            ActionId::Compact,
-            Availability::BusyWithReason {
-                reason: "ego is busy; a turn is running",
-            },
-        );
         if let SeatKind::Live(live) = &self.kind {
             let mut status = live.status.lock().expect("surface status lock");
             status.begin_activity();
@@ -1776,12 +1806,18 @@ impl Seat {
     /// submits its first line as a whole prompt, which is the failure that
     /// makes pasting one impossible. `CLI.md` §6.1.
     pub fn new(cancel: CancelToken) -> std::io::Result<(Self, Option<SurfaceOutput>)> {
-        Self::with_keyboard(cancel, &ego_core::config::UiLayer::default())
+        Self::with_keyboard(
+            cancel,
+            &ego_core::config::UiLayer::default(),
+            #[cfg(test)]
+            SeatFixture::default(),
+        )
     }
 
     pub(crate) fn with_keyboard(
         cancel: CancelToken,
         preferences: &ego_core::config::UiLayer,
+        #[cfg(test)] fixture: SeatFixture,
     ) -> std::io::Result<(Self, Option<SurfaceOutput>)> {
         let registry = Arc::new(
             ActionRegistry::final_surface()
@@ -1804,6 +1840,7 @@ impl Seat {
                     terminal,
                     registry,
                     coordinator: Mutex::new(Some(control)),
+                    idle_wrap: std::sync::OnceLock::new(),
                 },
                 None,
             ));
@@ -1881,11 +1918,14 @@ impl Seat {
         if let SurfaceSender::Pumped(sender) = &output.sender {
             status.lock().expect("surface status lock").transcript = Some(sender.clone());
         }
-        #[cfg(test)]
-        let held_printer = printer.sender();
         let startup_output = printer.receiver().clone();
         {
             let mut current = status.lock().expect("surface status lock");
+            #[cfg(test)]
+            {
+                current.fixture_printer = fixture.permission_receipt.map(|_| printer.sender());
+                current.fixture = fixture;
+            }
             current.printer_output = Some(startup_output.clone());
             current.printer_cancel = Some(cancel.clone());
         }
@@ -1907,8 +1947,6 @@ impl Seat {
         let owner = std::thread::Builder::new()
             .name("ego-reedline".to_string())
             .spawn(move || {
-                #[cfg(test)]
-                HELD_PRINTER.with(|slot| *slot.borrow_mut() = Some(held_printer));
                 own_terminal(
                     editor
                         .with_external_printer(printer)
@@ -1983,6 +2021,7 @@ impl Seat {
                 terminal,
                 registry,
                 coordinator: Mutex::new(Some(control)),
+                idle_wrap: std::sync::OnceLock::new(),
             },
             Some(output),
         ))
@@ -2119,8 +2158,8 @@ impl Seat {
             {
                 let _ = worker.stop.try_send(());
             }
-            if let Some(worker) = live.git_worker.lock().expect("Git worker lock").as_ref() {
-                let _ = worker.sender.try_send(GitWork::Shutdown);
+            if let Some(worker) = live.git_worker.lock().expect("Git worker lock").take() {
+                worker.retire(&live.status);
             }
             let _ = live.control.send(Control::Shutdown);
             live.break_signal.request_break();
@@ -2141,8 +2180,7 @@ impl Seat {
             let _ = owner.join();
         }
         if let Some(worker) = live.git_worker.lock().expect("Git worker lock").take() {
-            drop(worker.sender);
-            let _ = worker.owner.join();
+            worker.retire(&live.status);
         }
         if let Some(worker) = live
             .activity_worker
@@ -2176,93 +2214,25 @@ impl Seat {
         config_store: Arc<dyn UserConfigStore>,
         mcp_registry: Arc<McpRegistryController>,
         native_tools: Vec<RegisteredTool>,
-    ) -> Result<(), CompositeActionSinkError> {
+    ) {
         let SeatKind::Live(live) = &self.kind else {
-            return Ok(());
+            return;
         };
-        let mut sink = CompositeActionSink::new();
-        sink.register(
-            ActionId::Model,
-            Box::new(SharedActionSink::new(Arc::clone(&picker))),
-        )?;
-        sink.register(
-            ActionId::Thinking,
-            Box::new(SharedActionSink::new(Arc::clone(&picker))),
-        )?;
-        let surface_effect = Arc::new(Mutex::new(None));
-        let surface_sink = Arc::new(Mutex::new(SurfaceActionSink {
-            pending: Arc::clone(&surface_effect),
-        }));
-        for action in [
-            ActionId::Mode,
-            ActionId::Plan,
-            ActionId::Yolo,
-            ActionId::Permissions,
-            ActionId::Compact,
-            ActionId::Pin,
-            ActionId::Unpin,
-            ActionId::Refresh,
-            ActionId::Export,
-            ActionId::Fork,
-            ActionId::Sessions,
-            ActionId::Usage,
-            ActionId::Context,
-            ActionId::New,
-            ActionId::Name,
-            ActionId::Goal,
-            ActionId::Help,
-            ActionId::Clear,
-            ActionId::Statusline,
-            ActionId::Mcp,
-            ActionId::Login,
-            ActionId::Logout,
-            ActionId::Tasks,
-            ActionId::Side,
-            ActionId::Tools,
-            ActionId::Expand,
-            ActionId::Skills,
-            ActionId::Hooks,
-            ActionId::Init,
-            ActionId::Retry,
-            ActionId::Config,
-            ActionId::Doctor,
-            ActionId::Setup,
-            ActionId::Quit,
-            ActionId::Sleep,
-            ActionId::Version,
-        ] {
-            sink.register(
-                action,
-                Box::new(SharedActionSink::new(Arc::clone(&surface_sink))),
-            )?;
-        }
-        sink.validate_for(&self.registry)?;
-        let actions = live
-            .status
-            .lock()
-            .expect("surface status lock")
-            .actions
-            .clone()
-            .expect("the terminal seat owns its action registry");
-        {
-            let mut status = live.status.lock().expect("surface status lock");
-            status.model_picker = Some(picker);
-            status.model_selection = Some(selection);
-            status.config_store = Some(config_store);
-            status.mcp_actions = Some(McpSurfaceActions {
-                servers: mcp_registry
-                    .status()
-                    .servers()
-                    .iter()
-                    .map(|server| (server.name().clone(), false))
-                    .collect(),
-                registry: mcp_registry,
-                native_tools: native_tools.into(),
-            });
-            status.surface_effect = surface_effect;
-        }
-        *actions.sink.lock().expect("local action sink lock") = sink;
-        Ok(())
+        let mut status = live.status.lock().expect("surface status lock");
+        status.model_picker = Some(picker);
+        status.model_selection = Some(selection);
+        status.config_store = Some(config_store);
+        status.mcp_actions = Some(McpSurfaceActions {
+            servers: mcp_registry
+                .status()
+                .servers()
+                .iter()
+                .map(|server| (server.name().clone(), false))
+                .collect(),
+            registry: mcp_registry,
+            native_tools: native_tools.into(),
+        });
+        status.surface_effect = Some(Arc::new(Mutex::new(None)));
     }
 
     /// Share the exact registry instance used by completion and dispatch.
@@ -2302,7 +2272,7 @@ impl Seat {
     }
 
     /// Enable policy controls after their application owner and catalogue exist.
-    pub(crate) fn enable_policy_controls(&self, rules: Arc<dyn PermissionRuleApplication>) {
+    pub(crate) fn enable_policy_controls(&self, rules: Arc<PolicyApplicationOwner>) {
         for action in [ActionId::Mode, ActionId::Plan, ActionId::Yolo] {
             self.registry
                 .set_availability(action, Availability::Enabled);
@@ -2440,9 +2410,7 @@ impl Seat {
             return;
         };
         if let Some(worker) = live.git_worker.lock().expect("Git worker lock").take() {
-            let _ = worker.sender.try_send(GitWork::Shutdown);
-            drop(worker.sender);
-            let _ = worker.owner.join();
+            worker.retire(&live.status);
         }
         let StatusSetup {
             session,
@@ -2493,45 +2461,9 @@ impl Seat {
             return;
         }
         let source = git.expect("checked above");
-        let (sender, receiver) = bounded(CHANNEL_CAPACITY);
-        let status = Arc::clone(&live.status);
-        let owner = std::thread::Builder::new()
-            .name("ego-status-git".to_string())
-            .spawn(move || {
-                while let Ok(work) = receiver.recv() {
-                    match work {
-                        GitWork::Shutdown => break,
-                        GitWork::Refresh => {
-                            let result = source.collect();
-                            {
-                                let mut status = status.lock().expect("surface status lock");
-                                match result {
-                                    Ok(git) => {
-                                        if let Some(base) = status.status_base.as_mut() {
-                                            base.git = Some(git.clone());
-                                        }
-                                        if let Some(snapshot) = status.snapshot.as_mut() {
-                                            snapshot.set_git(git);
-                                        }
-                                    }
-                                    Err(_) => {
-                                        if let Some(base) = status.status_base.as_mut() {
-                                            base.git = None;
-                                        }
-                                        if let Some(snapshot) = status.snapshot.as_mut() {
-                                            snapshot.set_git_failed();
-                                        }
-                                    }
-                                }
-                            }
-                            repaint_status(&status);
-                        }
-                    }
-                }
-            });
+        let owner = GitWorker::spawn(source, Arc::clone(&live.status));
         match owner {
-            Ok(owner) => {
-                let worker = GitWorker { sender, owner };
+            Ok(worker) => {
                 let _ = worker.sender.try_send(GitWork::Refresh);
                 *live.git_worker.lock().expect("Git worker lock") = Some(worker);
             }
@@ -2718,13 +2650,10 @@ fn read_sequential_line_reporting(input: &mut impl BufRead, report: &mut dyn FnM
     }
 }
 
-impl crate::run::Reads for Seat {
+impl crate::run::InteractiveSeat for Seat {
     fn read(&self) -> Line {
         Seat::read(self)
     }
-}
-
-impl crate::run::InteractiveSeat for Seat {
     fn read_before(&self, deadline: Instant) -> Option<Line> {
         Seat::read_before(self, deadline)
     }
@@ -2739,7 +2668,14 @@ impl crate::run::InteractiveSeat for Seat {
 
     fn pasteboard_kind(&self) -> Result<crate::run::PasteboardKind, String> {
         #[cfg(test)]
-        if std::env::var_os("EGO_464_PTY_CHILD").is_some() {
+        if let SeatKind::Live(live) = &self.kind
+            && live
+                .status
+                .lock()
+                .expect("surface status lock")
+                .fixture
+                .pasteboard_image
+        {
             return Ok(crate::run::PasteboardKind::Image);
         }
         super::clipboard::kind()
@@ -2859,15 +2795,9 @@ impl crate::run::InteractiveSeat for Seat {
     }
 
     fn idle(&self) {
-        if let SeatKind::Live(live) = &self.kind {
-            let mut status = live.status.lock().expect("surface status lock");
-            status.activity = false;
-            status.activity_kind = ActivityKind::Working;
-            live.phase.set_activity(EditPhase::Idle);
-            status.activity_since = None;
-            status.children.clear();
-            drop(status);
-            repaint_status(&live.status);
+        match self.idle_wrap.get() {
+            Some(wrap) => wrap(&|| self.publish_idle()),
+            None => self.publish_idle(),
         }
     }
 
@@ -3530,11 +3460,16 @@ mod action_execution;
 mod background_notice;
 mod edit_mode;
 mod ingress_wait;
+mod native_wait;
 mod permission;
+mod permission_form;
 mod permission_modal;
+mod permission_request;
 mod picker_surface;
 mod question;
 mod suspend;
+#[path = "status/waiting.rs"]
+mod waiting;
 
 #[cfg(test)]
 use action_execution::apply_surface_effect;
@@ -3550,14 +3485,15 @@ use permission::{
     StatuslineChoice, choose_permission_action, choose_policy_mode, choose_statusline_preset,
     configure_statusline, confirm_surface_action,
 };
+use permission_form::{PermissionEditOutcome, edit_permission_parameters};
+#[cfg(test)]
+use permission_request::{PermissionWord, parse_permission};
 use picker_surface::run_model_picker;
 use question::{
-    PermissionEditOutcome, Question, Waiting, answer_control, commit_to_transcript,
-    commit_transcript_block, edit_permission_parameters, enter_modal, leave_modal,
-    next_selector_key, parse_trust, question_selector_prompt, queued_selector_line,
+    Question, answer_control, commit_to_transcript, commit_transcript_block, enter_modal,
+    leave_modal, next_selector_key, parse_trust, question_selector_prompt, queued_selector_line,
 };
-#[cfg(test)]
-use question::{PermissionWord, parse_permission};
+use waiting::Waiting;
 
 #[cfg(test)]
 mod tests;
@@ -3566,40 +3502,6 @@ mod tests;
 mod queue_critic_tests;
 
 mod session_picker;
-
-// Only the isolated PTY child arms this seam. The real Seat::new printer and
-// receipt sender are unchanged; the terminal owner cannot drain while held.
-#[cfg(test)]
-thread_local! {
-    static HELD_PRINTER: std::cell::RefCell<Option<ExternalPrinterSender<String>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn hold_permission_printer() {
-    if std::env::var_os("EGO_355_PTY_CHILD").is_none() {
-        return;
-    }
-    HELD_PRINTER.with(|slot| {
-        let slot = slot.borrow();
-        let sender = slot.as_ref().expect("real live printer");
-        assert_eq!(sender.capacity(), Some(1));
-        sender
-            .try_send("HELD-355-ROW\n".to_owned())
-            .expect("empty modal printer");
-    });
-    std::fs::write("printer-held", "bounded(1) full").unwrap();
-}
-
-#[cfg(test)]
-pub(super) fn await_permission_printer_release() {
-    if std::env::var_os("EGO_355_PTY_CHILD").is_some() {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !Path::new("printer-release").exists() {
-            assert!(Instant::now() < deadline, "PTY printer release deadline");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
 
 #[cfg(test)]
 pub(crate) use question::test_resumed_round_terminal;

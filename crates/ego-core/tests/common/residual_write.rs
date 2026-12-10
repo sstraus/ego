@@ -199,7 +199,7 @@ fn residual_session(case: Case<'_>) -> (Arc<RefusingProcess>, Vec<DomainEvent>) 
         }),
         gate: fx.gate.borrow().clone(),
         config: TurnConfig {
-            cache: ego_core::generator::capabilities::CacheRetention::Short,
+            cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
             system: None,
             identity: None,
             token_ceiling: None,

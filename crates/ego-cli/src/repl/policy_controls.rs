@@ -21,8 +21,6 @@ use ego_core::turn::{
 pub use crate::rules::{RememberPreview, RememberRequest, RuleMutationReceipt};
 use crate::rules::{RuleApplication, RuleApplicationError, RuleChange, RuleReadAuthority};
 
-const MODE_OPTIONS: [Mode; 5] = Mode::SELECTABLE;
-
 /// A read-only operation over the generation's admitted permission rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionInput {
@@ -43,33 +41,6 @@ pub enum PolicyControlRequest {
     CycleMode,
     Rule(RuleMutation),
     Permission(PermissionInput),
-}
-
-/// The live seat's narrow bridge to the one CLI-owned atomic rule writer.
-pub trait PermissionRuleApplication: Send + Sync {
-    fn remember_allow(&self, plan: RememberPlan) -> Result<String, PolicyControlError>;
-    /// Keep what the plan names refused: a deny rule, so it is not asked again.
-    fn remember_deny(&self, plan: RememberPlan) -> Result<String, PolicyControlError>;
-}
-
-/// Presenter-owned modal state for the interactive policy controls.
-#[derive(Debug, Default)]
-pub struct PolicyControlController;
-
-impl PolicyControlController {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn mode_options(&self) -> [Mode; 5] {
-        MODE_OPTIONS
-    }
-
-    /// Stage the selected mode. Choosing an explicit mode is already an
-    /// intentional local control action, including the relaxed `yolo` mode.
-    pub fn select_mode(&mut self, mode: Mode) -> Option<PolicyControlRequest> {
-        Some(PolicyControlRequest::SetMode(mode))
-    }
 }
 
 /// One immutable policy captured by a generation.
@@ -680,14 +651,13 @@ impl PolicyApplicationOwner {
         }
         Ok(sentence)
     }
-}
 
-impl PermissionRuleApplication for PolicyApplicationOwner {
-    fn remember_allow(&self, plan: RememberPlan) -> Result<String, PolicyControlError> {
+    pub(crate) fn remember_allow(&self, plan: RememberPlan) -> Result<String, PolicyControlError> {
         self.remember(ManagedRuleEffect::Allow, plan)
     }
 
-    fn remember_deny(&self, plan: RememberPlan) -> Result<String, PolicyControlError> {
+    /// Keep a refusal so the same permission is not asked again.
+    pub(crate) fn remember_deny(&self, plan: RememberPlan) -> Result<String, PolicyControlError> {
         self.remember(ManagedRuleEffect::Deny, plan)
     }
 }

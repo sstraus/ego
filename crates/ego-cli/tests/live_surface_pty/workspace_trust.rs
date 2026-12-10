@@ -117,18 +117,7 @@ fn managed_pty_explicit_trust_delivers_initial_prompt_once() {
         "TRUST-304-INITIAL-TASK",
     ]);
     assert!(!ego.home_path().join("trust.json").exists());
-    let pair = NativePtySystem::default()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("pty");
-    let mut child = pair.slave.spawn_command(ego.pty_command()).expect("spawn");
-    drop(pair.slave);
-    let (mut input, dsr, writer_join) = writer_owner(pair.master.take_writer().expect("writer"));
-    let (reader, reader_join) = stream(pair.master.try_clone_reader().expect("reader"), dsr);
+    let (mut session, mut input, reader) = PtySession::start(&ego, 24, 100, None);
     let mut output = Vec::new();
     let deadline = Instant::now() + PROGRESS_DEADLINE;
     while !normalized(&output).contains("TRUST-304-ANSWER") {
@@ -143,13 +132,9 @@ fn managed_pty_explicit_trust_delivers_initial_prompt_once() {
         input.write_all(b"/quit\r").expect("quit");
         input.flush().expect("flush");
     } else {
-        child.kill().expect("kill blocked launch");
+        session.child.kill().expect("kill blocked launch");
     }
-    let status = bounded_exit(child);
-    drop(input);
-    drop(pair.master);
-    reader_join.join().expect("reader");
-    writer_join.join().expect("writer");
+    let status = session.finish(input, PROGRESS_DEADLINE, &output);
     assert!(
         answered,
         "explicit trust did not deliver the task: {}",

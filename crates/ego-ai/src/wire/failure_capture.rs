@@ -11,8 +11,8 @@
 //! interactive session). The record is redacted before it is written: header
 //! values outside a public allowlist, and JSON values under keys that
 //! can name a credential or an account, never reach the log.
-//! `docs/internals/decisions/2026-09-07-diagnostics-get-a-destination-before-a-switch.md`
-//! §3a.
+//! `CLI.md`
+//! .
 
 use ego_core::generator::port::AiEvent;
 use ego_core::permit::HttpHeader;

@@ -1,5 +1,5 @@
 //! Credential-free web tools through the ordinary prepared network seam.
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ego_core::generator::attempt::DeliveryCertainty;
@@ -17,15 +17,19 @@ const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const DEFAULT_OUTPUT_KIB: u32 = 32;
 const MAX_OUTPUT_KIB: u32 = 256;
 /// Download size is independent of the rendered output budget.
-const MAX_FETCH_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FETCH_INPUT_MIB: usize = 8;
+const MAX_FETCH_INPUT_BYTES: usize = MAX_FETCH_INPUT_MIB * 1024 * 1024;
+/// End-to-end timeout including all same-origin redirects.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebFetchParams {
     /// HTTP(S) source URL: public, or a local or LAN endpoint the owner approved. Credentials are forbidden.
     pub url: String,
-    /// Rendered output bound in KiB, 1 to 256 (default 32).
-    /// The independent download limit is 8 MiB for every output budget.
+    #[schemars(description = format!(
+        "Rendered output bound in KiB, 1 to {MAX_OUTPUT_KIB} (default {DEFAULT_OUTPUT_KIB}).\nThe independent download limit is {MAX_FETCH_INPUT_MIB} MiB for every output budget."
+    ))]
     #[serde(default)]
     pub max_output_kib: Option<u32>,
 }
@@ -117,10 +121,16 @@ fn source_url(call: &PreparedCall) -> Result<Url, ToolError> {
 impl TypedTool for WebFetch {
     type Params = WebFetchParams;
     fn name(&self) -> &str {
-        "web_fetch"
+        ego_core::tool_catalogue::WEB_FETCH.name
     }
     fn description(&self) -> &str {
-        "Fetch public HTTP(S) text, or text from a local or LAN address the owner approved, or convert HTML to text; return a cited source in 30 seconds. Output is at most 32 KiB unless max_output_kib requests up to 256 KiB; input is independently limited to 8 MiB. No credentials. Up to 5 redirects on the same scheme, host and port are followed; any other redirect returns a destination for a fresh policy-checked web_fetch call, never inherited authority."
+        static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "Fetch public HTTP(S) text, or text from a local or LAN address the owner approved, or convert HTML to text; return a cited source in {} seconds. Output is at most {DEFAULT_OUTPUT_KIB} KiB unless max_output_kib requests up to {MAX_OUTPUT_KIB} KiB; input is independently limited to {MAX_FETCH_INPUT_MIB} MiB. No credentials. Up to {MAX_WEB_REDIRECTS} redirects on the same scheme, host and port are followed; any other redirect returns a destination for a fresh policy-checked web_fetch call, never inherited authority.",
+                FETCH_TIMEOUT.as_secs()
+            )
+        });
+        &DESCRIPTION
     }
     fn prepare_typed(
         &self,
@@ -145,7 +155,9 @@ impl TypedTool for WebFetch {
     {
         Box::pin(async move {
             let requested = source_url(&call)?;
-            let output_limit = call.web_output_limit().unwrap_or(MAX_OUTPUT_BYTES);
+            let output_limit = call
+                .web_output_limit()
+                .unwrap_or(DEFAULT_OUTPUT_KIB as usize * 1024);
             let input_limit = MAX_FETCH_INPUT_BYTES;
             let request = call
                 .web_http_envelope()
@@ -242,10 +254,7 @@ impl TypedTool for WebFetch {
                         text.to_owned()
                     };
                 let truncated = rendered.len() > output_limit;
-                let mut end = output_limit.min(rendered.len());
-                while !rendered.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = ego_core::text_bound::prefix(&rendered, output_limit);
                 rendered.truncate(end);
                 let redirected = if hops > 0 {
                     format!("\nRequested: {requested} (same-origin redirects followed: {hops})")
@@ -262,13 +271,14 @@ impl TypedTool for WebFetch {
                 )))
             };
             let mut timer = crate::exec::runtime_handle().spawn(async {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(FETCH_TIMEOUT).await;
             });
             let outcome = match futures::future::select(result.boxed(), &mut timer).await {
                 futures::future::Either::Left((outcome, _)) => outcome,
-                futures::future::Either::Right(_) => {
-                    Err(failure("web request exceeded 30 seconds"))
-                }
+                futures::future::Either::Right(_) => Err(failure(format!(
+                    "web request exceeded {} seconds",
+                    FETCH_TIMEOUT.as_secs()
+                ))),
             };
             timer.abort();
             outcome
@@ -298,19 +308,6 @@ pub struct WebSearchParams {
     pub query: String,
     /// Explicit consent to the configured backend's per-request charges.
     pub allow_paid: bool,
-}
-
-/// External discovery effect. Implementations own provider wire and declared cost;
-/// they receive no raw HTTP client and must use the guarded request seam.
-pub trait SearchBackend: Send + Sync {
-    fn prepare(&self, query: &str, ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError>;
-    fn execute<'a, 'io>(
-        &'a self,
-        call: PreparedCall,
-        io: &'a dyn GuardedIo<'io>,
-    ) -> BoxFuture<'a, Result<ToolResult, ToolError>>
-    where
-        'io: 'a;
 }
 
 /// Explicit native search never carries an independent executor.
@@ -365,6 +362,14 @@ impl TypedTool for SelectedWebSearch {
 /// Declaration for a provider-executed tool. Local execution always refuses.
 pub struct HostedWebSearch;
 
+/// A local call proves only that no provider-executed search was dispatched.
+fn hosted_search_unavailable() -> ToolError {
+    ToolError::foreign(
+        "STOP: web_search is not available as a local function; no search was sent. Retrying this function cannot help. Use web_fetch for known URLs, or try hosted search on a later turn.",
+        DeliveryCertainty::DefinitelyUnsent,
+    )
+}
+
 impl TypedTool for HostedWebSearch {
     fn admits_hosted_search(&self) -> bool {
         true
@@ -372,19 +377,17 @@ impl TypedTool for HostedWebSearch {
 
     type Params = WebSearchParams;
     fn name(&self) -> &str {
-        "web_search"
+        ego_core::tool_catalogue::WEB_SEARCH.name
     }
     fn description(&self) -> &str {
-        "Search the web using the active provider hosted tool. Uses the model provider credential and authority, with pricing determined by the selected provider route, and returns cited sources. Search limits depend on the provider route; an individual-search bound is not established for subscription routes. No Exa fallback."
+        "Search the web using the active provider hosted tool. Uses the model provider credential and authority, with pricing determined by the selected provider route, and returns cited sources. The per-turn search limit is stated in the runtime facts. No Exa fallback."
     }
     fn prepare_typed(
         &self,
         _params: Self::Params,
         _ctx: &PrepareCtx<'_>,
     ) -> Result<PreparedCall, ToolError> {
-        Err(invalid(
-            "hosted web search is executed by the provider, never locally; no fallback is used",
-        ))
+        Err(hosted_search_unavailable())
     }
     fn execute<'a, 'io>(
         &'a self,
@@ -394,17 +397,17 @@ impl TypedTool for HostedWebSearch {
     where
         'io: 'a,
     {
-        Box::pin(async { Err(invalid("hosted web search cannot execute locally")) })
+        Box::pin(async { Err(hosted_search_unavailable()) })
     }
 }
 
 #[derive(Default)]
 pub struct WebSearch {
-    backend: Option<Arc<dyn SearchBackend>>,
+    backend: Option<Arc<ExaSearch>>,
 }
 
 impl WebSearch {
-    pub fn with_backend(backend: Arc<dyn SearchBackend>) -> Self {
+    pub fn with_backend(backend: Arc<ExaSearch>) -> Self {
         Self {
             backend: Some(backend),
         }
@@ -423,7 +426,7 @@ impl WebSearch {
 impl TypedTool for WebSearch {
     type Params = WebSearchParams;
     fn name(&self) -> &str {
-        "web_search_external"
+        ego_core::tool_catalogue::WEB_SEARCH_EXTERNAL.name
     }
     fn description(&self) -> &str {
         "Search via Exa using EXA_API_KEY. Sends the query to api.exa.ai; consumes account credits and may incur paid charges. Requires allow_paid=true and ordinary network permission. No fallback. Returns cited source URLs, titles and highlights."
@@ -473,7 +476,7 @@ impl ExaSearch {
     }
 }
 
-impl SearchBackend for ExaSearch {
+impl ExaSearch {
     fn prepare(&self, query: &str, _ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError> {
         use ego_core::permit::HttpHeader;
         let target =
@@ -588,9 +591,6 @@ fn render_search(bytes: &[u8]) -> Result<ToolResult, ToolError> {
 }
 
 fn truncate_utf8(text: &mut String, limit: usize) {
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = ego_core::text_bound::prefix(text, limit.min(text.len()));
     text.truncate(end);
 }

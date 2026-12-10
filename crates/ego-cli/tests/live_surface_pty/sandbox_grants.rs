@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use super::*;
 
 // Catches: a settled sandbox grant is hidden by the compact terminal preview
@@ -34,9 +35,8 @@ fn interactive_workspace_denial_asks_and_keeps_a_session_grant() {
     let trust_start = output.len();
     input.write_all(b"yes\r").unwrap();
     input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, trust_start);
+    until_prompt_at(&reader, &mut output, trust_start, (40, 160));
     let start = output.len();
-    let ready_before = support::ready_prompt_count(&output);
     input.write_all(b"read the input twice\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "[y] yes");
@@ -51,7 +51,7 @@ fn interactive_workspace_denial_asks_and_keeps_a_session_grant() {
     // A post-answer composer can still paint Working while the core settles.
     // Catches: /quit enters the busy-turn confirmation instead of exiting.
     until(&reader, &mut output, b"SANDBOX-620-DONE");
-    until_prompt_after(&reader, &mut output, ready_before);
+    until_prompt_after(&reader, &mut output, start, (40, 160));
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
@@ -149,7 +149,7 @@ fn promoted_denial_has_no_terminal_authority(pending: bool) {
     input.write_all(b"y").unwrap();
     input.flush().unwrap();
     if pending {
-        until_normalized(&reader, &mut output, start, "for this session");
+        until_screen_has(&reader, &mut output, (40, 160), "for this session");
     } else {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ego.workspace_path().join("ready").exists() {
@@ -177,7 +177,7 @@ fn promoted_denial_has_no_terminal_authority(pending: bool) {
         until_prompt_from(&reader, &mut output, promotion);
     }
     // Inspect until the task settles; the real denied child must not be retried.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
     loop {
         let inspection = output.len();
         input
@@ -220,6 +220,8 @@ fn promoted_denial_has_no_terminal_authority(pending: bool) {
 
 // Catches: an interactive shell exec refusal offers Read and then Write instead
 // of explaining the executable authority the user actually needs to change.
+// Windows has NullBackend, not workspace confinement: docs/guides/permissions.md.
+#[cfg(unix)]
 #[test]
 fn interactive_shell_exec_refusal_offers_separate_owner_exec_grant() {
     interactive_exec_refusal(false);
@@ -227,11 +229,14 @@ fn interactive_shell_exec_refusal_offers_separate_owner_exec_grant() {
 
 // Catches: bad-interpreter exit 126 returns silently without exec recovery in
 // the terminal, even though the command approval seat is interactive.
+// Windows has NullBackend, not workspace confinement: docs/guides/permissions.md.
+#[cfg(unix)]
 #[test]
 fn interactive_interpreter_refusal_offers_separate_owner_exec_grant() {
     interactive_exec_refusal(true);
 }
 
+#[cfg(unix)]
 fn interactive_exec_refusal(bad_interpreter: bool) {
     let outside = tempfile::tempdir().unwrap();
     let tools = outside.path().canonicalize().unwrap();

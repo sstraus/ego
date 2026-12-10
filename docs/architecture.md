@@ -8,16 +8,8 @@ it stays at the repository root so existing project authorities remain stable.
 [SPEC.md](../SPEC.md) records product scope and [CLI.md](../CLI.md) records the
 command language. Implementation evidence comes from source and tests.
 
-| Crate | Responsibility |
-| --- | --- |
-| `ego-core` | Pure configuration resolution, events, permissions, budgets, turns, durable run/session lifecycle, skills and hooks |
-| `ego-tools` | Guarded filesystem/process/HTTP effects, private storage, evidence, and credentials |
-| `ego-ai` | Provider rows, capability/pricing resolution, wire requests, decoding, and authentication flows |
-| `ego-cli` | Composition, parsing, interactive terminal, output, diagnostics, and served protocol setup |
-| `ego-acp` | ACP host projection over the durable core |
-| `ego-mcp` | MCP protocol ownership and inbound/outbound adapters |
-| `ego-a2a` | Agent2Agent discovery; no run dispatch |
-| `ego-listen` | Shared endpoint admission and bounded listener transport |
+See the canonical [crate layout](../ARCHITECTURE.md#2-crate-layout-resolves-41)
+for workspace responsibilities and dependency rules.
 
 Follow [concepts](concepts/README.md) for the work lifecycle,
 [permissions](guides/permissions.md) for authority, and
@@ -25,8 +17,9 @@ Follow [concepts](concepts/README.md) for the work lifecycle,
 
 ## Terminal editor dependency
 
-Ego pins a local copy of Reedline to preserve correct prompt placement when
-external output interrupts editing, including when the prompt contains wide
-or combining characters. The local changes belong to the editor; Ego keeps
-its input policy and rendering decisions outside the dependency. Replace the
-local copy when an upstream release passes the same terminal regression tests.
+Ego pins local copies of Reedline and Crossterm for prompt geometry, editor
+wakes, and bounded terminal queries. Ego supplies input policy and prompt
+content through the editor's interfaces. Replace the pins when released
+dependencies provide equivalent interfaces and pass the terminal regression
+tests. The [Reedline patch notes](../vendor/reedline/EGO_PATCHES.md) and
+[Crossterm patch notes](../vendor/crossterm/EGO-PATCH.md) record the contracts.

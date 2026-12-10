@@ -286,6 +286,7 @@ fn parse_veto_output(output: ToolResult) -> HookAdapterSettlement {
 
 fn process_failure_delivery(error: &ProcessError) -> DeliveryCertainty {
     match error {
+        ProcessError::CleanupUnconfirmed { cause } => process_failure_delivery(cause),
         ProcessError::Timeout { .. }
         | ProcessError::Cancelled
         | ProcessError::Exit { .. }

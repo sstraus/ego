@@ -26,11 +26,9 @@ pub fn observe(
     let selected = profile
         .map(|name| (name, Source::Flags))
         .or_else(|| env_profile.as_deref().map(|name| (name, Source::Env)));
-    let mut effective = resolve_selected(&layers, Trust::Untrusted, selected)
+    let effective = resolve_selected(&layers, Trust::Untrusted, selected)
         .map_err(|error| UsageError(error.to_string()))?;
-    let warnings = std::env::var_os("HOME").map_or_else(Vec::new, |home| {
-        crate::run::profile_roots::defaults(&mut effective, Path::new(&home))
-    });
+    let warnings = crate::run::profile_roots::confinement_warnings(&effective);
     let (roots, root_notes) = crate::run::profile_roots::admit_noted(&effective, &workspace)
         .map_err(|error| {
             UsageError(format!(

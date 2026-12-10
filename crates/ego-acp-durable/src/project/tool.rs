@@ -1,6 +1,7 @@
 //! Tool presentation shared by every projection.
 
 use super::*;
+use ego_core::tool_catalogue::{Kind, by_name};
 
 /// The bare-string wire form ACP ids use (`MessageId`, `ToolCallId`, …).
 ///
@@ -33,15 +34,11 @@ pub(crate) fn tool_presentation(
     name: &str,
     input: &serde_json::Value,
     root: Option<&std::path::Path>,
-) -> (String, v1::ToolKind, Vec<v1::ToolCallLocation>) {
-    let kind = match name {
-        "exec" => v1::ToolKind::Execute,
-        "read" | "read_tool_result" => v1::ToolKind::Read,
-        "edit" | "write" => v1::ToolKind::Edit,
-        "glob" | "grep" => v1::ToolKind::Search,
-        _ => v1::ToolKind::Other,
-    };
-    let paths: Vec<&str> = if matches!(name, "read" | "write" | "edit") {
+) -> (String, Kind, Vec<v1::ToolCallLocation>) {
+    let builtin = by_name(name);
+    let kind = builtin.map_or(Kind::Other, |tool| tool.kind);
+    let batch_file_paths = builtin.is_some_and(|tool| tool.batch_file_paths);
+    let paths: Vec<&str> = if batch_file_paths {
         input
             .get("files")
             .and_then(serde_json::Value::as_array)
@@ -58,7 +55,7 @@ pub(crate) fn tool_presentation(
             .into_iter()
             .collect()
     };
-    let title = if name == "exec" {
+    let title = if builtin.is_some_and(|tool| tool.terminal) {
         input
             .get("argv")
             .and_then(serde_json::Value::as_array)
@@ -77,7 +74,7 @@ pub(crate) fn tool_presentation(
             format!("{name} {}", paths.join(", "))
         }
     };
-    let locations = if matches!(name, "read" | "edit" | "write") {
+    let locations = if batch_file_paths {
         paths
             .into_iter()
             .map(std::path::Path::new)

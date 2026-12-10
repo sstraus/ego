@@ -29,7 +29,7 @@ fn quiet_working_ticks_do_not_query_the_cursor() {
     input.write_all(b"render efficiency\r").unwrap();
     input.flush().unwrap();
     until(&reader, &mut output, b"EFFICIENCY-HELD");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mark = output.len();
     // A loaded runner can skip the 2s frame; any later tick proves quiet ticking.
     while !["Working 2s", "Working 3s", "Working 4s"]
@@ -42,7 +42,7 @@ fn quiet_working_ticks_do_not_query_the_cursor() {
                 .expect("a status tick"),
         );
     }
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let ticks = output[mark..].to_vec();
     let mark = output.len();
     gate.release();
@@ -81,6 +81,8 @@ fn external_rows_do_not_emit_space_padding_erasers() {
         .args(["--model", "ollama/qwen3"])
         .env("TMPDIR", temporary.path().to_str().expect("temporary path"))
         .env("TERM", "xterm-256color");
+    #[cfg(windows)]
+    let ego = ego.args(["--sandbox", "off"]);
     ego.file("AGENTS.md", "# external row fixture\n");
     let (session, mut input, reader) = PtySession::start(&ego, 8, 120, Some((8, 120)));
     let mut output = Vec::new();

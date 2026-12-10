@@ -2,53 +2,24 @@
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcpNotice {
-    pub id: String,
-    pub text: String,
-    pub action: NoticeAction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum NoticeAction {
-    OpenResult { path: PathBuf },
-    Answer { question_id: String },
-    Approve { request_id: String },
-}
-
-pub fn project_notice_v1(notice: &AcpNotice) -> v1::SessionUpdate {
-    notice_v1(Some(&notice.id), &notice.text, Some(&notice.action))
-}
-
 /// The one ACP shape of an ego notice: `_meta["it.straus.ego/notice"]` on a
 /// `session_info_update`.
 ///
 /// Never a message chunk. A notice is not model output, and a client that
 /// reads the answer from `agent_message_chunk` would join it to the model's
 /// words (story 1202-c67e). See
-/// `docs/internals/decisions/2026-11-23-acp-notices-are-not-agent-messages.md`.
-pub(crate) fn notice_v1(
-    id: Option<&str>,
-    text: &str,
-    action: Option<&NoticeAction>,
-) -> v1::SessionUpdate {
-    v1::SessionUpdate::SessionInfoUpdate(
-        v1::SessionInfoUpdate::new().meta(notice_meta(id, text, action)),
-    )
+/// `docs/integrations/acp.md`.
+pub(crate) fn notice_v1(id: Option<&str>, text: &str) -> v1::SessionUpdate {
+    v1::SessionUpdate::SessionInfoUpdate(v1::SessionInfoUpdate::new().meta(notice_meta(id, text)))
 }
 
 pub(crate) fn notice_meta(
     id: Option<&str>,
     text: &str,
-    action: Option<&NoticeAction>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut notice = serde_json::json!({"text": text, "salience": "card"});
     if let Some(id) = id {
         notice["id"] = serde_json::json!(id);
-    }
-    if let Some(action) = action {
-        notice["action"] = serde_json::json!(action);
     }
     ego_acp::ns::one("notice", notice)
 }
@@ -90,7 +61,7 @@ pub(crate) fn provider_retry_status(event: &PublicEvent) -> Option<serde_json::V
         "state": "waiting",
         "phase": if recovery_remaining_ms.is_some() { "recovery" } else { "finite" },
         "recoveryRemainingMs": recovery_remaining_ms,
-        "force": {"method": "_it.straus.ego/retry", "version": 1},
+        "force": {"method": ego_acp::ns::RETRY, "version": 1},
         "attempt": attempt,
         "limit": limit,
         "delayMs": delay_ms,

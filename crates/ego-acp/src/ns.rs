@@ -1,14 +1,41 @@
 //! The ACP extension namespace ego owns.
 //!
 //! `_meta` keys are `it.straus.ego/<name>`; custom methods and enum values are
-//! `_it.straus.ego/<name>`. See `docs/internals/acp-deviation-register.md`.
+//! `_it.straus.ego/<name>`. See `docs/integrations/acp-deviation-register.md`.
 
-/// The reverse-domain prefix of every ego extension name.
-pub const NS: &str = "it.straus.ego";
+macro_rules! namespace {
+    ($prefix:literal; methods { $($method:ident => $name:literal),+ };
+     keys { $($key:ident => $field:literal),+ }) => {
+        /// The reverse-domain prefix of every ego extension name.
+        pub const NS: &str = $prefix;
+        $(pub const $method: &str = concat!("_", $prefix, "/", $name);)+
+        $(pub const $key: &str = concat!($prefix, "/", $field);)+
+    };
+}
+
+namespace!("it.straus.ego";
+    methods {
+        COMPACT => "compact",
+        STEER => "steer",
+        RETRY => "retry",
+        PAUSE => "pause",
+        RESUME => "resume",
+        PAUSED => "paused",
+        CARD => "card"
+    };
+    keys {
+        CARD_REPLAY => "cardReplay"
+    }
+);
 
 /// The namespaced `_meta` key for `name`.
 pub fn key(name: &str) -> String {
     format!("{NS}/{name}")
+}
+
+/// A display path to a namespaced `_meta` field.
+pub fn field(name: &str) -> String {
+    format!("_meta[{}]", key(name))
 }
 
 /// The namespaced custom-method or enum value for `name`: `_it.straus.ego/<name>`.

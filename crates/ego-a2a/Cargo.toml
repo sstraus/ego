@@ -29,7 +29,7 @@ http-body-util = "0.1.5"
 # compiled in this workspace via `reqwest`, so this costs no build time.
 hyper = { version = "1.11.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
-serde_json = "1.0.151"
+serde_json.workspace = true
 # `macros` is not test-only: the accept loop selects between the socket and the
 # shutdown future. Declaring it only in dev-dependencies compiled by accident,
 # through feature unification with `ego-cli`, and would have broken the first

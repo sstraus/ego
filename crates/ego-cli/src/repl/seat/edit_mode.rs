@@ -1,4 +1,5 @@
 use super::*;
+use crate::repl::pasted_image;
 
 pub struct SurfaceEditMode {
     editor: Box<dyn EditMode>,
@@ -63,31 +64,6 @@ impl SurfaceEditMode {
 
     pub(super) fn asked_for_image(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.asked_for_image)
-    }
-}
-
-fn pasted_image(text: &str) -> bool {
-    let path = std::path::Path::new(text);
-    let image_extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["png", "jpg", "jpeg", "gif", "webp"]
-                .iter()
-                .any(|image| extension.eq_ignore_ascii_case(image))
-        });
-    // A file this process cannot open (permissions, a race) is
-    // still staged: the model-capability refusal or the read
-    // error surfaces downstream, before or without any bytes
-    // being sent. Only a header this process *did* read and that
-    // fails to decode as a supported image falls back to text.
-    image_extension && path.is_file() && {
-        use std::io::Read;
-        let mut header = [0_u8; 12];
-        match std::fs::File::open(path).and_then(|mut file| file.read(&mut header)) {
-            Ok(read) => crate::attachment::media_type(&header[..read]).is_some(),
-            Err(_) => true,
-        }
     }
 }
 

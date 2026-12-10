@@ -122,7 +122,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Where an [`Envelope`](super::domain::Envelope)'s observation time comes
-/// from (`docs/internals/decisions/2026-08-21-the-turn-loop.md` §2).
+/// from (`ARCHITECTURE.md`).
 ///
 /// A port rather than a `Timestamp::now()`, for the reason this whole type
 /// exists: a timestamp that reads the system clock from inside the domain
@@ -131,7 +131,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// not open files — `ego-tools` owns the implementation that does.
 ///
 /// Returns a wall-clock `Timestamp`, not a `std::time::Instant`.
-/// `ARCHITECTURE.md` §3.3 sketched `Env::clock() -> Instant`, which cannot
+/// `ARCHITECTURE.md`  sketched `Env::clock() -> Instant`, which cannot
 /// produce this value at all: an `Instant` is an opaque monotonic
 /// measurement with no epoch, and this is UTC milliseconds since one.
 /// `Instant` stays right for what it is good at — elapsed time and deadlines

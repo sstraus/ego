@@ -41,10 +41,9 @@ pub use layer::{
     StatusProvider, StatusSegmentName, StatuslineLayer, UiLayer, is_forbidden_auth_header,
 };
 pub use mutation::{
-    ManagedRuleEffect, RuleMutation, RuleMutationFacts, RuleSnapshot, UserConfigBatch,
-    UserConfigEditHandle, UserConfigEditResult, UserConfigError, UserConfigMutation,
-    UserConfigMutationFacts, UserConfigMutationResult, UserConfigPublication, UserConfigSnapshot,
-    UserConfigStore,
+    ManagedRuleEffect, RuleMutation, RuleMutationFacts, RuleSnapshot, UserConfigEditResult,
+    UserConfigError, UserConfigMutation, UserConfigMutationFacts, UserConfigMutationResult,
+    UserConfigPublication, UserConfigSnapshot, UserConfigStore,
 };
 pub use provenance::SettingProvenance;
 pub use resolve::{
@@ -59,6 +58,14 @@ pub use workspace_trust::{
     ExecutableDeclaration, ExecutableSurface, ProgramEvidence, TRUST_DIGEST_MAX_BYTES,
     TrustInventory, TrustLedger, TrustRecord, TrustedContent,
 };
+
+/// The explicit profile for noninteractive CI runs.
+pub const CI_PROFILE: &str = "ci";
+
+/// Whether the selected name enables the CI posture.
+pub fn is_ci(profile: Option<&str>) -> bool {
+    profile == Some(CI_PROFILE)
+}
 
 pub use session_prompt::{
     SessionPromptOptions, SessionSystemPrompt, SystemPromptMode, validate_prompt_options,

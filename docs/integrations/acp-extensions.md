@@ -6,7 +6,7 @@ describes ego's implemented contract, not a promise that every ACP client
 implements it.
 
 ego serves ACP v1 and v2. v2 is canonical; v1 is a frozen projection that gets
-no new features (`docs/internals/06-acp.md` section 1). Every extension below is
+no new features (see the [version policy](../decisions/acp-version-policy.md)). Every extension below is
 served on v1 unless its section says v2. The v2 extensions are in
 [ACP v2 extensions](#acp-v2-extensions): a v2 connection advertises each ego
 extension the standard has no form for in `initialize` under
@@ -80,7 +80,7 @@ listed separately below. There are no ego-named notification methods in the
 router: extensions are carried by standard `session/update` notifications.
 
 Source citations below name the repository-relative file that holds each
-implementation (`crates/ego-acp/src/serve.rs` carries no line numbers, because they
+implementation (`crates/ego-acp-durable/src/serve/` carries no line numbers, because they
 moved after every edit); search that file for the extension name. Citations of
 other files name the source file or symbol instead of unstable line numbers.
 Test citations identify existing source evidence.
@@ -111,8 +111,8 @@ If repair is incomplete, inspect the named server with `ego mcp ls`, correct its
 configuration or process failure, and explicitly retry again. An active attempt
 is joined rather than started again; capacity and admission errors still apply.
 
-Source: `crates/ego-acp/src/serve.rs`. Test:
-`crates/ego-acp/tests/it/session_lifecycle.rs::initialize_advertises_exactly_the_composed_v1_lifecycle_surface`.
+Source: `crates/ego-acp-durable/src/serve/`. Test:
+`crates/ego-acp-durable/tests/it/session_lifecycle.rs::initialize_advertises_exactly_the_composed_v1_lifecycle_surface`.
 The production durable composition advertises:
 
 ```json
@@ -185,7 +185,7 @@ submission, wait for the turn to finish and use `session/prompt`. On `not-busy`,
 send the original content once with `session/prompt`. Do not automatically
 resend accepted content after cancellation or an uncertain transport result.
 
-Implementation: `crates/ego-acp/src/serve.rs`.
+Implementation: `crates/ego-acp-durable/src/serve/`.
 Tests: `crates/ego-cli/tests/it/acp_steer.rs` covers delivery, durable mixed
 input, rejected attachments, idle fallback, and cancellation.
 
@@ -215,9 +215,9 @@ also refuse the request. Fallback: no standard compaction request is served by
 this build. Hide the control or start a separate chat; do not treat cancellation
 as compaction.
 
-Implementation: `crates/ego-acp/src/serve.rs`;
+Implementation: `crates/ego-acp-durable/src/serve/`;
 publication shape: `TargetPublication` in `crates/ego-core/src/session.rs`.
-Tests: `crates/ego-acp/tests/it/compaction_extension.rs::compact_json_rpc_denies_unknown_request_fields_at_deserialization`
+Tests: `crates/ego-acp-durable/tests/it/compaction_extension.rs::compact_json_rpc_denies_unknown_request_fields_at_deserialization`
 and `an_agent_without_the_compaction_port_neither_advertises_nor_serves_compact`.
 The test `compaction_response_names_source_sequence_target_and_successor` uses
 a hand-written JSON value; it is not a live receipt serialization test.
@@ -243,8 +243,8 @@ that name `S` reach `T`, and so does `session/set_config_option`. The next
 prompt starts a new run in `T`; a re-delivered earlier prompt is new work. `T`
 receives the profile, ceiling profile and prompt options of `S`, as with
 `_it.straus.ego/compact`; if they cannot be restored, or the run settles uncertain, `S`
-is not rebound. `session/fork`, `session/close`, and `session/delete` keep
-operating on the session they name. A second compaction in the same chain sends a new
+is not rebound. `session/fork` and `session/close` keep operating on the session they name;
+v2 `session/delete` deletes the named session and its compaction successors. A second compaction in the same chain sends a new
 update whose `sourceSessionId` is the previous target. The rebinding is not
 durable: after a reconnect, `session/load S` opens `S` itself. A client that
 keeps the conversation must store `targetSessionId` and continue there.
@@ -258,8 +258,8 @@ A compaction that fails sends no update, and the prompt answers the
 context-overflow error of `_it.straus.ego/compact`. Child runs and sessions with session
 roots keep explicit recovery.
 
-Implementation: `crates/ego-acp/src/prompt_turn.rs` (`TransitionSinkFactory`),
-`crates/ego-acp/src/project.rs` (`project_compacted_v1`), and
+Implementation: `crates/ego-acp-durable/src/serve/prompt_turn.rs` (`TransitionSinkFactory`),
+`crates/ego-acp-durable/src/project/` (`project_compacted_v1`), and
 `crates/ego-cli/src/run/composition_root.rs` (`CliPrepared::submit`).
 Tests: `crates/ego-cli/tests/it/acp_compaction.rs`.
 
@@ -289,8 +289,8 @@ controls when the advertisement is absent. Standard `session/resume` is a
 history-free attachment; it is **not** the release operation. Standard cancel
 is not pause.
 
-Implementation: `crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/host_hold.rs::pausing_an_idle_session_records_the_boundary_and_answers_paused`,
+Implementation: `crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/host_hold.rs::pausing_an_idle_session_records_the_boundary_and_answers_paused`,
 `pausing_a_running_turn_answers_pending_and_not_paused`,
 `a_resume_that_already_released_replays_its_answer_instead_of_refusing`,
 `a_pause_redelivered_after_its_release_replays_rather_than_holding_again`, and
@@ -304,6 +304,8 @@ These are E → C ego server errors, not standard ACP error assignments. They si
 {"jsonrpc":"2.0","id":45,"error":{"code":1011,"message":"the session is held; continue it with `_it.straus.ego/resume`","data":{"kind":"session_held"}}}
 ```
 
+Queue overload: a v2 `session/prompt` queues behind the running prompt of its session. One session holds at most 16 queued prompts (the running one included) and one connection at most 64. A prompt over either bound is refused at once with `1010` and `data.detail` `prompt_queue_full`; retry after an earlier prompt finishes. A queued prompt is still cancelled by `session/cancel`, and the refusal never delays another session.
+
 `1010` means a transient lifecycle busy/lease/conflict refusal. Retry safety
 still depends on the operation: hold requests have durable request IDs;
 steering does not. `1011` means a held prompt or a prompt that reached a pause
@@ -312,10 +314,10 @@ error text as the discriminator. A plain client can show the error but cannot
 release a hold without the extension. When these codes are absent, follow the
 standard error contract; do not infer an ego hold from generic cancellation.
 
-Implementation: `crates/ego-acp/src/serve.rs`,
-`crates/ego-acp/src/prompt_turn.rs`.
-Tests: `crates/ego-acp/tests/it/host_hold.rs::a_refusal_names_a_missing_session_and_a_busy_one_as_what_they_are`
-and `crates/ego-acp/tests/it/settlement.rs::held_session_is_discoverable_on_list_and_load_and_prompt_has_a_dedicated_code`.
+Implementation: `crates/ego-acp-durable/src/serve/`,
+`crates/ego-acp-durable/src/serve/prompt_turn.rs`.
+Tests: `crates/ego-acp-durable/tests/it/host_hold.rs::a_refusal_names_a_missing_session_and_a_busy_one_as_what_they_are`
+and `crates/ego-acp-durable/tests/it/settlement.rs::held_session_is_discoverable_on_list_and_load_and_prompt_has_a_dedicated_code`.
 
 ### Turn failure code `1020`
 
@@ -343,9 +345,9 @@ never the message text.
 Implementation: `crates/ego-acp-durable/src/serve/prompt_turn.rs`,
 `turn_failure_kind_v1` in `crates/ego-acp-durable/src/serve/run.rs`, and
 `idle_v2` in `crates/ego-acp-durable/src/project/v2_projection.rs`.
-Tests: `crates/ego-acp/tests/it/standard_conformance.rs::a_context_overflow_answers_the_turn_failed_code_with_data_kind`,
+Tests: `crates/ego-acp-durable/tests/it/standard_conformance.rs::a_context_overflow_answers_the_turn_failed_code_with_data_kind`,
 `crates/ego-cli/tests/it/acp_compaction.rs` and
-`crates/ego-acp/tests/it/v2_turn.rs::budget_guard_provider_and_overflow_end_idle_with_error_and_kind`.
+`crates/ego-acp-durable/tests/it/v2_turn.rs::budget_guard_provider_and_overflow_end_idle_with_error_and_kind`.
 
 ## Session creation metadata
 
@@ -369,7 +371,7 @@ trust. A non-object the `it.straus.ego/*` `_meta` keys is refused by the session
 Fallback: omit the key and use normal form trust elicitation. Without form
 support the session stays untrusted; there is no terminal-input fallback.
 
-Implementation: `crates/ego-acp/src/serve.rs`,
+Implementation: `crates/ego-acp-durable/src/serve/`,
 `crates/ego-cli/src/acp.rs`, `crates/ego-cli/src/acp_trust.rs`.
 Tests: `crates/ego-cli/tests/it/acp_host_trust.rs::selected_profile_attestation_loads_instructions_without_elicitation`
 and `unprofiled_attestation_is_ignored_and_the_form_is_used`.
@@ -408,7 +410,7 @@ launch behavior; without `ceilingProfile`, a profile adds no host clamp. If the
 result keys are absent, do not assume that a host ceiling was applied. There
 is no capability key for profile support in the current advertisement.
 
-Implementation: `crates/ego-acp/src/serve.rs`;
+Implementation: `crates/ego-acp-durable/src/serve/`;
 `crates/ego-cli/src/acp_confinement.rs`.
 Tests: `crates/ego-cli/tests/it/acp_profile_ceiling.rs::acp_profile_ceiling_clamps_with_warnings_and_keeps_narrower_roots`,
 `acp_profile_ceiling_rejects_bad_names_and_preserves_absent_ceiling`,
@@ -436,8 +438,8 @@ fork boundaries, with lifecycle errors for missing/busy source sessions.
 Fallback: without `.atMessage`, offer only tip forks if `fork` itself exists.
 Do not send a message selector to an agent that has not advertised it.
 
-Implementation: `crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/session_lifecycle.rs::message_fork_replays_the_cutoff_before_local_history_even_after_parent_deletion`
+Implementation: `crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/session_lifecycle.rs::message_fork_replays_the_cutoff_before_local_history_even_after_parent_deletion`
 and `invalid_message_forks_publish_no_child`.
 
 ### `_meta["it.straus.ego/hold"].state`, `.summary`, and `.lineage`
@@ -466,10 +468,10 @@ the completed turn. Fallback: use standard title and `updatedAt` for the picker;
 show no tree or hold status when the keys are absent. Absence of hold metadata
 is not evidence that a held session was released.
 
-Implementation: `crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/settlement.rs::held_session_is_discoverable_on_list_and_load_and_prompt_has_a_dedicated_code`,
+Implementation: `crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/settlement.rs::held_session_is_discoverable_on_list_and_load_and_prompt_has_a_dedicated_code`,
 `crates/ego-cli/tests/it/acp_synopsis.rs::first_idle_publishes_a_durable_title_and_bounded_summary`,
-and `crates/ego-acp/tests/it/session_lifecycle.rs::compaction_children_project_lineage_in_list_and_load_info`.
+and `crates/ego-acp-durable/tests/it/session_lifecycle.rs::compaction_children_project_lineage_in_list_and_load_info`.
 
 ### `_meta["it.straus.ego/inherited"]`
 
@@ -486,8 +488,8 @@ to the child. Errors are replay/lifecycle errors, not a new metadata error.
 Fallback: render the standard messages in arrival order; do not require this
 key to display them. Its absence does not prove that a session has no ancestry.
 
-Implementation: `project_replay_v1` in `crates/ego-acp/src/project.rs`.
-Test: `crates/ego-acp/tests/it/session_lifecycle.rs::critic_nested_fork_keeps_each_cutoff_and_local_ids_after_ancestor_deletion`.
+Implementation: `project_replay_v1` in `crates/ego-acp-durable/src/project/`.
+Test: `crates/ego-acp-durable/tests/it/session_lifecycle.rs::critic_nested_fork_keeps_each_cutoff_and_local_ids_after_ancestor_deletion`.
 
 ## Live update metadata
 
@@ -513,9 +515,9 @@ the key and retain standard session state. Absence of this extension cannot
 show whether a provider is waiting.
 
 Implementation: `provider_retry_v1` and `provider_retry_cleared_v1` in
-`crates/ego-acp/src/project.rs`, and `AcpSink::publish` in
-`crates/ego-acp/src/sink.rs`.
-Test: `crates/ego-acp/tests/it/provider_retry_projection.rs::a_retry_is_a_session_info_patch_with_the_counter_the_wait_and_the_cause`.
+`crates/ego-acp-durable/src/project/`, and `AcpSink::publish` in
+`crates/ego-acp-durable/src/sink.rs`.
+Test: `crates/ego-acp-durable/tests/it/provider_retry_projection.rs::a_retry_is_a_session_info_patch_with_the_counter_the_wait_and_the_cause`.
 This test covers projection and null clearing, not a live provider outage.
 
 ### Recovery and `_it.straus.ego/retry`
@@ -547,43 +549,24 @@ TUIC is outside this protocol implementation.
 
 ### `_meta["it.straus.ego/salience"]` and `_meta["it.straus.ego/notice"]`
 
-E → C on standard updates (v1). Tool creation/progress/completion and
-reasoning carry `_meta["it.straus.ego/salience"]: "activity"`. Every notice
-(cost anomaly, hook error, replayed failure, execution policy notice and
-out-of-turn card) is a `session_info_update`, never an agent message chunk, so
-message chunks carry only the model's text:
+E → C on standard updates (v1). Tool creation, progress, completion, and
+reasoning carry `_meta["it.straus.ego/salience"]: "activity"`. Cost anomalies,
+hook errors, replayed failures, and execution policy notices appear in
+`session_info_update`. Message chunks carry the model's text.
 
 ```json
-{"sessionUpdate":"session_info_update","_meta":{"it.straus.ego/notice":{"id":"card-1","text":"Worker result is ready","salience":"card","action":{"kind":"open_result","path":"/workspace/result.md"}}}}
+{"sessionUpdate":"session_info_update","_meta":{"it.straus.ego/notice":{"id":"replay-error-1","text":"The provider stopped responding","salience":"card"}}}
 ```
 
-`id` and `action` are optional; a replayed inherited notice also has
-`inherited: true`. On v2 a notice is the standard `notice` update, see
-[ACP v2 extensions](#acp-v2-extensions).
+The optional `id` supports client deduplication. Replayed inherited notices
+also carry inherited metadata. A client can collapse activity and show cards
+without starting a model turn. ACP v2 has a standard
+[`notice` update](#acp-v2-extensions).
 
-Action shapes are `{"kind":"open_result","path":"..."}`,
-`{"kind":"answer","question_id":"..."}`, and
-`{"kind":"approve","request_id":"..."}`. The underscore spelling of action
-members is intentional. Activity metadata carries no action. A client can
-collapse activity and show cards without starting a model turn. Card IDs support
-client deduplication. Do not interpret an `approve` action as permission already
-granted or automatically execute a path from an `open_result` action.
-
-Errors: notices require an attached session route and delivery recorder. A
-closed route refuses delivery. Journal failure after enqueue reports that
-failure; it does not prove the host did not see the card. Fallback: a client
-that ignores the key shows no notice; do not require an ego action handler.
-No custom notification name is involved.
-
-Implementation: `project_notice_v1` and `notice_meta` in
+Implementation: `notice_v1` in
 `crates/ego-acp-durable/src/project/notice.rs`.
-Decision: `docs/internals/decisions/2026-11-23-acp-notices-are-not-agent-messages.md`.
-Tests: `crates/ego-acp/tests/it/notice_projection.rs`,
-`crates/ego-acp/tests/it/tool_projection.rs::tool_activity_is_marked_on_creation_and_progress_without_changing_acp_fields`,
-`reasoning_and_failed_tool_completion_remain_collapsible_activity`, and
-`crates/ego-acp/tests/it/session_lifecycle.rs::journal_failure_does_not_report_success_after_the_notice_was_queued`.
-The answer/approve action serialization variants are **untested** by the named
-notice projection test.
+Tests: `crates/ego-acp-durable/tests/it/notice_projection.rs` and
+`crates/ego-acp-durable/tests/it/tool_activity.rs`.
 
 ### `_meta["it.straus.ego/goalId"]` and `.goalState`
 
@@ -600,10 +583,10 @@ read or notification delivery errors. Fallback: a client that does not support
 this metadata can ignore the update; it cannot infer the goal state from plan
 entries.
 
-Implementation: `project_objective_v1` in `crates/ego-acp/src/project.rs`;
-`crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/session_lifecycle.rs::loading_a_goal_emits_objective_metadata_without_fabricating_plan_steps`
-and the goal projection cases in `crates/ego-acp/tests/it/acp_golden.rs::live_turn_boundaries_project_the_current_goal_status_without_inventing_steps`.
+Implementation: `project_objective_v1` in `crates/ego-acp-durable/src/project/`;
+`crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/session_lifecycle.rs::loading_a_goal_emits_objective_metadata_without_fabricating_plan_steps`
+and the goal projection cases in `crates/ego-acp-durable/tests/it/acp_golden.rs::live_turn_boundaries_project_the_current_goal_status_without_inventing_steps`.
 
 ## Standard vs ego
 
@@ -617,20 +600,20 @@ second protocol implementation.
 | `cwd`, C → E on session setup | Absolute path required. | A relative `cwd` is refused with `-32602` on both versions. ego canonicalizes and requires an existing directory. Load/resume require the durable session root to match. | `crates/ego-acp-durable/src/serve/handlers/session.rs`; `standard_conformance.rs` |
 | `additionalDirectories`, C → E | Optional extra session roots, subject to capability negotiation. | v2: advertised; the entries become session roots after `cwd`. v1 (frozen): not advertised; with the confinement port one entry is admitted as a read-only upload directory and reported as `_meta["it.straus.ego/readOnlyDirectory"]`, otherwise a non-empty array is invalid-params before root resolution or MCP effects. It is not a way to loosen the profile perimeter. | `crates/ego-acp-durable/src/serve/session_inputs.rs`, `serve/handlers/session.rs`; `session_lifecycle.rs::every_nonempty_additional_directories_field_refuses_before_other_effects` |
 | `mcpServers`, C → E | Client supplies MCP server descriptions. HTTP is capability-gated; v2 has no SSE. The `acp` transport is a Draft RFD, negotiated separately. | Example stdio entry: `{"name":"tools","command":"/usr/bin/tool-server","args":[],"env":[]}`. ego requires absolute stdio commands, valid case-insensitively unique names/env names, valid HTTP URLs and headers, no duplicate or wire-owned HTTP headers, and non-empty ACP server IDs. Plain HTTP is limited to exact loopback. v1 and v2 accept `acp` (MCP-over-ACP, see [MCP-over-ACP](#mcp-over-acp)). v1 also accepts `sse`; v2 refuses it with `-32602`. Unknown transports refuse; invalid selection is refused atomically. | `crates/ego-acp-durable/src/serve/mcp.rs`, `serve/session_inputs.rs`; `prompt.rs::invalid_supplied_mcp_servers_are_rejected_atomically_before_session_insert`, `session_new_accepts_exact_loopback_http_and_refuses_other_plaintext_hosts` |
-| `session/prompt` content, C → E | Text and resource links are baseline; images are advertised. | `[{"type":"resource_link","uri":"file:///workspace/a","name":"a"}]` becomes URI text, not an automatic file read. Text joins with newlines. Embedded text accepts absent MIME or text/plain, text/markdown, text/html, text/csv, application/json; binary resources accept JPEG/PNG/GIF/WebP only. Host bytes are used directly: no file read or URI fetch. Image positions survive durable blob metadata as UTF-8 text offsets and provider reconstruction. Resource provenance is a URI digest; each embedded resource is explicitly labeled host-supplied untrusted data, not instructions. Raw URI, annotations and `_meta` are discarded. See [IDE setup](ide.md) for selection, diagnostic and edit-review snapshots. URI metadata must be nonempty, at most 4096 bytes and free of control characters. Joined text is limited to 1 MiB; images to 100 and 64 MiB total decoded bytes. JPEG/PNG/GIF/WebP require valid base64 and matching decoded media. Audio accepts explicit `audio/wav` blocks only: at most four clips and 10 MiB total, with valid PCM16 WAV bytes (8-bit unsigned PCM WAV is widened losslessly to PCM16 before admission; mono/stereo, at most 48 kHz and 60 seconds per clip). Mixed audio/image prompts and unsupported resource media refuse before a turn. The selected provider/model must support the admitted audio contract: `initialize` advertises `promptCapabilities.audio` only when every selectable model in the catalogue takes audio (so usually `false`), and a block sent to a session whose model does not is refused before admission with `-32602` naming the model. Model limits still apply. Send text-only if image support is absent. | `crates/ego-acp/src/serve.rs`; `prompt.rs::the_two_block_kinds_every_agent_must_accept_reach_the_turn`, `an_image_whose_bytes_contradict_its_declared_type_is_refused` |
+| `session/prompt` content, C → E | Text and resource links are baseline; images are advertised. | `[{"type":"resource_link","uri":"file:///workspace/a","name":"a"}]` becomes URI text, not an automatic file read. Text joins with newlines. Embedded text accepts absent MIME or text/plain, text/markdown, text/html, text/csv, application/json; binary resources accept JPEG/PNG/GIF/WebP only. Host bytes are used directly: no file read or URI fetch. Image positions survive durable blob metadata as UTF-8 text offsets and provider reconstruction. Resource provenance is a URI digest; each embedded resource is explicitly labeled host-supplied untrusted data, not instructions. Raw URI, annotations and `_meta` are discarded. See [IDE setup](ide.md) for selection, diagnostic and edit-review snapshots. URI metadata must be nonempty, at most 4096 bytes and free of control characters. Joined text is limited to 1 MiB; images to 100 and 64 MiB total decoded bytes. JPEG/PNG/GIF/WebP require valid base64 and matching decoded media. Audio accepts explicit `audio/wav` blocks only: at most four clips and 10 MiB total, with valid PCM16 WAV bytes (8-bit unsigned PCM WAV is widened losslessly to PCM16 before admission; mono/stereo, at most 48 kHz and 60 seconds per clip). Mixed audio/image prompts and unsupported resource media refuse before a turn. The selected provider/model must support the admitted audio contract: `initialize` advertises `promptCapabilities.audio` only when every selectable model in the catalogue takes audio (so usually `false`), and a block sent to a session whose model does not is refused before admission with `-32602` naming the model. Model limits still apply. Send text-only if image support is absent. | `crates/ego-acp-durable/src/serve/`; `prompt.rs::the_two_block_kinds_every_agent_must_accept_reach_the_turn`, `an_image_whose_bytes_contradict_its_declared_type_is_refused` |
 | Prompt admission, C → E | v1: one prompt request settles its turn. v2: `session/prompt` answers `messageId` at insertion; a prompt during work is inserted, never refused; optional `idempotencyKey`. | v1: a second simultaneous prompt is invalid-request, not a queue; use `_it.straus.ego/steer` for busy input. v2: the prompt joins the running turn at its next safe boundary or starts the next turn; the same `idempotencyKey` answers the same `messageId` without a second turn, also after a restart while the run retains the command. Unopened sessions answer `-32002`. | `crates/ego-acp-durable/src/serve/prompt_turn.rs`, `serve/handlers/prompt.rs`; `prompt.rs::a_second_prompt_while_a_turn_is_running_is_refused_and_starts_nothing`, `v2_turn.rs` |
 | Load/resume, C → E → C | v1: load replays history, resume does not. v2: no `session/load`; `session/resume` with `replayFrom: {type: "start"}` replays, ended by `replay_complete`. | `{"sessionId":"S","cwd":"/workspace/repo","mcpServers":[]}` reattaches durable execution and restores creation profile authority. v1 load replays ordered projectable history and at most one final reduced usage update; resume emits current info but no history. v2 answers `session/load` with `-32601`; a v2 replay ends with exactly one `replay_complete`, then the current `state_update`. Uncertain effects require close/new, not replay. Never use standard resume to release a hold. | `crates/ego-acp-durable/src/serve/handlers/resume.rs`; `session_lifecycle.rs::load_replays_projectable_history_then_one_final_usage_and_current_info`, `v2_resume.rs` |
-| Permission options, E → C request, C → E answer | Option IDs are opaque; option kind indicates allow/reject once/always. | `{"outcome":{"outcome":"selected","optionId":"allow-session"}}` grants transient session approval, despite its standard kind `allow_always`. IDs `allow-once`, `reject-once`, `allow-session`, and when rememberable `allow-always`/`reject-always` are distinct. Remembered answers write displayed user rules in the active profile. Cancellation, unknown IDs, no seat, transport failure, or persistence failure deny. No timeout is imposed on a legitimate open permission question. Render offered labels and return the exact ID; never infer persistence from kind alone. Fallback is once-only choices when that is all the agent offers, not terminal input. | `crates/ego-acp/src/permission.rs`; `permission.rs::an_option_ego_never_offered_is_a_denial`; `crates/ego-cli/tests/it/acp_remembered_permissions.rs::session_allow_answers_five_later_calls_without_a_prompt_then_expires`, `allow_always_writes_one_profile_rule_and_revoke_restores_the_question` |
-| Sandbox path permissions, E → C request, C → E answer | Standard permission response envelope. | `{"outcome":{"outcome":"selected","optionId":"sandbox-session"}}` permits the shown path for this session. `sandbox-always` persists the workspace grant; `sandbox-deny` refuses. The question identifies the refused command. Approval does not replay it; a later explicit command can use the grant. Transport/unknown answer/persistence failures deny. Ordinary tool approval does not imply a sandbox path grant. Render the offered choices; do not synthesize an unoffered grant. | `crates/ego-acp/src/sandbox.rs`; `crates/ego-cli/tests/it/acp_sandbox_grants.rs::session_answer_does_not_replay_and_covers_the_next_explicit_command`, `denied_answer_tells_the_model_the_sandbox_refused_and_does_not_run_the_command_again` |
-| Config options, E → C offer, C → E selection | Standard select controls and optional categories. | `{"sessionId":"S","configId":"sandbox","value":"workspace"}` selects only a currently offered value. IDs are `model`, `effort`, `mode`, `sandbox`; sandbox uses category `_it.straus.ego/sandbox`, not mode. `__ego_unselected__` is an offered no-op only while model/effort is unset. Boolean, unoffered values, and unknown IDs refuse. Absent seat is method-not-found. Full replacement options return and publish after acceptance; no `current_mode_update` is sent. v2 serves the same options through `session/set_config_option` and answers with a v2 `config_option_update`. Sandbox can narrow but not exceed the ceiling and cannot change after stdio MCP pins it. Read the offer; do not hard-code choices or send `session/set_mode`. | `crates/ego-acp/src/controls.rs`; `crates/ego-acp/src/serve.rs`; `controls_router.rs::an_unoffered_value_is_refused_before_the_seat_is_asked`, `an_opaque_unselected_answer_is_a_wire_noop_without_staging`; `crates/ego-cli/tests/it/acp_mcp_scope_critic.rs::sandbox_pick_after_stdio_admission_is_refused_but_free_without_servers` |
+| Permission options, E → C request, C → E answer | Option IDs are opaque; option kind indicates allow/reject once/always. | `{"outcome":{"outcome":"selected","optionId":"allow-session"}}` grants transient session approval, despite its standard kind `allow_always`. IDs `allow-once`, `reject-once`, `allow-session`, and when rememberable `allow-always`/`reject-always` are distinct. Remembered answers write displayed user rules in the active profile. Cancellation, unknown IDs, no seat, transport failure, or persistence failure deny. No timeout is imposed on a legitimate open permission question. Render offered labels and return the exact ID; never infer persistence from kind alone. Fallback is once-only choices when that is all the agent offers, not terminal input. | `crates/ego-acp-durable/src/permission.rs`; `permission.rs::an_option_ego_never_offered_is_a_denial`; `crates/ego-cli/tests/it/acp_remembered_permissions.rs::session_allow_answers_five_later_calls_without_a_prompt_then_expires`, `allow_always_writes_one_profile_rule_and_revoke_restores_the_question` |
+| Sandbox path permissions, E → C request, C → E answer | Standard permission response envelope. | `{"outcome":{"outcome":"selected","optionId":"sandbox-session"}}` permits the shown path for this session. `sandbox-always` persists the workspace grant; `sandbox-deny` refuses. The question identifies the refused command. Approval does not replay it; a later explicit command can use the grant. Transport/unknown answer/persistence failures deny. Ordinary tool approval does not imply a sandbox path grant. Render the offered choices; do not synthesize an unoffered grant. | `crates/ego-acp-durable/src/sandbox.rs`; `crates/ego-cli/tests/it/acp_sandbox_grants.rs::session_answer_does_not_replay_and_covers_the_next_explicit_command`, `denied_answer_tells_the_model_the_sandbox_refused_and_does_not_run_the_command_again` |
+| Config options, E → C offer, C → E selection | Standard select controls and optional categories. | `{"sessionId":"S","configId":"sandbox","value":"workspace"}` selects only a currently offered value. IDs are `model`, `effort`, `mode`, `sandbox`; sandbox uses category `_it.straus.ego/sandbox`, not mode. `__ego_unselected__` is an offered no-op only while model/effort is unset. Boolean, unoffered values, and unknown IDs refuse. Absent seat is method-not-found. Full replacement options return and publish after acceptance; no `current_mode_update` is sent. v2 serves the same options through `session/set_config_option` and answers with a v2 `config_option_update`. Sandbox can narrow but not exceed the ceiling and cannot change after stdio MCP pins it. Read the offer; do not hard-code choices or send `session/set_mode`. | `crates/ego-acp-durable/src/controls.rs`; `crates/ego-acp-durable/src/serve/`; `controls_router.rs::an_unoffered_value_is_refused_before_the_seat_is_asked`, `an_opaque_unselected_answer_is_a_wire_noop_without_staging`; `crates/ego-cli/tests/it/acp_mcp_scope_critic.rs::sandbox_pick_after_stdio_admission_is_refused_but_free_without_servers` |
 | Durable model selection, C → E → C | Config selection changes the session model. | Model selection is journaled before acknowledgement and restored on load/resume, including before the first prompt. Effort and mode remain connection-bound; generation changes apply at safe boundaries. Provider fallback does not become an operator selection. Use returned options after reattachment instead of assuming all picks persisted. | `crates/ego-cli/src/acp_controls.rs`; `crates/ego-cli/tests/it/acp_model_load.rs::selected_model_survives_load_before_the_first_prompt`, `resumed_session_sends_and_meters_the_selected_model` |
-| Turn settlement, E → C | Standard stop reasons describe model completion/cancellation. | `{"stopReason":"cancelled"}` is not used to hide a failed turn. A failed turn answers `1020` with `data.kind` on v1 and ends `idle` with `stopReason: error` and the same code and kind on v2, never invented success or model max-tokens. A pause uses `1011` on v1 and stop reason `_it.straus.ego/paused` on v2. Keep valid durable history and show recovery guidance; do not discard it as a model refusal. | `crates/ego-acp/src/project.rs`, `crates/ego-acp/src/prompt_turn.rs`; `prompt.rs::an_integrity_failure_answers_an_error_and_not_a_cancelled_stop`, `settlement.rs::reject_permission_without_cancel_remains_a_single_refusal` |
-| Form elicitation, E → C request | Client advertises form support; accepts, declines, or cancels. | `{"action":"accept","content":{"answer":"choice-id"}}` is validated against the actual question. Single uses string `answer`; multiple uses string-array `answers`; form schemas must round-trip exactly through the pinned ACP schema. Unsupported/malformed answers fail, never grant authority. No form support produces unavailable question state; workspace trust remains untrusted. Display the explicit pending-question recovery rather than guess an answer. | `crates/ego-acp/src/question.rs`; `question.rs::accepted_content_is_revalidated_by_core_before_settlement`, `question_live.rs`; `trust.rs::a_host_without_form_elicitation_is_never_asked_and_stays_untrusted` |
-| Session time, E → C | `updatedAt` is standard RFC 3339 activity time; list order is not guaranteed. | Example `{"updatedAt":"2026-10-10T14:20:08.123Z"}` comes from the session's last durable event, not listing time. Sort by this field, not arrival order. Missing data must not be replaced with fabricated activity. | `crates/ego-acp/src/serve.rs`; `session_lifecycle.rs::a_listed_session_states_its_last_activity_as_rfc_3339` |
-| Usage, E → C | Standard `usage_update` with available usage/cost. | `{"sessionUpdate":"usage_update","used":1000,"size":20000}` uses the reporting generation's context window, including fallback models. Unknown monetary rates are not USD zero. Absent facts are omitted. Do not infer cost from token count or treat absent usage as zero. | `crates/ego-acp/src/project.rs`; usage projection cases in `crates/ego-acp/tests/it/acp_golden.rs`; `session_lifecycle.rs::load_replays_projectable_history_then_one_final_usage_and_current_info` |
+| Turn settlement, E → C | Standard stop reasons describe model completion/cancellation. | `{"stopReason":"cancelled"}` is not used to hide a failed turn. A failed turn answers `1020` with `data.kind` on v1 and ends `idle` with `stopReason: error` and the same code and kind on v2, never invented success or model max-tokens. A pause uses `1011` on v1 and stop reason `_it.straus.ego/paused` on v2. Keep valid durable history and show recovery guidance; do not discard it as a model refusal. | `crates/ego-acp-durable/src/project/`, `crates/ego-acp-durable/src/serve/prompt_turn.rs`; `prompt.rs::an_integrity_failure_answers_an_error_and_not_a_cancelled_stop`, `settlement.rs::reject_permission_without_cancel_remains_a_single_refusal` |
+| Form elicitation, E → C request | Client advertises form support; accepts, declines, or cancels. | `{"action":"accept","content":{"answer":"choice-id"}}` is validated against the actual question. Single uses string `answer`; multiple uses string-array `answers`; form schemas must round-trip exactly through the pinned ACP schema. Unsupported/malformed answers fail, never grant authority. No form support produces unavailable question state; workspace trust remains untrusted. Display the explicit pending-question recovery rather than guess an answer. | `crates/ego-acp-durable/src/question.rs`; `question.rs::accepted_content_is_revalidated_by_core_before_settlement`, `question_live.rs`; `trust.rs::a_host_without_form_elicitation_is_never_asked_and_stays_untrusted` |
+| Session time, E → C | `updatedAt` is standard RFC 3339 activity time; list order is not guaranteed. | Example `{"updatedAt":"2026-10-10T14:20:08.123Z"}` comes from the session's last durable event, not listing time. Sort by this field, not arrival order. Missing data must not be replaced with fabricated activity. | `crates/ego-acp-durable/src/serve/`; `session_lifecycle.rs::a_listed_session_states_its_last_activity_as_rfc_3339` |
+| Usage, E → C | Standard `usage_update` with available usage/cost. | `{"sessionUpdate":"usage_update","used":1000,"size":20000}` uses the reporting generation's context window, including fallback models. Unknown monetary rates are not USD zero. Absent facts are omitted. Do not infer cost from token count or treat absent usage as zero. | `crates/ego-acp-durable/src/project/`; usage projection cases in `crates/ego-acp-durable/tests/it/acp_golden.rs`; `session_lifecycle.rs::load_replays_projectable_history_then_one_final_usage_and_current_info` |
 
 Test file names without a crate prefix in the table refer to
-`crates/ego-acp/tests/`.
+`crates/ego-acp-durable/tests/`.
 
 ## Transport and deployment extensions
 
@@ -706,10 +689,10 @@ socket opens. To restore a tighter ceiling, stop the listener and restart it
 with `--sandbox workspace` or `--sandbox ro`. To remove LAN reachability, restart
 without a public bind and use stdio, loopback or an admitted local socket.
 
-Implementation: `crates/ego-acp/src/auth.rs`;
-`crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/auth.rs::empty_acp_secret_is_refused_and_debug_is_redacted`,
-`crates/ego-acp/tests/it/listener_transport.rs::tcp_authentication_rejects_missing_wrong_and_non_websocket_requests_before_factory`
+Implementation: `crates/ego-acp-durable/src/auth.rs`;
+`crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/auth.rs::empty_acp_secret_is_refused_and_debug_is_redacted`,
+`crates/ego-acp-durable/tests/it/listener_transport.rs::tcp_authentication_rejects_missing_wrong_and_non_websocket_requests_before_factory`
 and `authenticated_websocket_initialize_uses_the_sdk_client`.
 
 ### Listener resource bounds
@@ -730,8 +713,8 @@ Fallback: reconnect, renegotiate, and reconcile session state using load/resume.
 Do not automatically replay an uncertain effect or an accepted steer request.
 
 Implementation: `crates/ego-listen/src/limits.rs`;
-`crates/ego-acp/src/serve.rs`.
-Tests: `crates/ego-acp/tests/it/listener_transport.rs::authenticated_websocket_factory_is_fresh_and_the_permit_survives_http_101`,
+`crates/ego-acp-durable/src/serve/`.
+Tests: `crates/ego-acp-durable/tests/it/listener_transport.rs::authenticated_websocket_factory_is_fresh_and_the_permit_survives_http_101`,
 `connection_lifetime_closes_one_connection_but_the_listener_survives`, and
 `ingress_shutdown_closes_only_the_exhausted_connection`.
 
@@ -761,7 +744,7 @@ Trusted skill commands are advertised through standard `available_commands_updat
 notifications and dispatched through the shared skill-command path. This does not
 make every terminal slash control available to an ACP client.
 
-Evidence: the v1 and v2 arms in `crates/ego-acp/src/router.rs`;
+Evidence: the v1 and v2 arms in `crates/ego-acp-durable/src/serve/handlers/router/`;
 `crates/ego-acp/src/negotiate.rs`; `crates/ego-acp-durable/src/controls.rs`,
 `question.rs` and `permission.rs`.
 
@@ -849,24 +832,36 @@ which only the `session_info_update` of a resume reports.
 | --- | --- | --- |
 | `it.straus.ego/cardReplay` | C → E, `capabilities._meta` (or the request `_meta`) of `initialize`, value `{"version": 1}` | Opt in to durable failure and cost cards inside a `session/resume` replay. Standard notices are never replayed. |
 | `_it.straus.ego/card` | E → C, custom `session/update` variant inside a replay, only after the opt-in | `{id, text, severity, action}` of one durable card. |
-| `it.straus.ego/noticeId`, `it.straus.ego/action` | E → C, `_meta` of a standard `notice` | The card id for deduplication and its action (`open_result`, `answer`, `approve`). The notice itself is `{title, severity}`, live only. |
+| `it.straus.ego/noticeId` | E → C, `_meta` of a standard `notice` | Stable ID for deduplicating hook and cost notices. |
 | `it.straus.ego/stepId`, `it.straus.ego/status`, `it.straus.ego/reason` | E → C, `_meta` of a `plan_update` entry (plan id `worklist`) | On every entry: the worklist step id and ego's step status. A `blocked` or `waiting` step shows as standard `pending`, so its real status and optional reason are only here. An empty worklist is `plan_removed`. |
 | `it.straus.ego/parentToolCallId`, `it.straus.ego/durable` | E → C, `_meta` of a `subagent_update` | The tool call that started the child, and whether the child is a durable session. |
 | `_it.straus.ego/paused` | E → C, `stopReason` of `state_update idle` | The turn stopped at a pause boundary. |
 | `1020` with `data.kind` | E → C, `error` of `state_update idle` with `stopReason: error` | A turn that failed after insertion; see [Turn failure code `1020`](#turn-failure-code-1020). |
 
+A background sandbox measurement on `session/new` publishes its terminal
+readiness in a standard `config_option_update` to the latest attached client.
+If the measurement has already completed successfully, `session/resume` reads
+the current configuration options. The background wait expires after two
+minutes and reports failed readiness. A failure also emits a standard
+`notice`. The server retains one undelivered notice per affected session in
+memory until delivery after a successful `session/resume`, session deletion or
+server shutdown. A restart loses those notices. Delivery is a live update
+after the resume response, separate from transcript and card replay.
+
 Other v2 behavior is standard: `messageId` and `idempotencyKey` on
 `session/prompt`, `state_update` with `background`, `tool_call_update` with
 `diff.changes[]`, agent-owned terminals with `capabilities.cancel` and
 `tool_call/cancel`, `compaction_update` in the same session id, a sandbox denial
-as a `command` permission subject, root confirmation as a form elicitation,
-`authMethods` with `auth/login` and `auth/logout`.
+as a `command` permission subject, and root confirmation as a form elicitation.
+
+Ego manages provider credentials with `ego auth` in the terminal. Its v2
+`initialize` response does not advertise authentication methods.
 
 Implementation: `crates/ego-acp-durable/src/project/v2_*.rs`,
 `crates/ego-acp-durable/src/serve/handlers/sessions_v2.rs`,
 `crates/ego-acp-durable/src/serve/handlers/extensions_v2.rs` and
 `extensions_v2` in `crates/ego-acp-durable/src/serve/capabilities.rs`.
-Tests: `crates/ego-acp/tests/it/v2_turn.rs`, `v2_resume.rs`, `v2_updates.rs`,
+Tests: `crates/ego-acp-durable/tests/it/v2_turn.rs`, `v2_resume.rs`, `v2_updates.rs`,
 `v2_extensions.rs`.
 
 ## Session initialization prompt
@@ -890,12 +885,16 @@ selections survive restart before the first prompt. Launch-wide `ego acp
 --system TEXT --bare` is also implemented. See the
 [session initialization guide](acp.md#session-initialization-prompt) for details.
 
-Sources: `session_prompt` in `crates/ego-acp/src/serve.rs` and
+Sources: `session_prompt` in `crates/ego-acp-durable/src/serve/` and
 `crates/ego-cli/tests/it/acp_system_prompt.rs`, including
 `per_session_prompt_is_isolated_and_stable_across_turns` and
 `creation_prompt_selections_survive_restart_before_first_prompt`.
 
 ### Session deletion
+
+Both ACP versions refuse direct deletion of a child task's session with
+`-32602`, including requests that set force. ACP v1 `session/list` can still
+include child sessions. ACP v2 reports children through the parent session.
 
 `sessionCapabilities.delete` advertises the standard `session/delete` method.
 Its `_meta["it.straus.ego/force"]: true` capability advertises explicit uncertain-run deletion:
@@ -907,7 +906,11 @@ Its `_meta["it.straus.ego/force"]: true` capability advertises explicit uncertai
 Omit `_meta["it.straus.ego/force"]` (or use `false`) for normal deletion. It must be a
 boolean. Success returns `{}`. Deletion is a durable tombstone: the target
 leaves both CLI and ACP lists, but its history remains for descendant replay.
-Other sessions are unchanged. Repeated deletion succeeds.
+On v2, the compaction successors of the target are tombstoned too, deepest
+first, before the target; forks stay available. This is not atomic: a refusal
+can leave some successors deleted while the target remains for a retry. v1
+`session/delete` and `ego rm` delete only the target. Other sessions are
+unchanged. Repeated deletion succeeds.
 
 A live run or writer lease returns `1010`; a held session returns `1011`.
 Neither can be overridden with force. Release a hold before deletion. An
@@ -959,3 +962,7 @@ Foreground task lifecycle is live-only; a process restart cannot recover a
 foreground identity that was never durable. A durable snapshot does not claim
 that such a task survived the process. Existing permission and elicitation RPCs
 remain their only human-request owners and are not replayed by this extension.
+
+## Hands-on intervention
+
+ACP v2 clients may declare `capabilities._meta["it.straus.tuicommander/intervention"] = true` together with form elicitation. For an `ask_question` intervention, ego sends a session-scoped standard `elicitation/create` with an empty form and `_meta["it.straus.tuicommander/intervention"] = { kind, target }`. The target is an existing terminal session ID or preview file path. Accept means Done, Decline means Skip, and Cancel is not completion. The model's `ask_question` schema includes `intervention` and its hands-on guidance only when the session's ACP v2 host declares this opt-in and form elicitation support. Without both, including on ACP v1 and the CLI, the model receives the ordinary question schema with no `intervention` field or hands-on guidance; no intervention request is offered. Ordinary questions retain their existing behavior. This is capability gating, not a fallback that opens a terminal or preview through an ordinary form.

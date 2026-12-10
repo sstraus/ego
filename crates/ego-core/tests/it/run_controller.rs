@@ -17,7 +17,7 @@ use ego_core::ceiling::Budget;
 use ego_core::config::{Mode, ModelRef};
 use ego_core::event::domain::DomainEvent;
 use ego_core::event::id::SessionId;
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::generator::capabilities::ModelCapabilities;
 use ego_core::run::{
     CancelKey, CancelRequest, ContinueRequest, EventSinkFactory, IdSource, RequestDigest,
@@ -28,6 +28,7 @@ use ego_core::run::{
 };
 use ego_core::sink::{EventSink, NullSink};
 use ego_core::store::session_store::{SessionEntry, SessionMeta, SessionStore, StoreError};
+use ego_test_support::fixed_clock::FixedClock;
 
 #[path = "run_controller/readmission.rs"]
 mod readmission;
@@ -218,15 +219,9 @@ impl SessionStore for RecordingSessionStore {
             }
         }
         let mut entries = self.entries.lock().expect("session entries");
-        let current = entries.get(session).and_then(|entries| {
-            entries.iter().rev().find_map(|entry| match entry {
-                SessionEntry::RunTransaction(transaction) => Some(transaction.revision()),
-                SessionEntry::Event(_)
-                | SessionEntry::Evidence(_)
-                | SessionEntry::NoticeDelivered(_)
-                | SessionEntry::ModelSelected(_) => None,
-            })
-        });
+        let current = entries
+            .get(session)
+            .and_then(|entries| crate::support::last_run_revision(entries));
         if expected_revision != current {
             return match current {
                 Some(actual) => Ok(RunAppend::Conflict { actual }),
@@ -719,24 +714,6 @@ impl RunExecutor for ScriptedRunExecutor {
             .expect("transaction sequence")
             .push("pause");
         Box::pin(future::ready(Ok(())))
-    }
-}
-
-struct FixedClock {
-    now: Timestamp,
-}
-
-impl Default for FixedClock {
-    fn default() -> Self {
-        Self {
-            now: Timestamp::EPOCH,
-        }
-    }
-}
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        self.now
     }
 }
 
@@ -2485,6 +2462,66 @@ fn recovery_controller() -> RecoveryFixture {
         run_id,
         cancel_key,
     )
+}
+
+#[test]
+fn replayed_cancel_retries_a_failed_interrupt_once() {
+    // Catches: a durable receipt suppressing retry after a transient delivery failure.
+    let (controller, store, executor, run, _) = recovery_controller();
+    executor.recovery_result(Ok(ego_core::run::RecoveryEvidence::Running(
+        RunHandle::new(run, Arc::new(RecordingAuthority::default())),
+    )));
+    let RunRecoveryOutcome::Reattached(attachment) =
+        futures::executor::block_on(controller.recover(run, bindings())).unwrap()
+    else {
+        panic!("expected a recovered execution")
+    };
+    executor.interrupt_result(Err(RunExecutorError::new("transient interrupt error")));
+    let key = attachment.cancel_key();
+    assert!(matches!(
+        futures::executor::block_on(controller.cancel_admitted(key)),
+        Err(ego_core::run::RunError::Executor(_))
+    ));
+    for _ in 0..2 {
+        let snapshot = futures::executor::block_on(controller.cancel_admitted(key)).unwrap();
+        assert_eq!(snapshot.status(), RunStatus::Cancelling);
+    }
+    assert_eq!(store.transactions(run.session_id()).len(), 2);
+    assert_eq!(
+        executor
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, ExecutorCall::Interrupt(_)))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn replay_before_recovery_observes_the_recovered_settlement() {
+    // Catches: replay before reattachment returns an orphaned subscription.
+    let (controller, _, executor, run, _) = recovery_controller();
+    let RunCommandOutcome::Replayed(observation) = futures::executor::block_on(
+        controller.start(start("/recover", 20, "recovery"), bindings()),
+    )
+    .unwrap() else {
+        panic!("expected a replay")
+    };
+    executor.recovery_result(Ok(ego_core::run::RecoveryEvidence::Running(
+        RunHandle::new(run, Arc::new(RecordingAuthority::default())),
+    )));
+    let RunRecoveryOutcome::Reattached(attachment) =
+        futures::executor::block_on(controller.recover(run, bindings())).unwrap()
+    else {
+        panic!("expected a recovered execution")
+    };
+    execute(&controller, attachment.into_execution());
+    let mut subscription = observation.subscription();
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    assert!(
+        matches!(std::future::Future::poll(std::pin::Pin::new(&mut subscription), &mut cx),
+        Poll::Ready(snapshot) if snapshot.status() == RunStatus::Settled)
+    );
 }
 
 #[test]

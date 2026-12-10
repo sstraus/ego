@@ -13,7 +13,7 @@ where
     /// compaction successors are not sessions of their own on v2: a child is
     /// reported by its parent's `subagent_update`, a successor continues the
     /// session it compacted.
-    pub(super) fn list_sessions_v2_durable(
+    pub(super) fn list_sessions_v2(
         &self,
         request: agent_client_protocol_schema::v2::ListSessionsRequest,
         responder: Responder<agent_client_protocol_schema::v2::ListSessionsResponse>,
@@ -117,7 +117,7 @@ where
     /// `capabilities.cancel`. The turn stops that exec alone and goes on;
     /// the call reports a final `cancelled` once the turn accepted it. An
     /// exec that finished first reports its own final status instead.
-    pub(super) fn cancel_tool_call_v2_durable(
+    pub(super) fn cancel_tool_call_v2(
         &self,
         request: agent_client_protocol_schema::v2::CancelToolCallRequest,
         responder: Responder<agent_client_protocol_schema::v2::CancelToolCallResponse>,

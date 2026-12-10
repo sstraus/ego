@@ -2,6 +2,30 @@
 
 Check this record before filing an ego bug. Add an entry when a reported behavior is verified as part of the design, not a defect. State what was observed, why it is intentional, a practical workaround if one exists, the source location or commit, and the date. Update an entry if the design changes.
 
+## Windows has no confined execution backend
+
+- **Observed:** A native Windows interactive launch with explicit `--sandbox workspace` refuses startup before any provider request, reporting that no confinement backend can demonstrate the required read/write guarantees. The retained story 732 producer-cluster capture proves this refusal after project trust; permission mode `yolo` does not bypass it.
+- **Why by design:** `confinement_backend` names a backend only for macOS and Linux. Missing capabilities become a usage error, not an unconfined continuation. Explicit `ro`, `workspace`, and offline guarantees must not be reported as enforced on Windows.
+- **Workaround:** An owner may explicitly select `--sandbox off` when unconfined execution is acceptable; granting a root or approving a tool does not add a backend.
+- **Source:** `crates/ego-cli/src/run/port_adapters.rs`; `tests/it/windows_unconfined_admission.rs`; `~/Gits/.tmp/results/ego-732-pty-producer-clusters.raw.stderr.log` on `ef0d6b8a0c6a52842b8fbc8f1e4c50aa34f821a5`.
+- **Date:** 2026-12-10.
+
+## Windows executable identity uses the 64-bit native file index
+
+- **Boundary:** Windows executable observation uses the safe `winapi-util` 0.1.11 handle-information wrapper, which queries `GetFileInformationByHandle`. Its volume serial number plus 64-bit file index is the native identity, alongside SHA-256, file size, attributes, creation/write times and named/resolved path checks. This is not the 128-bit `FileIdInfo` identity; the 64-bit index is not guaranteed unique on ReFS. ReFS identity/replacement behavior has not been verified natively.
+- **Why by design:** The coordinator approved the existing safe wrapper for #732-5e09 rather than introducing an unsafe-code exception or changing the workspace lint. Native information errors and unavailable required timestamps leave identity incomplete, never reusable allow. The no-follow resolved-leaf handle rejects reparse points, and observation excludes concurrent write/delete handles. These checks do not pin all ancestor directories or remove the path-based interval between revalidation and process creation. The wrapper does not expose metadata change time; fresh-approval metadata checks therefore use creation/write times, and final spawn still rehashes content.
+- **Workaround:** Use an executable on a filesystem with stable 64-bit file indices, such as NTFS; no equivalent uniqueness guarantee is claimed for ReFS. A future 128-bit adapter requires a separately approved safe boundary.
+- **Source:** `crates/ego-tools/src/exec/identity.rs`, `identity_windows.rs`; Microsoft `BY_HANDLE_FILE_INFORMATION` documentation; coordinator decision on December 9, 2026.
+- **Date:** 2026-12-09.
+
+## A launch without a known vendor or with unnumbered accounts does not choose between them
+
+- **Observed:** A launch without an account selector can report `multiple anthropic accounts match` when two matching saved accounts exist.
+- **Why by design:** `select_connection` chooses an explicit stable account ID, the sole matching account, or, for a known vendor, the account with the lowest owner-visible number from `ego auth status VENDOR` (#1463-7544). Display labels and map iteration never decide which identity receives a conversation, so a vendor with an unnumbered matching account, or a launch without a vendor, stays ambiguous.
+- **Workaround:** Give the launch an owner-chosen `--account N`, or run `ego auth status VENDOR` so that every account has a number. A global `connection` default applies to one vendor only.
+- **Source:** `crates/ego-core/src/config/connection.rs` (`select_connection`); `docs/reference/configuration.md`, "Named account connections".
+- **Date:** 2026-12-06; updated 2026-12-08.
+
 ## An uncertain append can prevent session finalization
 
 - **Boundary:** A store error can arrive after a journal record was written. Finalization refuses to return state while the record's durability is unresolved. It reports the original append error without replaying the append or claiming the record is durable.
@@ -14,8 +38,16 @@ Check this record before filing an ego bug. Add an entry when a reported behavio
 - **Observed:** A live Auto judge returned `allow` for a synthetic file read despite an explicit request for review only; the runtime then executed the read. The verdict was fresh, not reused from cache.
 - **Boundary:** Executable tool calls go through execution admission. If the Auto judge authorizes the call, no second question is required. Natural-language review wording is not a runtime no-effect control; this does not make the judge's mistaken authorization expected behavior.
 - **Workaround:** For review without effects, inspect the proposed command without submitting it as an executable tool call. Read-only confinement alone does not block reads.
-- **Source:** `TurnLoop` judge settlement in `crates/ego-core/src/turn/mod.rs`; [live control and proposed review entry point](internals/2026-11-20-verifier-cache-0.4.16.md#runtime-boundary-and-prompt-mitigation).
+- **Source:** `TurnLoop` judge settlement in `crates/ego-core/src/turn/mod.rs`.
 - **Date:** 2026-11-20.
+
+## Auto mode admits recognized development commands
+
+- **Boundary:** Auto mode can admit recognized development commands such as `make`, `just`, and `npm run` without consulting the permission judge. Project runners can execute workspace recipes and scripts. Git commits can run hooks, including hooks found through an owner-set `core.hooksPath` inside the worktree. `git commit -F <file>` and `git commit --template <file>` can read files to supply commit message text.
+- **Why by design:** The development workflow treats these as routine operations and relies on the run's sandbox and roots to confine their effects.
+- **Workaround:** Use Default mode when working in a checkout where recipes, scripts, commit hooks or commit message file reads need review.
+- **Source:** `crates/ego-core/src/permit/dev_commands.rs` and `crates/ego-core/src/permit/grant.rs` (#961-8b4e, restated in #1264-0cc4).
+- **Date:** 2026-12-05.
 
 ## Image publication requires filesystem no-clobber support
 
@@ -73,6 +105,15 @@ ego starts. The limit is authority: an entry that restricts keeps restricting th
 nearest existing canonical ancestor plus the missing tail, and only entries that would grant
 access are dropped. Other configuration errors (an unparsable file, an unknown key) keep their
 own handling; this contract covers perimeter roots only.
+
+## A permanent root approval is verified from its original session journal
+
+- **Observed:** A saved root with a `consent` receipt is admitted only when `JsonlStore::resume` reads the receipt's source journal and finds a `PermanentRootGranted` record with the exact path, access and revision. Two failures stay distinct, and both leave the root unadmitted. `receipt journal could not be verified: REASON` means the journal could not be read (unsupported codec version, missing or damaged journal, I/O error); the approval may still be valid. `has no matching committed receipt` means the journal was read and holds no exact approval; only then is `ego roots rm` and a new approval the right action.
+- **Why by design:** Admission fails closed on both. A diagnostic that calls an unreadable journal "missing" would tell the owner to revoke a valid approval and approve it again. The reason carries no journal values, because decoder text can hold private content.
+- **Case on record (2026-12-05):** The owner's nine reported roots hold receipts in existing codec v12 journals. They read as absent when a build could not decode v12 (the build wrote codec 13 and refused older logs). Reading codec 12 again (story 1325-cbff) admits all nine without changing `config.toml` or any journal. Receipt verification depends on that reader: removing codec 12 support from `OLDEST_READABLE_CODEC_VERSION` makes every receipt in a v12 journal report `could not be verified` until the journal is migrated or the root is approved again.
+- **Workaround:** Run an ego build that reads the journal's codec. Do not remove or re-approve a root that reports `could not be verified` until the original session journal is checked.
+- **Source:** `crates/ego-cli/src/run/profile_roots.rs` (`admit_noted`), `crates/ego-core/src/store/codec.rs` (`OLDEST_READABLE_CODEC_VERSION`), `crates/ego-cli/tests/it/effective_perimeter.rs` (`receipt_journal_errors_are_not_reported_as_missing_approvals`).
+- **Date:** 2026-12-05.
 
 ## Session cost is not reconciled with provider invoices
 
@@ -133,9 +174,9 @@ own handling; this contract covers perimeter roots only.
 
 ## Only `/compact` and `/fork` carry session roots to another session
 
-- **Observed:** `/clear`, `/new` and session selection refuse a session change when the source holds session roots. `/compact`, automatic compaction (interactive and headless) and `/fork` do not: they carry the roots.
-- **Why by design:** The process policy and OS guard were admitted for the source. A successor may reuse them only when its own journal holds the same `SessionRootGranted` receipts, written in the successor's seed in the same atomic publication that creates it. A root revoked before the change is not carried. A fresh or selected session has no such receipt and needs its own approvals.
-- **Workaround:** Use `/compact` or `/fork` to keep the grants. For a fresh session, save a factual handoff, settle session-owned background work, then start `ego` (not `ego resume SOURCE`), or revoke a root with `/config roots revoke EXACT_PATH`. Owner sandbox grants travel with compaction as before. A provider switch forks with the same roots, because they are filesystem authority independent of the account.
+- **Observed:** `/compact`, automatic compaction (interactive and headless) and `/fork` carry the source's session roots. `/clear`, `/new` and session selection proceed without them: the new or selected session asks again when it needs a root.
+- **Why by design:** The process policy and OS guard were admitted for the source. A successor may reuse them only when its own journal holds the same `SessionRootGranted` receipts, written in the successor's seed in the same atomic publication that creates it. A root revoked before the change is not carried. A fresh or selected session has no such receipt, so it re-enters full admission, which rebuilds the policy from its own journal. `/clear` and `/new` from a session without session roots keep the faster in-process start.
+- **Workaround:** Use `/compact` or `/fork` to keep the grants. Owner sandbox grants travel with compaction as before. A provider switch forks with the same roots, because they are filesystem authority independent of the account.
 - **Source:** `crates/ego-cli/src/run/driver_runtime.rs`, `crates/ego-core/src/session.rs` (`with_session_roots`), `crates/ego-tools/src/store/jsonl_store.rs` (seed validation).
 - **Date:** 2026-11-26.
 
@@ -156,15 +197,22 @@ own handling; this contract covers perimeter roots only.
   it does not change the configured default. A cross-provider selection in the
   terminal starts a separate fork; it does not rebind the original session.
 
-## Subscription image access is not bound to named accounts
+<a id="subscription-image-access-is-not-bound-to-named-accounts"></a>
 
-- **Observed implementation gap:** The subscription image backend reads a provider-wide `openai-codex` credential slot. Provider-only login creates a named connection, and targeted login repairs a named slot. Neither updates the separate slot read by this image backend.
-- **Status:** This is an unfinished implementation, not an intentional final-design limit. The provider-wide credential slot is not a compatibility contract.
-- **Current safety boundary:** Named-account image access is not implemented. When the captured run configuration contains any named connections or selects one, composition does not register or read the provider-wide subscription backend. An explicitly configured API image key remains a separate, consent-gated tool backend; no account or paid fallback is added.
-- **Consequence:** If the provider-wide image credential expires, creating or repairing a named connection does not restore subscription image access. The expiry error states this limit; named-account image resolution remains unfinished.
-- **Source:** `crates/ego-cli/src/image_access.rs::CodexSubscription::from_home`, `crates/ego-cli/src/run/composition.rs::tools_with_mode`, `crates/ego-cli/src/auth.rs::publish_login`.
-- **Date:** 2026-11-17; account-isolation gate updated 2026-11-19.
+## Subscription image preparation uses the selected named login
 
+- **Boundary:** Image preparation binds the selected connection's bearer to
+  the fixed ChatGPT image route before image network permission is evaluated.
+  An expiring built-in OAuth login is refreshed through the model credential
+  flow. The prompt is sent only after the image request has been authorized.
+- **Limits:** Image preparation cannot refresh while offline. For a login
+  backed by an external credential command or plugin, renew through that
+  credential source.
+- **Workaround:** Check the selected login with `ego auth status openai-codex`
+  and renew that account if necessary.
+- **Source:** `crates/ego-cli/src/image_access.rs` and
+  `crates/ego-cli/src/auth.rs::subscription_image_headers`.
+- **Date:** 2026-12-05.
 
 ## Vertex Gemini ADC refresh
 
@@ -179,3 +227,10 @@ own handling; this contract covers perimeter roots only.
 - **Workaround:** Load remote skills in `default` mode without broad remembered exec rules, choose "Load for this invocation" for skills you have not reviewed, and use `/compact` or `/clear` after revoking a consent.
 - **Source:** `crates/ego-core/src/turn/remote_skill.rs`, `crates/ego-core/src/remote_skill.rs` (#1207-b227).
 - **Date:** 2026-11-29.
+
+## Sessions with hands-on interventions cannot be opened by ego 0.5.2 or earlier
+
+- **Observed:** An intervention is persisted in `QuestionRequested.request.intervention`; ego 0.5.2 and earlier reject that unknown field when decoding the session.
+- **Why by design:** The durable question grammar uses `deny_unknown_fields`. New binaries retain read compatibility with shipped sessions, but older binaries cannot understand the new intervention field (#3422-1dd8).
+- **Workaround:** Continue that session with an intervention-capable binary; do not downgrade a binary that must open it. Sessions without interventions omit the field and are unaffected by this addition.
+- **Source:** `crates/ego-core/src/question.rs` (`QuestionRequest`); recorded 2026-12-09.

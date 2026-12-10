@@ -92,6 +92,14 @@ impl QuestionOption {
     }
 }
 
+/// A surface the human can open before answering the question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionIntervention {
+    Terminal { target: String },
+    Preview { target: String },
+}
+
 /// A canonical question parsed from a model tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +108,8 @@ pub struct QuestionRequest {
     pub mode: QuestionMode,
     pub options: Vec<QuestionOption>,
     pub free_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<QuestionIntervention>,
 }
 
 impl QuestionRequest {
@@ -114,6 +124,7 @@ impl QuestionRequest {
             mode,
             options,
             free_text,
+            intervention: None,
         }
     }
 
@@ -121,6 +132,19 @@ impl QuestionRequest {
     pub fn validate(&self) -> Result<(), QuestionError> {
         if self.prompt.trim().is_empty() {
             return Err(QuestionError::EmptyPrompt);
+        }
+        if let Some(intervention) = &self.intervention {
+            let target = match intervention {
+                QuestionIntervention::Terminal { target }
+                | QuestionIntervention::Preview { target } => target,
+            };
+            if target.trim().is_empty()
+                || target.len() > 4096
+                || !matches!(&self.mode, QuestionMode::Form { schema }
+                    if *schema == serde_json::json!({"type": "object", "properties": {}}))
+            {
+                return Err(QuestionError::InvalidIntervention);
+            }
         }
         let mut ids = HashSet::with_capacity(self.options.len());
         for option in &self.options {
@@ -339,6 +363,7 @@ pub enum QuestionError {
     FreeTextHasOptions,
     FreeTextDisabled,
     InvalidFormGrammar,
+    InvalidIntervention,
     InvalidFormSchema(String),
     FormSchemaMismatch,
     MalformedJson(String),
@@ -384,6 +409,7 @@ impl std::fmt::Display for QuestionError {
             Self::ForeignContinuationRequired => {
                 f.write_str("the foreign question requires its continuation adapter")
             }
+            Self::InvalidIntervention => f.write_str("an intervention needs a target and an empty object form (type: object, properties: {})"),
             Self::InvalidRound => f.write_str("the elicitation round is invalid or incomplete"),
             Self::InvalidTarget => f.write_str("the question target is invalid"),
         }
@@ -395,6 +421,10 @@ impl std::error::Error for QuestionError {}
 /// Parses a model-visible human-input call without granting effect authority.
 pub trait HumanInputTool: Send + Sync {
     fn descriptor(&self) -> ToolDescriptor;
+    /// Describe only the human-input capabilities offered by this session's host.
+    fn descriptor_for_host(&self, _intervention: bool) -> ToolDescriptor {
+        self.descriptor()
+    }
     fn parse(&self, raw: Value) -> Result<QuestionRequest, String>;
 }
 
@@ -405,6 +435,10 @@ pub struct AskQuestionTool;
 impl HumanInputTool for AskQuestionTool {
     fn descriptor(&self) -> ToolDescriptor {
         ask_question_descriptor()
+    }
+
+    fn descriptor_for_host(&self, intervention: bool) -> ToolDescriptor {
+        ask_question_descriptor_for_host(intervention)
     }
 
     fn parse(&self, raw: Value) -> Result<QuestionRequest, String> {
@@ -419,14 +453,33 @@ impl HumanInputTool for AskQuestionTool {
 }
 
 /// The name the model calls the question tool by.
-pub const ASK_QUESTION_TOOL: &str = "ask_question";
+pub const ASK_QUESTION_TOOL: &str = crate::tool_catalogue::ASK_QUESTION.name;
 
 /// The model-facing descriptor shared by every host adapter.
 pub fn ask_question_descriptor() -> ToolDescriptor {
+    ask_question_descriptor_for_host(false)
+}
+
+fn ask_question_descriptor_for_host(intervention: bool) -> ToolDescriptor {
+    let mut parameters = schemars::schema_for!(QuestionRequest).to_value();
+    let mut description =
+        "Ask the human one structured question and wait for its answer".to_owned();
+    if intervention {
+        description.push_str(". For hands-on work, set intervention to {kind: terminal, target: PTY session ID} or {kind: preview, target: file path}, use mode {form: {schema: {type: object, properties: {}}}}, no options, and free_text false. Continue from the human result, not from opening the view.");
+    } else {
+        parameters["properties"]
+            .as_object_mut()
+            .expect("question properties")
+            .remove("intervention");
+        parameters["$defs"]
+            .as_object_mut()
+            .expect("question definitions")
+            .remove("QuestionIntervention");
+    }
     ToolDescriptor {
         name: ASK_QUESTION_TOOL.to_string(),
-        description: "Ask the human one structured question and wait for its answer".to_string(),
-        parameters: schemars::schema_for!(QuestionRequest).to_value(),
+        description,
+        parameters,
     }
 }
 
@@ -475,6 +528,11 @@ impl From<&str> for ElicitorError {
 
 /// Core's narrow human-input port. Terminal and ACP crates own its adapters.
 pub trait Elicitor: Send + Sync {
+    /// Whether this host accepts session-scoped hands-on interventions.
+    fn intervention_available(&self) -> bool {
+        false
+    }
+
     fn elicit<'a>(
         &'a self,
         question: crate::event::id::ItemId,

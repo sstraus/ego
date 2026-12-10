@@ -18,55 +18,51 @@ use ego_tools::exec::{
 use ego_tools::http::SystemResolver;
 
 fn isolated(name: &str, level: &str) {
-    if std::env::var("EGO_DEV_CASE").as_deref() != Ok(name) {
-        // Short: a unix socket path holds about 100 bytes.
-        let sock =
-            std::env::temp_dir().join(format!("ego-dev-{}-{level}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
-        let root = tempfile::Builder::new()
-            .prefix(".ego-dev-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
-        for dir in ["home", "workspace", "tmp", "cargo", "rustup", "ego"] {
-            std::fs::create_dir(root.path().join(dir)).unwrap();
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("dev_reach::{name}"), "--nocapture"])
-            .env("EGO_DEV_CASE", name)
-            .env("EGO_DEV_LEVEL", level)
-            .env("EGO_DEV_ROOT", root.path())
-            .env("HOME", root.path().join("home"))
-            .env("TMPDIR", root.path().join("tmp"))
-            .env("CARGO_HOME", root.path().join("cargo"))
-            .env("RUSTUP_HOME", root.path().join("rustup"))
-            .env("EGO_HOME", root.path().join("ego"))
-            .env("TUIC_SESSION", "dev-reach")
-            .env("EGO_DEV_OUTSIDE_TMP", root.path().join("tmp"))
-            .env("SSH_AUTH_SOCK", &sock)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    root.path().join("home/bin").display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
-            .env_remove("CARGO_TARGET_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated case failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let Some(root) = crate::reexec::run_isolated(
+        name,
+        ("EGO_DEV_CASE", "EGO_DEV_ROOT"),
+        || {
+            tempfile::Builder::new()
+                .prefix(".ego-dev-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap()
+        },
+        &["home", "workspace", "tmp", "cargo", "rustup", "ego"],
+        "ego",
+        |command, root| {
+            // Short: a Unix socket path holds about 100 bytes.
+            let sock =
+                std::env::temp_dir().join(format!("ego-dev-{}-{level}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            command
+                .env("EGO_DEV_LEVEL", level)
+                .env("CARGO_HOME", root.join("cargo"))
+                .env("RUSTUP_HOME", root.join("rustup"))
+                .env("TUIC_SESSION", "dev-reach")
+                .env("EGO_DEV_OUTSIDE_TMP", root.join("tmp"))
+                .env("SSH_AUTH_SOCK", &sock)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        root.join("home/bin").display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env_remove("CARGO_TARGET_DIR");
+        },
+    ) else {
         return;
-    }
-    let root = std::env::var_os("EGO_DEV_ROOT").unwrap();
-    if name.starts_with("workspace_git") {
-        run_git_case(Path::new(&root));
+    };
+    if name
+        .rsplit("::")
+        .next()
+        .unwrap()
+        .starts_with("workspace_git")
+    {
+        run_git_case(&root);
     } else {
-        run_case(Path::new(&root), level);
+        run_case(&root, level);
     }
 }
 
@@ -88,6 +84,7 @@ fn git(dir: &Path, args: &[&str]) {
 // sandbox because the common git directory is outside every root.
 fn run_git_case(root: &Path) {
     use ego_core::permit::{ProfileRoot, RootAccess};
+    let git_binary = crate::macos_fixture_git::binary();
     let base = std::fs::canonicalize(root).unwrap();
     let main = base.join("main");
     std::fs::create_dir(&main).unwrap();
@@ -123,19 +120,28 @@ fn run_git_case(root: &Path) {
         let (ports, _, _) = RunEffectPorts::for_run(config).await.unwrap();
         let run = |script: &str| {
             SpawnSpec::new(
-                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    script.into(),
+                    "linked-worktree".into(),
+                    git_binary.clone(),
+                ],
                 Some(CanonPath::new(&wt)),
                 Some(Duration::from_secs(90)),
                 EnvPolicy::Inherited,
             )
             .unwrap()
         };
-        let status = ports.process().execute(&run("/usr/bin/git status --short --branch")).await;
+        let status = ports
+            .process()
+            .execute(&run(r#""$1" status --short --branch"#))
+            .await;
         assert!(status.is_ok(), "git status: {status:?}");
         let commit = ports
             .process()
             .execute(&run(
-                "echo x >> f && /usr/bin/git add f && /usr/bin/git -c user.name=t -c user.email=t@t -c maintenance.auto=false -c gc.auto=0 commit -q --no-verify -m second",
+                r#"echo x >> f && "$1" add f && "$1" -c user.name=t -c user.email=t@t -c maintenance.auto=false -c gc.auto=0 commit -q --no-verify -m second"#,
             ))
             .await;
         assert!(commit.is_ok(), "git commit: {commit:?}");
@@ -345,21 +351,15 @@ fn run_case(root: &Path, level: &str) {
 
 #[test]
 fn adaptive_reaches_public_keys_and_the_mbx_cache() {
-    isolated("adaptive_reaches_public_keys_and_the_mbx_cache", "adaptive");
+    isolated(crate::reexec::child_test!(), "adaptive");
 }
 
 #[test]
 fn workspace_reaches_public_keys_and_the_mbx_cache() {
-    isolated(
-        "workspace_reaches_public_keys_and_the_mbx_cache",
-        "workspace",
-    );
+    isolated(crate::reexec::child_test!(), "workspace");
 }
 
 #[test]
 fn workspace_git_status_and_commit_work_in_a_linked_worktree() {
-    isolated(
-        "workspace_git_status_and_commit_work_in_a_linked_worktree",
-        "workspace",
-    );
+    isolated(crate::reexec::child_test!(), "workspace");
 }

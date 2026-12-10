@@ -71,6 +71,7 @@ pub(super) fn admit_resume_connection(
             return models::instance_discovery_connection(
                 &effective.providers,
                 &effective.connections,
+                &effective.account_numbers,
                 effective.connection.as_deref(),
                 Some(selected),
             )
@@ -264,6 +265,13 @@ async fn resolve_invocation_phase(
             if resumed.model.is_none() && recorded_model.is_some() {
                 settings.effective.model = recorded_model.clone();
             }
+            if matches!(args.session, SessionChoice::New)
+                && matches!(driver, Driver::Interactive(InteractiveDriver { seat, .. }) if seat.has_human())
+                && settings.effective.connection.is_none()
+            {
+                settings.effective.connection =
+                    crate::auth::remembered_account(&settings.effective);
+            }
             select_startup_model(args, &mut settings, driver, cancel, diagnostics).await?;
             if !args.quiet
                 && let Some(previous) = recorded_model.as_ref()
@@ -355,7 +363,20 @@ pub(super) fn assemble_session_roots(
             grant.path().as_path(),
             grant.access(),
             &ego_tools::fs::OsFs,
-        ) {
+        )
+        .or_else(|error| {
+            // A missing read receipt remains a restriction in both the measured
+            // proposal and fresh restoration. The canonical equality check below
+            // still rejects a changed ancestor or symlink target.
+            if grant.access() == ego_core::permit::RootAccess::Read
+                && matches!(std::fs::symlink_metadata(grant.path().as_path()), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                super::profile_roots::through_existing_ancestor(grant.path().as_path())
+                    .ok_or(error)
+            } else {
+                Err(error)
+            }
+        }) {
             Ok(actual) => actual,
             Err(error) => {
                 notice(&format!(
@@ -406,7 +427,7 @@ fn enable_trusted_interactive_auto(settings: &mut Settings, driver: &Driver<'_>)
             .effective
             .max_mode
             .is_none_or(|maximum| Mode::Auto.within(maximum))
-        && matches!(driver, Driver::Interactive { seat, .. } if seat.has_human())
+        && matches!(driver, Driver::Interactive (InteractiveDriver { seat, .. }) if seat.has_human())
     {
         settings.effective.mode = Some(Mode::Auto);
         settings.effective.mode_provenance =
@@ -416,7 +437,7 @@ fn enable_trusted_interactive_auto(settings: &mut Settings, driver: &Driver<'_>)
 
 pub(super) struct ScopedInvocation {
     pub(super) mcp_scope: crate::provider_http::McpProcessScope,
-    pub(super) mcp_task_port: Option<Arc<dyn ego_core::mcp::McpTaskPort>>,
+    pub(super) mcp_task_ledger: Option<Arc<ego_core::mcp::McpTaskLedger>>,
     pub(super) mcp_runtime: Arc<ego_mcp::McpRegistryRuntime>,
     pub(super) mcp_registry: Arc<McpRegistryController>,
     pub(super) artifact_store: Option<JsonlStore>,
@@ -436,7 +457,7 @@ async fn open_scope_phase(
         .as_ref()
         .expect("the resolved invocation owns its settings until materialization");
     if !args.quiet
-        && let Driver::Interactive { seat, .. } = &host.driver
+        && let Driver::Interactive(InteractiveDriver { seat, .. }) = &host.driver
         && seat.has_human()
         && let Some(model) = args.model.as_deref().or_else(|| {
             settings
@@ -481,7 +502,7 @@ async fn open_scope_phase(
         settings.run_deadline,
         // MCP Tasks need a session that outlives the turn: a human terminal.
         settings.effective.mcp_tasks
-            && matches!(&host.driver, Driver::Interactive { seat, .. } if seat.has_human()),
+            && matches!(&host.driver, Driver::Interactive (InteractiveDriver { seat, .. }) if seat.has_human()),
     )
     .await
     .map_err(|error| match error {
@@ -492,7 +513,7 @@ async fn open_scope_phase(
             RunTermination::Failed { message }
         }
     })?;
-    let mcp_task_port = mcp_scope.task_port();
+    let mcp_task_ledger = mcp_scope.task_ledger();
     let mcp_runtime = Arc::clone(mcp_scope.runtime());
     let mcp_registry = Arc::clone(mcp_runtime.controller());
     if let Some(ci) = &resolved.ci {
@@ -511,7 +532,7 @@ async fn open_scope_phase(
         .expect("the effect scope consumes the chosen session once");
     Ok(ScopedInvocation {
         mcp_scope,
-        mcp_task_port,
+        mcp_task_ledger,
         mcp_runtime,
         mcp_registry,
         artifact_store,
@@ -546,10 +567,10 @@ fn prepare_resume_phase<'store>(
         .as_ref()
         .expect("resume preparation observes resolved settings before materialization");
     let direct_ci_ready = resolved.ready.is_some();
-    let terminal_resume = matches!(host.driver, Driver::Interactive { .. })
+    let terminal_resume = matches!(host.driver, Driver::Interactive(_))
         && matches!(args.session, crate::cli::SessionChoice::Resume(_));
     let early_opened = if direct_ci_ready || !args.answers.is_empty() || terminal_resume {
-        Some(Opened::Durable(Box::new(
+        Some(Opened(Box::new(
             session::open(
                 scoped.jsonl_store.as_ref(),
                 &scoped.session_id,
@@ -567,13 +588,15 @@ fn prepare_resume_phase<'store>(
     }
     let mode = settings.effective.mode.unwrap_or(Mode::Default);
     let human: Option<Arc<dyn HumanApprover>> = match &host.driver {
-        Driver::Interactive { seat, .. } => seat_human(seat, settings.effective.deny_prompts),
+        Driver::Interactive(InteractiveDriver { seat, .. }) => {
+            seat_human(seat, settings.effective.deny_prompts)
+        }
         Driver::Once => None,
     };
     let policy_selection =
         GenerationPolicySelection::new(mode, settings.effective.permissions.clone());
     let (profile_roots, config_notes) =
-        super::profile_roots::admit_noted(&settings.effective, settings.confinement.workspace())
+        super::profile_roots::admit_for_generation(&settings.effective, &settings.confinement)
             .map_err(|message| RunTermination::Failed { message })?;
     let perimeter = crate::perimeter::Perimeter::session(
         &settings.confinement,
@@ -662,7 +685,6 @@ pub(super) struct MaterializedRun<'store> {
     pub(super) cwd: PathBuf,
     pub(super) confinement: RunConfinement,
     pub(super) effective: Effective,
-    pub(super) skill_resource_roots: Option<ego_core::skill::SkillResourceRoots>,
     pub(super) currency: CurrencyCode,
     pub(super) child_root: RunRoot,
     pub(super) child_executor: Arc<CliRunExecutor>,
@@ -755,10 +777,6 @@ fn materialize_run_phase<'store>(
         effective,
         ..
     } = settings;
-    let skill_resource_roots = crate::config::ego_home().map(|user| {
-        ego_core::skill::SkillResourceRoots::new(PathBuf::from("/etc/ego"), user, root.join(".ego"))
-            .with_project_dir(root.clone())
-    });
     let currency = CurrencyCode::new(SETTLEMENT).expect("a constant this file controls");
     let opened = if defer_open {
         None
@@ -827,7 +845,6 @@ fn materialize_run_phase<'store>(
         cwd,
         confinement,
         effective,
-        skill_resource_roots,
         currency,
         child_root,
         child_executor,
@@ -850,7 +867,7 @@ fn open_materialized_session(scoped: &ScopedInvocation) -> Result<Opened<'_>, Ru
         &scoped.session_id,
         &scoped.clock,
     )
-    .map(|opened| Opened::Durable(Box::new(opened)))
+    .map(|opened| Opened(Box::new(opened)))
     .map_err(|error| RunTermination::Failed {
         message: error.to_string(),
     })
@@ -880,7 +897,7 @@ async fn admit_run_phase<'store>(
         )
     };
     let admit_context = |opened: &Opened<'_>, context: RunContextEvidence| {
-        let Opened::Durable(opened_session) = opened;
+        let Opened(opened_session) = opened;
         match host
             .evidence
             .admit_run_context(&opened_session.writer, context)
@@ -1005,7 +1022,7 @@ async fn admit_run_phase<'store>(
         host.diagnostics.note(&note_text);
     }
     if !materialized.text.trim().is_empty()
-        && let Driver::Interactive { seat, .. } = &host.driver
+        && let Driver::Interactive(InteractiveDriver { seat, .. }) = &host.driver
     {
         // The command-line prompt bypasses the composer: show its receipt
         // before setup marks the seat busy, so Working never precedes it.
@@ -1147,8 +1164,7 @@ async fn prepare_generation_phase(
         _ => None,
     };
     if let (Some(status), Some(owner)) = (host.status.as_ref(), policy_application.as_ref()) {
-        let rules: Arc<dyn repl::PermissionRuleApplication> = owner.clone();
-        status.seat.enable_policy_controls(rules);
+        status.seat.enable_policy_controls(Arc::clone(owner));
     }
     Ok((generation, policy_application))
 }
@@ -1177,7 +1193,13 @@ fn activate_session_phase<'store, S: EventSink>(
         admitted_tools,
     } = admitted;
     let opening = opened.state();
-    let active = ActiveSession::durable(opened, opening.clone(), EVIDENCE_CAP).map_err(|err| {
+    let active = ActiveSession::durable(
+        opened,
+        opening.clone(),
+        EVIDENCE_CAP,
+        materialized.effective.checkpoints,
+    )
+    .map_err(|err| {
         finalize_ci_error(
             scoped.jsonl_store.as_ref(),
             scoped.artifact_store.as_ref(),
@@ -1408,6 +1430,60 @@ mod missing_file_grant_tests {
                 ))
             })
         }
+    }
+
+    // Catches: warm root proposals retain a removed read receipt but fresh
+    // restoration drops it, invalidating the approved policy observation.
+    #[test]
+    fn missing_read_receipts_match_warm_and_fresh_policy_without_losing_restrictions() {
+        let tree = tempfile::tempdir().unwrap();
+        let base = tree.path().canonicalize().unwrap();
+        let workspace_path = base.join("workspace");
+        let gone = base.join("gone");
+        std::fs::create_dir(&workspace_path).unwrap();
+        std::fs::create_dir(&gone).unwrap();
+        let outside_read = gone.join("a.txt");
+        let protected_read = workspace_path.join("protected.txt");
+        let next_read = base.join("next.txt");
+        for path in [&outside_read, &protected_read, &next_read] {
+            std::fs::write(path, "fixture").unwrap();
+        }
+        let workspace = CanonPath::new(workspace_path);
+        let mut grants = vec![
+            ProfileRoot::new(CanonPath::new(&outside_read), RootAccess::Read),
+            ProfileRoot::new(CanonPath::new(&protected_read), RootAccess::Read),
+        ];
+        let configured = ego_core::config::resolve(&[], Trust::Untrusted, None).unwrap();
+        let mut warm = configured.clone();
+        assemble_session_roots(&mut warm, &grants, &workspace, |_| {}).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        std::fs::remove_file(&protected_read).unwrap();
+        grants.push(ProfileRoot::new(
+            CanonPath::new(next_read),
+            RootAccess::Read,
+        ));
+        let warm_roots = assemble_session_roots(&mut warm, &grants, &workspace, |_| {}).unwrap();
+        let mut fresh = configured;
+        let fresh_roots = assemble_session_roots(&mut fresh, &grants, &workspace, |_| {}).unwrap();
+        assert_eq!(
+            warm_roots, grants,
+            "warm proposal lost a saved read restriction"
+        );
+        assert_eq!(
+            fresh_roots, grants,
+            "fresh restoration lost a saved read restriction"
+        );
+        assert!(fresh_roots[1].restricts_writes(&workspace, &fresh_roots));
+        let policy =
+            RunConfinement::new(ego_core::permit::Confinement::Workspace, false, workspace)
+                .unwrap();
+        assert_eq!(
+            ego_core::permit::ExecutionPolicy::capture(
+                &policy.clone().with_roots(warm_roots),
+                vec![]
+            ),
+            ego_core::permit::ExecutionPolicy::capture(&policy.with_roots(fresh_roots), vec![]),
+        );
     }
 
     // Catches: replay drops a grant for a new file before the first write.

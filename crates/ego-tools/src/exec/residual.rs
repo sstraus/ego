@@ -175,9 +175,6 @@ fn refusal(stderr: &str, printed: &str) -> String {
         .lines()
         .find(|line| line.contains(printed))
         .unwrap_or(printed);
-    let mut end = line.len().min(REFUSAL_BYTES);
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = ego_core::text_bound::prefix(line, line.len().min(REFUSAL_BYTES));
     line[..end].to_owned()
 }

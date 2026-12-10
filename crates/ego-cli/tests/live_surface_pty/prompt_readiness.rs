@@ -17,15 +17,14 @@ fn initial_ready_prompt_resets_stale_host_working_state() {
     input.write_all(b"yes\r").expect("trust");
     input.flush().expect("flush");
     until_prompt_from(&reader, &mut output, start);
-    drain_until_quiet(&reader, &mut output);
-    record_slash_capture(&output, 24, 80);
+    settle_for_absence(&reader, &mut output);
     let ready = String::from_utf8_lossy(&output[start..]).into_owned();
     for command in [b"/help\r".as_slice(), b"/usage\r", b"/version\r"] {
         let start = output.len();
         input.write_all(command).expect("local command");
         input.flush().expect("flush");
         until_prompt_from(&reader, &mut output, start);
-        drain_until_quiet(&reader, &mut output);
+        settle_for_absence(&reader, &mut output);
         let returned = String::from_utf8_lossy(&output[start..]);
         assert!(
             returned.contains("\x1b]7770;state=idle\x07"),

@@ -97,8 +97,12 @@ impl ConnectionConfig {
 }
 
 /// Select by stable ID only. Labels and map iteration never decide an account.
+/// Without a selector, several accounts of one known vendor resolve to the
+/// owner-visible lowest account number. If any match lacks a number, the
+/// choice stays ambiguous: map order never decides an identity.
 pub fn select_connection<'a>(
     connections: &'a BTreeMap<String, ConnectionConfig>,
+    numbers: &AccountNumbers,
     selected: Option<&str>,
     vendor: Option<&str>,
 ) -> Result<Option<(&'a str, &'a ConnectionConfig)>, String> {
@@ -116,19 +120,34 @@ pub fn select_connection<'a>(
         }
         return Ok(Some((id, connection)));
     }
-    let mut matches = connections
+    let matches: Vec<_> = connections
         .iter()
-        .filter(|(_, connection)| vendor.is_none_or(|vendor| vendor == connection.vendor));
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(match vendor {
-            Some(vendor) => format!(
-                "multiple {vendor} accounts match; run 'ego auth status {vendor}' and select --account N"
-            ),
-            None => {
-                "multiple accounts match; specify the provider with --model PROVIDER/MODEL".into()
-            }
-        });
+        .filter(|(_, connection)| vendor.is_none_or(|vendor| vendor == connection.vendor))
+        .collect();
+    if matches.len() < 2 {
+        return Ok(matches
+            .first()
+            .map(|(id, connection)| (id.as_str(), *connection)));
     }
-    Ok(first.map(|(id, connection)| (id.as_str(), connection)))
+    let Some(vendor) = vendor else {
+        return Err(
+            "multiple accounts match; specify the provider with --model PROVIDER/MODEL".into(),
+        );
+    };
+    let assigned = numbers.get(vendor);
+    matches
+        .iter()
+        .map(|(id, connection)| {
+            assigned
+                .and_then(|assigned| assigned.get(*id))
+                .map(|number| (*number, id.as_str(), *connection))
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|numbered| numbered.into_iter().min_by_key(|(number, _, _)| *number))
+        .map(|(_, id, connection)| Some((id, connection)))
+        .ok_or_else(|| {
+            format!(
+                "multiple {vendor} accounts match; run 'ego auth status {vendor}' and select --account N"
+            )
+        })
 }

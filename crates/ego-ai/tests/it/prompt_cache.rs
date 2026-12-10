@@ -974,3 +974,93 @@ fn cache_countdown_profile_estimate_only_fills_unknown_wire_lifetimes() {
         );
     }
 }
+
+// Catches default Short refusing cache-less contracts before HTTP dispatch,
+// and fixes that silently discard an explicit retention request.
+#[test]
+fn cache_less_contracts_accept_defaults_but_keep_explicit_control_refusals() {
+    use ego_ai::wire::{RequestRefused, bedrock_converse, chat_max_tokens, kimi_api, zai};
+    type Encode = fn(&GenRequest) -> Result<Vec<u8>, RequestRefused>;
+    let contracts: [(&str, Encode, ThinkingLevel, &str); 4] = [
+        (
+            "chat-max-tokens",
+            chat_max_tokens::request_body,
+            ThinkingLevel::Off,
+            "chat-max-tokens does not support hosted search or explicit prompt-cache controls",
+        ),
+        (
+            "zai",
+            zai::request_body,
+            ThinkingLevel::Low,
+            "this Z.ai contract has only implicit caching and no explicit cache controls",
+        ),
+        (
+            "kimi-api",
+            kimi_api::request_body,
+            ThinkingLevel::Low,
+            "this Kimi API contract does not implement hosted search or explicit cache controls",
+        ),
+        (
+            "bedrock-converse",
+            bedrock_converse::request_body,
+            ThinkingLevel::Off,
+            "native Converse: this contract does not express hosted search or prompt-cache controls",
+        ),
+    ];
+    let defaults = resolve(&[], Trust::Trusted, None).unwrap();
+    assert_eq!(defaults.configured_cache(), None);
+    for (name, encode, thinking, diagnostic) in contracts {
+        let mut req = request("model", SessionId::new(), "hello");
+        req.thinking = thinking;
+        req.cache.as_mut().unwrap().retention =
+            CacheRetention::None.request_retention(defaults.configured_cache());
+        let body = json(encode(&req).unwrap_or_else(|error| panic!("{name}: {error}")));
+        for control in [
+            "cache_control",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+        ] {
+            assert!(body.get(control).is_none(), "{name}: {body}");
+        }
+        for raw in ["cache = \"short\"", "cache = \"long\""] {
+            let explicit = resolve(
+                &[ConfigLayer::parse(Source::User, raw).unwrap()],
+                Trust::Trusted,
+                None,
+            )
+            .unwrap();
+            req.cache.as_mut().unwrap().retention =
+                CacheRetention::None.request_retention(explicit.configured_cache());
+            assert_eq!(
+                encode(&req).unwrap_err().to_string(),
+                diagnostic,
+                "{name}/{raw}"
+            );
+        }
+    }
+    // Catches model-aware defaults changing the encoded cache identity or TTL
+    // accounting of models that declare retention support.
+    use ego_core::generator::port::Generator;
+    let generator = identity_generator(
+        ego_ai::provider::ProviderRow::openai_codex_default(),
+        support::credential(),
+    );
+    let defaults = resolve(&[], Trust::Trusted, None).unwrap();
+    let explicit = request("gpt-6.2-sol", SessionId::new(), "hello");
+    for declared in [CacheRetention::Short, CacheRetention::Long] {
+        let mut implicit = explicit.clone();
+        implicit.cache.as_mut().unwrap().retention =
+            declared.request_retention(defaults.configured_cache());
+        let identity = generator.cache_request_identity(&implicit, None);
+        assert!(identity.is_some());
+        assert_eq!(identity, generator.cache_request_identity(&explicit, None));
+        assert_eq!(
+            generator.prompt_cache_policy(&implicit),
+            generator.prompt_cache_policy(&explicit)
+        );
+        assert_eq!(
+            openai_codex_responses::request_body(&implicit).unwrap(),
+            openai_codex_responses::request_body(&explicit).unwrap()
+        );
+    }
+}

@@ -91,6 +91,18 @@ class ChangelogCheck(unittest.TestCase):
         result = self.check(self.changelog(release=release), "release", "--history", "--since", since)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    # Catches: a pinned release audit reading the newer working-tree changelog.
+    def test_ref_reads_changelog_and_version_from_the_pinned_release(self):
+        path = self.root / "CHANGELOG.md"
+        path.write_text(self.changelog(), encoding="utf-8")
+        self.git("add", "CHANGELOG.md")
+        self.git("commit", "-qm", "docs: record the release")
+        self.commit("fix(cli): change later behavior (#103-dddd)", version="0.3.0")
+        result = self.check(self.changelog(unreleased="- Pending change.\n"),
+                            "release", "--history", "--ref", "HEAD~1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.2.0 is ready for release", result.stdout)
+
     # Catches: release notes publish the private internal marker.
     def test_extract_prints_the_section_without_internal_markers(self):
         release = "- Add `ego run`. (#100-aaaa)\n<!-- internal: #102-cccc -->\n"

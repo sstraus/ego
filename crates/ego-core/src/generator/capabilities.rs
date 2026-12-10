@@ -1,5 +1,5 @@
 //! `ModelCapabilities`: the versioned record ARCH §3.1 and I5
-//! (`docs/internals/08-codex-critique.md`) require before treating a shared HTTP shape
+//! (`internals/08-codex-critique.md`) require before treating a shared HTTP shape
 //! as equivalent conversation semantics.
 //!
 //! A provider row is configuration, not proof two models behave the same in
@@ -396,7 +396,7 @@ pub enum CancelSemantics {
     Immediate,
 }
 
-/// Prompt/response cache retention, pi's `CacheRetention` (`docs/internals/02-pi.md`
+/// Prompt/response cache retention, pi's `CacheRetention` (`internals/02-pi.md`
 /// §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -406,10 +406,22 @@ pub enum CacheRetention {
     Long,
 }
 
+impl CacheRetention {
+    /// Resolve a request against this model's declared cache capability.
+    /// An implicit default never asks a cache-less model for cache controls;
+    /// explicit controls survive so the wire can refuse unsupported requests.
+    pub fn request_retention(self, configured: Option<Self>) -> Self {
+        configured.unwrap_or(match self {
+            Self::None => Self::None,
+            Self::Short | Self::Long => Self::Short,
+        })
+    }
+}
+
 /// Which [`ThinkingLevel`]s a model accepts on the wire.
 ///
 /// Three states rather than an `Option`, decided in
-/// `docs/internals/decisions/2026-08-21-grok-as-a-provider.md` §4 after Codex refused
+/// `docs/guides/providers.md` after Codex refused
 /// the `Option` this repository first proposed. `None` would have had to mean
 /// "nothing stated, so send anything", and an absent field read as a
 /// permissive fact is the mistake

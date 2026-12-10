@@ -4,11 +4,12 @@
 //! extraction belongs to the CLI boundary and is covered by its crate-private
 //! projection test; this suite never feeds raw skill YAML to core.
 
+use crate::common::pending_hook_deadline;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ego_core::config::{ConfigLayer, Source, Sourced, Trust};
-use ego_core::event::domain::EventKind;
+use ego_core::event::domain::{CancelCause, EventKind};
 use ego_core::event::hook::{
     HookActivation, HookDecision, HookFailure, HookFailureKind, HookInvocationId, HookLifecycle,
     HookOccurrenceKey, HookOccurrenceOwner, HookOutcome, HookPlan, HookPlanEntry, HookResult,
@@ -39,7 +40,7 @@ where
 {
     fn new(port: P) -> Self {
         Self {
-            inner: CoreHookRunner::new(),
+            inner: CoreHookRunner::new(pending_hook_deadline),
             port: Arc::new(port),
         }
     }
@@ -49,7 +50,7 @@ where
         I: IntoIterator<Item = HookStartedEvidence>,
     {
         Self {
-            inner: CoreHookRunner::new_with_durable_started(started),
+            inner: CoreHookRunner::new_with_durable_started(pending_hook_deadline, started),
             port: Arc::new(port),
         }
     }
@@ -1036,6 +1037,97 @@ fn concurrent_once_consumes_admission_before_one_pending_invocation_completes() 
         1
     );
     assert_ne!(first.started_invocation(), second.started_invocation());
+}
+
+// Catches: once-hook admission ignores the waiting occurrence's parent cancellation.
+#[test]
+fn once_reservation_wait_returns_parent_stop_before_owner_releases() {
+    assert_once_reservation_wait_stops(CancelCause::User);
+}
+
+// Catches: the reservation waiter only wakes when the owner releases the hook.
+#[test]
+fn once_reservation_wait_returns_parent_deadline_before_owner_releases() {
+    assert_once_reservation_wait_stops(CancelCause::Timeout);
+}
+
+fn assert_once_reservation_wait_stops(expected_cause: CancelCause) {
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+
+    futures::executor::block_on(async {
+        let catalogue = multi_once_catalogue();
+        let port = Arc::new(PendingStartHookPort::default());
+        let event = HookEvent::tool_call(
+            HookLifecycle::SubagentStop,
+            HookSubject::Item {
+                item: ItemId::new(),
+            },
+            src_main_read(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (expire, expiry) = oneshot::channel::<()>();
+        let expiry = expiry
+            .map(|result| result.expect("deadline signal"))
+            .shared();
+        let runner = HookRunner {
+            inner: CoreHookRunner::new(move |requested_deadline| {
+                assert_eq!(requested_deadline, deadline);
+                Box::pin(expiry.clone())
+            }),
+            port: port.clone(),
+        };
+        let mut holder = Box::pin(runner.dispatch_occurrence(
+            &catalogue,
+            Producer::Main,
+            occurrence(event.clone()),
+        ));
+        assert!(futures::poll!(&mut holder).is_pending());
+        assert_eq!(port.started.lock().expect("durable starts").len(), 1);
+
+        let cancel = CancelToken::new();
+        let mut waiter = Box::pin(runner.inner.run_occurrence(
+            port.as_ref(),
+            port.as_ref(),
+            cancel.clone(),
+            deadline,
+            &catalogue,
+            Producer::Main,
+            occurrence(event.clone()),
+        ));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        if expected_cause == CancelCause::User {
+            cancel.cancel(CancelCause::User);
+        } else {
+            expire.send(()).expect("waiting deadline");
+        }
+
+        let std::task::Poll::Ready(outcome) = futures::poll!(&mut waiter) else {
+            panic!("reservation waiter stayed blocked after {expected_cause:?}");
+        };
+        let outcome = outcome.expect("parent stop is not a hook failure");
+        assert_eq!(cancel.cause(), Some(expected_cause));
+        assert!(!outcome.is_durable());
+        assert_eq!(port.started.lock().expect("durable starts").len(), 1);
+        assert!(futures::poll!(&mut holder).is_pending());
+
+        drop(holder);
+        let invoker = DurableHookPort::default();
+        let mut next = Box::pin(runner.inner.run_occurrence(
+            port.as_ref(),
+            &invoker,
+            CancelToken::new(),
+            deadline,
+            &catalogue,
+            Producer::Main,
+            occurrence(event),
+        ));
+        let std::task::Poll::Ready(outcome) = futures::poll!(&mut next) else {
+            panic!("dropping the owner left its unstarted reservation pending");
+        };
+        assert!(outcome.expect("next occurrence").started_invocation());
+        assert_eq!(port.started.lock().expect("durable starts").len(), 2);
+    });
 }
 
 #[test]

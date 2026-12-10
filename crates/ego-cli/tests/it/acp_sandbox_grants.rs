@@ -321,3 +321,169 @@ fn denied_answer_tells_the_model_the_sandbox_refused_and_does_not_run_the_comman
     );
     assert!(!model_saw(&stub, SECRET), "a denied path was read anyway");
 }
+
+fn sandbox_question_until_prompt(host: &mut AcpHost, prompt_id: u64) -> Option<serde_json::Value> {
+    loop {
+        let frame = host.read_frame();
+        if frame["method"] == "session/request_permission" {
+            if title(&frame).contains("sandbox refused") {
+                return Some(frame);
+            }
+            select(host, &frame, "allow-once");
+        }
+        if frame["id"].as_u64() == Some(prompt_id) {
+            return None;
+        }
+    }
+}
+
+/// Catches: closing the host connection drops the durable owner receipt, so
+/// same-ID load asks for an approval that was already explicitly granted.
+#[test]
+fn owner_answer_survives_same_id_load_after_fresh_admission() {
+    let places = Places::new();
+    configure(&places);
+    let (_keep, file) = outside_file();
+    let stub = Stub::start(Plan {
+        completions: vec![
+            cat_call("first", &file),
+            Reply::Sse(text("first done")),
+            cat_call("second", &file),
+            Reply::Sse(text("second done")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub);
+    host.initialize();
+    let workspace = places.workspace_path().to_str().expect("UTF-8 root");
+    let session = host.new_session(workspace);
+
+    let first = send_prompt(&mut host, &session);
+    let question =
+        sandbox_question_until_prompt(&mut host, first).expect("the first read is refused");
+    select(&mut host, &question, "sandbox-session");
+    finish(&mut host, first);
+
+    let closed = host.request("session/close", serde_json::json!({"sessionId": session}));
+    assert!(closed["result"].is_object(), "{closed}");
+    let loaded = host.request(
+        "session/load",
+        serde_json::json!({"sessionId": session, "cwd": workspace, "mcpServers": []}),
+    );
+    assert!(loaded["result"].is_object(), "{loaded}");
+
+    let second = send_prompt(&mut host, &session);
+    let asked_again = sandbox_question_until_prompt(&mut host, second);
+    assert!(
+        asked_again.is_none(),
+        "the explicit owner grant was lost on same-ID load"
+    );
+}
+
+/// Catches: a session answer given in one session covers a different session of
+/// the same connection and workspace.
+#[test]
+fn a_session_answer_does_not_cover_another_session_of_the_same_connection() {
+    let places = Places::new();
+    configure(&places);
+    let (_keep, file) = outside_file();
+    let stub = Stub::start(Plan {
+        completions: vec![
+            cat_call("first", &file),
+            Reply::Sse(text("first done")),
+            cat_call("other", &file),
+            Reply::Sse(text("other done")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub);
+    host.initialize();
+    let workspace = places.workspace_path().to_str().expect("UTF-8 root");
+    let one = host.new_session(workspace);
+    let two = host.new_session(workspace);
+
+    let first = send_prompt(&mut host, &one);
+    let question =
+        sandbox_question_until_prompt(&mut host, first).expect("the first read is refused");
+    select(&mut host, &question, "sandbox-session");
+    finish(&mut host, first);
+
+    let other = send_prompt(&mut host, &two);
+    assert!(
+        sandbox_question_until_prompt(&mut host, other).is_some(),
+        "session two read a path that only session one was allowed"
+    );
+}
+
+/// Catches: same-ID resume reconstructs command approval but drops the separate
+/// durable sandbox grant before measured execution.
+#[test]
+fn owner_answer_survives_same_id_resume_after_fresh_admission() {
+    let places = Places::new();
+    configure(&places);
+    let (_keep, file) = outside_file();
+    let stub = Stub::start(Plan {
+        completions: vec![
+            cat_call("first", &file),
+            Reply::Sse(text("first done")),
+            cat_call("second", &file),
+            Reply::Sse(text("second done")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub);
+    host.initialize();
+    let workspace = places.workspace_path().to_str().expect("UTF-8 root");
+    let session = host.new_session(workspace);
+
+    let first = send_prompt(&mut host, &session);
+    let question =
+        sandbox_question_until_prompt(&mut host, first).expect("the first read is refused");
+    select(&mut host, &question, "sandbox-session");
+    finish(&mut host, first);
+
+    let closed = host.request("session/close", serde_json::json!({"sessionId": session}));
+    assert!(closed["result"].is_object(), "{closed}");
+    let resumed = host.request(
+        "session/resume",
+        serde_json::json!({"sessionId": session, "cwd": workspace, "mcpServers": []}),
+    );
+    assert!(resumed["result"].is_object(), "{resumed}");
+
+    let second = send_prompt(&mut host, &session);
+    assert!(
+        sandbox_question_until_prompt(&mut host, second).is_none(),
+        "the explicit owner grant was lost on same-ID resume"
+    );
+}
+
+/// Catches: the grant question hides the exact refused argv or promises replay
+/// of a command that may already have produced partial effects.
+#[test]
+fn the_question_shows_exact_refused_command_and_no_replay() {
+    let places = Places::new();
+    configure(&places);
+    let (_keep, file) = outside_file();
+    let stub = Stub::start(Plan {
+        completions: vec![cat_call("first", &file), Reply::Sse(text("first done"))],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub);
+    host.initialize();
+    let workspace = places.workspace_path().to_str().expect("UTF-8 root");
+    let session = host.new_session(workspace);
+
+    let first = send_prompt(&mut host, &session);
+    let question =
+        sandbox_question_until_prompt(&mut host, first).expect("the first read is refused");
+    let shown = title(&question);
+    assert!(
+        shown.ends_with(&format!(
+            "No command will be retried; prior effects may already have occurred:\n/bin/cat {}",
+            file.display()
+        )),
+        "{shown}"
+    );
+    select(&mut host, &question, "sandbox-deny");
+    finish(&mut host, first);
+}

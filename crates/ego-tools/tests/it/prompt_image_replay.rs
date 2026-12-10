@@ -1,12 +1,14 @@
 //! A replayed user message carries the bytes of its prompt images, read from
 //! the session that owns them.
 
+use crate::fixed_clock::FixedClock;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind, ExitReason};
 use ego_core::event::id::{EventId, ItemId, Producer, Seq, SessionId, TurnId};
-use ego_core::event::time::{Clock, Timestamp};
+use ego_core::event::time::Timestamp;
 use ego_core::generator::types::{ImageMediaType, ImageRef};
 use ego_core::public::{ItemKind, PublicEvent};
 use ego_core::run::RequestId;
@@ -34,12 +36,7 @@ impl SessionRunLifecycle for NoRuns {
     }
 }
 
-struct FixedClock;
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(100)
-    }
-}
+const CLOCK: FixedClock = FixedClock::at_millis(100);
 
 const PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
@@ -149,7 +146,7 @@ fn replayed_user_messages_carry_their_image_bytes_in_source_and_fork() {
                 .unwrap();
         }
     }
-    let service = SessionLifecycle::new(Arc::clone(&store), Arc::new(NoRuns), Arc::new(FixedClock));
+    let service = SessionLifecycle::new(Arc::clone(&store), Arc::new(NoRuns), Arc::new(CLOCK));
     let loaded = futures::executor::block_on(service.load(source, workspace.path())).unwrap();
     assert_eq!(
         user_images(&loaded.replay),

@@ -163,7 +163,7 @@ impl EventSink for AcpSink {
     fn publish(&self, event: &PublicEvent, state: &SessionState) {
         // The complete entry point includes reduced usage and tool progress.
         // That is why `publish` carries the reduction. See
-        // `docs/internals/decisions/2026-08-21-what-a-sink-is-handed.md`.
+        // `ARCHITECTURE.md`.
         let mut updates = Vec::new();
         {
             let mut generation = self

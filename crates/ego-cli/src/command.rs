@@ -133,7 +133,7 @@ fn load(source: SkillSourceAuthority, path: &Path, name: &str) -> Result<SkillSp
     let effort = crate::skill::take_optional_string(&mut fields, "effort")?
         .map(|value| value.to_lowercase());
     if let Some(value) = effort.as_deref()
-        && ego_core::skill::parse_skill_effort(value).is_none()
+        && ego_core::generator::types::ThinkingLevel::parse_name(value).is_none()
     {
         return Err(format!("field `effort` has unsupported value `{value}`"));
     }

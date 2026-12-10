@@ -10,8 +10,7 @@ use ego_core::evidence::{
     EvidenceWrite,
 };
 use ego_core::mcp::{
-    McpOperationKind, McpTaskLedger, McpTaskPoll, McpTaskPoller, McpTaskPollerHandle, McpTaskPort,
-    McpTaskStart,
+    McpOperationKind, McpTaskLedger, McpTaskPoll, McpTaskPoller, McpTaskPollerHandle, McpTaskStart,
 };
 use ego_core::permit::{
     DuplexSpawner, GuardedIo, OneHop, OneHopResponse, PreparedCall, ProcessError, ProcessExecutor,
@@ -120,8 +119,12 @@ pub(crate) struct Scripted {
 
 impl Scripted {
     pub(crate) fn completing(result: ToolResult) -> Arc<Self> {
+        Self::with_polls(vec![Ok(McpTaskPoll::Completed(result))])
+    }
+
+    fn with_polls(polls: Vec<Result<McpTaskPoll, String>>) -> Arc<Self> {
         Arc::new(Self {
-            polls: Mutex::new(vec![Ok(McpTaskPoll::Completed(result))]),
+            polls: Mutex::new(polls),
             seen: Mutex::default(),
         })
     }
@@ -190,7 +193,7 @@ impl McpTaskPoller for Scripted {
     }
 }
 
-fn start(poller: &Arc<Scripted>, ttl_ms: Option<u64>) -> McpTaskStart {
+pub(crate) fn start(poller: &Arc<Scripted>, ttl_ms: Option<u64>) -> McpTaskStart {
     McpTaskStart {
         task_id: "task-1".into(),
         server: "alpha".into(),
@@ -202,17 +205,34 @@ fn start(poller: &Arc<Scripted>, ttl_ms: Option<u64>) -> McpTaskStart {
     }
 }
 
-fn ledger_with(
+pub(crate) fn ledger_with(
     polls: Vec<Result<McpTaskPoll, String>>,
     ttl_ms: Option<u64>,
 ) -> (McpTaskLedger, Arc<Scripted>) {
-    let poller = Arc::new(Scripted {
-        polls: Mutex::new(polls),
-        seen: Mutex::default(),
-    });
+    let poller = Scripted::with_polls(polls);
     let ledger = McpTaskLedger::new().with_min_interval(Duration::ZERO);
     ledger.started(ticket("task-1"), &start(&poller, ttl_ms));
     (ledger, poller)
+}
+
+// Catches: the idle timer remains asleep on the original 30 s deadline.
+#[test]
+fn registering_an_earlier_task_invalidates_the_idle_sleep() {
+    use futures::FutureExt as _;
+
+    let poller = Scripted::with_polls(Vec::new());
+    let ledger = McpTaskLedger::new();
+    let mut first = start(&poller, None);
+    first.poll_interval_ms = Some(30_000);
+    ledger.started(ticket("task-1"), &first);
+    let changed = ledger.deadline_changed();
+    let old_due = ledger.next_due().unwrap();
+    let mut second = start(&poller, None);
+    second.task_id = "task-2".into();
+    second.poll_interval_ms = Some(500);
+    ledger.started(ticket("task-2"), &second);
+    assert_eq!(changed.now_or_never(), Some(()));
+    assert!(ledger.next_due().unwrap() < old_due);
 }
 
 fn refresh(ledger: &McpTaskLedger) -> Result<Vec<String>, String> {

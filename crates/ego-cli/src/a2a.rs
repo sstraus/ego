@@ -9,11 +9,12 @@
 
 use std::sync::Arc;
 
-use ego_a2a::auth::Credential;
+use ego_a2a::auth::TOKEN_VAR;
 use ego_core::endpoint::{Admitted, Refusal};
 use ego_core::permit::CanonPath;
 use ego_core::run::RunTermination;
 use ego_core::turn::CancelToken;
+use ego_listen::BearerCredential;
 use ego_tools::exec::{ExecLimits, RunEffectPorts};
 
 use crate::cli::A2aArgs;
@@ -33,7 +34,7 @@ pub async fn serve(args: &A2aArgs) -> RunTermination {
         Err(refusal) => return refused(refusal.to_string()),
     };
     let credential = if ego_listen::credential_required(&admitted) {
-        match Credential::from_env(|name| std::env::var(name).ok()) {
+        match BearerCredential::from_env(TOKEN_VAR, |name| std::env::var(name).ok()) {
             Ok(credential) => Some(credential),
             Err(refusal) => return refused(refusal.to_string()),
         }
@@ -106,8 +107,8 @@ fn refused(message: String) -> RunTermination {
 /// socket, which is the whole reason they are separated from `serve`.
 #[cfg(test)]
 mod tests {
-    use ego_a2a::auth::CredentialRefusal;
     use ego_core::endpoint::Authentication;
+    use ego_listen::BearerCredentialError;
 
     use super::*;
 
@@ -180,8 +181,9 @@ mod tests {
     fn a_missing_token_is_a_refusal_that_names_the_variable() {
         let admitted = admit_endpoint(&args("127.0.0.1:0", false)).expect("loopback is admitted");
         assert!(ego_listen::credential_required(&admitted));
-        let refusal = Credential::from_env(|_| None).expect_err("no token was demanded");
-        assert_eq!(refusal, CredentialRefusal::Unset);
+        let refusal =
+            BearerCredential::from_env(TOKEN_VAR, |_| None).expect_err("no token was demanded");
+        assert_eq!(refusal, BearerCredentialError::Unset(TOKEN_VAR));
         assert!(refusal.to_string().contains("EGO_A2A_TOKEN"));
     }
 }

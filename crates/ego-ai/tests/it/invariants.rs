@@ -1,6 +1,6 @@
 //! The two invariants of the provider seam, proved from outside it.
 //!
-//! `docs/internals/decisions/2026-08-21-a-shared-shape-is-not-a-shared-contract.md` §5
+//! `ARCHITECTURE.md`
 //! states three, and each has a *necessary* condition and a *sufficient* one.
 //! The necessary one — that the near side names no provider and no protocol —
 //! is a grep, and it lives in `crates/ego-core/tests/it/near_side.rs` because the
@@ -525,7 +525,7 @@ async fn turn_over_http_with_question(
             policy_source: Arc::new(FixedPolicySource),
             gate,
             config: TurnConfig {
-                cache: ego_core::generator::capabilities::CacheRetention::Short,
+                cache: Some(ego_core::generator::capabilities::CacheRetention::Short),
                 system: None,
                 identity: None,
                 token_ceiling: None,
@@ -1232,7 +1232,7 @@ async fn fast_contract_catches_missing_wire_tier_and_unmultiplied_turn_cost() {
     use ego_ai::service_tier::ServiceTier;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Real loopback HTTP, no model calls. The tariff is captured in
-    // docs/internals/evidence/codex-pricing/gpt-6.1-sol.txt.
+    // internals/evidence/codex-pricing/gpt-6.1-sol.txt.
     for (tier, expected) in [
         (ServiceTier::Standard, "0.0000453"),
         (ServiceTier::Fast, "0.0000906"),

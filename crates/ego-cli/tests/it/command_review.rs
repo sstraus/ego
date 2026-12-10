@@ -21,7 +21,7 @@ fn option_value_is_not_a_diagnostic_flag() {
         words.extend(["--system", "--verbose"]);
         let error = parse(&words).unwrap_err().to_string();
         assert!(error.contains("--system"), "{error}");
-        assert!(!error.contains("waiting on"), "{error}");
+        assert!(!error.contains("EGO_LOG"), "{error}");
     }
     let Invocation::Run(args) = parse(&["run", "--system=--verbose", "task"]).unwrap() else {
         panic!("system value must not become a diagnostic flag");
@@ -29,10 +29,7 @@ fn option_value_is_not_a_diagnostic_flag() {
     assert_eq!(args.system.as_deref(), Some("--verbose"));
     for flag in ["-v", "--verbose"] {
         let error = parse(&["run", flag, "task"]).unwrap_err().to_string();
-        assert!(
-            error.contains(flag) && error.contains("waiting on"),
-            "{error}"
-        );
+        assert!(error.contains(flag) && error.contains("EGO_LOG"), "{error}");
     }
 }
 
@@ -297,9 +294,7 @@ fn managed_config_documentation_matches_the_closed_key_scopes() {
 // Catches: help claims missing commands when every command is already implemented.
 #[test]
 fn root_help_does_not_invent_unavailable_commands() {
-    if cli::UNBUILT.is_empty() {
-        let rendered = help(&["--help"]);
-        assert!(!rendered.contains("remaining commands"), "{rendered}");
-        assert!(!rendered.contains("waits on"), "{rendered}");
-    }
+    let rendered = help(&["--help"]);
+    assert!(!rendered.contains("remaining commands"), "{rendered}");
+    assert!(!rendered.contains("waits on"), "{rendered}");
 }

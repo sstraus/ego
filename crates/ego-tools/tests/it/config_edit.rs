@@ -1,62 +1,17 @@
 //! contract for the OS adapter's opaque whole-document editor session.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use std::fs;
-use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use ego_tools::config::OsUserConfigStore;
-use ego_tools::store::{AtomicReplacePublication, OsIo, StoreIo};
+use ego_tools::store::OsIo;
 
 fn store(path: &Path) -> OsUserConfigStore<Arc<OsIo>> {
     OsUserConfigStore::new(Arc::new(OsIo), path)
-}
-
-struct PhaseIo {
-    inner: OsIo,
-    publication: Option<AtomicReplacePublication>,
-}
-
-impl StoreIo for PhaseIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        self.inner.append_line(path, line)
-    }
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        self.inner.fsync(path)
-    }
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.inner.read(path)
-    }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.inner.replace_atomic(path, bytes)
-    }
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        if let Some(publication) = &self.publication {
-            if let AtomicReplacePublication::PublishedDurabilityUncertain { .. } = publication {
-                let _ = self.inner.replace_atomic(path, bytes);
-            }
-            return Ok(publication.clone());
-        }
-        Err(io::Error::other("pre-publication replacement failure"))
-    }
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        self.inner.truncate(path, len)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.inner.list_dirs(path)
-    }
 }
 
 #[test]
@@ -165,18 +120,66 @@ fn discard_edit_removes_candidate_without_creating_a_second_authority() {
     );
 }
 
+// Catches: publishing an otherwise private candidate that has a second hard link.
+#[cfg(any(unix, windows))]
+#[test]
+fn publish_edit_keeps_config_when_candidate_has_an_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = "model = \"ollama/qwen3\"\n";
+    fs::write(&path, original).unwrap();
+    let authority = store(&path);
+    let edit = authority.prepare_edit().unwrap();
+    fs::write(edit.candidate_path(), "model = \"ollama/gemma3\"\n").unwrap();
+    fs::hard_link(edit.candidate_path(), dir.path().join("alias")).unwrap();
+
+    let result = authority.publish_edit(edit);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(result.is_err());
+}
+
+// Catches: publishing a Windows candidate whose DACL permits access by other users.
+#[cfg(windows)]
+#[test]
+fn publish_edit_keeps_config_when_candidate_has_a_nonprivate_dacl() {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::SetNamedSecurityInfo;
+    use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = "model = \"ollama/qwen3\"\n";
+    fs::write(&path, original).unwrap();
+    let authority = store(&path);
+    let edit = authority.prepare_edit().unwrap();
+    fs::write(edit.candidate_path(), "model = \"ollama/gemma3\"\n").unwrap();
+    let descriptor: LocalBox<SecurityDescriptor> = "D:P(A;;FA;;;WD)".parse().unwrap();
+    SetNamedSecurityInfo(
+        edit.candidate_path().as_os_str(),
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None::<&Sid>,
+        None::<&Sid>,
+        descriptor.dacl(),
+        None,
+    )
+    .unwrap();
+
+    let result = authority.publish_edit(edit);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(result.is_err());
+}
+
 #[test]
 fn uncertain_publication_keeps_recovery_while_prepublication_error_keeps_old_authority() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     fs::write(&path, "model = \"ollama/qwen3\"\n").unwrap();
     let uncertain = OsUserConfigStore::new(
-        Arc::new(PhaseIo {
-            inner: OsIo,
-            publication: Some(AtomicReplacePublication::PublishedDurabilityUncertain {
-                diagnostic: "directory barrier failed".to_owned(),
-            }),
-        }),
+        Arc::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => Fault::PublishUncertain("directory barrier failed"),
+            _ => Fault::Pass,
+        })),
         &path,
     );
     let edit = uncertain.prepare_edit().unwrap();
@@ -195,10 +198,10 @@ fn uncertain_publication_keeps_recovery_while_prepublication_error_keeps_old_aut
     );
 
     let failing = OsUserConfigStore::new(
-        Arc::new(PhaseIo {
-            inner: OsIo,
-            publication: None,
-        }),
+        Arc::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => Fault::Fail("pre-publication replacement failure"),
+            _ => Fault::Pass,
+        })),
         &path,
     );
     let edit = failing.prepare_edit().unwrap();

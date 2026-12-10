@@ -43,10 +43,27 @@ fn boss_portable_layout_lists_once_and_invokes_admitted_body() {
         "{}",
         listing.stdout
     );
-    assert!(
-        listing.stdout.contains(&source.display().to_string()),
-        "{}",
-        listing.stdout
+    // A long absolute location wraps across terminal rows. Read the full
+    // location field of /foo rather than matching raw terminal bytes.
+    let mut entry = retained
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "/foo");
+    let first = entry
+        .find_map(|line| line.strip_prefix("location="))
+        .expect("/foo has a location");
+    let location = std::iter::once(first)
+        .chain(entry.take_while(|line| !line.starts_with("source_digest=")))
+        .flat_map(str::split_whitespace)
+        .collect::<String>();
+    assert_eq!(
+        location,
+        source
+            .display()
+            .to_string()
+            .split_whitespace()
+            .collect::<String>(),
+        "{retained}"
     );
     let invoked = places
         .ego(&stub)
@@ -76,7 +93,7 @@ fn skill_body_receives_session_and_project_variables_from_the_real_turn() {
     let stub = support::Stub::start(
         support::Plan {
             installed: vec![support::MODEL.to_owned()],
-            completions: vec![support::Reply::Sse(support::text("vars complete"))],
+            completions: vec![support::Reply::Sse(support::text("vars complete")); 2],
             ..support::Plan::default()
         }
         .clear_skill_reviews(),
@@ -91,30 +108,28 @@ fn skill_body_receives_session_and_project_variables_from_the_real_turn() {
         ".agents/skills/vars/SKILL.md",
         "---\nname: vars\ndescription: Variable fixture\n---\nVARS session=${CLAUDE_SESSION_ID} project=${CLAUDE_PROJECT_DIR} end\n",
     );
-    let workspace = ego.workspace_path().file_name().unwrap().to_owned();
     let invoked = places
         .ego(&stub)
         .conversing()
         .run_pty("/skills invoke vars");
     assert_eq!(invoked.code, Some(0), "{}", invoked.stderr);
+    let headless = places.ego(&stub).args(["--trust-workspace", "/vars"]).run();
+    assert_eq!(headless.code, Some(0), "{}", headless.stderr);
     let requests = stub.conversation_generations();
-    let text = requests[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .find(|text| text.contains("VARS session="))
-        .unwrap_or_else(|| panic!("{}", requests[0]))
-        .to_owned();
-    assert!(!text.contains("${CLAUDE_"), "{text}");
-    let project = text
-        .split("project=")
-        .nth(1)
-        .unwrap()
-        .split(" end")
-        .next()
-        .unwrap();
-    assert!(project.ends_with(workspace.to_str().unwrap()), "{text}");
+    assert_eq!(requests.len(), 2);
+    let workspace = ego.workspace_path().canonicalize().unwrap();
+    let expected_project = format!(" project={} end", workspace.display());
+    for (surface, request) in ["interactive", "headless"].into_iter().zip(&requests) {
+        let text = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|text| text.contains("VARS session="))
+            .unwrap_or_else(|| panic!("{surface}: {request}"));
+        assert!(text.contains(&expected_project), "{surface}: {text}");
+        assert!(!text.contains("${CLAUDE_"), "{surface}: {text}");
+    }
 }
 
 #[cfg(unix)]

@@ -17,8 +17,8 @@ use crate::store::evidence::EvidenceRef;
 
 use crate::mcp_task::valid_task_id;
 pub use crate::mcp_task::{
-    McpTaskLedger, McpTaskPoll, McpTaskPoller, McpTaskPollerHandle, McpTaskPort, McpTaskSeed,
-    McpTaskSettlement, McpTaskStart, McpTaskTicket,
+    McpTaskLedger, McpTaskPoll, McpTaskPoller, McpTaskPollerHandle, McpTaskSeed, McpTaskSettlement,
+    McpTaskStart, McpTaskTicket,
 };
 
 /// Maximum UTF-8 bytes admitted from one server's instructions.
@@ -243,7 +243,7 @@ pub enum ToolExecution {
     Complete(ToolResult),
     InputRequired(ForeignInputRequired),
     /// The server made a task of the call. The model gets `result` now; the
-    /// settled task reaches it later through the session's [`McpTaskPort`].
+    /// settled task reaches it later through the session's [`McpTaskLedger`].
     TaskStarted(McpTaskStart),
 }
 
@@ -709,10 +709,7 @@ impl ForeignResult {
 }
 
 fn render_mcp_preview(text: &str, path: Option<&std::path::Path>) -> String {
-    let mut boundary = text.len().min(MCP_RESULT_VISIBLE_BYTES);
-    while !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
+    let mut boundary = text.floor_char_boundary(MCP_RESULT_VISIBLE_BYTES);
     if let Some(newline) = text[..boundary].rfind('\n') {
         boundary = newline + 1;
     }
@@ -748,10 +745,7 @@ fn append_bounded_text(target: &mut String, text: &str, truncated: &mut bool) {
         target.push_str(text);
         return;
     }
-    let mut boundary = remaining.min(text.len());
-    while !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
+    let boundary = text.floor_char_boundary(remaining);
     target.push_str(&text[..boundary]);
     *truncated = true;
 }

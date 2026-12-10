@@ -159,6 +159,19 @@ impl Line {
         out
     }
 
+    /// Fit a summary into `width` cells, including an ellipsis when clipped.
+    pub(crate) fn truncate_with_ellipsis(self, width: usize) -> Line {
+        if width == 0 {
+            return Line::empty();
+        }
+        if self.width() <= width {
+            return self;
+        }
+        let mut line = self.truncate_to(width - 1);
+        line.push(Span::plain("…"));
+        line
+    }
+
     /// Greedy word wrap at `width` cells.
     ///
     /// Breaks at whitespace; a single word longer than the line is broken at

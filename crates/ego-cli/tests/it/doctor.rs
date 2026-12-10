@@ -1,7 +1,7 @@
 //! One diagnosis, two renderings, and nothing changed by looking.
 //!
 //! The contract these hold is
-//! `docs/internals/decisions/2026-09-03-doctor-observes-one-redacted-health-snapshot.md`,
+//! `ARCHITECTURE.md`,
 //! and its testing section names exactly what has to be shown: identical
 //! semantic snapshots from both surfaces, deterministic order, exit folding,
 //! partial section failure, every redaction path, and proof that observing
@@ -91,20 +91,37 @@ fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
+// Catches: the doctor command hiding a diagnostic still shown in interactive text.
 #[test]
 fn the_interactive_surface_and_the_command_render_one_diagnosis() {
     let scratch = scratch();
     let workspace = scratch.path();
-    let snapshot = observed(workspace);
-
-    // Not a tautology: `render(_, false)` is what `ego doctor` prints and
-    // `text` is what `/doctor` prints, and the failure this catches is the
-    // obvious future one — a `--json`-shaped tweak applied to only one of them.
-    assert_eq!(
-        doctor::render(&snapshot, false).expect("the text rendering never fails"),
-        doctor::text(&snapshot),
-        "the two surfaces must render the same snapshot the same way",
-    );
+    let home = home_in(workspace);
+    let interactive = doctor::text(&observed(workspace));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ego"))
+        .args(["doctor", "--offline"])
+        .current_dir(workspace)
+        .env("EGO_HOME", &home)
+        .env("HOME", &home)
+        .env_remove("EGO_PROFILE")
+        .env_remove("EGO_LOG")
+        .output()
+        .expect("run standalone doctor");
+    let standalone = String::from_utf8(output.stdout).expect("doctor text");
+    for id in [
+        "skills.plugins.claude",
+        "skills.plugins.codex",
+        "skills.dynamic",
+    ] {
+        let diagnostic = interactive
+            .lines()
+            .find(|line| line.contains(id))
+            .unwrap_or_else(|| panic!("interactive diagnosis is missing {id}: {interactive}"));
+        assert!(
+            standalone.lines().any(|line| line == diagnostic),
+            "standalone diagnosis is missing {diagnostic}: {standalone}"
+        );
+    }
 }
 
 #[test]

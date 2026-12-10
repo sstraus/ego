@@ -209,25 +209,23 @@ fn journal_of(
     places: &support::Places,
     session: &str,
 ) -> Vec<ego_core::event::domain::DomainEvent> {
+    journal_at(places.home_path(), session)
+}
+
+fn journal_at(home: &std::path::Path, session: &str) -> Vec<ego_core::event::domain::DomainEvent> {
     use ego_core::store::session_store::SessionEntry;
-    std::fs::read_to_string(
-        places
-            .home_path()
-            .join("sessions")
-            .join(session)
-            .join("events.jsonl"),
-    )
-    .unwrap()
-    .lines()
-    .map(|line| serde_json::from_str::<Value>(line).unwrap())
-    .filter_map(|record| record.get("payload").cloned())
-    .filter_map(
-        |payload| match serde_json::from_value::<SessionEntry>(payload).unwrap() {
-            SessionEntry::Event(event) => Some(event),
-            _ => None,
-        },
-    )
-    .collect()
+    std::fs::read_to_string(home.join("sessions").join(session).join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|record| record.get("payload").cloned())
+        .filter_map(
+            |payload| match serde_json::from_value::<SessionEntry>(payload).unwrap() {
+                SessionEntry::Event(event) => Some(event),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 // Catches: automatic headless compaction is disabled for a session with session
@@ -333,4 +331,224 @@ fn a_headless_run_with_session_roots_compacts_and_the_successor_journals_them() 
         })
         .collect::<Vec<_>>();
     assert_eq!(carried, vec![granted], "successor journals the source root");
+}
+
+mod parity;
+
+// Catches: a background task child that reaches the window settles as a context
+// overflow and its parent receives nothing, although a headless run compacts and
+// continues (1261-f404). The child compacts without `compaction.headless`: no host
+// follows it. The child's requests are routed by its prompt; the parent's and the
+// successor's requests share the remaining replies, so those replies are identical.
+#[test]
+fn a_background_task_child_that_reaches_the_threshold_compacts_instead_of_failing() {
+    let child_prompt = "Read notes.md and answer CHILD-1261";
+    let stub = Stub::start_concurrent(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "child_1261",
+                "task",
+                &serde_json::json!({"name": "Read notes", "prompt": child_prompt, "background": true})
+                    .to_string(),
+            )),
+            Reply::Sse(text("DONE-1261")),
+        ],
+        prompt_completions: vec![(
+            child_prompt.into(),
+            vec![measured_read(280_000), Reply::Sse(text(CHECKPOINT))],
+        )],
+        context_length: Some(272_000),
+        ..Plan::default()
+    });
+    let ego = Ego::against(&stub).args(["--sandbox", "off"]);
+    ego.file("notes.md", "the contents");
+    let finished = ego
+        .args([
+            "--model",
+            "ollama/qwen3",
+            "--retry",
+            "0",
+            "--output",
+            "jsonl",
+            "Delegate the reading",
+        ])
+        .run();
+    assert_eq!(finished.code, Some(0), "stderr: {}", finished.stderr);
+    let requests = stub.generations();
+    let bodies: Vec<String> = requests.iter().map(Value::to_string).collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("CHECKPOINT-850-MARKER")),
+        "the child never compacted: {} requests",
+        bodies.len()
+    );
+    assert!(
+        !bodies.iter().any(|body| body.contains("ContextOverflow")),
+        "the parent was told the child overflowed"
+    );
+}
+
+// Catches: the parent losing track of a background child once compaction gives it a
+// new session id: the child's one task invocation must settle as returned with the
+// run id the parent journaled at spawn, and its worklist must reach the successor
+// journal (1261-f404).
+#[test]
+fn a_compacted_background_child_keeps_its_task_identity_and_worklist() {
+    use ego_core::event::domain::{EventKind, SubagentTerminal};
+    let child_prompt = "Read notes.md and answer CHILD-1261";
+    let worklist = Reply::Sse(tool_call(
+        "child_worklist",
+        "worklist",
+        &serde_json::json!({"operation":"replace", "id":null, "status":null, "reason":null,
+            "steps":[{"id":"keep-me", "text":"Survive compaction", "status":"pending", "reason":null}]})
+        .to_string(),
+    ));
+    let stub = Stub::start_concurrent(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "child_1261",
+                "task",
+                &serde_json::json!({"name": "Read notes", "prompt": child_prompt, "background": true})
+                    .to_string(),
+            )),
+            Reply::Sse(text("DONE-1261")),
+        ],
+        prompt_completions: vec![(
+            child_prompt.into(),
+            vec![worklist, measured_read(280_000), Reply::Sse(text(CHECKPOINT))],
+        )],
+        context_length: Some(272_000),
+        ..Plan::default()
+    });
+    let ego = Ego::against(&stub).args(["--sandbox", "off"]);
+    ego.file("notes.md", "the contents");
+    let home = ego.home_path().to_path_buf();
+    let finished = ego
+        .args([
+            "--model",
+            "ollama/qwen3",
+            "--retry",
+            "0",
+            "--output",
+            "jsonl",
+            "Delegate the reading",
+        ])
+        .run();
+    assert_eq!(finished.code, Some(0), "stderr: {}", finished.stderr);
+    let home = home.as_path();
+    let journals: Vec<(String, Vec<_>)> = std::fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|session| {
+            home.join("sessions")
+                .join(session)
+                .join("events.jsonl")
+                .is_file()
+        })
+        .map(|session| {
+            let events = journal_at(home, &session);
+            (session, events)
+        })
+        .collect();
+    let (parent, parent_events) = journals
+        .iter()
+        .find(|(_, events)| {
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::SubagentSpawned { .. }))
+        })
+        .expect("the parent journal records the spawn");
+    let spawned: Vec<_> = parent_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SubagentSpawned { invocation, child } => Some((*invocation, *child)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned.len(), 1, "one task, one spawn: {spawned:?}");
+    let settled: Vec<_> = parent_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SubagentSettled {
+                invocation,
+                child,
+                terminal,
+            } => Some((*invocation, *child, terminal.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled.len(), 1, "one task, one settlement: {settled:?}");
+    assert_eq!(
+        settled[0].0, spawned[0].0,
+        "settled under the original invocation id"
+    );
+    assert_eq!(
+        settled[0].1.as_ref(),
+        Some(&spawned[0].1),
+        "settled by the spawned run id"
+    );
+    assert!(
+        matches!(settled[0].2, SubagentTerminal::Returned { .. }),
+        "{:?}",
+        settled[0].2
+    );
+    let source = spawned[0].1.session_id().to_string();
+    let successor = journals
+        .iter()
+        .find(|(session, _)| session != parent && *session != source)
+        .expect("compaction created a successor session for the child");
+    assert!(
+        successor
+            .1
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::PlanUpdated { update }
+            if format!("{update:?}").contains("keep-me"))),
+        "the child's worklist did not reach its successor journal"
+    );
+}
+
+// Catches: a foreground task child that overflows returns an uninformative result:
+// the parent must learn how long it ran and what partial evidence exists (1261-f404).
+// Foreground children share the parent's journal and do not compact (documented contract).
+#[test]
+fn a_foreground_task_child_that_overflows_reports_its_elapsed_time_and_partial_text() {
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "child_1261",
+                "task",
+                &serde_json::json!({"name": "Read notes", "prompt": "Read notes.md and answer"})
+                    .to_string(),
+            )),
+            measured_read(280_000),
+            Reply::Sse(text("PARENT-1261-DONE")),
+        ],
+        context_length: Some(272_000),
+        ..Plan::default()
+    });
+    let ego = Ego::against(&stub).args(["--sandbox", "off"]);
+    ego.file("notes.md", "the contents");
+    let finished = ego
+        .args([
+            "--model",
+            "ollama/qwen3",
+            "--retry",
+            "0",
+            "--output",
+            "jsonl",
+            "Delegate",
+        ])
+        .run();
+    assert_eq!(finished.code, Some(0), "stderr: {}", finished.stderr);
+    let last = stub
+        .generations()
+        .last()
+        .expect("parent request")
+        .to_string();
+    assert!(
+        last.contains("Child ended: context window exhausted after")
+            && last.contains("no assistant text"),
+        "{last}"
+    );
 }

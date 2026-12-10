@@ -296,6 +296,102 @@ fn a_v2_cancelled_checkpoint_does_not_continue_or_loop() {
     }
 }
 
+// Catches a host being told that steering was accepted after the source receiver
+// stopped consuming input and before its checkpoint successor can open.
+#[test]
+fn host_rejects_steering_while_compaction_summary_is_held() {
+    use std::time::{Duration, Instant};
+
+    let places = Places::new();
+    let gate = support::ReleaseGate::new();
+    let (mut host, stub, session) = host(
+        &places,
+        vec![
+            measured_read(280_000),
+            Reply::GatedPaced {
+                head: String::new(),
+                tail: text(CHECKPOINT),
+                gate: gate.clone(),
+            },
+            Reply::Sse(text("RECOVERED-850")),
+        ],
+    );
+    struct ReleaseOnDrop(std::sync::Arc<support::ReleaseGate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = ReleaseOnDrop(gate.clone());
+    let prompt = host.send_request(
+        "session/prompt",
+        serde_json::json!({"sessionId": session,
+        "prompt": [{"type":"text", "text":"Read notes.md"}]}),
+    );
+    let timeout = Duration::from_secs(10);
+    let mut frames = Vec::new();
+    loop {
+        let frame = host.read_frame_with_deadline(timeout);
+        assert_ne!(
+            frame["id"], prompt,
+            "prompt settled before compaction: {frame}"
+        );
+        if frame["method"] == "session/request_permission" {
+            host.write_frame(serde_json::json!({"jsonrpc": "2.0", "id": frame["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}}}));
+        }
+        let is_compacting = frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && frame["params"]["update"]["status"] == "completed";
+        frames.push(frame);
+        if is_compacting {
+            break;
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while stub.generations().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "summary request did not reach provider"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let steering = host.send_request(
+        "_it.straus.ego/steer",
+        serde_json::json!({"v":1,"sessionId":session,
+        "prompt":[{"type":"text","text":"STEERING-MUST-NOT-BE-ACKNOWLEDGED"}]}),
+    );
+    loop {
+        let frame = host.read_frame_with_deadline(timeout);
+        assert_ne!(
+            frame["id"], prompt,
+            "prompt settled with the provider held: {frame}"
+        );
+        if frame["id"] == steering {
+            assert_eq!(frame["result"]["state"], "not-busy", "{frame}");
+            break;
+        }
+        frames.push(frame);
+    }
+    gate.release();
+    loop {
+        let frame = host.read_frame_with_deadline(timeout);
+        if frame["id"] == prompt {
+            assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+            break;
+        }
+        frames.push(frame);
+    }
+    assert_eq!(compacted_updates(&frames).len(), 1, "{frames:?}");
+    assert!(answered_text(&frames).contains("RECOVERED-850"));
+    assert!(
+        !stub
+            .generations()
+            .iter()
+            .any(|request| request_contains(request, "STEERING-MUST-NOT-BE-ACKNOWLEDGED"))
+    );
+    host.finish();
+}
+
 fn assert_compaction_progress(frames: &[Value], session: &str, terminal: &str) {
     let updates: Vec<_> = frames
         .iter()
@@ -729,4 +825,162 @@ fn the_successor_of_an_explicit_compaction_accepts_a_prompt_only_after_the_host_
     let requests = stub.generations();
     assert!(request_contains(&requests[2], "CHECKPOINT-850-MARKER"));
     host.finish();
+}
+
+// Catches: the wire ID drives the successor but the next prompt continues the source run.
+#[test]
+fn a_v2_prompt_after_explicit_compaction_uses_the_successor() {
+    use ego_core::event::domain::EventKind;
+    use ego_core::store::session_store::{SessionEntry, SessionStore};
+    use ego_tools::store::{JsonlStore, OsIo};
+    use futures::TryStreamExt;
+
+    const SEED: &str = "SOURCE-ONLY-1461";
+    const FOLLOW: &str = "FOLLOW-UP-1461";
+    let places = Places::new();
+    let (mut host, stub) = start_host(
+        &places,
+        vec![
+            Reply::Sse(text("SEEDED")),
+            Reply::Sse(text(CHECKPOINT)),
+            Reply::Sse(text("FOLLOWED")),
+        ],
+    );
+    let wire = open_v2(&mut host, &places);
+    assert!(answered_text(&v2_prompt_to_idle(&mut host, &wire, SEED)).contains("SEEDED"));
+    let compacted = host.request(
+        "_it.straus.ego/compact",
+        serde_json::json!({"v": 1, "sessionId": wire,
+            "requestId": "0193a7d0-0000-7000-8000-000000001461"}),
+    );
+    assert_eq!(compacted["result"]["sessionId"], wire, "{compacted}");
+    assert_eq!(
+        compacted["result"]["publication"]["kind"], "published_durably",
+        "{compacted}"
+    );
+    let frames = v2_prompt_to_idle(&mut host, &wire, FOLLOW);
+    assert!(answered_text(&frames).contains("FOLLOWED"), "{frames:?}");
+    let requests = stub.generations();
+    assert_eq!(requests.len(), 3);
+    assert!(request_contains(&requests[2], FOLLOW));
+    assert!(request_contains(&requests[2], "CHECKPOINT-850-MARKER"));
+    host.finish();
+
+    let target = compacted["result"]["compactionId"].as_str().unwrap();
+    let store = JsonlStore::new(
+        places.home_path().join("sessions"),
+        places.workspace_path(),
+        Box::new(OsIo),
+    );
+    let has_follow_up = |session: &str| {
+        futures::executor::block_on(
+            store
+                .read(&session.parse().unwrap())
+                .unwrap()
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .into_iter()
+        .any(|entry| {
+            matches!(entry, SessionEntry::Event(event)
+                if matches!(&event.kind, EventKind::UserPrompt { text, .. } if text == FOLLOW))
+        })
+    };
+    assert!(
+        has_follow_up(target),
+        "follow-up missing from successor journal"
+    );
+    assert!(!has_follow_up(&wire), "follow-up written to source journal");
+}
+
+#[cfg(unix)]
+mod manual;
+
+// Catches: rebinding a compact retry to its own successor (IdentityCollision),
+// rewinding on an older retry, or deleting only the hidden source of a v2 conversation.
+#[test]
+fn v2_compact_retries_and_delete_follow_the_durable_conversation() {
+    let places = Places::new();
+    let (mut host, stub) = start_host(
+        &places,
+        vec![
+            Reply::Sse(text("history")),
+            Reply::Sse(text(CHECKPOINT)),
+            Reply::Sse(text(CHECKPOINT)),
+        ],
+    );
+    initialize_v2_with(
+        &mut host,
+        serde_json::json!({"_meta": {
+            "it.straus.ego/sessionFork": {"version": 1}
+        }}),
+    );
+    let opened = host.request(
+        "session/new",
+        serde_json::json!({"cwd": places.workspace_path()}),
+    );
+    let session = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+    v2_prompt_to_idle(&mut host, &session, "Remember this conversation");
+    let first = serde_json::json!({"v": 1, "sessionId": session,
+        "requestId": "0193a7d0-0000-7000-8000-000000001423"});
+    let compacted = host.request("_it.straus.ego/compact", first.clone());
+    assert!(compacted.get("error").is_none(), "{compacted}");
+    let first_target = compacted["result"]["compactionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retry = host.request("_it.straus.ego/compact", first.clone());
+    assert_eq!(retry["result"], compacted["result"], "{retry}");
+    let fork = host.request(
+        "session/fork",
+        serde_json::json!({"sessionId": session, "cwd": places.workspace_path()}),
+    );
+    let fork_id = fork["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{fork}"))
+        .to_owned();
+    let second = host.request(
+        "_it.straus.ego/compact",
+        serde_json::json!({"v": 1,
+        "sessionId": session, "requestId": "0193a7d0-0000-7000-8000-000000001424"}),
+    );
+    assert!(second.get("error").is_none(), "{second}");
+    let second_target = second["result"]["compactionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let older_retry = host.request("_it.straus.ego/compact", first.clone());
+    assert_eq!(older_retry["result"], compacted["result"], "{older_retry}");
+    assert_eq!(
+        stub.generations().len(),
+        3,
+        "retries must not generate checkpoints"
+    );
+    host.finish();
+
+    let mut restarted = spawn_acp(&places, &stub);
+    initialize_v2(&mut restarted);
+    let retry = restarted.request("_it.straus.ego/compact", first);
+    assert_eq!(retry["result"], compacted["result"], "{retry}");
+    let deleted = restarted.request("session/delete", serde_json::json!({"sessionId": session}));
+    assert_eq!(deleted["result"], serde_json::json!({}), "{deleted}");
+    for id in [&session, &first_target, &second_target] {
+        let resumed = restarted.request(
+            "session/resume",
+            serde_json::json!({
+            "sessionId": id, "cwd": places.workspace_path()}),
+        );
+        assert_eq!(resumed["error"]["code"], -32002, "deleted {id}: {resumed}");
+    }
+    let listed = restarted.request("session/list", serde_json::json!({}));
+    let rows = listed["result"]["sessions"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["sessionId"] == fork_id),
+        "fork is independent: {listed}"
+    );
+    assert!(
+        !rows.iter().any(|row| row["sessionId"] == session),
+        "{listed}"
+    );
+    restarted.finish();
 }

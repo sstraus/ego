@@ -1,6 +1,6 @@
 //! `SystemClock`: the only wall-clock reader in the workspace.
 //!
-//! See `docs/internals/decisions/2026-08-21-the-turn-loop.md` §2.
+//! See `ARCHITECTURE.md`.
 
 use ego_core::event::time::{Clock, Timestamp};
 use ego_tools::clock::SystemClock;

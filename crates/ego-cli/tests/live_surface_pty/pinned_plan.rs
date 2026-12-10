@@ -61,7 +61,7 @@ fn pinned_plan_contract(cols: u16) {
     input.write_all(b"pin the plan\r").unwrap();
     input.flush().unwrap();
     until(&reader, &mut output, b"PINNED-PLAN-HELD");
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     let mut parser = vt100::Parser::new(12, cols, 10_000);
     parser.process(&output);
     let busy = parser.screen().contents();
@@ -71,7 +71,7 @@ fn pinned_plan_contract(cols: u16) {
     let end = output.len();
     gate.release();
     until_idle_status_ready(&reader, &mut output, end);
-    drain_until_quiet(&reader, &mut output);
+    settle_for_absence(&reader, &mut output);
     parser.process(&output[processed..]);
     let live = parser.screen().contents();
     parser.screen_mut().set_scrollback(usize::MAX);

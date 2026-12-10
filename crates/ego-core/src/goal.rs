@@ -1,5 +1,7 @@
 //! Persistent session-goal state and transitions.
 
+pub(crate) mod continuation;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ceiling::Ceilings;

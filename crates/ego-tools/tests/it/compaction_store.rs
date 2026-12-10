@@ -1,5 +1,6 @@
 //! contract for story 047-c3e7's target-session durability boundary.
 
+use crate::store_io::{Fault, FaultIo, Operation};
 use ego_core::cost::{CostDelta, UnknownCost};
 use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
 use ego_core::event::id::{EventId, Producer, Seq, SessionId, TurnId};
@@ -7,11 +8,10 @@ use ego_core::event::time::Timestamp;
 use ego_core::session::{TargetPublication, TargetSeed, TargetStore};
 use ego_core::state::Usage;
 use ego_core::store::session_store::{SessionEntry, SessionStore};
-use ego_tools::store::{AtomicReplacePublication, JsonlStore, OsIo, StoreIo};
+use ego_tools::store::{JsonlStore, OsIo};
 use futures::StreamExt;
 use futures::executor::block_on;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -82,149 +82,6 @@ fn assert_lineage_fields(lineage: &impl serde::Serialize, source: SessionId, at_
     assert_eq!(value["kind"], "fork");
     assert_eq!(value["source"], serde_json::to_value(source).unwrap());
     assert_eq!(value["at_seq"], serde_json::to_value(at_seq).unwrap());
-}
-
-struct FailingAppendIo;
-
-impl StoreIo for FailingAppendIo {
-    fn append_line(&self, _path: &Path, _line: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("injected target append failure"))
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
-}
-
-/// The rename has made the target visible, but the parent-directory barrier
-/// is not known to have completed.  This is the post-publication branch of
-/// the target contract, not an append failure that can be retried safely.
-struct UncertainPublicationIo;
-
-impl StoreIo for UncertainPublicationIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, line)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        OsIo.replace_atomic(path, bytes)?;
-        Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
-            diagnostic: "parent directory barrier failed".to_string(),
-        })
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
-}
-
-/// The authoritative target log succeeds, but its derived catalogue cache
-/// cannot be refreshed.  The publication must remain authoritative and carry
-/// the cache failure as a diagnostic.
-struct ManifestCacheFailureIo;
-
-fn is_manifest(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()) == Some("manifest.json")
-}
-
-impl StoreIo for ManifestCacheFailureIo {
-    fn append_line(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        OsIo.append_line(path, line)
-    }
-
-    fn fsync(&self, path: &Path) -> io::Result<()> {
-        OsIo.fsync(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        OsIo.read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        OsIo.exists(path)
-    }
-
-    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        if is_manifest(path) {
-            return Err(io::Error::other("injected manifest cache failure"));
-        }
-        OsIo.replace_atomic(path, bytes)
-    }
-
-    fn replace_atomic_publication(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<AtomicReplacePublication> {
-        if is_manifest(path) {
-            return Err(io::Error::other("injected manifest cache failure"));
-        }
-        OsIo.replace_atomic_publication(path, bytes)
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
-        OsIo.truncate(path, len)
-    }
-
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        OsIo.remove_file(path)
-    }
-
-    fn list_dirs(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        OsIo.list_dirs(path)
-    }
 }
 
 #[test]
@@ -459,7 +316,14 @@ fn publication_outcomes_are_exhaustive_and_retry_policy_is_explicit() {
 #[test]
 fn prepublication_target_failure_is_not_published_and_is_retry_safe() {
     let root = tempdir().expect("temporary session root");
-    let store = JsonlStore::new(root.path(), "/ws", Box::new(FailingAppendIo));
+    let store = JsonlStore::new(
+        root.path(),
+        "/ws",
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => Fault::Fail("injected target publication failure"),
+            _ => Fault::Pass,
+        })),
+    );
     let target = SessionId::new();
     let open = store
         .open_writer(&target, lease_inputs())
@@ -477,7 +341,14 @@ fn prepublication_target_failure_is_not_published_and_is_retry_safe() {
 #[test]
 fn post_rename_durability_uncertainty_publishes_target_and_forbids_retry() {
     let root = tempdir().expect("temporary session root");
-    let store = JsonlStore::new(root.path(), "/ws", Box::new(UncertainPublicationIo));
+    let store = JsonlStore::new(
+        root.path(),
+        "/ws",
+        Box::new(FaultIo::new(|operation, _| match operation {
+            Operation::Publish => Fault::PublishUncertain("parent directory barrier failed"),
+            _ => Fault::Pass,
+        })),
+    );
     let target = SessionId::new();
     let open = store
         .open_writer(&target, lease_inputs())
@@ -501,7 +372,18 @@ fn post_rename_durability_uncertainty_publishes_target_and_forbids_retry() {
 #[test]
 fn authoritative_log_survives_manifest_cache_failure_with_diagnostic() {
     let root = tempdir().expect("temporary session root");
-    let store = JsonlStore::new(root.path(), "/ws", Box::new(ManifestCacheFailureIo));
+    let store = JsonlStore::new(
+        root.path(),
+        "/ws",
+        Box::new(FaultIo::new(|operation, path| match operation {
+            Operation::Replace | Operation::Publish
+                if path.file_name().is_some_and(|name| name == "manifest.json") =>
+            {
+                Fault::Fail("injected manifest cache failure")
+            }
+            _ => Fault::Pass,
+        })),
+    );
     let target = SessionId::new();
     let open = store
         .open_writer(&target, lease_inputs())
@@ -563,21 +445,34 @@ fn source_totals_are_not_silently_carried_into_the_fresh_target() {
         output_tokens: 9,
         ..Usage::IDENTITY
     };
+    let attempt =
+        ego_core::generator::attempt::AttemptRef::first(ego_core::event::id::GenerationId::new());
+    let mut started = event(EventKind::GenerationStarted {
+        profile: None,
+        attempt,
+        role: ego_core::event::domain::GenerationRole::Main,
+        cache: None,
+        snapshot: None,
+    });
+    started.env.seq = seq(1);
     store
-        .append(
-            &source,
-            &event(EventKind::UsageUpdated {
-                usage: source_usage,
-                cost_delta: CostDelta::Unknown(UnknownCost::ProviderReportedNoUsage),
-                attempt: None,
-            }),
-        )
+        .append(&source, &started)
+        .expect("source attempt is durable");
+    let mut booked = event(EventKind::UsageUpdated {
+        usage: source_usage,
+        cost_delta: CostDelta::Unknown(UnknownCost::ProviderReportedNoUsage),
+        attempt,
+    });
+    booked.env.seq = seq(2);
+    booked.env.turn = started.env.turn;
+    store
+        .append(&source, &booked)
         .expect("source usage is durable");
     let open = store
         .open_writer(&target, lease_inputs())
         .expect("target writer lease");
     assert_eq!(
-        open.writer.publish_target(&seed(source, seq(1))),
+        open.writer.publish_target(&seed(source, seq(2))),
         TargetPublication::PublishedDurably { diagnostic: None }
     );
     drop(open);
