@@ -1,12 +1,13 @@
-//! contract for Story 068's rooted JSONL compaction target port.
+//! In-place checkpoint confirmation and durable retry boundaries.
 
 use std::fs;
 use std::path::Path;
 
 use crate::store_io::{Fault, FaultIo, Operation};
-use ego_core::compact::{CompactionTargetFacts, CompactionTargetInspection, CompactionTargetPort};
+use ego_core::compact::{CompactionTargetFacts, CompactionTargetPort};
 use ego_core::event::id::{Seq, SessionId};
-use ego_core::session::{TargetPublication, TargetSeed};
+use ego_core::session::{TargetPublication, TargetSeed, TargetStore};
+use ego_core::store::session_store::SessionStore;
 use ego_tools::store::{JsonlStore, OsIo};
 use tempfile::{TempDir, tempdir};
 
@@ -52,127 +53,138 @@ fn compaction_seed(source: SessionId, source_seq: u64) -> TargetSeed {
 }
 
 #[test]
-fn missing_target_is_observed_without_creating_a_manifest_or_log() {
-    let (root, store) = fixture();
-    let target = SessionId::new();
-    assert_eq!(
-        CompactionTargetPort::inspect(&store, target).expect("missing target inspection"),
-        CompactionTargetInspection::Missing
-    );
-    assert!(!root.path().join(target.to_string()).exists());
-}
-
-#[test]
-fn target_port_exposes_only_the_sequence_one_compaction_seed_facts() {
-    let (_root, store) = fixture();
-    let target = SessionId::new();
-    let source = SessionId::new();
-    let seed = compaction_seed(source, 12);
-    let publication = CompactionTargetPort::publish(&store, target, &seed);
-    assert!(publication.switch_target());
-    let inspection = CompactionTargetPort::inspect(&store, target).expect("target inspection");
-    assert_eq!(
-        inspection,
-        CompactionTargetInspection::Compaction(facts(source, 12))
-    );
-}
-
-#[test]
-fn matching_target_confirmation_rebuilds_manifest_and_requests_durability() {
-    let (root, store) = fixture();
-    let target = SessionId::new();
-    let source = SessionId::new();
-    let seed = compaction_seed(source, 7);
-    assert!(CompactionTargetPort::publish(&store, target, &seed).switch_target());
-    let result = CompactionTargetPort::confirm(&store, target, facts(source, 7))
-        .expect("matching target confirmation");
-    assert!(matches!(result, TargetPublication::PublishedDurably { .. }));
-    let manifest = root.path().join(target.to_string()).join("manifest.json");
-    let bytes = fs::read(&manifest).expect("rebuilt manifest");
-    assert!(!bytes.is_empty());
-}
-
-#[test]
-fn later_valid_target_entries_do_not_replace_the_authoritative_seed() {
-    let (_root, store) = fixture();
-    let target = SessionId::new();
-    let source = SessionId::new();
-    let seed = compaction_seed(source, 3);
-    assert!(CompactionTargetPort::publish(&store, target, &seed).switch_target());
-    assert_eq!(
-        CompactionTargetPort::inspect(&store, target).expect("target inspection"),
-        CompactionTargetInspection::Compaction(facts(source, 3))
-    );
-}
-
-#[test]
-fn corrupt_target_log_fails_closed_before_manifest_rebuild() {
-    let (root, store) = fixture();
-    let target = SessionId::new();
-    let path = log_path(root.path(), target);
-    fs::create_dir_all(path.parent().expect("target parent")).expect("target directory");
-    fs::write(&path, b"not-json\n").expect("corrupt target fixture");
-    assert!(CompactionTargetPort::inspect(&store, target).is_err());
-}
-
-#[test]
-fn gapped_target_log_fails_closed_before_confirming_any_publication() {
-    let (root, store) = fixture();
-    let target = SessionId::new();
-    let path = log_path(root.path(), target);
-    fs::create_dir_all(path.parent().expect("target parent")).expect("target directory");
-    fs::write(&path, br#"{"seq":2,"checksum":0,"payload":{}}\n"#).expect("gapped target fixture");
-    assert!(CompactionTargetPort::inspect(&store, target).is_err());
-}
-
-#[test]
-fn unknown_first_target_record_fails_closed_without_a_derived_manifest() {
-    let (root, store) = fixture();
-    let target = SessionId::new();
-    let path = log_path(root.path(), target);
-    fs::create_dir_all(path.parent().expect("target parent")).expect("target directory");
-    fs::write(
-        &path,
+fn corrupt_gapped_and_unknown_logs_cannot_confirm_a_checkpoint() {
+    for bytes in [
+        b"not-json\n".as_slice(),
+        br#"{"seq":2,"checksum":0,"payload":{}}\n"#,
         br#"{"seq":1,"checksum":0,"payload":{"kind":"future_compaction"}}\n"#,
-    )
-    .expect("unknown target fixture");
-    assert!(CompactionTargetPort::inspect(&store, target).is_err());
+    ] {
+        let (root, store) = fixture();
+        let target = SessionId::new();
+        let path = log_path(root.path(), target);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(store.applied(target, request()).is_err());
+    }
 }
 
-#[test]
-fn wrong_source_or_revision_is_an_identity_collision_with_no_effect() {
-    let (_root, store) = fixture();
-    let target = SessionId::new();
-    let result = CompactionTargetPort::confirm(&store, target, facts(SessionId::new(), 99));
-    assert!(result.is_err());
+fn lease() -> ego_tools::store::LeaseInputs<'static> {
+    ego_tools::store::LeaseInputs {
+        pid: std::process::id(),
+        now: ego_core::event::time::Timestamp::from_millis(1000),
+        stale_after: std::time::Duration::from_secs(30),
+        is_alive: &|_| true,
+    }
 }
 
+fn request() -> ego_core::run::RequestId {
+    ego_core::run::RequestId::from_uuid(uuid::Uuid::now_v7())
+}
+
+// Catches a readable checkpoint left by failed append fsync being called durable on retry.
 #[test]
-fn confirmation_uses_the_injected_store_barrier_and_rebuilds_manifest() {
-    let root = tempdir().expect("target root");
-    let io = FaultIo::new(|_, _| Fault::Pass);
-    let store = JsonlStore::new(root.path(), Path::new("/workspace"), Box::new(io.clone()));
-    let target = SessionId::new();
-    let source = SessionId::new();
-    let seed = compaction_seed(source, 9);
-    assert!(CompactionTargetPort::publish(&store, target, &seed).switch_target());
-    let publication = CompactionTargetPort::confirm(&store, target, facts(source, 9))
-        .expect("confirmation barrier");
-    assert!(matches!(
-        publication,
-        TargetPublication::PublishedDurably { .. }
-    ));
-    assert!(io.calls(Operation::Fsync) > 0);
+fn retry_cannot_confirm_a_checkpoint_until_its_failed_sync_succeeds() {
+    use ego_core::compact::{
+        CompactionError, CompactionFuture, CompactionPreparation, CompactionTransitionError,
+        CompactionTransitionRequest, CompactionTransitionService, PreparedCompaction,
+    };
+    use ego_core::event::domain::{DomainEvent, Envelope, EventKind};
+    use ego_core::event::id::{EventId, ItemId, Producer, TurnId};
+    use ego_core::event::time::Timestamp;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct NoPreparation(SessionId);
+    impl CompactionPreparation for NoPreparation {
+        fn source(&self) -> SessionId {
+            self.0
+        }
+        fn prepare<'a>(
+            &'a mut self,
+        ) -> CompactionFuture<'a, Result<PreparedCompaction, CompactionError>> {
+            panic!("a committed request must not prepare a second checkpoint")
+        }
+    }
+
+    let root = tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fail);
+    let io = FaultIo::new(move |op, path| {
+        if op == Operation::Fsync && path.ends_with("events.jsonl") && flag.load(Ordering::SeqCst) {
+            Fault::Fail("checkpoint barrier unavailable")
+        } else {
+            Fault::Pass
+        }
+    });
+    let store = JsonlStore::new(root.path(), Path::new("/workspace"), Box::new(io));
+    let id = SessionId::new();
+    let opened = store.open_candidate(&id, lease()).unwrap();
     assert!(
-        !root
-            .path()
-            .join(target.to_string())
-            .join("manifest.json")
-            .metadata()
-            .expect("manifest metadata")
-            .len()
-            .eq(&0)
+        opened
+            .writer
+            .publish_target(&compaction_seed(SessionId::new(), 9))
+            .switch_target()
     );
+    let request_id = request();
+    let checkpoint = DomainEvent {
+        env: Envelope {
+            seq: seq(2),
+            id: EventId::new(),
+            turn: TurnId::new(),
+            item: Some(ItemId::new()),
+            parent: None,
+            ts: Timestamp::from_millis(2000),
+            producer: Producer::Main,
+        },
+        kind: EventKind::ContextCompacted {
+            request_id,
+            source_seq: seq(1),
+            prompt_revision: 1,
+            checkpoint: checkpoint(),
+            latest_user_request: None,
+            earlier_user_requests: Vec::new(),
+            cooldown: None,
+        },
+    };
+    fail.store(true, Ordering::SeqCst);
+    let error = opened.writer.append(&id, &checkpoint).unwrap_err();
+    assert!(error.to_string().contains("checkpoint barrier unavailable"));
+    let bytes = fs::read(log_path(root.path(), id)).unwrap();
+    assert!(bytes.ends_with(b"\n"));
+    assert!(String::from_utf8_lossy(&bytes).contains("\"kind\":\"ContextCompacted\""));
+    let request = CompactionTransitionRequest {
+        request_id,
+        source: id,
+    };
+    let mut preparation = NoPreparation(id);
+    let error = futures::executor::block_on(CompactionTransitionService.compact(
+        request,
+        &mut preparation,
+        &store,
+    ))
+    .unwrap_err();
+    assert!(matches!(error, CompactionTransitionError::Target(_)));
+    assert!(error.to_string().contains("checkpoint barrier unavailable"));
+    fail.store(false, Ordering::SeqCst);
+    let receipt = futures::executor::block_on(CompactionTransitionService.compact(
+        request,
+        &mut preparation,
+        &store,
+    ))
+    .unwrap();
+    assert_eq!(
+        (receipt.source, receipt.target, receipt.source_seq),
+        (id, id, seq(1))
+    );
+    assert_eq!(
+        receipt.publication,
+        TargetPublication::PublishedDurably { diagnostic: None }
+    );
+    assert_eq!(fs::read(log_path(root.path(), id)).unwrap(), bytes);
+    assert_eq!(store.applied(id, self::request()).unwrap(), None);
+    assert_eq!(store.applied(id, request_id).unwrap(), Some(facts(id, 1)));
 }
 
 #[test]
@@ -189,11 +201,4 @@ fn not_published_is_retry_safe_but_published_uncertainty_is_not() {
     assert!(outcomes[0].retry_safe());
     assert!(!outcomes[1].retry_safe());
     assert!(!outcomes[2].retry_safe());
-}
-
-#[test]
-fn target_projection_does_not_copy_source_events_or_accounting() {
-    let facts = facts(SessionId::new(), 12);
-    assert_eq!(facts.source_seq, seq(12));
-    assert_eq!(facts.prompt_revision, 1);
 }

@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "ego-a2a"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "a2a-lf",
  "ego-core",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "ego-acp"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "ego-acp-durable"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "ego-ai"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "ego-cli"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "ego-cli-test-support"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "portable-pty",
  "serde_json",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "ego-core"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "ego-listen"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "ego-core",
  "fd-lock",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "ego-mcp"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "base64 0.22.1",
  "ego-core",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "ego-test-support"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "ego-ai",
  "ego-core",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "ego-tools"
-version = "0.5.2"
+version = "0.5.8"
 dependencies = [
  "async-tungstenite",
  "base64 0.22.1",
@@ -2711,8 +2711,6 @@ dependencies = [
  "percent-encoding",
  "referencing",
  "regex",
- "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "strum",
@@ -3745,7 +3743,6 @@ checksum = "04e9018c9d814e5f30cc16a0f03271aeab3571e609612d9fe78c1aa8d11c2f62"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -3764,8 +3761,6 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "serde",
- "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

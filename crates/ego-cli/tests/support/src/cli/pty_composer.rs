@@ -173,7 +173,8 @@ fn windows_empty_repaint(tail: &[u8], (rows, cols): (u16, u16)) -> bool {
             };
             remainder = next;
         }
-        let Some(position) = remainder
+        // ConPTY can flush a window-title OSC after restoring the cursor.
+        let Some(position) = without_trailing_osc(remainder)
             .strip_prefix(b"\x1b[")
             .and_then(|bytes| bytes.strip_suffix(b"H"))
         else {
@@ -200,6 +201,17 @@ fn windows_empty_repaint(tail: &[u8], (rows, cols): (u16, u16)) -> bool {
     let mut parser = vt100::Parser::new(rows, cols, 0);
     parser.process(frame);
     parser.screen().contents().trim_end() == ">"
+}
+
+#[cfg(any(windows, test))]
+fn without_trailing_osc(mut bytes: &[u8]) -> &[u8] {
+    while let Some(body) = bytes.strip_suffix(b"\x07") {
+        let Some(start) = body.windows(2).rposition(|w| w == b"\x1b]") else {
+            break;
+        };
+        bytes = &body[..start];
+    }
+    bytes
 }
 
 #[cfg(test)]

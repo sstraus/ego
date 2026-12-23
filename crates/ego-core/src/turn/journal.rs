@@ -390,16 +390,13 @@ impl<'s> SharedJournal<'s> {
             .map(|item| item.turn)
             .collect::<std::collections::HashSet<_>>();
         preceding_turns.extend(skill_turns.iter().filter(|id| **id != turn));
-        if matches!(
-            journal.state.lineage,
-            Some(crate::session::SessionLineage::Compaction { .. })
-        ) {
-            // A continued checkpoint owns a real filter turn even without a
-            // user prompt. Input delivered on that turn must count only once.
-            preceding_turns.extend(journal.state.turns.iter().filter_map(|(id, state)| {
+        // A continued checkpoint owns a real filter turn even without a
+        // user prompt, for both legacy successors and in-place compaction.
+        preceding_turns.extend(
+            journal.state.turns.iter().filter_map(|(id, state)| {
                 (state.checkpoint_continued && *id != turn).then_some(*id)
-            }));
-        }
+            }),
+        );
         let turn_index = preceding_turns.len() as u64;
         if let FilterStateOperation::Save {
             expected_revision,
@@ -585,6 +582,7 @@ impl<'s> SharedJournal<'s> {
         &self,
         turn: TurnId,
         request: crate::goal::GoalRequest,
+        configured_allowance: Option<u32>,
         ceilings: &crate::ceiling::Ceilings,
         evidence_store: &dyn crate::store::evidence::EvidenceStore,
     ) -> Result<Result<crate::goal::GoalRecord, crate::goal::GoalRefusal>, SharedJournalError> {
@@ -641,20 +639,20 @@ impl<'s> SharedJournal<'s> {
                             evidence: Some(writer.commit().map_err(store)?),
                         }
                     }
-                    GoalRequest::Wait { reason, .. } => GoalTransition::Waiting { reason },
-                    GoalRequest::NeedsOperator { reason, .. } => {
-                        use crate::plan::StepStatus;
-                        if journal.state.plan.steps.iter().any(|step| {
-                            matches!(step.status, StepStatus::Pending | StepStatus::InProgress)
-                                && !journal
-                                    .worklist_executions
-                                    .values()
-                                    .any(|id| id == &step.id)
-                        }) {
-                            return Ok(Err(GoalRefusal::IndependentWorkRemains));
-                        }
-                        GoalTransition::Blocked { reason }
+                    GoalRequest::Wait { .. } | GoalRequest::NeedsOperator { .. }
+                        if journal.has_independent_work() =>
+                    {
+                        return Ok(Err(GoalRefusal::IndependentWorkRemains));
                     }
+                    GoalRequest::Wait { reason, .. } => {
+                        if let Some(refusal) =
+                            crate::goal::continuation::wait_refusal(goal, configured_allowance)
+                        {
+                            return Ok(Err(refusal));
+                        }
+                        GoalTransition::Waiting { reason }
+                    }
+                    GoalRequest::NeedsOperator { reason, .. } => GoalTransition::Blocked { reason },
                     _ => unreachable!("matched model goal report"),
                 };
                 EventKind::GoalTransitioned {
@@ -726,10 +724,23 @@ impl<'s> SharedJournal<'s> {
         if !journal.state.goal.as_ref().is_some_and(|goal| {
             goal.id == goal_id
                 && goal.state == crate::goal::GoalState::Active
-                && (!matches!(kind, EventKind::GoalContinuation { .. })
-                    || (goal.waiting_on.is_none()
-                        && !journal.state.automatic_work_paused()
-                        && journal.state.unacknowledged_prompts().is_empty()))
+                && match &kind {
+                    EventKind::GoalTransitioned {
+                        transition: crate::goal::GoalTransition::Waiting { reason },
+                        ..
+                    } => {
+                        goal.released_wait.as_ref() == Some(reason)
+                            && !journal.has_independent_work()
+                            && !journal.state.automatic_work_paused()
+                            && crate::goal::continuation::wait_refusal(goal, None).is_none()
+                    }
+                    EventKind::GoalContinuation { .. } => {
+                        goal.waiting_on.is_none()
+                            && !journal.state.automatic_work_paused()
+                            && journal.state.unacknowledged_prompts().is_empty()
+                    }
+                    _ => true,
+                }
         }) {
             return Ok(false);
         }
@@ -1137,6 +1148,12 @@ impl<'a> Journal<'a> {
             state,
             uncertain_append: None,
         }
+    }
+
+    fn has_independent_work(&self) -> bool {
+        self.state
+            .plan
+            .has_independent_work(|id| self.worklist_executions.values().any(|bound| bound == id))
     }
 
     fn recover_interrupted_attempts(&mut self, turn: TurnId) -> Result<(), StoreError> {

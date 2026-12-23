@@ -133,6 +133,11 @@ impl JsonlStore {
             // The rows are derived: the next listing and index refresh drop them.
             tracing::warn!(%error, "retention could not compact history.sqlite");
         }
+        if !report.deleted.is_empty()
+            && let Err(error) = super::history::forget(self.root(), &report.deleted)
+        {
+            tracing::warn!(%error, "retention could not remove search entries");
+        }
         table.record_retention(now).map_err(table_error)?;
         report.history_bytes_after = file_len(&path);
         tracing::info!(
@@ -176,6 +181,7 @@ impl JsonlStore {
             return Ok(None);
         }
         let bytes = dir_len(&dir);
+        self.invalidate_history(&id);
         fs::remove_dir_all(&dir)?;
         Ok(Some(bytes))
     }

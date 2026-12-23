@@ -105,15 +105,27 @@ pub(crate) fn standard_api_rates(slug: &str) -> Option<&'static StandardEquivale
     BUILTIN.standard_equivalent.get(slug)
 }
 
-/// Catalogue label for a model or one of its verified tier variants.
-pub fn model_display_name(slug: &str) -> Option<String> {
-    let (base, tier) = tiered_model(slug).unwrap_or((slug, ServiceTier::Standard));
-    let name = BUILTIN.display_name.get(base)?;
-    Some(match tier {
-        ServiceTier::Standard => name.clone(),
+/// The catalogue name of a model with its independent tier badge.
+/// `slug` is the row's own id, which carries the tier suffix; `display_name`
+/// is the source-published name of the base model. `None` when the source
+/// published no name, so the caller keeps the raw id.
+pub fn model_label(display_name: Option<&str>, slug: &str) -> Option<String> {
+    let name = display_name?;
+    Some(match ServiceTier::from_model_slug(slug) {
+        ServiceTier::Standard => name.to_owned(),
         ServiceTier::Fast => format!("{name} · Fast"),
         ServiceTier::Ultrafast => format!("{name} · Ultrafast"),
     })
+}
+
+/// The picker and ACP selector spelling of one model: its catalogue name,
+/// tier badge and provider. `None` when no name was published.
+pub fn picker_label(
+    display_name: Option<&str>,
+    slug: &crate::catalogue::ModelSlug,
+) -> Option<String> {
+    let label = model_label(display_name, &slug.to_string())?;
+    Some(format!("{label}  ({})", slug.provider))
 }
 
 /// Multiply token rates only. Search/tool tariffs are not token prices.

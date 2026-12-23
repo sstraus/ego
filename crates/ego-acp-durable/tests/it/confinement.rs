@@ -32,6 +32,7 @@ impl SessionControls for Seat {
             });
         }
         Ok(SessionControlState {
+            model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(ModelRef("model/test".into())),
                 chosen: None,

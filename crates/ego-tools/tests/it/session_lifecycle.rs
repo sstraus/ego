@@ -1693,26 +1693,6 @@ fn prompt_at(store: &JsonlStore, id: SessionId, seq: u64, at: u64) {
     store.append(&id, &event).unwrap();
 }
 
-fn history_rows(sessions: &Path, id: SessionId) -> i64 {
-    let connection = rusqlite::Connection::open(sessions.join("history.sqlite")).unwrap();
-    [
-        "sessions WHERE id",
-        "sources WHERE session",
-        "records WHERE session",
-    ]
-    .iter()
-    .map(|from| {
-        connection
-            .query_row(
-                &format!("SELECT count(*) FROM {from}=?1"),
-                [id.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-    })
-    .sum()
-}
-
 #[test]
 fn retention_keeps_source_of_leased_fork_created_with_a_backward_clock() {
     let dir = tempdir().unwrap();
@@ -1752,7 +1732,7 @@ fn retention_keeps_source_of_leased_fork_created_with_a_backward_clock() {
 }
 
 // Catches: retention that deletes a session opened 29 days ago, or that removes
-// the session directory but leaves its rows in history.sqlite.
+// the session directory but leaves it visible in conversation search.
 #[test]
 fn retention_deletes_only_sessions_not_opened_for_the_period_with_their_rows() {
     let dir = tempdir().unwrap();
@@ -1771,8 +1751,28 @@ fn retention_deletes_only_sessions_not_opened_for_the_period_with_their_rows() {
         ids.push(id);
     }
     let (old, recent) = (ids[0], ids[1]);
-    assert_eq!(store.history().matches("marker").unwrap().len(), 2);
-    assert!(history_rows(&sessions, old) > 0);
+    const PRUNED_TEXT: &str = "retention-pruned-unique-conversation-text";
+    let mut event = lifecycle_event(
+        2,
+        EventKind::UserPrompt {
+            text: PRUNED_TEXT.into(),
+            audio: Vec::new(),
+            images: Vec::new(),
+            queued_prompt: None,
+        },
+    );
+    event.env.ts = Timestamp::from_millis(NOW - 31 * DAY);
+    event.env.item = Some(ego_core::event::id::ItemId::new());
+    store.append(&old, &event).unwrap();
+    assert_eq!(store.history().matches("marker").unwrap().hits.len(), 2);
+
+    let index = sessions.join("search.sqlite");
+    let contains_pruned_text = |bytes: &[u8]| {
+        bytes
+            .windows(PRUNED_TEXT.len())
+            .any(|window| window == PRUNED_TEXT.as_bytes())
+    };
+    assert!(contains_pruned_text(&std::fs::read(&index).unwrap()));
 
     let report = store
         .prune_expired_sessions(RETAIN, Timestamp::from_millis(NOW), false)
@@ -1783,12 +1783,18 @@ fn retention_deletes_only_sessions_not_opened_for_the_period_with_their_rows() {
     assert!(report.freed_bytes > 0);
     assert!(!sessions.join(old.to_string()).exists());
     assert!(sessions.join(recent.to_string()).exists());
+    assert!(!contains_pruned_text(&std::fs::read(&index).unwrap()));
     assert_eq!(
-        history_rows(&sessions, old),
-        0,
-        "rows of the deleted session remain"
+        store
+            .history()
+            .matches("marker")
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>(),
+        [recent],
     );
-    assert!(history_rows(&sessions, recent) > 0);
     let listed = lifecycle_at(&store, NOW)
         .list(None, 10, Some(&workspace))
         .unwrap();
@@ -1990,4 +1996,63 @@ fn recent_pagination_keeps_its_order_when_the_session_index_is_stale() {
     };
     assert_eq!(list(), [a, b, c, d], "current traversal keeps its order");
     assert_eq!(list(), [c, a, b, d], "fresh traversal sees the repair");
+}
+
+// Catches: upgraded metadata retaining an abandoned copy of conversation text.
+#[test]
+fn catalogue_upgrade_removes_legacy_transcript_bytes_without_losing_sessions() {
+    const OLD_TEXT: &str = "retired-transcript-copy-9e77f5c2";
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store = Arc::new(JsonlStore::new(&sessions, &workspace, Box::new(OsIo)));
+    let id = lifecycle_at(&store, NOW)
+        .create(workspace.clone())
+        .unwrap()
+        .id;
+    let path = sessions.join("history.sqlite");
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        // Independent legacy schema input, not a call to the current index writer.
+        db.execute_batch(
+            "CREATE TABLE sources(session TEXT PRIMARY KEY, state TEXT NOT NULL);
+            CREATE TABLE records(session TEXT, text TEXT);
+            CREATE VIRTUAL TABLE episodes USING fts5(session UNINDEXED, text);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sources VALUES(?1,?2)",
+            rusqlite::params![id.to_string(), OLD_TEXT],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO records VALUES(?1,?2)",
+            rusqlite::params![id.to_string(), OLD_TEXT],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO episodes VALUES(?1,?2)",
+            rusqlite::params![id.to_string(), OLD_TEXT],
+        )
+        .unwrap();
+    }
+    let contains_old_text = |bytes: &[u8]| {
+        bytes
+            .windows(OLD_TEXT.len())
+            .any(|window| window == OLD_TEXT.as_bytes())
+    };
+    assert!(contains_old_text(&std::fs::read(&path).unwrap()));
+    let listed = lifecycle_at(&store, NOW)
+        .list(None, 10, Some(&workspace))
+        .unwrap();
+    assert_eq!(
+        listed
+            .items
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+    assert!(!contains_old_text(&std::fs::read(&path).unwrap()));
 }

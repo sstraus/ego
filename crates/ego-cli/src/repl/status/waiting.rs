@@ -88,20 +88,22 @@ impl Prompt for Waiting {
     }
 
     fn render_prompt_submission(&self, buffer: &str, width: u16) -> Option<String> {
-        background_notice::row(buffer, usize::from(width).saturating_sub(1)).or_else(|| {
-            let text = buffer.replace('\n', "\n… ");
-            let depth = self
-                .status
-                .lock()
-                .expect("surface status lock")
-                .permission_capabilities
-                .depth;
-            if depth == crate::render::Depth::None {
-                Some(format!("> {text}"))
-            } else {
-                Some(format!("\x1b[36m>\x1b[39m \x1b[1m{text}\x1b[0m"))
-            }
-        })
+        background_notice::row(buffer, usize::from(width).saturating_sub(1))
+            .or_else(|| {
+                let text = buffer.replace('\n', "\n… ");
+                let depth = self
+                    .status
+                    .lock()
+                    .expect("surface status lock")
+                    .permission_capabilities
+                    .depth;
+                if depth == crate::render::Depth::None {
+                    Some(format!("> {text}"))
+                } else {
+                    Some(format!("\x1b[36m>\x1b[39m \x1b[1m{text}\x1b[0m"))
+                }
+            })
+            .map(|receipt| format!("\n{receipt}"))
     }
 
     fn render_prompt_left(&self) -> Cow<'_, str> {

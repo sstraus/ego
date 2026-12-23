@@ -913,6 +913,7 @@ fn encoded_cache_identity_excludes_disabled_unknown_and_filtered_mappings() {
     req.cache.as_mut().unwrap().retention = CacheRetention::Short;
     let filtered = generator.with_protocol_filter(
         ego_core::config::ProtocolFilterConfig {
+            resident: false,
             command: "/unexecuted/filter".into(),
             timeout_ms: 1_000,
             enabled: true,

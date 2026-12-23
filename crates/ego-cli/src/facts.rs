@@ -158,6 +158,9 @@ struct Retired {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Supplied {
+    /// What the model is called, as its catalogue source published it.
+    #[serde(default)]
+    display_name: Option<String>,
     capabilities: ModelCapabilities,
     /// Optional, per `ARCHITECTURE.md`.
     /// A run that configures no ceiling needs no prices, so a `[model."x"]`
@@ -257,6 +260,36 @@ fn decode_builtin() -> Facts {
         .expect("the generated catalogue is valid TOML this build controls");
     facts.model.extend(generated.model);
     facts
+}
+
+/// Resolve portable skill family names from the compiled native catalogue.
+/// These names never depend on the caller's provider, accounts, or CLI syntax.
+pub(crate) fn skill_model_alias(alias: &str) -> Result<ModelSlug, String> {
+    if !matches!(alias, "opus" | "sonnet" | "haiku") {
+        return Err(format!(
+            "unknown model alias `{alias}`; use `opus`, `sonnet`, `haiku`, or an explicit provider/model slug"
+        ));
+    }
+    let prefix = format!("anthropic/claude-{alias}-");
+    let candidates: Vec<_> = builtin_facts()
+        .model
+        .keys()
+        .filter(|slug| slug.starts_with(&prefix))
+        .collect();
+    match candidates.as_slice() {
+        [slug] => ModelSlug::parse(slug).map_err(|error| error.to_string()),
+        [] => Err(format!(
+            "model alias `{alias}` has no native Anthropic catalogue entry; use an explicit provider/model slug"
+        )),
+        _ => Err(format!(
+            "model alias `{alias}` is ambiguous: {}; use an explicit provider/model slug",
+            candidates
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// The three layers as one map, the strongest authority winning per key.
@@ -424,6 +457,7 @@ fn project(
                 slug,
                 HostedModel {
                     capabilities: supplied.capabilities,
+                    display_name: supplied.display_name,
                     authority,
                     // A `models.toml` row is billed in money whether or not
                     // the operator wrote its rates down: the provider will

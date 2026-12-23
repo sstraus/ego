@@ -1159,10 +1159,10 @@ fn discovery_loads_one_schema_and_dispatch_refuses_the_replaced_definition() {
     assert_eq!(executions.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
-// Catches: a search hit without its schema forces a second schema round trip, and a call that
-// only lacks the schema field is told to search again instead of to fetch that tool's schema.
+// Catches: a search hit without its schema forces a second schema round trip, a small tool
+// still needs a separate schema call before its first call, or a stale token is accepted.
 #[test]
-fn search_hits_carry_their_schema_and_a_missing_token_points_to_the_schema_action() {
+fn search_hits_carry_their_schema_and_a_small_tool_is_called_without_a_token() {
     let members = ["fixture-alpha", "fixture-beta"];
     let admitted = CapturedToolCatalogue::new_mcp(
         "capture",
@@ -1195,6 +1195,10 @@ fn search_hits_carry_their_schema_and_a_missing_token_points_to_the_schema_actio
             "bare",
             serde_json::json!({"action":"call","tool_name":"fixture-alpha","arguments":{}}),
         ),
+        mcp_call(
+            "stale",
+            serde_json::json!({"action":"call","tool_name":"fixture-beta","schema":"stale","arguments":{}}),
+        ),
         vec![AiEvent::Stop(StopReason::Stop)],
     ]));
     let (mut turn, store) = loop_with_yolo(
@@ -1202,7 +1206,13 @@ fn search_hits_carry_their_schema_and_a_missing_token_points_to_the_schema_actio
         &[],
         Arc::new(SequencedSource {
             state: Arc::new(Mutex::new(SourceState {
-                catalogues: vec![admitted.clone(), admitted.clone(), admitted].into(),
+                catalogues: vec![
+                    admitted.clone(),
+                    admitted.clone(),
+                    admitted.clone(),
+                    admitted,
+                ]
+                .into(),
                 ..SourceState::default()
             })),
         }),
@@ -1227,13 +1237,15 @@ fn search_hits_carry_their_schema_and_a_missing_token_points_to_the_schema_actio
             "{hit}"
         );
     }
-    assert!(!results[1].0);
+    assert_eq!(results[1], (true, "fixture-alpha".to_owned()));
+    assert!(!results[2].0);
     assert!(
-        results[1].1.contains(r#""action":"schema""#),
+        results[2]
+            .1
+            .contains("schema token is missing, stale or invalid"),
         "{}",
-        results[1].1
+        results[2].1
     );
-    assert!(results[1].1.contains("fixture-alpha"), "{}", results[1].1);
 }
 
 // Distinct failures cannot exhaust the facade; successful discovery cannot

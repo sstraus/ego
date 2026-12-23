@@ -758,9 +758,11 @@ impl AcpSessionControls {
                 effective.mode.unwrap_or(Mode::Default)
             })
         });
+        let available = self.models(model.as_ref(), catalogue);
         Ok(SessionControlState {
+            model_labels: model_labels(&available, catalogue),
             model: ControlSelect {
-                available: self.models(model.as_ref(), catalogue),
+                available,
                 current: model.clone(),
                 chosen: chosen.model.clone(),
             },
@@ -1026,6 +1028,28 @@ impl SessionControls for AcpSessionControls {
         }
         self.compose(seat)
     }
+}
+
+/// The catalogue label of every offered model that has one. Same formatter as
+/// the terminal picker, so both selectors spell a model alike.
+fn model_labels(
+    available: &[ModelRef],
+    catalogue: Option<&ModelCatalogueSnapshot>,
+) -> BTreeMap<String, String> {
+    let Some(catalogue) = catalogue else {
+        return BTreeMap::new();
+    };
+    catalogue
+        .models
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.slug.to_string();
+            available.iter().any(|model| model.0 == id).then_some(())?;
+            let label =
+                ego_ai::service_tier::picker_label(entry.display_name.as_deref(), &entry.slug)?;
+            Some((id, label))
+        })
+        .collect()
 }
 
 /// Where a bound seat's account moves when its model moves to `model`.

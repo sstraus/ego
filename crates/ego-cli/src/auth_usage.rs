@@ -18,6 +18,11 @@ use crate::quota::QuotaStore;
 
 const CADENCE_MS: u64 = 300_000;
 
+/// Providers with a recorded, supported subscription usage endpoint.
+pub(crate) fn supports_subscription_usage(provider: &str) -> bool {
+    matches!(provider, "anthropic" | "openai-codex")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct UsageIssue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,12 +252,12 @@ async fn read_one(
             Some(issue(
                 provider,
                 "auth_invalid",
-                "access token expired; sign in again",
+                "access token expired; the next model run refreshes it; if that fails, renew the login",
                 None,
             )),
         ));
     }
-    if !matches!(provider, "anthropic" | "openai-codex") {
+    if !supports_subscription_usage(provider) {
         // DEFERRED (2026-11-12): xAI needs a recorded response with a current token.
         return Ok((
             None,
@@ -589,6 +594,156 @@ mod tests {
         }
     }
 
+    // Catches: status checks a vendor while usage checks its OAuth route, hiding readable quota.
+    #[tokio::test]
+    async fn quota_status_agrees_with_usage_support_per_vendor() {
+        const CHILD: &str = "EGO_QUOTA_SUPPORT_CONTRACT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "auth_usage::tests::quota_status_agrees_with_usage_support_per_vendor",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("EGO_HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use base64::Engine as _;
+        let home = std::path::PathBuf::from(std::env::var_os("EGO_HOME").unwrap());
+        let vendors = [
+            ("anthropic", None, "credential rejected; sign in again"),
+            ("openai", None, "credential rejected; sign in again"),
+            ("openai-codex", None, "credential rejected; sign in again"),
+            (
+                "xai",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "minimax",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "azure-openai",
+                Some("no_quota_source"),
+                "subscription usage is unavailable for azure-openai",
+            ),
+            (
+                "google",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "openrouter",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "deepseek",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "ollama",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+            (
+                "github-copilot",
+                Some("no_quota_source"),
+                "no recorded subscription usage endpoint",
+            ),
+        ];
+        let mut config = String::new();
+        let auth = AuthStore::new(&home);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}"#);
+        let token = format!("e30.{payload}.test-signature");
+        for (vendor, _, _) in vendors {
+            config.push_str(&format!(
+                "[connections.{vendor}]\nname='{vendor}'\nvendor='{vendor}'\naccess='oauth'\n"
+            ));
+            if vendor == "azure-openai" {
+                config.push_str("azure_resource='https://fixture.openai.azure.com/openai/v1/'\n");
+            }
+            auth.put(
+                &crate::auth::connection_storage_key(vendor),
+                AuthEntry::OAuth {
+                    access: token.clone().into(),
+                    refresh: None,
+                    expires: None,
+                    scope_binding: None,
+                },
+            )
+            .unwrap();
+        }
+        config
+            .push_str("[connections.openai_key]\nname='API key'\nvendor='openai'\naccess='key'\n");
+        std::fs::write(home.join("config.toml"), config).unwrap();
+        let args = crate::cli::AuthArgs {
+            account: None,
+            renew: false,
+            action: crate::cli::AuthAction::StatusJson,
+            connection: None,
+            provider: None,
+            device: false,
+            method: None,
+        };
+        let status: Value = serde_json::from_str(
+            &crate::auth::execute(&args, &CancelToken::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let config = crate::auth::connection_layer_at(&home).unwrap();
+        let entries = auth.read_observed().unwrap();
+        let store = QuotaStore::new(&home);
+        let fetcher = FixtureFetcher {
+            calls: AtomicUsize::new(0),
+            status: 401,
+            retry: None,
+        };
+        for (vendor, reason, message) in vendors {
+            let row = status["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["connection"] == vendor)
+                .unwrap();
+            assert_eq!(row["quota_reason"], serde_json::json!(reason), "{vendor}");
+            let route = crate::auth::connection_route(&config.connections[vendor]);
+            let (quota, error) = read_one(
+                &store,
+                &route,
+                &entries[&crate::auth::connection_storage_key(vendor)],
+                &TestClock(AtomicU64::new(1_000)),
+                &fetcher,
+            )
+            .await
+            .unwrap();
+            assert_eq!(quota, None, "{vendor}");
+            assert_eq!(error.unwrap().message, message, "{vendor}");
+        }
+        let key = status["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["connection"] == "openai_key")
+            .unwrap();
+        assert_eq!(key["quota_reason"], "api_key");
+    }
+
     // Catches: each process or concurrent cold reader spends its own network request.
     #[tokio::test]
     async fn auth_usage_shares_one_read_per_credential() {
@@ -640,8 +795,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(quota.is_none());
-            assert_eq!(error.as_ref().unwrap().state, "auth_invalid");
-            assert!(error.unwrap().message.contains("sign in again"));
+            assert_eq!(error.unwrap().state, "auth_invalid");
         }
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
         assert!(!home.path().join("quota.json").exists());

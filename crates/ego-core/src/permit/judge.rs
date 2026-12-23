@@ -24,7 +24,7 @@ const TRUNCATION_MARKER: &str = "…[truncated]";
 
 pub(crate) fn prompt_revision() -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(b"ego:judge:action-evidence-v9\0");
+    digest.update(b"ego:judge:action-evidence-v10\0");
     digest.update(crate::model_prompts::JUDGE_INSTRUCTIONS.as_bytes());
     digest.finalize().into()
 }
@@ -136,7 +136,7 @@ impl JudgeInput {
             serde_json::from_str(&self.canonical).expect("canonical facts");
         if !same_provider {
             // Redact source facts before inserting generated structural markers.
-            redact_json_strings(&mut facts);
+            redact_json_strings(&mut facts, true);
         }
         let mut spawns = self.raw_argv.iter();
         if let Some(operations) = facts["call"]["operations"].as_array_mut() {
@@ -204,6 +204,14 @@ fn redact_mcp_value(value: &mut serde_json::Value, depth: usize) {
                 *value = serde_json::json!({"incomplete": "string exceeds 16384 bytes"});
                 return;
             }
+            // A whole-value UUID names a session, peer or record, such as a
+            // message recipient the task names. The high-entropy heuristic
+            // would hide it and leave the judge unable to match the target.
+            // Secret-named keys are redacted above, and a cross-provider
+            // judge still receives `redact_json_strings`, which redacts it.
+            if is_canonical_uuid(text) {
+                return;
+            }
             // Decode a single percent-encoded value, never just the first form field.
             let decoded = (text.contains('%') && !text.contains(['&', '='])).then(|| {
                 url::form_urlencoded::parse(text.as_bytes())
@@ -228,14 +236,30 @@ fn redact_mcp_value(value: &mut serde_json::Value, depth: usize) {
     }
 }
 
-fn redact_json_strings(value: &mut serde_json::Value) {
+/// The hyphenated 8-4-4-4-12 hexadecimal form, and nothing else.
+fn is_canonical_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn redact_json_strings(value: &mut serde_json::Value, preserve_digests: bool) {
     match value {
         serde_json::Value::String(text) => *text = super::shell::redact_text(text),
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json_strings),
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_json_strings(item, preserve_digests)),
         serde_json::Value::Object(items) => {
             for (key, item) in items {
-                if !key.ends_with("sha256") && !key.ends_with("digest") {
-                    redact_json_strings(item);
+                if !preserve_digests || (!key.ends_with("sha256") && !key.ends_with("digest")) {
+                    // Only the closed action projection owns digest fields.
+                    // MCP data cannot opt out by choosing a digest-shaped key.
+                    redact_json_strings(item, preserve_digests && key != "mcp");
                 }
             }
         }

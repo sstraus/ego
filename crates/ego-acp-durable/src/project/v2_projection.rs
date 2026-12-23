@@ -27,10 +27,11 @@ use ego_core::run::RunSettlement;
 /// `stopReason: error` with [`TURN_FAILED`] and `data.kind`.
 pub fn idle_v2(
     settlement: Option<&RunSettlement>,
-    exit: Option<ExitReason>,
+    exit: impl Into<super::TurnExit>,
     cancel_requested: bool,
     message: &str,
 ) -> v2::StateUpdate {
+    let exit = exit.into();
     let failed = |kind: &str| {
         let message = if kind == KIND_CONTEXT_OVERFLOW {
             "The conversation exceeded the provider's context limit and could not be compacted. Start a new conversation or shorten the request.".to_owned()
@@ -39,11 +40,9 @@ pub fn idle_v2(
         } else {
             message.to_owned()
         };
-        v2::StopReason::Error(
-            v2::ErrorStopReason::new().error(
-                v2::Error::new(TURN_FAILED, message).data(serde_json::json!({ "kind": kind })),
-            ),
-        )
+        v2::StopReason::Error(v2::ErrorStopReason::new().error(
+            v2::Error::new(TURN_FAILED, message).data(super::failure_data(kind, &exit, None)),
+        ))
     };
     let stop_reason = match settlement {
         Some(RunSettlement::Paused) => v2::StopReason::Other(v2::OtherStopReason::new(
@@ -57,7 +56,7 @@ pub fn idle_v2(
             v2::StopReason::Cancelled
         }
         // Without a settlement, v2 reports a missing run outcome even if an exit was seen.
-        _ => failure_kind(settlement, settlement.and(exit))
+        _ => failure_kind(settlement, settlement.and(exit.reason))
             .map_or_else(|| v2::StopReason::EndTurn, failed),
     };
     v2::StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(stop_reason))
@@ -238,6 +237,7 @@ pub(super) fn project_v2_with_history(
         | PublicEvent::FallbackDecision { .. }
         | PublicEvent::ProviderRetry { .. }
         | PublicEvent::ProviderRetrying { .. }
+        | PublicEvent::LoginExpired { .. }
         | PublicEvent::UsageUpdated { .. }
         | PublicEvent::ContextWindowUpdated { .. }
         | PublicEvent::Error { .. }

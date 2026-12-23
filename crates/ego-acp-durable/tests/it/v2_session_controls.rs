@@ -257,6 +257,7 @@ impl SessionControls for Seat {
                 _ => None,
             });
         Ok(SessionControlState {
+            model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(ModelRef("ollama/qwen3".to_owned())),
                 chosen: None,

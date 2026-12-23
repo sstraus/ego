@@ -150,7 +150,7 @@ async fn dispatch(
     dispatch_profiles(vec![profile(row, wire, slug, http, key_override)], selected).await
 }
 
-fn profile(
+pub(super) fn profile(
     row: ProviderRow,
     wire: &'static dyn WireFormat,
     slug: &str,
@@ -214,6 +214,22 @@ async fn dispatch_profiles_in(
     selected: Option<Vec<String>>,
     mode: Mode,
 ) -> (ExitReason, String) {
+    dispatch_with_cache(
+        profiles,
+        selected,
+        mode,
+        Some(ego_core::generator::capabilities::CacheRetention::None),
+    )
+    .await
+}
+
+/// `cache` is the turn's explicit retention; `None` is the implicit default.
+pub(super) async fn dispatch_with_cache(
+    profiles: Vec<GenerationProfile>,
+    selected: Option<Vec<String>>,
+    mode: Mode,
+    cache: Option<ego_core::generator::capabilities::CacheRetention>,
+) -> (ExitReason, String) {
     let fallbacks = profiles
         .iter()
         .skip(1)
@@ -256,7 +272,7 @@ async fn dispatch_profiles_in(
                 CurrencyCode::new("USD").unwrap(),
             ))),
             config: TurnConfig {
-                cache: Some(ego_core::generator::capabilities::CacheRetention::None),
+                cache,
                 system: None,
                 identity: None,
                 token_ceiling: None,

@@ -41,6 +41,7 @@ impl Seat {
             _ => None,
         });
         SessionControlState {
+            model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(
                     model
@@ -98,6 +99,7 @@ struct UnselectedSeat {
 impl SessionControls for UnselectedSeat {
     fn state(&self, _session: SessionId) -> Result<SessionControlState, ControlError> {
         Ok(SessionControlState {
+            model_labels: Default::default(),
             model: ControlSelect {
                 current: None,
                 chosen: None,

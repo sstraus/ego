@@ -145,6 +145,7 @@ fn caps() -> ModelCapabilities {
 /// that makes a turn settle at a *number*, which is what both tests assert on.
 fn hosted() -> HostedModel {
     HostedModel {
+        display_name: None,
         authority: SuppliedAuthority::System,
         capabilities: caps(),
         metering: catalogue::tabulated(),

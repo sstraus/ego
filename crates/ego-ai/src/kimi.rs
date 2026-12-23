@@ -75,6 +75,7 @@ impl<'de> Deserialize<'de> for Protocol {
 
 struct CurrentModel {
     model: String,
+    display_name: Option<String>,
     capabilities: ModelCapabilities,
     wire: &'static dyn WireFormat,
 }
@@ -120,6 +121,7 @@ pub async fn enumerate(
             models
                 .into_iter()
                 .map(|model| ModelDiscoveryEntry {
+                    display_name: model.display_name,
                     slug: ModelSlug {
                         provider: row.id().to_string(),
                         model: model.model,
@@ -264,9 +266,9 @@ fn project(row: &ProviderRow, url: &url::Url, model: Model) -> Result<CurrentMod
         Protocol::Value(_) => return Err(malformed("protocol must be a string".to_string())),
     };
     let (efforts, default_reasoning_effort) = reasoning_efforts(&model).map_err(malformed)?;
-    let _display_name = model.display_name;
     Ok(CurrentModel {
         model: model.id,
+        display_name: model.display_name.filter(|name| !name.trim().is_empty()),
         capabilities: ModelCapabilities {
             schema_version: ModelCapabilities::SCHEMA_VERSION,
             audio_input: ego_core::generator::capabilities::AudioInputSupport::Unknown,
@@ -300,7 +302,7 @@ fn project(row: &ProviderRow, url: &url::Url, model: Model) -> Result<CurrentMod
             default_reasoning_effort,
             reasoning_state_dialect,
             cancel: CancelSemantics::Cooperative,
-            cache: CacheRetention::None,
+            cache: CacheRetention::Short,
             transport: Transport::Sse,
         },
         wire,

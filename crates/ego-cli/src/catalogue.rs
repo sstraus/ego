@@ -58,7 +58,7 @@ pub fn resolve(
             .readable_meta(&wanted)
             .map(|meta| meta.into_iter().collect()),
         None => store
-            .resume_listing()
+            .resume_candidates(Some(root), None)
             .map(|mut listing| listing.next_page(store, Some(root), None, 1, |_| true)),
     }
     .map_err(|err| UsageError(format!("the session store could not be listed: {err}")))?;
@@ -324,7 +324,10 @@ impl ResumePicker {
 
     pub fn next_page(&mut self) -> Result<Vec<SessionMeta>, StoreError> {
         if self.listing.is_none() {
-            self.listing = Some(self.store.resume_listing()?);
+            self.listing = Some(
+                self.store
+                    .resume_candidates(self.root.as_deref(), self.matching.as_ref())?,
+            );
         }
         Ok(self
             .listing
@@ -840,6 +843,8 @@ mod resume_pages_tests {
     #[test]
     fn resume_picker_reads_only_the_newest_page_of_ten() {
         let fixture = Fixture::new(24);
+        fixture.store.maintain_resume_order().unwrap();
+        fixture.reads.lock().unwrap().clear();
         let rows = fixture.page().unwrap();
         assert_eq!(rows.len(), 10, "the first page contains ten rows");
         assert_eq!(

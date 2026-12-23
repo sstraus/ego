@@ -64,6 +64,8 @@ pub type StoredSecret = SecretMaterial;
 /// One entry in `auth.json`.
 #[derive(Debug)]
 pub enum AuthEntry {
+    /// A refused refresh, without credential material. Login replaces this slot.
+    Expired,
     OAuth {
         access: StoredSecret,
         refresh: Option<StoredSecret>,
@@ -78,6 +80,7 @@ pub enum AuthEntry {
 impl AuthEntry {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Expired => "expired",
             Self::OAuth { .. } => "oauth",
             Self::ApiKey { .. } => "api_key",
         }
@@ -86,7 +89,7 @@ impl AuthEntry {
     pub fn expires(&self) -> Option<u64> {
         match self {
             Self::OAuth { expires, .. } => *expires,
-            Self::ApiKey { .. } => None,
+            Self::ApiKey { .. } | Self::Expired => None,
         }
     }
 
@@ -101,10 +104,11 @@ impl AuthEntry {
         matches!(self, Self::OAuth { .. })
     }
 
-    fn into_active_secret(self) -> StoredSecret {
+    fn into_active_secret(self) -> Option<StoredSecret> {
         match self {
-            Self::OAuth { access, .. } => access,
-            Self::ApiKey { key } => key,
+            Self::OAuth { access, .. } => Some(access),
+            Self::ApiKey { key } => Some(key),
+            Self::Expired => None,
         }
     }
 }
@@ -129,6 +133,12 @@ enum AuthEntryWire {
 impl From<AuthEntryWire> for AuthEntry {
     fn from(entry: AuthEntryWire) -> Self {
         match entry {
+            AuthEntryWire::OAuth {
+                ref access,
+                ref refresh,
+                expires: Some(0),
+                ref scope_binding,
+            } if access.is_empty() && refresh.is_none() && scope_binding.is_none() => Self::Expired,
             AuthEntryWire::OAuth {
                 access,
                 refresh,
@@ -169,6 +179,15 @@ fn secret_text(secret: &SecretMaterial) -> Result<&str, &'static str> {
 
 fn encode_entry(entry: &AuthEntry) -> Result<AuthEntryRef<'_>, &'static str> {
     match entry {
+        // Keep the marker readable by released auth-store readers. They see
+        // an expired OAuth slot without an access or refresh token, not an
+        // unknown variant that prevents reading unrelated accounts.
+        AuthEntry::Expired => Ok(AuthEntryRef::OAuth {
+            access: "",
+            refresh: None,
+            expires: Some(0),
+            scope_binding: None,
+        }),
         AuthEntry::OAuth {
             access,
             refresh,
@@ -282,7 +301,7 @@ impl Credentials for ConnectionCredentials {
                             .remove(&connection_storage_key(&self.id))
                             .ok_or_else(missing)?;
                         if entry.has_api_key() {
-                            Ok(entry.into_active_secret())
+                            entry.into_active_secret().ok_or_else(missing)
                         } else {
                             Err(missing())
                         }
@@ -509,7 +528,7 @@ pub enum AuthError {
     ReloginRequired {
         provider: String,
         connection: String,
-        cause: oauth::TokenRefusal,
+        cause: Option<oauth::TokenRefusal>,
     },
     Temporary {
         provider: String,
@@ -540,11 +559,13 @@ impl fmt::Display for AuthError {
                 provider,
                 connection,
                 cause,
-            } => write!(
-                f,
-                "{provider} login expired for connection {connection} ({cause}); {}",
-                renewal_hint(provider)
-            ),
+            } => {
+                write!(f, "{provider} login expired for connection {connection}")?;
+                if let Some(cause) = cause {
+                    write!(f, " ({cause})")?;
+                }
+                write!(f, "; {}", renewal_hint(provider))
+            }
             Self::Temporary {
                 provider,
                 status,
@@ -939,7 +960,7 @@ impl AuthStore {
         let mut entries = self.read_unlocked()?;
         entries
             .remove(id)
-            .map(AuthEntry::into_active_secret)
+            .and_then(AuthEntry::into_active_secret)
             .ok_or_else(|| AuthError::MissingCredential {
                 program: format!("ego auth login {id}"),
                 reason: "no stored credential".to_string(),
@@ -1046,7 +1067,9 @@ pub async fn execute(
             format!("no stored credential for {id}\n")
         });
     }
-    let config = if args.connection.is_none() && !config.connections.is_empty() {
+    let config = if (args.connection.is_none() || args.action == crate::cli::AuthAction::StatusJson)
+        && !config.connections.is_empty()
+    {
         numbered_connection_layer_at(&home, config)?
     } else {
         config
@@ -1100,7 +1123,7 @@ pub async fn execute(
         }
         crate::cli::AuthAction::StatusJson => {
             let selected_key = selected.map(|(id, _)| connection_storage_key(id));
-            status_json(&store, &config.connections, selected_key.as_deref(), vendor)
+            status_json(&store, &config, selected_key.as_deref(), vendor)
         }
         crate::cli::AuthAction::Status => {
             if selected.is_none() {
@@ -1395,7 +1418,7 @@ fn ego_home() -> Result<PathBuf, AuthError> {
 /// A local presence inventory, not an authentication or entitlement check.
 fn status_json(
     store: &AuthStore,
-    connections: &std::collections::BTreeMap<String, ego_core::config::ConnectionConfig>,
+    config: &ego_core::config::ConfigLayer,
     selected_key: Option<&str>,
     vendor: Option<&str>,
 ) -> Result<String, AuthError> {
@@ -1407,6 +1430,8 @@ fn status_json(
         #[serde(skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
         present: bool,
+        account: Option<u32>,
+        quota_reason: Option<&'static str>,
     }
     #[derive(serde::Serialize)]
     struct Inventory {
@@ -1414,6 +1439,8 @@ fn status_json(
         credentials: Vec<Presence>,
     }
     let stored = store.read_observed()?;
+    let connections = &config.connections;
+    let now = now_ms();
     let mut records = std::collections::BTreeMap::new();
     for (id, connection) in connections {
         let key = connection_storage_key(id);
@@ -1437,10 +1464,12 @@ fn status_json(
                 provider: Some(connection.vendor.clone()),
                 connection: Some(id.clone()),
                 present,
+                account: account_number(config, &connection.vendor, id),
+                quota_reason: quota_reason(Some(connection), stored.get(&key), now),
             },
         );
     }
-    for (key, id, _) in named_stored_entries(&stored) {
+    for (key, id, entry) in named_stored_entries(&stored) {
         if selected_key.is_some_and(|wanted| wanted != key) {
             continue;
         }
@@ -1451,6 +1480,8 @@ fn status_json(
                     provider: None,
                     connection: Some(id.to_owned()),
                     present: true,
+                    account: None,
+                    quota_reason: quota_reason(None, Some(entry), now),
                 },
             );
         }
@@ -1465,6 +1496,40 @@ fn status_json(
             "credential presence could not be rendered: {error}"
         ))
     })
+}
+
+/// Local reasons only: no token refresh, credential parsing, or quota request.
+fn quota_reason(
+    connection: Option<&ego_core::config::ConnectionConfig>,
+    entry: Option<&AuthEntry>,
+    now: u64,
+) -> Option<&'static str> {
+    if connection.is_some_and(|c| c.access == ego_core::config::ConnectionAccess::Key)
+        || (connection.is_none() && matches!(entry, Some(AuthEntry::ApiKey { .. })))
+    {
+        return Some("api_key");
+    }
+    if connection
+        .is_none_or(|c| !crate::auth_usage::supports_subscription_usage(&connection_route(c)))
+        || matches!(
+            entry,
+            Some(AuthEntry::OAuth {
+                scope_binding: Some(_),
+                ..
+            })
+        )
+    {
+        return Some("no_quota_source");
+    }
+    if matches!(entry, Some(AuthEntry::Expired)) {
+        return Some("credential_expired");
+    }
+    if let Some(AuthEntry::OAuth { expires, .. }) = entry
+        && expires.is_some_and(|at| at <= now)
+    {
+        return Some("credential_expired");
+    }
+    None
 }
 
 pub(crate) fn key_connection_present(
@@ -1510,7 +1575,9 @@ pub(crate) fn remembered_account(effective: &ego_core::config::Effective) -> Opt
             .is_some_and(|entries| {
                 entries
                     .get(&connection_storage_key(id))
-                    .is_some_and(AuthEntry::has_oauth)
+                    .is_some_and(|entry| {
+                        matches!(entry, AuthEntry::OAuth { .. } | AuthEntry::Expired)
+                    })
             }),
     };
     present.then(|| id.clone())
@@ -2586,7 +2653,7 @@ fn apply_refresh_result_unlocked(
             store.write_unlocked(entries)
         }
         Err(error @ AuthError::ReloginRequired { .. }) => {
-            entries.remove(id);
+            entries.insert(id.to_string(), AuthEntry::Expired);
             store.write_unlocked(entries)?;
             Err(error)
         }
@@ -2663,6 +2730,9 @@ enum RefreshMode {
 
 impl RefreshMode {
     fn needs_refresh(self, entry: &AuthEntry) -> bool {
+        if matches!(entry, AuthEntry::Expired) {
+            return true;
+        }
         if matches!(self, Self::Image)
             && !matches!(
                 entry,
@@ -2776,6 +2846,13 @@ async fn refresh_named_oauth(
     let binding = match &current {
         AuthEntry::OAuth { scope_binding, .. } => scope_binding.as_deref(),
         AuthEntry::ApiKey { .. } => None,
+        AuthEntry::Expired => {
+            return Err(AuthError::ReloginRequired {
+                provider: id.to_owned(),
+                connection: connection.to_owned(),
+                cause: None,
+            });
+        }
     };
     if vertex_adc {
         if !google_cloud::has_principal_binding(binding) {
@@ -2926,7 +3003,7 @@ async fn refresh_built_in(
         oauth::FlowError::ReloginRequired { provider, cause } => AuthError::ReloginRequired {
             provider,
             connection: connection.to_owned(),
-            cause,
+            cause: Some(cause),
         },
         error => flow_error(error),
     };
@@ -4094,6 +4171,17 @@ mod tests {
             method: None,
         };
         let cancel = CancelToken::new();
+        args.connection = Some("anthropic".into());
+        let selected: serde_json::Value =
+            serde_json::from_str(&super::execute(&args, &cancel).await.unwrap()).unwrap();
+        assert_eq!(
+            selected,
+            serde_json::json!({"v":1,"credentials":[
+                {"provider":"anthropic","connection":"anthropic","present":true,
+                 "account":2,"quota_reason":"credential_expired"}
+            ]})
+        );
+        args.connection = None;
         let raw = super::execute(&args, &cancel).await.unwrap();
         for secret_metadata in [
             "synthetic-private",
@@ -4105,20 +4193,20 @@ mod tests {
         ] {
             assert!(
                 !raw.contains(secret_metadata),
-                "machine output must contain presence only"
+                "machine output must not contain secret or human metadata"
             );
         }
         let actual: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let expected = serde_json::json!({"v":1,"credentials":[
-            {"provider":"anthropic","connection":"account_a","present":true},
-            {"provider":"openai","connection":"account_b","present":false},
-            {"provider":"anthropic","connection":"anthropic","present":true},
-            {"provider":"openai","connection":"key_absent","present":false},
-            {"provider":"openai","connection":"key_blank","present":false},
-            {"provider":"openai","connection":"key_empty","present":false},
-            {"provider":"openai","connection":"key_present","present":true},
-            {"provider":"anthropic","connection":long_id,"present":true},
-            {"connection":"orphan","present":true}
+            {"provider":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired"},
+            {"provider":"openai","connection":"account_b","present":false,"account":1,"quota_reason":null},
+            {"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"},
+            {"provider":"openai","connection":"key_absent","present":false,"account":2,"quota_reason":"api_key"},
+            {"provider":"openai","connection":"key_blank","present":false,"account":3,"quota_reason":"api_key"},
+            {"provider":"openai","connection":"key_empty","present":false,"account":4,"quota_reason":"api_key"},
+            {"provider":"openai","connection":"key_present","present":true,"account":5,"quota_reason":"api_key"},
+            {"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"},
+            {"connection":"orphan","present":true,"account":null,"quota_reason":"no_quota_source"}
         ]});
         assert_eq!(
             actual, expected,
@@ -4135,25 +4223,25 @@ mod tests {
                 None,
                 Some("anthropic"),
                 serde_json::json!([
-                    {"provider":"anthropic","connection":"account_a","present":true},
-                    {"provider":"anthropic","connection":"anthropic","present":true},
-                    {"provider":"anthropic","connection":long_id,"present":true}
+                    {"provider":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired"},
+                    {"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"},
+                    {"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"}
                 ]),
             ),
             (
                 Some("anthropic"),
                 None,
-                serde_json::json!([{"provider":"anthropic","connection":"anthropic","present":true}]),
+                serde_json::json!([{"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"}]),
             ),
             (
                 Some("account_b"),
                 None,
-                serde_json::json!([{"provider":"openai","connection":"account_b","present":false}]),
+                serde_json::json!([{"provider":"openai","connection":"account_b","present":false,"account":1,"quota_reason":null}]),
             ),
             (
                 Some(long_id.as_str()),
                 None,
-                serde_json::json!([{"provider":"anthropic","connection":long_id,"present":true}]),
+                serde_json::json!([{"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"}]),
             ),
             (None, Some("account_b"), serde_json::json!([])),
             (None, Some("missing"), serde_json::json!([])),
@@ -4191,6 +4279,70 @@ mod tests {
                 && !human.contains("key_present")
         );
         assert!(!human.contains("legacy anthropic\toauth\texpires=0\n"));
+        // Supported, unsupported, stored-key and scope-bound fixture sources.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(home.join("config.toml"))
+            .unwrap();
+        writeln!(file, "\n[connections.codex_valid]\nname='Fixture'\nvendor='openai-codex'\naccess='oauth'\n[connections.xai_valid]\nname='Fixture'\nvendor='xai'\naccess='oauth'\n[connections.key_saved]\nname='Fixture'\nvendor='openai'\naccess='key'\n[connections.scoped]\nname='Fixture'\nvendor='anthropic'\naccess='oauth'").unwrap();
+        for (id, entry) in [
+            (
+                "codex_valid",
+                AuthEntry::OAuth {
+                    access: "fixture".into(),
+                    refresh: None,
+                    expires: Some(u64::MAX),
+                    scope_binding: None,
+                },
+            ),
+            (
+                "xai_valid",
+                AuthEntry::OAuth {
+                    access: "fixture".into(),
+                    refresh: None,
+                    expires: Some(0),
+                    scope_binding: None,
+                },
+            ),
+            (
+                "key_saved",
+                AuthEntry::ApiKey {
+                    key: "synthetic-private-valid-key".into(),
+                },
+            ),
+            (
+                "scoped",
+                AuthEntry::OAuth {
+                    access: "fixture".into(),
+                    refresh: None,
+                    expires: Some(0),
+                    scope_binding: Some("fixture-scope".into()),
+                },
+            ),
+        ] {
+            store
+                .put(&super::connection_storage_key(id), entry)
+                .unwrap();
+        }
+        args.action = crate::cli::AuthAction::StatusJson;
+        for (id, provider, account, reason) in [
+            ("codex_valid", "openai-codex", 1, None),
+            ("xai_valid", "xai", 1, Some("no_quota_source")),
+            ("key_saved", "openai", 6, Some("api_key")),
+            ("scoped", "anthropic", 4, Some("no_quota_source")),
+        ] {
+            args.connection = Some(id.into());
+            let output: serde_json::Value =
+                serde_json::from_str(&super::execute(&args, &cancel).await.unwrap()).unwrap();
+            assert_eq!(
+                output,
+                serde_json::json!({"v":1,"credentials":[
+                    {"provider":provider,"connection":id,"present":true,
+                     "account":account,"quota_reason":reason}
+                ]})
+            );
+        }
     }
 
     // Catches: credentials accepted or refreshed under a changed Azure resource or helper.
@@ -5448,7 +5600,172 @@ credential_command = {}
                 .to_string()
                 .contains("login expired for connection work")
         );
-        assert!(!store.read().unwrap().contains_key(&key));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(store.path()).unwrap())
+                .unwrap(),
+            serde_json::json!({"connection:work": {"type": "o_auth", "access": "", "expires": 0}})
+        );
+    }
+
+    // Catches: deleting a refused login loses expiry on later prompts, leaks its
+    // connection identity, crosses accounts, or prevents a renewed login working.
+    #[tokio::test]
+    async fn refused_refresh_stays_expired_for_the_selected_account_until_login() {
+        use ego_ai::http::{Http, HttpCall, PreparedHttpCall};
+        use ego_core::generation_model_source::{GenerationModelRequest, GenerationRole};
+        use ego_core::permit::{OneHopResponse, TransportError};
+        use futures::future::BoxFuture;
+
+        const CHILD: &str = "EGO_STICKY_EXPIRED_LOGIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "auth::tests::refused_refresh_stays_expired_for_the_selected_account_until_login", "--nocapture"])
+                .env_clear()
+                .envs(crate::run::test_support::coverage_environment())
+                .envs(crate::run::test_support::windows_system_environment())
+                .env("PATH", crate::run::test_support::fixture_path())
+                .env("HOME", home.path()).env("EGO_HOME", home.path())
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct Refusal;
+        impl Http for Refusal {
+            fn begin_call(&self) -> Box<dyn HttpCall> {
+                Box::new(Refusal)
+            }
+        }
+        impl HttpCall for Refusal {
+            fn execute(
+                &mut self,
+                _: PreparedHttpCall,
+            ) -> BoxFuture<'static, Result<OneHopResponse, TransportError>> {
+                // Controlled HTTP fault at our refresh seam, not a provider payload fixture.
+                Box::pin(async { Ok(OneHopResponse::response(401, Vec::new(), Vec::new())) })
+            }
+        }
+        struct Offline;
+        impl Http for Offline {
+            fn begin_call(&self) -> Box<dyn HttpCall> {
+                panic!("a remembered refusal or a fresh login must not refresh")
+            }
+        }
+
+        let home = std::path::PathBuf::from(std::env::var_os("EGO_HOME").unwrap());
+        std::fs::write(home.join("config.toml"), "[connections.private_connection]\nname='Private'\nvendor='anthropic'\naccess='oauth'\n[connections.other]\nname='Other'\nvendor='anthropic'\naccess='oauth'\n[account_numbers.anthropic]\nprivate_connection=7\nother=8\n").unwrap();
+        let config = super::connection_layer_at(&home).unwrap();
+        let source = |selected: &str| {
+            std::sync::Arc::new(
+                crate::model::CliGenerationModelSource::new(
+                    ego_core::config::ModelRef("anthropic/claude-opus-5-5".into()),
+                    None,
+                    None,
+                    Default::default(),
+                    Default::default(),
+                )
+                .with_connections(
+                    Some(selected.into()),
+                    config.connections.clone(),
+                    config.account_numbers.clone(),
+                ),
+            )
+        };
+        let store = AuthStore::new(&home);
+        let entry = |access: &str, expires| AuthEntry::OAuth {
+            access: access.into(),
+            refresh: Some("fixture-refresh-secret".into()),
+            expires,
+            scope_binding: None,
+        };
+        store
+            .put(
+                "connection:private_connection",
+                entry("sk-ant-oatTestPrivate", Some(1)),
+            )
+            .unwrap();
+        store
+            .put("connection:other", entry("sk-ant-oatTestOther", None))
+            .unwrap();
+        let selected = source("private_connection");
+        let first = selected
+            .clone()
+            .bind(std::sync::Arc::new(Refusal), CancelToken::new(), None)
+            .resolve(GenerationModelRequest::new(GenerationRole::Main))
+            .await
+            .err()
+            .expect("refresh refusal");
+        let expected = serde_json::json!({"provider": "anthropic", "account": 7});
+        assert_eq!(
+            serde_json::to_value(first.expired_login.as_ref()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            first.exit_reason(),
+            ego_core::event::domain::ExitReason::AuthExpired
+        );
+        assert_eq!(
+            first.message,
+            "anthropic login expired; see 'ego auth status anthropic', then run 'ego auth login anthropic --renew' with --account N if needed"
+        );
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(
+            written["connection:private_connection"],
+            serde_json::json!({"type": "o_auth", "access": "", "expires": 0})
+        );
+        assert_eq!(written["connection:other"]["access"], "sk-ant-oatTestOther");
+        assert_eq!(
+            store
+                .read_secret_material("connection:private_connection")
+                .err()
+                .map(|_| "missing"),
+            Some("missing")
+        );
+
+        // Recreate the bound source each time: no in-memory expiry flag can pass this.
+        for _ in 0..3 {
+            let later = source("private_connection")
+                .bind(std::sync::Arc::new(Offline), CancelToken::new(), None)
+                .resolve(GenerationModelRequest::new(GenerationRole::Main))
+                .await
+                .err()
+                .expect("remembered expiry");
+            assert_eq!(serde_json::to_value(later.expired_login).unwrap(), expected);
+            assert_eq!(later.message, first.message);
+        }
+        source("other")
+            .bind(std::sync::Arc::new(Offline), CancelToken::new(), None)
+            .resolve(GenerationModelRequest::new(GenerationRole::Main))
+            .await
+            .unwrap();
+
+        // Use the real targeted-login publication path, not a hand-set marker removal.
+        super::publish_login(
+            &store,
+            &home,
+            "anthropic",
+            Some("private_connection"),
+            entry("sk-ant-oatTestRenewed", None),
+        )
+        .unwrap();
+        selected
+            .bind(std::sync::Arc::new(Offline), CancelToken::new(), None)
+            .resolve(GenerationModelRequest::new(GenerationRole::Main))
+            .await
+            .unwrap();
+        let renewed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(
+            renewed["connection:private_connection"]["access"],
+            "sk-ant-oatTestRenewed"
+        );
     }
 
     // Catches: successful cloud publication is rejected by named request assembly,

@@ -304,6 +304,7 @@ fn the_public_openai_row_resolves_onto_its_published_responses_mapping() {
     let catalogue = Catalogue::new([ProviderRow::openai()]).with_hosted(
         slug,
         HostedModel {
+            display_name: None,
             capabilities: supplied_capabilities(),
             authority: SuppliedAuthority::System,
             metering: tabulated(),
@@ -365,6 +366,7 @@ fn every_current_fixed_profile_also_installs_its_wire_on_resolved_model() {
         let catalogue = Catalogue::new([row]).with_hosted(
             &slug,
             HostedModel {
+                display_name: None,
                 capabilities: supplied_capabilities(),
                 authority: SuppliedAuthority::System,
                 metering: tabulated(),
@@ -411,6 +413,7 @@ fn ollama_and_xai_current_resolvers_also_install_their_owned_wires() {
     let xai_catalogue = Catalogue::new([xai]).with_hosted(
         "xai-oauth/grok-4.6",
         HostedModel {
+            display_name: None,
             capabilities: supplied_capabilities(),
             authority: SuppliedAuthority::System,
             metering: tabulated(),
@@ -775,6 +778,7 @@ fn current_models_override_cache_and_models_toml_for_generation_authority() {
     let catalogue = Catalogue::new([ProviderRow::kimi_coding_default()]).with_hosted(
         "kimi-coding/stale-from-cache",
         HostedModel {
+            display_name: None,
             capabilities: supplied_capabilities(),
             authority: SuppliedAuthority::System,
             metering: tabulated(),
@@ -870,6 +874,7 @@ fn openrouter_resolution_preserves_operator_quote() {
     let catalogue = Catalogue::new([ProviderRow::openrouter_default()]).with_hosted(
         "openrouter/anthropic/claude-sonnet-5.5",
         HostedModel {
+            display_name: None,
             capabilities: supplied_capabilities(),
             authority: SuppliedAuthority::User,
             metering: tabulated(),
@@ -919,6 +924,7 @@ fn resolve_openrouter_quote(
     let catalogue = Catalogue::new([ProviderRow::openrouter_default()]).with_hosted(
         &slug,
         HostedModel {
+            display_name: None,
             capabilities: supplied_capabilities(),
             authority: SuppliedAuthority::User,
             metering: tabulated(),
@@ -1029,6 +1035,7 @@ fn openrouter_resolution_does_not_borrow_another_models_quote() {
         .with_hosted(
             "openrouter/anthropic/claude-sonnet-5.5",
             HostedModel {
+                display_name: None,
                 capabilities: supplied_capabilities(),
                 authority: SuppliedAuthority::User,
                 metering: tabulated(),
@@ -1048,6 +1055,7 @@ fn openrouter_resolution_does_not_borrow_another_models_quote() {
         .with_hosted(
             "openrouter/openai/gpt-6-luna",
             HostedModel {
+                display_name: None,
                 capabilities: supplied_capabilities(),
                 authority: SuppliedAuthority::User,
                 metering: tabulated(),
@@ -1178,6 +1186,7 @@ fn openrouter_supplied_reasoning_overrides_discovery() {
     let catalogue = Catalogue::new([ProviderRow::openrouter_default()]).with_hosted(
         "openrouter/openai/gpt-6-luna",
         HostedModel {
+            display_name: None,
             capabilities,
             authority: SuppliedAuthority::User,
             metering: ego_ai::catalogue::subscription("fixture"),

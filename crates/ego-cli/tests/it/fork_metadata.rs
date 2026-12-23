@@ -670,7 +670,7 @@ fn cli_fork_at_parent_compaction_cannot_change_child_conversation_bytes() {
         ])
         .run();
     assert_eq!(compacted.code, Some(0), "{}", compacted.stderr);
-    assert_ne!(compacted.report()["target_session_id"], fixture.source);
+    assert_eq!(compacted.report()["target_session_id"], fixture.source);
     assert_eq!(fixture.replay_bytes(child), before);
 }
 

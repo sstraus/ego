@@ -32,6 +32,7 @@ fn entry(
     availability: ModelAvailability,
 ) -> ModelCatalogueEntry {
     ModelCatalogueEntry {
+        display_name: None,
         purpose: None,
         slug: ModelSlug::parse(slug).expect("a provider/model slug"),
         capabilities: ModelCapabilities {

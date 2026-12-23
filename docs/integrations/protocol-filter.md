@@ -533,3 +533,7 @@ without separate authorization and current-version evidence.
 
 See the [configuration reference](../reference/configuration.md#provider-protocol-filter)
 for the exact configuration.
+
+## Persistent execution
+
+Set `resident = true` only for an executable implementing the acknowledged resident lifecycle. The included CPython DLP filter supports retaining compiled code across turns. See [Persistent external filters](resident-protocol-filters.md).

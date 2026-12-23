@@ -12,7 +12,7 @@ token_price_multiplier = 3
 models = [
   "openai/gpt-6-astra", "openai/gpt-6-luna", "openai/gpt-6-sol",
   "openai/gpt-6.1-sol", "openai/gpt-6.1-terra", "openai/gpt-6.2-astra",
-  "openai/gpt-6.2-sol",
+  "openai/gpt-6.2-sol", "openai/gpt-6.3-astra",
 ]
 token_price_multiplier = 2
 source = "https://developers.openai.com/api/docs/guides/fast-mode"
@@ -22,7 +22,10 @@ wire_value = "fast"
 
 # The subscription setting is Fast. Its Responses wire spelling is priority.
 [[fast]]
-models = ["openai-codex/gpt-6.2-astra", "openai-codex/gpt-6.2-sol"]
+models = [
+  "openai-codex/gpt-6.2-astra", "openai-codex/gpt-6.2-sol",
+  "openai-codex/gpt-6.3-astra",
+]
 token_price_multiplier = 2
 included_usage_multiplier = "2"
 source = "https://learn.chatgpt.com/docs/agent-configuration/speed"
@@ -120,10 +123,6 @@ wire_value = "ultrafast"
 [[withdrawn_fast]]
 model_id_fragments = ["claude-opus-4-8", "claude-opus-4.8"]
 reason = "Anthropic removes it on 2026-11-30; use Opus 5.5 for fast, or standard"
-
-[display_name]
-"openai/gpt-6.2-sol" = "GPT-6.2-Sol"
-"openai-codex/gpt-6.2-sol" = "GPT-6.2-Sol"
 
 # Standard API prices in USD per token for subscription usage estimates.
 [standard_equivalent."openai-codex/gpt-6-astra"]

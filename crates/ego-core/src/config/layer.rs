@@ -948,6 +948,9 @@ pub struct AuthProviderLayer {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtocolFilterConfig {
+    /// Retain an explicitly resident-capable executable across attempts.
+    #[serde(default)]
+    pub resident: bool,
     pub command: PathBuf,
     #[serde(default = "protocol_filter_timeout")]
     pub timeout_ms: u64,

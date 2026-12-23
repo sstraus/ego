@@ -24,12 +24,8 @@ use crate::privacy::{PrivatePathKind, harden_private_path};
 fn read_first_line(path: &Path) -> io::Result<Option<Vec<u8>>> {
     use io::BufRead as _;
 
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return first_line_of(cold_read::read_absent(path)?);
-        }
-        Err(error) => return Err(error),
+    let Some(file) = cold_read::stream(path)? else {
+        return Ok(None);
     };
     let mut line = Vec::new();
     io::BufReader::new(file).read_until(b'\n', &mut line)?;

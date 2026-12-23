@@ -35,7 +35,7 @@ fn export(places: &Places, session: &str, after: Option<u64>) -> String {
     result.stdout
 }
 
-fn assert_contract(root: &[Value], successor: &[Value], checkpoint: &str) {
+fn assert_contract(root: &[Value], successor: &[Value], checkpoint: &str, stable_identity: bool) {
     assert_eq!(root[0]["type"], "transcript.header");
     assert_eq!(root[0]["v"], 1);
     assert_eq!(root[0]["session"], FIXTURE_SESSION_ID);
@@ -105,10 +105,16 @@ fn assert_contract(root: &[Value], successor: &[Value], checkpoint: &str) {
             .any(|p| p["type"] == "goal_transitioned" && p["transition"]["kind"] == "achieved")
     );
     assert_eq!(successor[0]["type"], "transcript.header");
-    assert_eq!(successor[0]["lineage"]["kind"], "compaction");
-    assert_eq!(successor[0]["lineage"]["source"], root[0]["session"]);
-    assert_eq!(successor[0]["compaction_predecessor"], root[0]["session"]);
-    assert_ne!(successor[0]["session"], root[0]["session"]);
+    if stable_identity {
+        assert_eq!(successor[0]["lineage"], root[0]["lineage"]);
+        assert!(successor[0]["compaction_predecessor"].is_null());
+        assert_eq!(successor[0]["session"], root[0]["session"]);
+    } else {
+        assert_eq!(successor[0]["lineage"]["kind"], "compaction");
+        assert_eq!(successor[0]["lineage"]["source"], root[0]["session"]);
+        assert_eq!(successor[0]["compaction_predecessor"], root[0]["session"]);
+        assert_ne!(successor[0]["session"], root[0]["session"]);
+    }
     let recorded_checkpoint = successor
         .iter()
         .find(|r| r["event"]["kind"] == "context_checkpoint")
@@ -255,6 +261,7 @@ fn transcript_contract_preserves_chat_goals_lineage_and_follow_cursor() {
         &root,
         &records(&after),
         &CHECKPOINT.replace("\nLocal only.\n", "\nNo pinned user constraints.\n"),
+        true,
     );
     assert_eq!(
         stub.generations().len(),
@@ -312,6 +319,6 @@ fn transcript_contract_preserves_chat_goals_lineage_and_follow_cursor() {
             .0;
         // This captured pre-ledger public transcript retains its historical text;
         // new compactions above must publish deterministic Binding instead.
-        assert_contract(&golden[..split], &golden[split..], CHECKPOINT);
+        assert_contract(&golden[..split], &golden[split..], CHECKPOINT, false);
     }
 }

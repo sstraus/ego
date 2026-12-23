@@ -2282,6 +2282,7 @@ impl ego_ai::protocol_filter::ProtocolFilterResponse for PassthroughResponse {
 }
 fn protocol_config() -> ego_core::config::ProtocolFilterConfig {
     ego_core::config::ProtocolFilterConfig {
+        resident: false,
         command: if cfg!(windows) {
             "C:/filters/filter.exe"
         } else {

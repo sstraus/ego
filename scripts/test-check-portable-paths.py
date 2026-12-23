@@ -3,12 +3,19 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+# A caller's exported GIT_DIR or GIT_WORK_TREE would send the fixture's git commands
+# into the caller's repository (see test-check-changelog.py).
+for name in subprocess.run(['git', 'rev-parse', '--local-env-vars'],
+                           check=True, capture_output=True, text=True).stdout.split():
+    os.environ.pop(name, None)
 
 
 class ScannerEncodingTests(unittest.TestCase):

@@ -45,7 +45,8 @@ use crate::event::time::Timestamp;
 /// record in the single session stream. Event sequence numbers and run
 /// revisions remain semantic counters inside the payload and no longer
 /// compete for the record-order field.
-pub const CODEC_VERSION: u32 = 13;
+/// v14 adds an atomic in-place context replacement event. v12 and v13 stay readable.
+pub const CODEC_VERSION: u32 = 14;
 
 /// The oldest header version this build reads: v12, which ego 0.5.0 shipped.
 ///

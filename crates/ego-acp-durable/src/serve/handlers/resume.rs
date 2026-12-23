@@ -56,7 +56,7 @@ where
                     .expect("initialize capability lock poisoned")
                     .clone();
                 backend.bindings_builder.end_session(&wire);
-                let exit = Arc::new(Mutex::new(None));
+                let exit = Arc::new(Mutex::new(crate::project::TurnExit::default()));
                 let bindings = v2_turn::bind_v2(
                     session_bindings(
                         backend.bindings_builder.as_ref(),
@@ -185,7 +185,7 @@ where
                     backend.spawner.spawn(Box::pin(async move {
                         let snapshot = subscription.await;
                         let cancelled = watched.finish(&wire, generation, &snapshot, None);
-                        let exit = *exit.lock().expect("v2 exit reason lock poisoned");
+                        let exit = exit.lock().expect("v2 exit reason lock poisoned").clone();
                         turns.live(&wire, crate::project::V2Live::end_turn);
                         turns.send_state(
                             &connection,

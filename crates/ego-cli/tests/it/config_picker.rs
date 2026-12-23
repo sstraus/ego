@@ -50,6 +50,7 @@ fn entry(
     availability: ModelAvailability,
 ) -> ModelCatalogueEntry {
     ModelCatalogueEntry {
+        display_name: None,
         purpose: None,
         slug: ModelSlug::parse(slug).unwrap(),
         capabilities: capabilities(),

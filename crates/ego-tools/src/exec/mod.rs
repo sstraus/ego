@@ -15,6 +15,7 @@ mod lookup;
 mod maintenance;
 mod monitor;
 mod null;
+mod owner_shell;
 #[cfg(target_os = "macos")]
 mod pnpm;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -90,6 +91,7 @@ pub fn setup_exec_reachable(
 }
 
 pub use editor_process::{EditorProcessError, run_editor_process};
+pub use owner_shell::run_owner_shell;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_private_scratch(backend: &str, path: &std::path::Path) -> Result<(), ProcessError> {
     if !path.is_absolute() {

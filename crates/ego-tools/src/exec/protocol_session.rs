@@ -31,6 +31,20 @@ pub struct ProtocolChild {
 }
 
 impl ProtocolChild {
+    /// Cancel the independently owned process and await its cleanup receipt.
+    pub async fn stop(mut self) -> Result<(), SecretChildError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.cancel.cancel(CancelCause::Host);
+        self.finished = true;
+        match (&mut self.terminal).await {
+            Ok(Ok(())) | Ok(Err(SecretChildError::Cancelled)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(SecretChildError::CleanupUncertain { cause: None }),
+        }
+    }
+
     pub fn exchange(
         &mut self,
         input: SecretMaterial,

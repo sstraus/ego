@@ -30,7 +30,7 @@ pub(super) fn row(text: &str, width: usize) -> Option<String> {
 
 /// A completion may already exceed the screen before Enter arrives. Clip only
 /// its preview, keeping an exact prefix so Reedline's byte cursor remains valid.
-/// Mark the interactive shell prefix without changing the editor buffer.
+/// Mark shell and slash-command prefixes without changing the editor buffer.
 pub(super) struct NoticeHighlighter(pub(super) SharedStatus);
 
 impl reedline::Highlighter for NoticeHighlighter {
@@ -50,6 +50,9 @@ impl reedline::Highlighter for NoticeHighlighter {
         );
         if text.starts_with("! ") && !text.contains('\n') {
             styled.style_range(0, 2, reedline::Color::Red.normal());
+        } else if text.starts_with('/') {
+            let end = text.find(char::is_whitespace).unwrap_or(text.len());
+            styled.style_range(0, end, reedline::Color::LightBlue.normal());
         }
         styled
     }

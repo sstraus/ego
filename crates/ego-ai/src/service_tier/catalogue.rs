@@ -17,7 +17,6 @@ pub(super) struct TierCatalogue {
     pub(super) ultrafast: Vec<TierRow>,
     pub(super) ultrafast_promotion: Promotion,
     pub(super) withdrawn_fast: Vec<Withdrawal>,
-    pub(super) display_name: BTreeMap<String, String>,
     pub(crate) standard_equivalent: BTreeMap<String, StandardEquivalent>,
 }
 

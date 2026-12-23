@@ -8,6 +8,25 @@ use crate::ceiling::Ceilings;
 use crate::event::id::{GoalId, Seq, TurnId};
 use crate::store::evidence::EvidenceRef;
 
+/// Exact host text can withhold an automatic follow-up, never grant authority.
+pub(crate) fn wake_notice(text: &str) -> bool {
+    let Some(body) = text.strip_prefix("[TUIC] ") else {
+        return false;
+    };
+    body == "message available — read it with: agent action=inbox"
+        || body.split("; ").all(|clause| {
+            let Some((id, status)) = clause
+                .strip_prefix("child agent ")
+                .and_then(|s| s.split_once(" is now "))
+            else {
+                return false;
+            };
+            id.len() == 8
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(status, "idle" | "recovery-ended")
+        })
+}
+
 /// Automatic work pauses at this allowance until the operator resumes it.
 pub const AUTOMATIC_CONTINUATION_LIMIT: u32 = 20;
 
@@ -74,6 +93,8 @@ pub enum GoalRefusal {
     ActiveGoalExists,
     IndependentWorkRemains,
     AutomaticWorkPaused,
+    AutomaticContinuationExhausted { used: u32, allowed: u32 },
+    AutomaticContinuationStopped { used: u32, allowed: u32 },
     EvidenceRequired,
     CancellationWouldWiden,
 }
@@ -96,6 +117,12 @@ impl std::fmt::Display for GoalRefusal {
             ),
             Self::AutomaticWorkPaused => formatter.write_str(
                 "the operator stopped automatic work for this request, so a goal cannot be created now; finish or answer the request without a goal, and retrying unchanged cannot help until a new user request or an explicit operator goal arrives",
+            ),
+            Self::AutomaticContinuationExhausted { used, allowed } => write!(formatter,
+                "cannot wait: the automatic continuation allowance is exhausted ({used}/{allowed} used), so dependency evidence cannot resume this goal automatically; background results are retained for inspection on a user-requested turn; report that an operator must explicitly resume the goal with additional allowance for automatic work; retrying wait unchanged cannot help",
+            ),
+            Self::AutomaticContinuationStopped { used, allowed } => write!(formatter,
+                "cannot wait: an automatic continuation stop is recorded ({used}/{allowed} used), so dependency evidence cannot resume this goal automatically; background results are retained for inspection on a user-requested turn; report the stop and request operator action or a user prompt; retrying wait unchanged cannot help",
             ),
             Self::EvidenceRequired => {
                 formatter.write_str("automated goal achievement requires evidence")
@@ -164,7 +191,7 @@ impl GoalRequest {
 pub(crate) fn descriptor() -> crate::generator::types::ToolDescriptor {
     crate::generator::types::ToolDescriptor {
         name: "goal".into(),
-        description: "Create an automatic goal only for a requested work-and-verification cycle, not for simple answers. Use create with objective (the outcome and verification, not a worklist). For an active goal use its exact goal_id. After auditing its acceptance evidence, report success with complete and a short evidence summary. Use wait with a concrete in-flight dependency or external event when no independent authorized work remains; do not poll or spend turns confirming a known wait. Use needs_operator with the action the operator must take when no independent authorized work remains. Do not use these operations for intermediate updates. Use cancel only on a model-owned goal; do not replace an active goal or change its text or ownership. Cancellation preserves the journal and worklist and does not kill tools or children. Automatic continuations are bounded.".into(),
+        description: "Create an automatic goal only for a requested work-and-verification cycle, not for simple answers. Use create with objective (the outcome and verification, not a worklist). For an active goal use its exact goal_id. After auditing its acceptance evidence, report success with complete and a short evidence summary. Use wait with a concrete in-flight dependency or external event when no independent authorized work remains; do not poll or spend turns confirming a known wait. After checking a wake notice, if the dependency is still pending and no work is actionable, call wait again in that turn with the pending reason. Use needs_operator with the action the operator must take when no independent authorized work remains. Do not use these operations for intermediate updates. Use cancel only on a model-owned goal; do not replace an active goal or change its text or ownership. Cancellation preserves the journal and worklist and does not kill tools or children. Automatic continuations are bounded.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "required": ["operation"],
@@ -198,6 +225,9 @@ pub struct GoalRecord {
     pub check_stop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
+    /// A wait released by input or independent work, pending dependency evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_wait: Option<String>,
     pub blocker_reason: Option<String>,
     pub blocker_observations: u64,
     pub achieved_by: Option<GoalOwner>,
@@ -261,8 +291,18 @@ impl GoalRecord {
         Ok(())
     }
 
+    /// Dependency evidence, a new wait or a terminal state ends the wait.
     pub(crate) fn release_wait(&mut self) {
         self.waiting_on = None;
+        self.released_wait = None;
+    }
+
+    /// Operator input may carry the awaited evidence, so it admits work, but
+    /// the wait is remembered until a continuation shows progress or evidence.
+    pub(crate) fn release_wait_for_input(&mut self) {
+        if let Some(reason) = self.waiting_on.take() {
+            self.released_wait = Some(reason);
+        }
     }
 
     pub(crate) fn observe_blocker(&mut self, turn: TurnId, reason: &str) {

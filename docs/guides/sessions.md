@@ -105,7 +105,7 @@ Five commands touch a session's state and each does one thing:
 | `ego checkpoint ID preview\|restore\|close` | restores files that the session's `write` and `edit` changed | no | none |
 | `ego fork SOURCE [--at ITEM_ID]` | no | copies the conversation at the tip or after a completed turn | `/fork` |
 | `ego rewind SOURCE --at ITEM_ID` | restores later file edits, newest first | forks the conversation after that turn (a checkpoint restore followed by a fork) | none |
-| `ego compact SOURCE` | no | publishes a compacted successor session | `/compact` |
+| `ego compact SOURCE` | no | replaces model context within the same durable conversation | `/compact` |
 | `ego export SOURCE` | no | no (read-only render) | `/export` |
 
 ## Rewind
@@ -167,33 +167,38 @@ points. These are explicit operator actions, not model-generated prompts.
 ## Compact
 
 `ego compact SOURCE` and `/compact` ask a tool-less generation for a
-continuation checkpoint and create a new durable successor. Old conversation
-items are not copied into the successor's active context; the checkpoint is a
-separate context block. The source remains independently resumable.
+continuation checkpoint. Ego appends a `ContextCompacted` event to the existing
+session log. The UUID, transcript, usage ledger, evidence store and background
+work stay with that conversation. Provider history starts at the latest
+checkpoint; the original transcript remains readable and exportable. Only a new
+conversation or an explicit fork creates a new UUID.
 
 During a turn, `/compact` joins the input queue. Press Up to withdraw the
 newest entry, or interrupt to drop the pending compaction without dropping
-prompts. All prompts and skills already accepted by the source run before
-compaction, even if accepted after `/compact`. Input typed during checkpoint
-generation waits for the successor.
+prompts. All prompts and skills already accepted run before compaction, even
+if accepted after `/compact`. Input typed during checkpoint generation waits
+for the replacement context in the same conversation.
 
-The receipt identifies source/target and publication state. `--request-id UUID`
-is an advanced idempotency override: reuse it only to recover the same transition
-after a lost reply. A matching already-published target is inspected rather than
-charged for another generation. A collision refuses without a new effect.
-Compaction charges its source. Successor occupancy remains unknown until measured
-at its next generation; checkpoint length is not a fresh baseline measurement.
+The receipt retains its source/target fields; both identify the original
+session. `--request-id UUID` is an advanced idempotency override: reuse it only
+to recover the same compaction after a lost reply. The original log records
+that request, so a retry does not charge for another generation or append a
+second checkpoint. Compaction charges the same session. Occupancy stays unknown
+until the next generation measures it; checkpoint length is not a measurement.
 
 Headless `ego run` and `ego resume` compact automatically only when you turn it
 on with `ego config set compaction.headless=true` (or its row in `ego setup`);
 only the user configuration sets it. Off, a turn that ends with
-`context_overflow` stops the run with exit 4. On, the run compacts the source
-and continues in the successor in the same process. The event stream carries
-`{"type":"session_compacted","source":"…","source_seq":N,"target":"…"}`,
-followed by the successor's `session_started`, and the final summary names the
-successor in `session`. The run budget, deadline and `--max-turns` cover both
-sessions. A failed compaction keeps exit 4 and names `ego compact SOURCE` as
-the retry.
+`context_overflow` stops the run with exit 4. On, the run compacts and continues
+in the same session and process. The event stream carries
+`{"type":"session_compacted","source":"…","source_seq":N,"target":"…"}`
+with equal source and target IDs, followed by `session_started` for that same
+ID. The budget, deadline and `--max-turns` span all context replacements. A
+failed compaction keeps exit 4 and names `ego compact SOURCE` as the retry.
+
+Shipped v12 and v13 logs, including existing compaction-successor sessions,
+remain readable. Ego does not rewrite, merge or rename those sessions. A
+new compaction of an existing successor keeps that successor's current UUID.
 
 ## Model-requested context changes
 
@@ -201,7 +206,7 @@ In a durable interactive session, the model can ask to compact the
 conversation or to clear it with the `context` tool, giving a reason and a
 handoff note. The request and its reason appear in the transcript. Ego waits
 until the current tool batch and pending operator work are done, then
-publishes a successor session and continues there without a new prompt.
+replaces the model context in the same session and continues without a new prompt.
 `compact` writes the usual checkpoint. `clear` writes no checkpoint and keeps
 only the active goal with its limits, fresh instructions and the model's
 handoff note.

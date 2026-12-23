@@ -657,6 +657,7 @@ pub struct CliGenerationModelSource {
     ceilings: Ceilings,
     auth: std::collections::HashMap<String, AuthProviderLayer>,
     protocol_filter: Option<ego_core::config::ProtocolFilterConfig>,
+    pub(crate) resident_filters: Arc<crate::resident_filter::Registry>,
     credential_commands: Arc<dyn crate::auth::CredentialCommandPort>,
     catalogue: Result<ego_core::model_catalogue::ModelCatalogue, String>,
 }
@@ -688,6 +689,7 @@ impl CliGenerationModelSource {
             ceilings,
             auth,
             protocol_filter: None,
+            resident_filters: Arc::default(),
             credential_commands: Arc::new(crate::auth::OsCredentialCommand),
         }
     }
@@ -1014,7 +1016,14 @@ impl CliGenerationModelSource {
                 run_deadline,
             )
             .await
-            .map_err(auth_generation_error)?
+            .map_err(|error| {
+                let account = self
+                    .account_numbers
+                    .get(&connection.vendor)
+                    .and_then(|numbers| numbers.get(id))
+                    .copied();
+                auth_generation_error(error, &connection.vendor, account)
+            })?
         } else {
             Arc::new(ego_ai::provider::EnvCredentials) as Arc<dyn Credentials>
         };
@@ -1134,6 +1143,7 @@ impl CliGenerationModelSource {
                 Some(config) if config.enabled => generator.with_protocol_filter(
                     config.clone(),
                     Arc::new(crate::protocol_filter::OsProtocolFilter {
+                        resident_filters: Arc::clone(&self.resident_filters),
                         config,
                         cancel: cancel.clone(),
                         deadline: run_deadline,
@@ -1206,7 +1216,26 @@ fn generation_error(error: ResolveError) -> GenerationModelError {
     GenerationModelError::new(class, error.to_string())
 }
 
-fn auth_generation_error(error: crate::auth::AuthError) -> GenerationModelError {
+/// `provider` and `account` name the connection as `ego auth status` does,
+/// so a host can offer to renew exactly that login.
+fn auth_generation_error(
+    error: crate::auth::AuthError,
+    provider: &str,
+    account: Option<u32>,
+) -> GenerationModelError {
+    if matches!(error, crate::auth::AuthError::ReloginRequired { .. }) {
+        let login = ego_core::generation_model_source::ExpiredLogin {
+            provider: provider.to_owned(),
+            account,
+        };
+        return GenerationModelError::auth_expired(
+            login,
+            format!(
+                "{provider} login expired; {}",
+                crate::auth::renewal_hint(provider)
+            ),
+        );
+    }
     let class = match &error {
         crate::auth::AuthError::Temporary { .. } => GenerationModelErrorClass::Provider,
         crate::auth::AuthError::Io { .. } | crate::auth::AuthError::CorruptStore { .. } => {
@@ -1622,6 +1651,7 @@ mod tests {
 
     fn codex_hosted() -> HostedModel {
         HostedModel {
+            display_name: None,
             capabilities: ModelCapabilities {
                 schema_version: ModelCapabilities::SCHEMA_VERSION,
                 audio_input: ego_core::generator::capabilities::AudioInputSupport::Unknown,

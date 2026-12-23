@@ -638,6 +638,7 @@ impl Candidate {
             );
         }
         let mut seen_paths = BTreeSet::new();
+        let mut diagnosed_paths = BTreeSet::new();
         if !discovery.trusted_project {
             discovery_notes.push("project skill roots skipped: workspace is not trusted; approve the workspace at launch to load its skills".to_owned());
         }
@@ -645,6 +646,7 @@ impl Candidate {
             discovery_notes.push(discover_root(
                 &root,
                 &mut seen_paths,
+                &mut diagnosed_paths,
                 &mut admitted,
                 &mut diagnostics,
             ));
@@ -786,6 +788,7 @@ fn bundled_context_skill() -> SkillSpec {
 fn discover_root(
     root: &crate::capability_roots::CapabilityRoot,
     seen_paths: &mut BTreeSet<PathBuf>,
+    diagnosed_paths: &mut BTreeSet<(PathBuf, String)>,
     admitted: &mut Vec<(SkillSpec, PathBuf)>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> String {
@@ -822,8 +825,9 @@ fn discover_root(
             .and_then(|name| name.to_str())
             .unwrap_or("<invalid>")
             .to_owned();
-        if let Ok(canonical) = fs::canonicalize(&path)
-            && seen_paths.contains(&canonical)
+        let canonical = fs::canonicalize(&path).ok();
+        if let Some(canonical) = &canonical
+            && seen_paths.contains(canonical)
         {
             continue;
         }
@@ -835,7 +839,13 @@ fn discover_root(
                 admitted.push((spec, path));
             }
             Err(message) => {
-                diagnostics.push(diagnostic(directory_name, root.source, path, message))
+                // A failed root never claims the file for admission. Only
+                // identical diagnostics for the same resolved file coalesce.
+                if canonical
+                    .is_none_or(|canonical| diagnosed_paths.insert((canonical, message.clone())))
+                {
+                    diagnostics.push(diagnostic(directory_name, root.source, path, message));
+                }
             }
         }
     }
@@ -938,7 +948,18 @@ fn load_skill(
     let argument_hint = take_argument_hint(&mut entries)?;
     let model = take_optional_string(&mut entries, "model")?
         .filter(|model| !model.eq_ignore_ascii_case("inherit"))
-        .map(ModelRef);
+        .map(|model| {
+            if model.contains('/') {
+                ego_ai::catalogue::ModelSlug::parse(&model).map_err(|error| error.to_string())
+            } else {
+                crate::facts::skill_model_alias(&model)
+            }
+            .map(|slug| ModelRef(slug.to_string()))
+            .map_err(|error| {
+                format!("field `model`: {error}; use `inherit` to keep the caller's model")
+            })
+        })
+        .transpose()?;
     let effort = take_optional_string(&mut entries, "effort")?.map(|value| value.to_lowercase());
     if let Some(value) = effort.as_deref()
         && ego_core::generator::types::ThinkingLevel::parse_name(value).is_none()
@@ -1545,3 +1566,6 @@ fn hook_json_value(node: Node, field: &str) -> Result<serde_json::Value, String>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod account_isolation_tests;

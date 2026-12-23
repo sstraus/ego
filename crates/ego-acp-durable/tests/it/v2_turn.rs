@@ -544,6 +544,44 @@ async fn budget_guard_provider_and_overflow_end_idle_with_error_and_kind() {
     }
 }
 
+// catches: an expired login reported as a plain provider or usage failure, so
+// a host must poll `ego auth status` to offer a renewal; or the renewal
+// target missing from the error data.
+#[tokio::test]
+async fn a_refused_login_refresh_ends_idle_with_auth_expired_and_the_account() {
+    let fixture = DurableAcpFixture::new();
+    let turn = TurnId::new();
+    fixture.executor.child_events.lock().unwrap().extend([
+        PublicEvent::LoginExpired {
+            turn,
+            login: ego_core::generation_model_source::ExpiredLogin {
+                provider: "anthropic".into(),
+                account: Some(2),
+            },
+        },
+        PublicEvent::TurnCompleted {
+            turn,
+            ok: false,
+            exit_reason: ExitReason::AuthExpired,
+        },
+    ]);
+    let mut connection = Connected::new(fixture.router());
+    let session = opened(&mut connection).await;
+    connection
+        .send_request("session/prompt", prompt(&session, "go", Some("k-1")))
+        .await;
+    let frames = until_idle(&mut connection).await;
+    let idle = frames.iter().rev().find_map(state).unwrap();
+    assert_eq!(idle["stopReason"], "error", "{idle}");
+    assert_eq!(idle["error"]["code"], 1020, "{idle}");
+    assert_eq!(
+        idle["error"]["data"],
+        json!({"kind": "auth_expired", "provider": "anthropic", "account": 2}),
+        "{idle}"
+    );
+    connection.abort().await;
+}
+
 // catches: a paused turn reported as cancelled (over) instead of waiting, or
 // a settlement failure without its kind.
 #[test]

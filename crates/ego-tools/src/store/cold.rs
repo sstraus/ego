@@ -253,6 +253,7 @@ impl JsonlStore {
                 return Ok(false);
             }
         }
+        self.invalidate_history(id);
         publish(targets)?;
         Ok(true)
     }
@@ -267,6 +268,9 @@ impl JsonlStore {
         }
         let mut events = self.open_events_lock(id)?;
         let _guard = events.write()?;
+        if packed_path(&dir.join(LOG)).exists() {
+            self.invalidate_history(id);
+        }
         self.io.restore_plain(&dir.join(LOG))?;
         self.io.restore_plain(&dir.join(MANIFEST))?;
         Ok(())

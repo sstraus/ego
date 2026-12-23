@@ -12,9 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-use ego_core::compact::{
-    CompactionTargetError, CompactionTargetFacts, CompactionTargetInspection, CompactionTargetPort,
-};
+use ego_core::compact::{CompactionTargetError, CompactionTargetFacts, CompactionTargetPort};
 use ego_core::event::domain::{DomainEvent, EventKind, GenerationRole};
 use ego_core::event::hook::HookCatalogueEvidence;
 use ego_core::event::id::{ItemId, Producer, Seq, SessionId};
@@ -840,8 +838,8 @@ pub struct JsonlStore {
     pub(super) io: Arc<dyn StoreIo>,
 }
 
-/// A stable last-use ordering for one resume picker. Only stat hints are read
-/// when it is created; manifests and journals are opened a page at a time.
+/// A stable last-use ordering for one resume picker. Published timestamps are
+/// overlaid with pending writes; only page candidates need journal validation.
 pub struct ResumeListing {
     candidates: std::vec::IntoIter<SessionId>,
 }
@@ -869,11 +867,11 @@ impl ResumeListing {
             if Some(id) == exclude {
                 continue;
             }
-            let Ok(Some(manifest)) = store.read_manifest(&id) else {
+            let Ok(Some(manifest)) = store.read_catalogue_manifest(&id) else {
                 continue;
             };
-            if manifest.meta.id != id
-                || workspace.is_some_and(|root| manifest.meta.workspace_root != root)
+            if manifest.id != id
+                || workspace.is_some_and(|root| manifest.workspace_root != root)
                 || manifest.deleted
             {
                 continue;
@@ -892,7 +890,7 @@ impl ResumeListing {
             }
             let mut meta = meta_from_log_facts(id, &facts);
             if meta.model.is_none() {
-                meta.model = manifest.meta.model;
+                meta.model = manifest.model;
             }
             if keep(&meta) {
                 page.push(meta);
@@ -974,6 +972,33 @@ impl JsonlStore {
     /// Resume uses log last-write time as last use, with descending ID ties.
     /// This deliberately differs from the authoritative updated order of `list_readable`.
     pub fn resume_listing(&self) -> Result<ResumeListing, StoreError> {
+        self.resume_candidates(None, None)
+    }
+
+    pub fn resume_candidates(
+        &self,
+        workspace: Option<&std::path::Path>,
+        matching: Option<&HashSet<SessionId>>,
+    ) -> Result<ResumeListing, StoreError> {
+        if let Some(ids) = matching {
+            let mut ranked: Vec<_> = ids
+                .iter()
+                .filter_map(|id| Some((self.log_revision(id).ok()??.modified, *id)))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.cmp(a));
+            return Ok(ResumeListing {
+                candidates: ranked
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            });
+        }
+        if let Some(ids) = self.resume_order(workspace) {
+            return Ok(ResumeListing {
+                candidates: ids.into_iter(),
+            });
+        }
         let mut candidates = Vec::new();
         for dir in self.io.list_dirs(&self.root)? {
             let Some(id) = dir
@@ -1033,7 +1058,7 @@ impl JsonlStore {
 
     /// Conversational search is a derived cache beside the authoritative logs.
     pub fn history(self: &Arc<Self>) -> super::HistoryIndex {
-        super::HistoryIndex::new(self.root.join("history.sqlite"), Arc::clone(self))
+        super::HistoryIndex::new(self.root.join("search.sqlite"), Arc::clone(self))
     }
 
     /// The directory holding this store's session journals.
@@ -1762,9 +1787,32 @@ impl JsonlStore {
             }
             _ => (metadata, true),
         };
+        // Goal state follows its inherited allowance in the canonical seed.
+        // Validate its identity before removing it from the descriptive suffix.
+        let (metadata, valid_goal_transition) = match metadata.last() {
+            Some(transition) if matches!(transition.kind, EventKind::GoalTransitioned { .. }) => {
+                let valid = match (metadata.iter().rev().nth(1), &transition.kind) {
+                    (Some(allowance), EventKind::GoalTransitioned { id, transition }) => {
+                        matches!(&allowance.kind, EventKind::GoalAllowanceInherited { id: inherited, .. } if id == inherited)
+                            && match transition {
+                                ego_core::goal::GoalTransition::Waiting { .. } => true,
+                                ego_core::goal::GoalTransition::Blocked { .. }
+                                | ego_core::goal::GoalTransition::Cancelled {
+                                    cancelled_by: ego_core::goal::GoalOwner::Operator,
+                                } => matches!(seed.lineage(), SessionLineage::Compaction { .. }),
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                };
+                (&metadata[..metadata.len() - 1], valid)
+            }
+            _ => (metadata, true),
+        };
         let valid_shape = valid_selection
             && valid_context
             && valid_plan
+            && valid_goal_transition
             && match metadata {
                 [] => true,
                 [only] => is_title(only) || is_goal(only),
@@ -1838,6 +1886,7 @@ impl JsonlStore {
             log.push(b'\n');
         }
 
+        self.invalidate_history(id);
         let publication = match self.io.replace_atomic_publication(&log_path, &log) {
             Ok(publication) => publication,
             Err(error) => {
@@ -2115,6 +2164,7 @@ impl JsonlStore {
                 dropped_lines = repair.dropped_lines,
                 "repairing a torn session log tail"
             );
+            self.invalidate_history(id);
             self.io.truncate(&log_path, valid_len as u64)?;
         }
 
@@ -2269,6 +2319,7 @@ impl JsonlStore {
             ev.kind,
             EventKind::TurnCompleted { .. }
                 | EventKind::CompactionSeeded { .. }
+                | EventKind::ContextCompacted { .. }
                 | EventKind::Compacted { .. }
         );
         let is_pause_event = matches!(
@@ -2631,6 +2682,7 @@ impl JsonlStore {
             diagnostic: error.to_string(),
         })?;
 
+        self.invalidate_history(id);
         let publication = if !is_new_session {
             if let Err(error) = self.io.append_line(&log_path, &line) {
                 if let Some(cursor) = cursor {
@@ -2787,6 +2839,7 @@ impl JsonlStore {
         };
         let entry = SessionEntry::Event(ev.clone());
         let record_line = encode_record(position, &entry)?;
+        self.invalidate_history(id);
         let header = is_new_session.then(|| Header::new(*id, ev.env.ts, self.workspace.clone()));
         let header_line = header.as_ref().map(encode_header);
         let is_root_authority = matches!(
@@ -2841,7 +2894,10 @@ impl JsonlStore {
         let mut next = position;
         cursor.next = Some(next.next());
 
-        let is_turn_boundary = matches!(ev.kind, EventKind::TurnCompleted { .. });
+        let is_turn_boundary = matches!(
+            ev.kind,
+            EventKind::TurnCompleted { .. } | EventKind::ContextCompacted { .. }
+        );
         let is_execution_observation = matches!(ev.kind, EventKind::ExecutionObserved { .. });
         let is_execution_measurement = matches!(ev.kind, EventKind::ExecutionMeasured { .. });
         let is_hook_admission = matches!(ev.kind, EventKind::HookCatalogueAdmitted { .. });
@@ -2972,6 +3028,7 @@ impl JsonlStore {
         )?);
         image.push(b'\n');
 
+        self.invalidate_history(session);
         match self.io.replace_atomic_publication(log_path, &image)? {
             AtomicReplacePublication::PublishedDurably => {
                 if let Err(error) =
@@ -3159,6 +3216,7 @@ impl JsonlStore {
         if cursor.log.is_none() {
             cursor.log = self.io.open_session_log(&path)?;
         }
+        self.invalidate_history(session);
         match cursor.log.as_mut() {
             Some(log) => log.append_line(&line)?,
             None => self.io.append_line(&path, &line)?,
@@ -3253,6 +3311,7 @@ impl JsonlStore {
             record_seq,
             &SessionEntry::RunTransaction(transaction.clone()),
         )?;
+        self.invalidate_history(session);
         self.io.append_line(&log_path, &line)?;
         let mut published = bytes;
         published.extend_from_slice(&line);
@@ -3766,6 +3825,7 @@ impl JsonlStore {
             }
             let position = self.next_physical_position(&path, session)?;
             let line = encode_record(position, &entry)?;
+            self.invalidate_history(session);
             self.io.append_line(&path, &line)?;
             if let Some(cursor) = cursor {
                 cursor.record_appended(position, &line, entry);
@@ -4059,6 +4119,7 @@ impl JsonlStore {
             header.profiles = profiles;
             let mut image = encode_header(&header);
             image.push(b'\n');
+            self.invalidate_history(&id);
             let publication = self.io.replace_atomic_publication(&log_path, &image)?;
             let manifest_diagnostic = self
                 .rebuild_manifest_from_log(&id, &image, Some(created))
@@ -4145,6 +4206,7 @@ impl JsonlStore {
                 &SessionEntry::Event(event),
             )?);
             image.push(b'\n');
+            self.invalidate_history(&id);
             let publication = self.io.replace_atomic_publication(&log_path, &image)?;
             let manifest_diagnostic =
                 self.rebuild_manifest_from_log(&id, &image, None)
@@ -4205,6 +4267,7 @@ impl SessionLifecycleStore for JsonlStore {
     }
 
     fn quarantine(&self, id: SessionId) -> Result<(), StoreError> {
+        self.invalidate_history(&id);
         Ok(self.io.replace_atomic(&self.quarantine_path(&id), b"")?)
     }
 
@@ -4612,132 +4675,43 @@ fn decode_entry_lines(
 }
 
 impl CompactionTargetPort for JsonlStore {
-    fn inspect(
+    fn applied(
         &self,
-        target: SessionId,
-    ) -> Result<CompactionTargetInspection, CompactionTargetError> {
-        let log_path = self.log_path(&target);
-        if !self
-            .io
-            .exists(&log_path)
-            .map_err(StoreError::Io)
-            .map_err(compaction_target_error)?
-        {
-            return Ok(CompactionTargetInspection::Missing);
-        }
-        self.with_events_lock(&target, ProjectionInvalidation::Discard, || {
-            self.inspect_compaction_target_locked(&target)
-        })
-        .map_err(compaction_target_error)
-    }
-
-    fn publish(&self, target: SessionId, seed: &TargetSeed) -> TargetPublication {
-        self.publish_target(&target, seed)
-    }
-
-    fn confirm(
-        &self,
-        target: SessionId,
-        expected: CompactionTargetFacts,
-    ) -> Result<TargetPublication, CompactionTargetError> {
-        self.with_events_lock(&target, ProjectionInvalidation::Discard, || {
-            let actual = self.inspect_compaction_target_locked(&target)?;
-            if actual != CompactionTargetInspection::Compaction(expected) {
-                return Err(invalid_log(
-                    "the deterministic compaction target has different authoritative facts",
-                ));
+        source: SessionId,
+        request: ego_core::run::RequestId,
+    ) -> Result<Option<CompactionTargetFacts>, CompactionTargetError> {
+        self.with_events_lock(&source, ProjectionInvalidation::Retain, || {
+            let Some(bytes) = self.io.read(&self.log_path(&source))? else {
+                return Ok(None);
+            };
+            let entries = decode_session_entries(&source, &bytes)
+                .map_err(|error| invalid_log(error.to_string()))?;
+            for entry in entries {
+                if let SessionEntry::Event(DomainEvent {
+                    kind:
+                        EventKind::ContextCompacted {
+                            request_id,
+                            source_seq,
+                            prompt_revision,
+                            ..
+                        },
+                    ..
+                }) = entry
+                    && request_id == request
+                {
+                    // A complete record can remain readable after append's sync failed.
+                    // Confirm durability under the same lock before issuing a receipt.
+                    self.io.fsync(&self.log_path(&source))?;
+                    return Ok(Some(CompactionTargetFacts {
+                        source,
+                        source_seq,
+                        prompt_revision,
+                    }));
+                }
             }
-
-            let log_path = self.log_path(&target);
-            let bytes = self
-                .io
-                .read(&log_path)?
-                .ok_or_else(|| invalid_log("the deterministic compaction target is missing"))?;
-            let manifest_diagnostic = self
-                .rebuild_manifest_from_log(&target, &bytes, None)
-                .err()
-                .map(|error| format!("manifest cache update failed: {error}"));
-
-            let barrier_diagnostic = self
-                .io
-                .fsync(&log_path)
-                .and_then(|()| {
-                    let parent = log_path.parent().ok_or_else(|| {
-                        std::io::Error::other("the compaction target log has no parent directory")
-                    })?;
-                    self.io.fsync(parent)
-                })
-                .err()
-                .map(|error| error.to_string());
-
-            Ok(match barrier_diagnostic {
-                Some(barrier) => TargetPublication::PublishedDurabilityUncertain {
-                    diagnostic: match manifest_diagnostic {
-                        Some(manifest) => format!("{barrier}; {manifest}"),
-                        None => barrier,
-                    },
-                },
-                None => TargetPublication::PublishedDurably {
-                    diagnostic: manifest_diagnostic,
-                },
-            })
+            Ok(None)
         })
         .map_err(compaction_target_error)
-    }
-}
-
-impl JsonlStore {
-    fn inspect_compaction_target_locked(
-        &self,
-        target: &SessionId,
-    ) -> Result<CompactionTargetInspection, StoreError> {
-        let log_path = self.log_path(target);
-        let Some(bytes) = self.io.read(&log_path)? else {
-            return Ok(CompactionTargetInspection::Missing);
-        };
-        if !bytes.ends_with(b"\n") {
-            return Err(invalid_log(
-                "the deterministic compaction target has an unterminated log tail",
-            ));
-        }
-
-        let entries = decode_session_entries(target, &bytes).map_err(|error| {
-            invalid_log(format!(
-                "the deterministic compaction target could not be decoded: {error}"
-            ))
-        })?;
-        let Some(SessionEntry::Event(first_event)) = entries.first() else {
-            return Ok(CompactionTargetInspection::Occupied);
-        };
-
-        let mut first = Seq::ZERO;
-        first.next();
-        let EventKind::CompactionSeeded {
-            source,
-            source_seq,
-            prompt_revision,
-            ..
-        } = &first_event.kind
-        else {
-            return Ok(CompactionTargetInspection::Occupied);
-        };
-        if first_event.env.seq != first
-            || first_event.env.item.is_none()
-            || first_event.env.parent.is_some()
-            || first_event.env.producer != Producer::Main
-        {
-            return Err(invalid_log(
-                "the deterministic compaction target has a non-canonical sequence-1 seed",
-            ));
-        }
-
-        Ok(CompactionTargetInspection::Compaction(
-            CompactionTargetFacts {
-                source: *source,
-                source_seq: *source_seq,
-                prompt_revision: *prompt_revision,
-            },
-        ))
     }
 }
 

@@ -33,6 +33,14 @@
 # GPT-6.2 Astra/Sol API and subscription availability checked 2026-11-19:
 # https://openai.com/index/introducing-gpt-6-2-astra-sol/
 # https://developers.openai.com/api/docs/models
+# Display names: each generated row carries the `name` models.dev publishes for it
+# (snapshot field `name`, read 2026-12-12 into the existing pinned rows by id; rows the
+# snapshot has no name for stay unnamed and the picker shows their id). `stated` rows
+# give `name` from the vendor page.
+# GPT-6.3 Astra (2026-12-11): the API model page lists gpt-6.3-astra with the same
+# efforts and 1.05M context; the Fast guides name it, with no Ultrafast. Its snapshot
+# row was added alone from models.dev revision 684c6c62 (release_date 2026-12-11; the
+# snapshot `overlay`, read 2026-12-12) pending a full refresh.
 # Supported efforts are low/medium/high/xhigh/max; neither accepts off.
 # No published backend default was established, so neither default is invented.
 # Wire facts read 2026-09-26 from https://developers.openai.com/api/docs/models,
@@ -105,12 +113,19 @@ context_override = 272000
 # gpt-6-sol, gpt-6.1-sol and every other listed model `use_responses_lite = true`.
 # Recorded vendor-client sessions agree: 10,747 gpt-6.1-sol responses, none with
 # more than one call. Provider overview: docs/guides/providers.md.
+# `cache = "short"`: the backend caches prompt prefixes without a caller-controlled
+# retention, as on the API row. The vendor's own client sends a session-derived
+# `prompt_cache_key` by default (openai/codex 9596d6e4, read 2026-12-13,
+# codex-rs/core/src/thread_manager.rs:409-419 and client.rs:837-841), and
+# subscription responses report `input_tokens_details.cached_tokens`. With `none`
+# the implicit default (story 1471-84be) dropped the key and the session routing
+# headers from every request (story 1482-3fa2).
 [provider.openai-codex.wire]
 supports_parallel_tool_calls = false
 reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "openai-codex-responses"
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 # Image input: OpenAI model pages and Codex's InputImage protocol, checked
@@ -299,7 +314,8 @@ supports_parallel_tool_calls = false
 reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "xai-responses"
 cancel = "cooperative"
-cache = "none"
+# Responses routes by prompt_cache_key; the provider controls retention.
+cache = "short"
 transport = "sse"
 
 # ---------------------------------------------------------------------------
@@ -317,7 +333,8 @@ floor = "2026-06-01"
 supports_parallel_tool_calls = false
 reasoning_carryover = "unsupported"
 cancel = "cooperative"
-cache = "none"
+# The Messages mapping supports five-minute cache markers only.
+cache = "short"
 transport = "sse"
 
 # ---------------------------------------------------------------------------
@@ -363,6 +380,7 @@ transport = "sse"
 # text/image input, text output and these limits, but no reasoning-effort set or
 # parallel-call guarantee. Image admission uses the OpenAI vision guide above.
 [stated."openai/chat-latest"]
+name = "Chat Latest"
 source = "https://developers.openai.com/api/docs/models/chat-latest"
 read = "2026-10-15"
 # Responses probe 2026-10-15: POST https://api.openai.com/v1/responses with

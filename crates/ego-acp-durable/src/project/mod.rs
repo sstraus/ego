@@ -208,7 +208,6 @@
 
 use agent_client_protocol_schema::{IndexMap, v1, v2};
 use ego_core::cost::Money;
-use ego_core::event::domain::ExitReason;
 use ego_core::event::id::ItemId;
 use ego_core::generator::capabilities::ModelCapabilities;
 use ego_core::public::{ItemKind, PublicEvent};
@@ -237,8 +236,8 @@ mod v2_tool;
 pub use child::*;
 pub use notice::*;
 pub(crate) use tool::*;
-pub(crate) use turn_failure::failure_kind;
-pub use turn_failure::turn_failure_kind;
+pub use turn_failure::{TurnExit, turn_failure_kind};
+pub(crate) use turn_failure::{failure_data, failure_kind};
 pub use usage::*;
 pub use user_message::*;
 pub use v1_projection::*;

@@ -51,6 +51,7 @@ mod builtin_schema;
 mod catalogue;
 mod chat_reasoning_resume;
 mod checkpoints_switch;
+mod collapsed_one_call;
 mod collapsed_schema_text;
 mod command_review;
 mod compact_command;

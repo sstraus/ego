@@ -1,13 +1,13 @@
 # CLI help from a verified binary
 
-Captured from `ego 0.4.14` on 2026-11-19. Binary SHA-256: `e144c6c1ebe03f1bf47ad7786f5ecafe973cf4ecabb86da8d5207b813de3f1bf`.
+Captured from `ego 0.5.2` on 2026-12-11. Binary SHA-256: `92560e794e4a2d9b096ad8b8c65d2608dc3c0378a8830b2b5817c6d14211e911`.
 
-This is a dated help-only snapshot, not a separate command specification. The [generated reference](cli.md) follows the source parser. For your installed binary, use `ego COMMAND SUBCOMMAND --help`. The historical `ego auth migrate` shown below has since been removed; see [multiple accounts](../guides/providers.md#multiple-accounts) for current login and recovery.
+This is a dated help-only snapshot, not a separate command specification. The [generated reference](cli.md) follows the source parser. For your installed binary, use `ego COMMAND SUBCOMMAND --help`.
 
 ## `ego --help`
 
 ```text
-ego 0.4.14 — an agent you run from a terminal.
+ego 0.5.2 — an agent you run from a terminal.
 
 Usage:
   ego [OPTIONS] [PROMPT]
@@ -43,6 +43,8 @@ Commands:
   worktree       Inspect or safely remove a retained local worktree
   build-recipes  Inspect or delete learned build-output recipes
 
+      --input-format <INPUT_FORMAT>
+          Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session [possible values: jsonl]
       --worktree <BRANCH>
           Create a retained managed worktree on this explicitly approved new branch
   -f, --file <FILE>
@@ -83,6 +85,8 @@ Commands:
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
       --deny <RULE>
@@ -177,6 +181,8 @@ Arguments:
   [PROMPT]  The prompt. `-` reads it from stdin
 
 Options:
+      --input-format <INPUT_FORMAT>
+          Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session [possible values: jsonl]
       --worktree <BRANCH>
           Create a retained managed worktree on this explicitly approved new branch
   -f, --file <FILE>
@@ -217,6 +223,8 @@ Options:
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
       --deny <RULE>
@@ -313,12 +321,18 @@ Options:
           Accept the authority change shown for this resume, without a question. Applies to this resume only
       --title <TITLE>
           Resume the session of this workspace whose title is exactly TITLE
+      --rank <N>
+          Select the Nth session in this workspace's `ego ls` order (1 = first)
       --queue
           Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout
+      --fork
+          Fork this session and run the prompt in the fork. A busy source forks at the last successful turn
       --name <NAME>
           Read or change the session title without starting a turn: show, set=TEXT, clear
       --goal-operation <GOAL_OPERATION>
           Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON
+      --input-format <INPUT_FORMAT>
+          Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session [possible values: jsonl]
   -f, --file <FILE>
           Read the instruction and its invocation configuration from an agent file
       --var <KEY=VALUE>
@@ -357,6 +371,8 @@ Options:
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
       --deny <RULE>
@@ -455,12 +471,18 @@ Options:
           Accept the authority change shown for this resume, without a question. Applies to this resume only
       --title <TITLE>
           Resume the session of this workspace whose title is exactly TITLE
+      --rank <N>
+          Select the Nth session in this workspace's `ego ls` order (1 = first)
       --queue
           Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout
+      --fork
+          Fork this session and run the prompt in the fork. A busy source forks at the last successful turn
       --name <NAME>
           Read or change the session title without starting a turn: show, set=TEXT, clear
       --goal-operation <GOAL_OPERATION>
           Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON
+      --input-format <INPUT_FORMAT>
+          Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session [possible values: jsonl]
   -f, --file <FILE>
           Read the instruction and its invocation configuration from an agent file
       --var <KEY=VALUE>
@@ -499,6 +521,8 @@ Options:
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
       --deny <RULE>
@@ -711,9 +735,13 @@ Options:
 ## `ego models --help`
 
 ```text
-List the shared model catalogue.
+List models and manage their usage notes.
 
 Usage: ego models [OPTIONS]
+       ego models <COMMAND>
+
+Commands:
+  set-purpose  Set when to use a model
 
 Options:
       --account <N>          Select an account by its stable number within the provider
@@ -721,6 +749,21 @@ Options:
       --refresh              Refresh the selected discoverable provider slices
       --json                 Emit the exact versioned snapshot object
   -h, --help                 Print help
+```
+
+## `ego models set-purpose --help`
+
+```text
+Set when to use a model
+
+Usage: ego models set-purpose <MODEL> <TEXT>
+
+Arguments:
+  <MODEL>  Full provider/model ID
+  <TEXT>   Usage guidance. Pass an empty string to clear the purpose
+
+Options:
+  -h, --help  Print help
 ```
 
 ## `ego hooks --help`
@@ -836,57 +879,86 @@ Options:
 ## `ego acp --help`
 
 ```text
-Serve the Agent Client Protocol on stdio or an endpoint.
+The parsed command line of `ego acp`.
+
+With no `listen`, `ego acp`'s stdout **is** the JSON-RPC stream, so there is no `--output` to choose. Naming `listen` opts into the shared inbound endpoint and its finite process-owned limits.
+
+`sandbox` is a ceiling and not a default. A connected host picks its own confinement per session and can only pick something at least this strong (`docs/guides/permissions.md`). `None` means the operator named none, and the resolved configuration stands.
 
 Usage: ego acp [OPTIONS]
 
 Options:
       --session-dir <SESSION_DIR>
           Override the store location
+
   -C <DIR>
           Run as if started in DIR
+
       --sandbox <SANDBOX>
           The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included
+
       --read-only-dir <DIR>
           Grant reads of one existing canonical absolute upload directory
+
       --system <SYSTEM>
           Replace the system prompt. `@file` reads it from a file
+
       --bare
           No ambient discovery, even in a trusted workspace
+
       --append-system <APPEND_SYSTEM>
           Append to the system prompt. `@file` reads it from a file
+
       --output-style <NAME>
           Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md
+
       --instructions <INSTRUCTIONS>
           Use this instruction file instead of discovering one
+
       --tools <TOOLS>
           Restrict the builtin tools to this comma-separated list
+
       --no-tools
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
+
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
+
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
+
       --deny <RULE>
           Deny rule, e.g. 'write(**)'. Repeatable
+
       --profile <PROFILE>
           Layer [profile.NAME] from config
+
       --exclusive-read-only
           Serve an unattended read-only session that no configuration layer or host request can widen: no tools, hooks, skills, commands or MCP servers, and an environment cleared to an allow-list
+
       --env-allow <NAME>
           Keep this environment variable under --exclusive-read-only. Repeatable
+
       --listen <LISTEN>
           Serve on a socket path or address instead of stdio
+
       --allow-public-bind
           Serve on an address reachable from outside this machine
+
       --max-connections <MAX_CONNECTIONS>
           Maximum simultaneous listener connections (runtime default: 32)
+
       --connection-lifetime <CONNECTION_LIFETIME>
           Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h)
+
       --max-ingress-bytes <MAX_INGRESS_BYTES>
           Maximum cumulative bytes read from one listener connection (runtime default: 134217728 bytes)
+
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `ego a2a --help`
@@ -925,28 +997,12 @@ Manage provider credentials.
 Usage: ego auth [OPTIONS] <COMMAND>
 
 Commands:
-  migrate  Explicitly move one legacy credential to an existing named connection
-  usage    Read subscription quota without generating a model response
-  login    Authenticate and store a provider credential
-  logout   Remove a stored provider credential
-  remove   Delete a saved account and its local credential without reusing its number
-  status   Show credential type and expiry, never token values
-  help     Print this message or the help of the given subcommand(s)
-
-Options:
-      --account <N>  Select an account by its stable number within the provider
-  -h, --help         Print help
-```
-
-## `ego auth migrate --help`
-
-```text
-Explicitly move one legacy credential to an existing named connection
-
-Usage: ego auth migrate [OPTIONS] <PROVIDER>
-
-Arguments:
-  <PROVIDER>  Legacy provider route whose stored credential is moved
+  usage   Read subscription quota without generating a model response
+  login   Authenticate and store a provider credential
+  logout  Remove a stored provider credential
+  remove  Delete a saved account and its local credential without reusing its number
+  status  Show credential type and expiry, never token values
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --account <N>  Select an account by its stable number within the provider
@@ -1041,11 +1097,12 @@ Manage configured MCP servers.
 Usage: ego mcp <COMMAND>
 
 Commands:
-  add     Add or replace one complete server entry
-  rm      Remove, mask, or reveal one configured server entry
-  ls      List configured and admitted MCP state
-  login   Authorize a public OAuth client with an explicit registration strategy
-  reload  Reconcile every configured server, or one named server
+  add            Add or replace one complete server entry
+  rm             Remove, mask, or reveal one configured server entry
+  ls             List configured and admitted MCP state
+  login          Authorize a public OAuth client with an explicit registration strategy
+  reload         Reconcile every configured server, or one named server
+  revoke-skills  Withdraw remote skill consents for a server, or for one of its skills
 
 Options:
   -h, --help  Print help
@@ -1056,8 +1113,8 @@ Options:
 ```text
 Add or replace one complete server entry
 
-Usage: ego mcp add <NAME> --stdio [--cwd <DIR>] [--inherit-env <NAME>]... -- <COMMAND> [ARG]...
-       ego mcp add <NAME> --http <URL> [--profile <current|legacy-sse>] [--auth <none|oauth>] [--allow-insecure-loopback] [--oauth-host <URL>]...
+Usage: ego mcp add <NAME> --stdio [--cwd <DIR>] [--inherit-env <NAME>]... [--skills] -- <COMMAND> [ARG]...
+       ego mcp add <NAME> --http <URL> [--profile <current|legacy-sse>] [--auth <none|oauth>] [--allow-insecure-loopback] [--oauth-host <URL>]... [--skills]
 
 Arguments:
   <NAME>  Name of the server to configure
@@ -1071,6 +1128,7 @@ Options:
       --auth <AUTH>              HTTP authentication mode [possible values: none, oauth]
       --allow-insecure-loopback  Consent to plaintext HTTP for this server on loopback or the owner network
       --oauth-host <URL>         Extra OAuth origin that may host this server's authorization, token or registration endpoint when it differs from the issuer's. Repeatable
+      --skills                   Discover and offer this server's remote skills (SEP-2640). Loading one still asks for consent bound to its exact version
   -h, --help                     Print help
 ```
 
@@ -1134,6 +1192,21 @@ Arguments:
 
 Options:
   -h, --help  Print help
+```
+
+## `ego mcp revoke-skills --help`
+
+```text
+Withdraw remote skill consents for a server, or for one of its skills
+
+Usage: ego mcp revoke-skills [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Server whose remote skill consents are withdrawn
+
+Options:
+      --uri <URI>  Withdraw only the consent for this SKILL.md URI
+  -h, --help       Print help
 ```
 
 ## `ego config --help`
@@ -1615,12 +1688,18 @@ Options:
           Accept the authority change shown for this resume, without a question. Applies to this resume only
       --title <TITLE>
           Resume the session of this workspace whose title is exactly TITLE
+      --rank <N>
+          Select the Nth session in this workspace's `ego ls` order (1 = first)
       --queue
           Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout
+      --fork
+          Fork this session and run the prompt in the fork. A busy source forks at the last successful turn
       --name <NAME>
           Read or change the session title without starting a turn: show, set=TEXT, clear
       --goal-operation <GOAL_OPERATION>
           Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON
+      --input-format <INPUT_FORMAT>
+          Read UTF-8 JSON lines {"prompt":"..."} from stdin; run each turn in the same headless session [possible values: jsonl]
   -f, --file <FILE>
           Read the instruction and its invocation configuration from an agent file
       --var <KEY=VALUE>
@@ -1659,6 +1738,8 @@ Options:
           Offer no builtin tools; run/resume also disable MCP. ACP still permits host-admitted MCP tools
       --no-hooks
           Run with every hook off for this invocation; configuration is unchanged
+      --no-skill-safety-check
+          Skip the skill safety review for this launch without changing permissions
       --allow <RULE>
           Allow rule, e.g. 'read(src/**)'. Repeatable
       --deny <RULE>

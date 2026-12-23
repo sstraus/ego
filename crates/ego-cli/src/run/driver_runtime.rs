@@ -327,18 +327,17 @@ enum EpochTransition<'store> {
         cleared_source: Option<SessionId>,
     },
     New {
-        target: ActiveSession<'store>,
+        target: Box<ActiveSession<'store>>,
         replay: bool,
         cleared_source: Option<SessionId>,
     },
     Fork {
-        target: ActiveSession<'store>,
+        target: Box<ActiveSession<'store>>,
         publication: ego_core::session::TargetPublication,
         diagnostic: Option<String>,
         projected: Option<PublicEvent>,
     },
     Compact {
-        target: ActiveSession<'store>,
         publication: ego_core::session::TargetPublication,
         diagnostic: Option<String>,
         runtime: Option<CompactionRuntime>,
@@ -473,7 +472,6 @@ async fn drive_headless_execution<S: EventSink>(
         confinement,
         effective,
         child_root,
-        context: run_context,
         policy_source,
         invocation,
         run_id,
@@ -537,27 +535,7 @@ async fn drive_headless_execution<S: EventSink>(
             &mut active,
             input,
             &turns,
-            jsonl_store.as_ref(),
-            &clock,
-            (evidence.as_ref(), &run_context),
             sink,
-            |session| PublicEvent::SessionStarted {
-                v: PUBLIC_EVENT_VERSION,
-                session,
-                capabilities: capabilities(
-                    &registry,
-                    config.system.is_some(),
-                    compiled.is_some(),
-                    no_hooks,
-                ),
-                mcp_errors: mcp_errors.to_vec(),
-                hook_errors: Vec::new(),
-                instructions: config
-                    .system
-                    .as_ref()
-                    .map(|prompt| prompt.sources.clone())
-                    .unwrap_or_default(),
-            },
             std::convert::identity,
             |active, input, segment_turns| {
                 // One session is one judge: its grants die with it.
@@ -1058,6 +1036,7 @@ async fn drive_interactive_execution<S: EventSink>(
             let mut root_grant_pending = false;
             let mut root_resume_turn = None;
             let mut sleeping = SleepingInput::default();
+            let mut notified_pause = None;
             let transition = if activation_failed {
                 EpochTransition::Exit
             } else {
@@ -1207,6 +1186,8 @@ async fn drive_interactive_execution<S: EventSink>(
                         automatic_compaction_failed = false;
                     }
                     let checkpoint_turn = matches!(asked, Some(InteractiveTurnInput::Checkpoint));
+                    let owned_wake = matches!(asked, Some(InteractiveTurnInput::OwnedWake));
+                    let before = (state.turns.len(), state.items.len());
                     let (exit, next_perimeter, readmission) = drive_interactive_turn_phase(
                         InteractiveTurnPhase {
                             root_transition: &root_transition,
@@ -1270,6 +1251,39 @@ async fn drive_interactive_execution<S: EventSink>(
                     )
                     .await?;
                     perimeter = next_perimeter;
+                    // Evidence-only wakes publish neither TurnStarted nor TurnCompleted.
+                    // Refresh the host from the journal, without inventing a turn.
+                    if owned_wake
+                        && state.turns.len() == before.0
+                        && !exit
+                        && matches!(last.termination, RunTermination::Done)
+                    {
+                        let notice = if state.items.len() > before.1
+                            && args.output == Output::Text
+                            && let Some(goal) = state.goal.as_ref().filter(|goal| {
+                                goal.state == ego_core::goal::GoalState::Active
+                                    && goal.check_stop.is_some()
+                                    && goal
+                                        .continuation_budget
+                                        .is_some_and(|limit| goal.continuation_turns >= limit)
+                            })
+                            && notified_pause != Some((goal.id, goal.continuation_turns))
+                        {
+                            notified_pause = Some((goal.id, goal.continuation_turns));
+                            let message = if goal.owner == ego_core::goal::GoalOwner::Automated {
+                                "Background results queued. Goal turn limit reached. Use /goal resume, then send a prompt to review them."
+                            } else {
+                                "Background results queued. Goal turn limit reached. Send a prompt to review them."
+                            };
+                            diagnostics.note(message);
+                            Some(message)
+                        } else {
+                            None
+                        };
+                        if let Some(status) = &status {
+                            status.seat.refresh_owned_activity(&state, notice);
+                        }
+                    }
                     // As headless: a successor compacts again only when it is
                     // cut. One that finishes above the threshold waits for input.
                     if checkpoint_turn
@@ -1517,7 +1531,7 @@ impl SleepingInput {
 
 async fn settle_epoch_effects(
     transition: &EpochTransition<'_>,
-    source_state: &SessionState,
+    _source_state: &SessionState,
     evidence: &SessionEvidenceStore,
     mcp_task_ledger: Option<&ego_core::mcp::McpTaskLedger>,
     session_hook_ports: Arc<RunEffectPorts>,
@@ -1527,7 +1541,9 @@ async fn settle_epoch_effects(
     if let Some(port) = mcp_task_ledger
         && !matches!(
             transition,
-            EpochTransition::RevokeRoot { .. } | EpochTransition::GrantRoot { .. }
+            EpochTransition::RevokeRoot { .. }
+                | EpochTransition::GrantRoot { .. }
+                | EpochTransition::Compact { .. }
         )
     {
         let fs = OsFs;
@@ -1541,14 +1557,8 @@ async fn settle_epoch_effects(
         );
         port.cancel_all(effects).await;
     }
-    // A compaction seeds the successor with the source's
-    // unsettled execs; their live processes stay with it.
-    if matches!(transition, EpochTransition::Compact { .. })
-        && source_state
-            .unsettled_detached_execs()
-            .iter()
-            .any(|id| !source_state.stopped_background_execs.contains(id))
-    {
+    // Context replacement keeps every session-owned process and transport.
+    if matches!(transition, EpochTransition::Compact { .. }) {
         Some(session_hook_ports)
     } else {
         None
@@ -1589,7 +1599,7 @@ fn activate_session_transition<'store>(
             active,
             source_state,
             session_end,
-            target,
+            *target,
             (evidence, run_context, diagnostics),
         )
         .map(|()| EpochStart::New {
@@ -1605,11 +1615,10 @@ fn activate_session_transition<'store>(
             active,
             source_state,
             session_end,
-            (target, publication, diagnostic, projected),
+            (*target, publication, diagnostic, projected),
             (evidence, run_context, diagnostics),
         ),
         EpochTransition::Compact {
-            target,
             publication,
             diagnostic,
             runtime,
@@ -1618,7 +1627,7 @@ fn activate_session_transition<'store>(
             active,
             source_state,
             session_end,
-            (target, publication, diagnostic, runtime, request),
+            (publication, diagnostic, runtime, request),
             CompactionActivation {
                 evidence,
                 run_context,
@@ -1888,11 +1897,7 @@ fn next_interactive_command(
     // As in a headless run: a successor that overflows before it measured any
     // usage would compact the same checkpoint again, so it keeps the overflow.
     let recoverable = !automatic_compaction_failed
-        && (state.context.used_tokens.is_some()
-            || !matches!(
-                state.lineage,
-                Some(ego_core::session::SessionLineage::Compaction { .. })
-            ));
+        && (state.context.used_tokens.is_some() || state.context_checkpoint_seq().is_none());
     let pressure = recoverable
         && !compaction_pending
         && (model_compaction
@@ -2088,21 +2093,30 @@ fn image_inputs(draft: &repl::ImageDraft) -> Vec<attachment::AttachmentInput> {
         .collect()
 }
 
+fn render_usage_label(usage: Option<&ego_core::state::Usage>) -> String {
+    let Some(usage) = usage else {
+        return "usage not reported".to_owned();
+    };
+    let writes =
+        u128::from(usage.cache_write_tokens) + u128::from(usage.cache_write_extended_tokens);
+    let writes = if writes == 0 {
+        String::new()
+    } else {
+        format!(", {writes} cache writes")
+    };
+    format!(
+        "usage: {} uncached input, {} cached{writes}, {} output tokens",
+        usage.uncached_input_tokens, usage.cache_read_tokens, usage.output_tokens
+    )
+}
+
 /// The recap shown before the first prompt after an absence. It never enters
 /// the session history; the usage line states what it cost, and `/usage`
 /// counts it with the main model. A failure is shown and the prompt runs.
 fn render_recap(recap: Result<ego_core::turn::Recap, ego_core::turn::RecapFailure>) -> String {
     match recap {
         Ok(recap) => {
-            let usage = recap.usage().map_or_else(
-                || "usage not reported".to_owned(),
-                |usage| {
-                    format!(
-                        "usage: {} input, {} cached, {} output tokens",
-                        usage.uncached_input_tokens, usage.cache_read_tokens, usage.output_tokens
-                    )
-                },
-            );
+            let usage = render_usage_label(recap.usage());
             format!("While you were away — recap:\n{}\n({usage})", recap.text())
         }
         Err(error) => format!("recap unavailable: {error}"),
@@ -2122,15 +2136,7 @@ async fn answer_side_question(
 ) -> String {
     match port.ask(question, cancel).await {
         Ok(answer) => {
-            let usage = answer.usage().map_or_else(
-                || "usage not reported".to_owned(),
-                |usage| {
-                    format!(
-                        "usage: {} input, {} cached, {} output tokens",
-                        usage.uncached_input_tokens, usage.cache_read_tokens, usage.output_tokens
-                    )
-                },
-            );
+            let usage = render_usage_label(answer.usage());
             format!("side question: {question}\n{}\n({usage})", answer.text())
         }
         Err(error) => format!("side question failed: {error}"),
@@ -2367,14 +2373,17 @@ async fn select_session_transition<'store>(
     if let repl::HostCommand::History(query) = &command {
         let history = store.history();
         let query = query.clone();
-        let hits = match tokio::task::spawn_blocking(move || history.matches(&query)).await {
+        let result = match tokio::task::spawn_blocking(move || history.matches(&query)).await {
             Ok(Ok(hits)) => hits,
             result => {
                 diagnostics.note(&format!("history could not be searched: {result:?}"));
                 return None;
             }
         };
-        source.matching = Some(hits.into_iter().map(|hit| hit.id).collect());
+        if let Some(notice) = result.notice {
+            diagnostics.note(&notice);
+        }
+        source.matching = Some(result.hits.into_iter().map(|hit| hit.id).collect());
     }
     let meta = if let repl::HostCommand::Resume(Some(id)) = &command {
         let id = match id.parse() {
@@ -2499,7 +2508,7 @@ async fn new_session_transition<'store>(
         return None;
     }
     Some(EpochTransition::New {
-        target: target_owner,
+        target: Box::new(target_owner),
         replay: false,
         cleared_source,
     })
@@ -2597,24 +2606,19 @@ async fn fork_session_transition<'store>(
         };
     let diagnostic = publication.diagnostic().map(str::to_string);
     Some(EpochTransition::Fork {
-        target: target_owner,
+        target: Box::new(target_owner),
         publication,
         diagnostic,
         projected: project_public(prepared.seed().event()),
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "interactive input needs its admitted exec environment and turn controls"
-)]
 async fn drive_interactive_input<'session: 'turn, 'turn>(
     turns: &Turns<'_>,
     loop_: &mut TurnLoop<'session, 'turn>,
     resumed_turn: Option<RuntimeResume>,
     asked: Option<InteractiveTurnInput>,
     images: Vec<ImageRef>,
-    exec_environment: ego_core::permit::EnvPolicy,
     turn_cancel: &CancelToken,
     diagnostics: &dyn Diagnostics,
 ) -> Option<(RunTermination, Value)> {
@@ -2666,7 +2670,7 @@ async fn drive_interactive_input<'session: 'turn, 'turn>(
             ),
             Some(InteractiveTurnInput::Shell(command)) => Some(
                 turns
-                    .drive_user_shell(loop_, command, exec_environment, turn_cancel, diagnostics)
+                    .drive_user_shell(loop_, command, turn_cancel, diagnostics)
                     .await,
             ),
             Some(InteractiveTurnInput::Skill(operation)) => {
@@ -3157,6 +3161,7 @@ fn build_interactive_turn<'session: 'turn, 'turn>(
 }
 
 struct InteractiveCompaction<'a, 'session> {
+    request: RequestId,
     args: &'a Args,
     effective: &'a Effective,
     root: &'a Path,
@@ -3192,6 +3197,7 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
     input: InteractiveCompaction<'turn, 'session>,
 ) -> Result<PreparedCompaction, CompactionError> {
     let InteractiveCompaction {
+        request,
         args,
         effective,
         root,
@@ -3324,19 +3330,13 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
     )?
     .with_interactive_control(control);
     let prepared = compaction
-        .prepare_compaction(target_system.clone(), target_tools)
+        .compact_in_place(request, target_system.clone(), target_tools)
         .await;
     drop(compaction);
     *state = session_hooks.state.state();
     seat.refresh_queue(state);
-    if !state.unacknowledged_prompts().is_empty()
-        || state.pending_question().is_some()
-        || !state.live_attempts.is_empty()
-    {
-        return Err(CompactionError::Internal(
-            "compaction stopped before creating a new session because more work arrived".to_owned(),
-        ));
-    }
+    // New input remains queued on this session. A successful preparation has
+    // already committed its checkpoint and must not be reported as rolled back.
     let prepared = prepared?;
     *prepared_runtime
         .lock()
@@ -4044,6 +4044,7 @@ async fn dispatch_session_command<'session: 'a, 'a, 'store: 'session>(
             repl::HostCommand::SubmittedDraft { .. }
             | repl::HostCommand::AdmitPrompt { .. }
             | repl::HostCommand::Shell(_)
+            | repl::HostCommand::ShellCompleted(_)
             | repl::HostCommand::BackgroundExecSettled,
         ) => dispatch_session_input(input, line).await,
         repl::Line::HostCommand(
@@ -4106,8 +4107,12 @@ async fn dispatch_session_input<'session: 'a, 'a, 'store: 'session>(
             text,
             images: None,
         })),
-        repl::Line::HostCommand(repl::HostCommand::Shell(command)) => {
-            Ok(CommandOutcome::Input(InteractiveTurnInput::Shell(command)))
+        repl::Line::HostCommand(repl::HostCommand::ShellCompleted(receipt)) => {
+            Ok(CommandOutcome::Input(InteractiveTurnInput::Shell(receipt)))
+        }
+        repl::Line::HostCommand(repl::HostCommand::Shell(_)) => {
+            diagnostics.note("shell execution requires the native terminal owner");
+            Ok(CommandOutcome::Continue)
         }
         repl::Line::HostCommand(repl::HostCommand::SubmittedDraft { text, images }) => {
             Ok(CommandOutcome::Input(InteractiveTurnInput::Prompt {
@@ -4340,7 +4345,7 @@ async fn dispatch_session_resources<'session: 'a, 'a, 'store: 'session>(
             Ok(CommandOutcome::Continue)
         }
         repl::Line::HostCommand(repl::HostCommand::SideQuestion(_)) => {
-            diagnostics.note(SIDE_QUESTION_IDLE);
+            diagnostics.side_notice(SIDE_QUESTION_IDLE);
             Ok(CommandOutcome::Continue)
         }
         repl::Line::HostCommand(repl::HostCommand::Tasks(arguments)) => {
@@ -4780,6 +4785,15 @@ fn update_session_metadata<'store>(
         }
     };
     last.state = state.clone();
+    let starts_turn = updated && goal_prompt.is_some();
+    if let Some(status) = status.as_ref()
+        && !starts_turn
+    {
+        // No turn event follows an operator stop, achieve or block, so the
+        // host would keep a stopped goal's awaiting state until the next turn.
+        // A set or resume starts a turn, which reports busy without an idle gap.
+        status.seat.refresh_owned_activity(state, None);
+    }
     if let Some(status) = status.as_ref()
         && status.human
     {
@@ -4820,7 +4834,6 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
         session_hooks,
         root,
         cwd,
-        clock,
         config,
         automatic_compaction_failed,
         policy_source,
@@ -4887,6 +4900,7 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             session_hooks,
             request_id,
             prepare_interactive_compaction(InteractiveCompaction {
+                request: request_id,
                 args,
                 effective,
                 root,
@@ -4919,7 +4933,6 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             }),
         );
         let publication = publish_compaction(
-            *clock,
             jsonl_store.as_ref(),
             CompactionTransitionRequest {
                 request_id,
@@ -4961,31 +4974,6 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
             ));
         }
     };
-    let target = receipt.target;
-    let target_opened = match session::open_candidate(jsonl_store.as_ref(), &target, clock) {
-        Ok(opened) => Opened(Box::new(opened)),
-        Err(error) => {
-            return Ok(compaction_failure_outcome(
-                diagnostics,
-                format!("compaction target could not be opened: {error}"),
-            ));
-        }
-    };
-    let target_state = target_opened.state();
-    let target_owner = match ActiveSession::durable(
-        target_opened,
-        target_state,
-        EVIDENCE_CAP,
-        active.checkpoints(),
-    ) {
-        Ok(owner) => owner,
-        Err(error) => {
-            return Ok(compaction_failure_outcome(
-                diagnostics,
-                format!("compaction target evidence could not be opened: {error}"),
-            ));
-        }
-    };
     let diagnostic = receipt.publication.diagnostic().map(str::to_string);
     if matches!(
         &receipt.publication,
@@ -5020,7 +5008,6 @@ async fn compact_session_command<'session: 'a, 'a, 'store: 'session>(
     *checkpoint_pending = automatic_compaction == Some(AutomaticCompaction::Pressure);
     Ok(CommandOutcome::Transition(Box::new(
         EpochTransition::Compact {
-            target: target_owner,
             publication: receipt.publication,
             diagnostic,
             runtime,
@@ -5433,12 +5420,9 @@ struct CompactionActivation<'a> {
     config: &'a mut TurnConfig,
 }
 /// Make a published headless compaction target the active session.
-pub(super) fn activate_headless_successor<'store>(
-    active: &mut ActiveSession<'store>,
+pub(super) fn activate_headless_successor(
+    active: &ActiveSession<'_>,
     receipt: &ego_core::compact::CompactionReceipt,
-    store: &'store JsonlStore,
-    clock: &SystemClock,
-    admission: (&EvidenceAdmissionService, &Option<RunContextEvidence>),
 ) -> Result<(), RunTermination> {
     let failed = |message: String| RunTermination::Failed {
         message: format!(
@@ -5446,17 +5430,12 @@ pub(super) fn activate_headless_successor<'store>(
             receipt.target, receipt.target
         ),
     };
-    let opened = session::open_candidate(store, &receipt.target, clock)
-        .map_err(|error| failed(error.to_string()))?;
-    let opened = Opened(Box::new(opened));
-    let state = opened.state();
-    let target = ActiveSession::durable(opened, state, EVIDENCE_CAP, active.checkpoints())
-        .map_err(failed)?;
-    if !active.apply_publication(target, &receipt.publication) {
-        return Err(failed("the target was not published".to_owned()));
+    if receipt.target != active.id() {
+        return Err(failed(
+            "compaction must retain the active session identity".into(),
+        ));
     }
-    let (evidence, run_context) = admission;
-    admit_successor_context(evidence, active, run_context)
+    Ok(())
 }
 
 fn activate_compaction_transition<'store>(
@@ -5464,7 +5443,6 @@ fn activate_compaction_transition<'store>(
     source_state: SessionState,
     session_end: Result<(), RunTermination>,
     target: (
-        ActiveSession<'store>,
         ego_core::session::TargetPublication,
         Option<String>,
         Option<CompactionRuntime>,
@@ -5472,22 +5450,20 @@ fn activate_compaction_transition<'store>(
     ),
     input: CompactionActivation<'_>,
 ) -> Result<EpochStart, RunTermination> {
-    let (target, publication, diagnostic, runtime, request) = target;
+    let (publication, diagnostic, runtime, request) = target;
     let CompactionActivation {
-        evidence,
-        run_context,
         diagnostics,
         skills,
         registry,
         config,
+        ..
     } = input;
     active.replace_state(source_state);
-    if !active.apply_publication(target, &publication) {
+    if !publication.switch_target() {
         return Err(RunTermination::Failed {
-            message: "the published compaction target could not be activated".to_owned(),
+            message: "replacement context was not committed".into(),
         });
     }
-    admit_successor_context(evidence, active, run_context)?;
     if let Err(error) = session_end {
         diagnostics.note(&format!(
             "the compacted source session-end hook failed: {}",
@@ -5858,7 +5834,6 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
             resumed_turn,
             asked,
             images,
-            effective.exec_policy().expect("admitted environment"),
             &turn_cancel,
             diagnostics,
         );
@@ -5910,11 +5885,11 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                         match futures::future::select(driving.as_mut(), answer).await {
                             futures::future::Either::Left((result, answer)) => {
                                 side_cancel.cancel(CancelCause::User);
-                                diagnostics.note(&answer.await);
+                                diagnostics.side_notice(&answer.await);
                                 break result;
                             }
                             futures::future::Either::Right((note, _)) => {
-                                diagnostics.note(&note);
+                                diagnostics.side_notice(&note);
                                 continue;
                             }
                         }

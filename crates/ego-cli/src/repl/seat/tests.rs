@@ -1871,35 +1871,6 @@ fn long_prompt_echo_keeps_every_line_in_the_editor_receipt() {
     assert!(!receipt.contains("more lines"), "{receipt}");
 }
 
-// Catches: the prompt loses its emphasis on later lines or leaks it into the reply.
-#[test]
-fn submitted_prompt_styles_multiline_text_and_resets_before_reply() {
-    let status = SurfaceStatus {
-        permission_capabilities: crate::render::Capabilities {
-            depth: crate::render::Depth::Ansi16,
-            ..crate::render::Capabilities::plain()
-        },
-        ..SurfaceStatus::default()
-    };
-    let waiting = Waiting::new(Arc::new(Mutex::new(status)));
-    let rendered = waiting
-        .render_prompt_submission("first\nsecond", 80)
-        .unwrap();
-    let mut terminal = vt100::Parser::new(6, 80, 0);
-    terminal.process(format!("{}\r\nreply", rendered.replace('\n', "\r\n")).as_bytes());
-    let screen = terminal.screen();
-    assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(6));
-    assert!(screen.cell(0, 2).unwrap().bold());
-    assert!(screen.cell(1, 2).unwrap().bold());
-    assert!(!screen.cell(2, 0).unwrap().bold());
-    assert_eq!(screen.cell(2, 0).unwrap().fgcolor(), vt100::Color::Default);
-    let plain = Waiting::new(Arc::new(Mutex::new(SurfaceStatus::default())));
-    assert_eq!(
-        plain.render_prompt_submission("first\nsecond", 80).unwrap(),
-        "> first\n… second"
-    );
-}
-
 // Catches: prompt submission replaces the last tool call as /expand's target.
 #[test]
 fn prompt_echo_does_not_replace_tool_expansion() {

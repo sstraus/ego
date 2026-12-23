@@ -1,5 +1,19 @@
 # ego — Architecture
 
+## Compaction identity contract (2026-12-14)
+
+Compaction replaces provider context, not the conversation. Manual, automatic,
+headless and ACP compaction append one `ContextCompacted` fact to the same
+leased event log and retain the UUID, evidence CAS, cumulative accounting,
+authority and owned background work. Replay starts at the latest checkpoint;
+display and export retain the complete original transcript. Request identity is
+recorded in that event for idempotent retry, including after process restart.
+Only new conversations and explicit forks create a new UUID. Shipped v12+
+logs and existing successor sessions remain readable without rewriting them.
+Older successor-creation descriptions below apply only to those shipped logs;
+the current write contract is this section.
+
+
 Date: 2026-08-19; M5 contract freeze: 2026-09-03. Status: **ratified by
 Boss** after adversarial review
 and triage.
@@ -34,7 +48,7 @@ QuestionSettled | QuestionMemberSettled | PermissionRequested | PermissionAmende
 PermissionDecided | SessionRootGranted | PermanentRootGrantPending | PermanentRootGranted | RootRevoked | TaskProfileSelected | GenerationStarted | FallbackDecision | ExecutionObserved |
 ExecutionMeasured | JudgeResponse | SandboxResidualDecided | SandboxOwnerGranted | AttemptSettled |
 CostAnomaly | UsageUpdated | UsageCorrected | ContextWindowUpdated | ProviderLimitsObserved | TurnCompleted |
-PinsChanged | CompactionSeeded | Compacted | Forked | HookCatalogueAdmitted |
+PinsChanged | CompactionSeeded | ContextCompacted | Compacted | Forked | HookCatalogueAdmitted |
 HookLifecycleReached | HookInvocationStarted | HookInvocationSettled |
 SubagentRequested | SubagentSpawned | SubagentSettled |
 BackgroundTaskRequested | SubagentCompletionDelivered |
@@ -42,9 +56,9 @@ SkillCatalogueAdmitted | SkillInstructionAdmitted | SkillResourceAdmitted |
 Error
 ```
 
-87 variants in the current schema, and this list is exhaustive by contract.
+88 variants in the current schema, and this list is exhaustive by contract.
 The current `EventKind` (`crates/ego-core/src/event/domain.rs`) implements all
-84, including the session-metadata, pause and goal, question, detached-exec,
+87, including the session-metadata, pause and goal, question, detached-exec,
 hook, subagent, background-task, skill, and clean-session compaction lifecycles.
 A turn publishes text chunks
 live and writes one assembled `AssistantMessage` per item, at its close. When

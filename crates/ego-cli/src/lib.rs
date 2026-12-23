@@ -69,6 +69,7 @@ pub mod reference;
 pub(crate) mod remote_skill_consent;
 pub mod render;
 pub mod repl;
+mod resident_filter;
 pub mod rewind;
 pub mod rules;
 pub mod run;

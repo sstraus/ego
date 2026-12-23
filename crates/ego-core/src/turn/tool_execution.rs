@@ -1,70 +1,43 @@
 use super::*;
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
-    /// Run one command authored by the interactive terminal, without asking
-    /// the model to generate. The result is durable user-run context for the
-    /// next generation, not a model-origin tool call.
-    #[allow(
-        clippy::result_large_err,
-        reason = "TurnAbandoned retains durable state"
-    )]
-    pub async fn run_user_shell(
+    /// Record an already-completed owner-terminal command. This API has no
+    /// execution capability: replay and non-terminal callers can only add data.
+    #[allow(clippy::result_large_err, reason = "durable abandonment state")]
+    pub async fn record_owner_shell(
         &mut self,
-        args: serde_json::Value,
-        tool: Arc<dyn crate::permit::Tool>,
+        context: String,
+        ok: bool,
     ) -> Result<TurnOutcome, TurnAbandoned> {
         let turn = TurnId::new();
-        let result = self.run_user_shell_inner(turn, args, tool).await;
-        result.map_err(|cause| self.abandon(turn, cause))
-    }
-
-    async fn run_user_shell_inner(
-        &mut self,
-        turn: TurnId,
-        args: serde_json::Value,
-        tool: Arc<dyn crate::permit::Tool>,
-    ) -> Result<TurnOutcome, StoreError> {
-        self.begin_turn(turn)?;
-        let catalogue = self
-            .tools
-            .capture()
-            .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
-        let capture = self
-            .policy_source
-            .capture()
-            .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
-        let item = ItemId::new();
-        let args = args.to_string();
-        let started = self.journal.append(
-            turn,
-            Some(item),
-            None,
-            EventKind::ContextCommandStarted {
-                name: "exec".to_owned(),
-                args: args.clone(),
-            },
-        )?;
-        let pending = PendingCall {
-            timing: Default::default(),
-            user_effect: Some(tool),
-            user_shell: true,
-            item,
-            started,
-            selected: None,
-            args,
-            _catalogue_generation: catalogue.generation(),
-            capture_authority: catalogue.authority(),
-        };
-        let driven = self
-            .run_pending_batch(
+        let result = async {
+            self.begin_turn(turn)?;
+            let item = ItemId::new();
+            let started = self.journal.append(
                 turn,
-                capture.policy().as_ref(),
-                &capture.snapshot(),
-                vec![pending],
-            )
-            .await?
-            .unwrap_or(DriveOutcome::Ended(ExitReason::Completed, None));
-        self.finish_turn(turn, driven).await
+                Some(item),
+                None,
+                EventKind::ContextCommandStarted {
+                    name: "owner_shell".to_owned(),
+                    args: "{}".to_owned(),
+                },
+            )?;
+            self.journal.append(
+                turn,
+                Some(item),
+                Some(started),
+                EventKind::ToolCallCompleted {
+                    ok,
+                    result: self
+                        .tools
+                        .masked_result(crate::permit::ToolResult::builtin(context)),
+                },
+            )?;
+            self.finish_turn(turn, DriveOutcome::Ended(ExitReason::Completed, None))
+                .await
+        }
+        .await;
+        result.map_err(|cause| self.abandon(turn, cause))
     }
 
     pub(super) async fn run_pending_batch(
@@ -640,27 +613,21 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                         self.decided(turn, call, &hook_call, false, denial.authority())
                             .await?;
                         let root_offer = match &denial {
-                            crate::permit::PolicyDenied::OutsideWorkspace { tool, op, path } => {
-                                Some((tool, *op, path))
-                            }
+                            crate::permit::PolicyDenied::OutsideWorkspace { .. } => true,
                             crate::permit::PolicyDenied::ReadOnlyRoot {
-                                tool,
-                                op,
-                                path,
-                                root,
+                                op, path, root, ..
                             } if readonly_grant
                                 && policy.root_offer_floor(*op, path).is_none()
                                 && root.source() != Some(crate::config::Source::Flags)
                                 && root.ceiling_source().is_none() =>
                             {
-                                Some((tool, *op, path))
+                                true
                             }
-                            _ => None,
+                            _ => false,
                         };
-                        if let Some((tool, op, path)) = root_offer
-                            && let Some(outcome) = self
-                                .offer_root_grant(policy, turn, call, tool, op, path)
-                                .await?
+                        if root_offer
+                            && let Some(outcome) =
+                                self.offer_root_grant(policy, turn, call, &denial).await?
                         {
                             return Ok(outcome);
                         }
@@ -708,11 +675,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                             };
                             self.decided(turn, call, &hook_call, false, denial.authority())
                                 .await?;
-                            if let crate::permit::PolicyDenied::OutsideWorkspace { tool, op, path } =
-                                &denial
-                                && let Some(outcome) = self
-                                    .offer_root_grant(policy, turn, call, tool, *op, path)
-                                    .await?
+                            if let Some(outcome) =
+                                self.offer_root_grant(policy, turn, call, &denial).await?
                             {
                                 return Ok(outcome);
                             }

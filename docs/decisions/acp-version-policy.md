@@ -49,7 +49,7 @@ leaving.
 
 3. **v1 is a frozen projection.** v1 gets no new features, no new `_meta` keys,
    no new methods and no new capabilities. A v1 change is permitted only to fix
-   a defect. The v1 wire is pinned by `crates/ego-acp/tests/it/v1_frozen.rs`:
+   a defect. The v1 wire is pinned by `crates/ego-acp-durable/tests/it/v1_frozen.rs`:
    the v1 `initialize` answer (`tests/golden/initialize_v1.json`) and a
    fingerprint of the v1 projection golden (`tests/golden/session_v1.jsonl`).
    A defect fix updates the golden, the fingerprint and this record in the same
@@ -112,3 +112,9 @@ golden in the same commit.
   longer contains the two `agent_message_chunk` lines that only those deltas
   produced. Live v1 streaming is unchanged. The golden lost those two lines
   and `v1_frozen.rs` carries the new fingerprint.
+- 2026-12-20, story 1531-f243: exception for refused login refreshes. A v1
+  `session/prompt` failure now reports `data.kind: auth_expired` instead of
+  `usage`, with `data.provider` and, when assigned, `data.account` identifying
+  the login. This lets a host distinguish a required login from other failures.
+  The shared v1/v2 failure projection carries the fields; no frozen golden
+  changed because neither golden covers a refused login refresh.
