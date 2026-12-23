@@ -108,7 +108,7 @@ use crate::evidence::{
     GenerationTarget, PricingEvidence, RunInvocationId,
 };
 use crate::generation_model_source::{
-    GenerationModelErrorClass, GenerationModelRequest, GenerationModelSource, GenerationProfile,
+    GenerationModelRequest, GenerationModelSource, GenerationProfile,
 };
 use crate::generator::attempt::DeliveryCertainty;
 use crate::generator::attempt::{

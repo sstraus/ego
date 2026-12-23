@@ -17,8 +17,8 @@ use ego_core::generator::attempt::{AttemptRef, DeliveryCertainty, Outcome, Usage
 use ego_core::generator::types::{ErrorKind, ReasoningState, StopReason};
 use ego_core::state::Usage;
 use ego_core::store::codec::{
-    CODEC_VERSION, CodecError, Header, IndexedCodecError, StoreLine, decode_line, decode_log,
-    encode_header, encode_record,
+    CodecError, Header, IndexedCodecError, StoreLine, decode_line, decode_log, encode_header,
+    encode_record,
 };
 use serde::{Deserialize, Serialize};
 
@@ -624,22 +624,13 @@ mod codec {
         assert_eq!(
             actual,
             include_str!("../golden/store_log.jsonl").trim_end(),
-            "the durable wire format changed. The current v13 event shape and \
+            "the durable wire format changed. The current v14 event shape and \
              physical record positions are pinned by this committed fixture."
         );
     }
 
-    /// The committed log decodes under today's codec, with every checksum
-    /// intact and every payload still parsing as a `DomainEvent`.
-    ///
-    /// This used to be called "written by a past build", and that name
-    /// overclaimed: the fixture is regenerated whenever the durable format
-    /// moves, so it has only ever proved that *this* build reads *this*
-    /// fixture. `ARCHITECTURE.md` makes
-    /// the gap explicit rather than leaving it in a test name — v1 logs are
-    /// not readable by a v2 build, deliberately, because none exist outside
-    /// this repository. If that ever stops being true, this is the test that
-    /// has to grow a real v1 fixture and a migration beside it.
+    /// Pin the current wire fixture independently of the writer constant.
+    /// Released-format compatibility is covered by the frozen shipped captures.
     #[test]
     fn codec_golden_log_decodes_and_verifies_under_todays_codec() {
         let lines = decode_log(include_str!("../golden/store_log.jsonl").as_bytes())
@@ -648,7 +639,7 @@ mod codec {
         let expected = golden_events();
         assert_eq!(lines.len(), expected.len() + 1, "header plus one per event");
         match &lines[0] {
-            StoreLine::Header(h) => assert_eq!(h.v, CODEC_VERSION),
+            StoreLine::Header(h) => assert_eq!(h.v, 14),
             other => panic!("first line is not a header: {other:?}"),
         }
         for (line, event) in lines[1..].iter().zip(&expected) {

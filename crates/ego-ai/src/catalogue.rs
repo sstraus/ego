@@ -113,6 +113,8 @@ pub struct ResolvedModel {
 #[derive(Debug, Clone)]
 pub struct HostedModel {
     pub capabilities: ModelCapabilities,
+    /// The name the catalogue source published for the model, if it did.
+    pub display_name: Option<String>,
     /// The configuration layer whose winning row supplied these facts.
     pub authority: SuppliedAuthority,
     /// How the row is metered — currency, or a flat fee with no per-token
@@ -278,6 +280,9 @@ pub enum ModelAvailability {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ModelCatalogueEntry {
     pub slug: ModelSlug,
+    /// The source-published model name, without provider or tier badge.
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub purpose: Option<String>,
     pub capabilities: ModelCapabilities,
@@ -292,9 +297,12 @@ impl Serialize for ModelCatalogueEntry {
         use serde::ser::SerializeStruct;
         let mut row = serializer.serialize_struct(
             "ModelCatalogueEntry",
-            10 + usize::from(self.purpose.is_some()),
+            10 + usize::from(self.purpose.is_some()) + usize::from(self.display_name.is_some()),
         )?;
         row.serialize_field("slug", &self.slug)?;
+        if let Some(name) = &self.display_name {
+            row.serialize_field("display_name", name)?;
+        }
         if let Some(purpose) = &self.purpose {
             row.serialize_field("purpose", purpose)?;
         }
@@ -410,6 +418,9 @@ impl ModelCatalogueSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDiscoveryEntry {
     pub slug: ModelSlug,
+    /// The name the source published for the model; `None` when it gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub capabilities: ModelCapabilities,
     pub metering: MeteringKind,
     pub provenance: ModelFactProvenance,
@@ -1441,6 +1452,7 @@ impl Catalogue {
                     format!("{}/{}", id.as_str(), alias.as_str()),
                     HostedModel {
                         capabilities: binding.facts.clone(),
+                        display_name: None,
                         authority,
                         metering,
                         rates: None,
@@ -1644,6 +1656,7 @@ impl Catalogue {
                 let slug = ModelSlug::parse(slug).map_err(|error| error.to_string())?;
                 Ok(ModelDiscoveryEntry {
                     slug: slug.clone(),
+                    display_name: hosted.display_name.clone(),
                     capabilities: admitted_capabilities(
                         &slug.provider,
                         &slug.model,

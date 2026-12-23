@@ -46,9 +46,7 @@ use ego_core::permit::{
     CanonPath, DuplexHandle, DuplexSpawner, OneHop, OneHopResponse, ProcessError, ProcessExecutor,
     ResolvedConnect, Resolver, SpawnSpec, ToolResult, TransportError,
 };
-use ego_core::public::{
-    ItemKind as PublicItemKind, PUBLIC_EVENT_VERSION, PublicEvent, project_public,
-};
+use ego_core::public::{ItemKind as PublicItemKind, PublicEvent, project_public};
 use ego_core::question::{QuestionMode, QuestionOption, QuestionRequest, QuestionTarget};
 use ego_core::run::{RunAppend, RunRevision, RunTransaction};
 use ego_core::sink::CollectingSink;
@@ -201,6 +199,65 @@ fn the_checkpoint_parser_accepts_the_model_prompts_heading_list() {
         .join("\n");
     let parsed = Checkpoint::parse(reply.as_str()).expect("prompt-compliant checkpoint");
     assert_eq!(parsed.text(), reply);
+}
+
+// Catches: in-place checkpoint continuation and the next prompt sharing a filter index.
+#[test]
+fn in_place_compaction_preserves_distinct_protocol_filter_turn_indices() {
+    let profile = |events| {
+        compaction_profile(
+            "filtered-model",
+            ThinkingLevel::Low,
+            32_000,
+            4_096,
+            false,
+            events,
+        )
+        .0
+    };
+    let namespace = "f".repeat(64);
+    let (initial, initial_reply) = FilterStateExchange::read(namespace.clone());
+    let (continued, continued_reply) = FilterStateExchange::read(namespace.clone());
+    let (next, next_reply) = FilterStateExchange::read(namespace);
+    let response = |filter| {
+        vec![
+            AiEvent::FilterState(filter),
+            AiEvent::TextDelta {
+                text: "done".into(),
+            },
+            AiEvent::Stop(StopReason::Stop),
+        ]
+    };
+    let source = CompactionSource::new([
+        (GenerationRole::Main, Ok(profile(response(initial)))),
+        (
+            GenerationRole::Compaction,
+            Ok(profile(vec![
+                AiEvent::TextDelta { text: checkpoint() },
+                AiEvent::Stop(StopReason::Stop),
+            ])),
+        ),
+        (GenerationRole::Main, Ok(profile(Vec::new()))),
+        (GenerationRole::Main, Ok(profile(response(continued)))),
+        (GenerationRole::Main, Ok(profile(response(next)))),
+    ]);
+    let (mut turn, _, _) = compaction_turn(source);
+    futures::executor::block_on(turn.run("first prompt")).unwrap();
+    futures::executor::block_on(turn.compact_in_place(
+        ego_core::run::RequestId::from_uuid(uuid::Uuid::now_v7()),
+        None,
+        Vec::new(),
+    ))
+    .unwrap();
+    futures::executor::block_on(turn.continue_checkpoint()).unwrap();
+    futures::executor::block_on(turn.run("next prompt")).unwrap();
+    let indices = [initial_reply, continued_reply, next_reply].map(|reply| {
+        futures::executor::block_on(reply)
+            .unwrap()
+            .unwrap()
+            .turn_index
+    });
+    assert_eq!(indices, [0, 1, 2]);
 }
 
 // Catches: a filtered compaction being refused because its private generation
@@ -1060,7 +1117,6 @@ fn reducer_creates_one_context_checkpoint_and_history_carries_no_source_turn() {
 
 #[test]
 fn public_projection_distinguishes_checkpoint_from_human_prompt_and_keeps_authority_low() {
-    assert_eq!(PUBLIC_EVENT_VERSION, 21);
     let source: SessionId =
         serde_json::from_str(&format!("\"{SOURCE}\"")).expect("fixture source id");
     let seeded = seeded_event(EventKind::CompactionSeeded {
@@ -1559,6 +1615,41 @@ fn compaction_turn_with_registry(
     CancelToken,
 ) {
     let store = Box::leak(Box::new(CompactionMemoryStore::default()));
+    let evidence = Box::leak(Box::new(CompactionNoEvidence));
+    let (turn, cancel) = compaction_loop_with_store(
+        source,
+        state,
+        system,
+        registry,
+        SessionId::new(),
+        store,
+        (evidence, evidence),
+    );
+    (turn, store, cancel)
+}
+
+fn compaction_loop_with_store<'a>(
+    source: Arc<CompactionSource>,
+    state: SessionState,
+    system: Option<SystemPrompt>,
+    registry: Vec<Arc<dyn ego_core::permit::Tool>>,
+    id: SessionId,
+    store: &'a dyn SessionStore,
+    evidence: (&'a dyn EvidenceStore, &'a dyn AdmissionStore),
+) -> (TurnLoop<'a, 'a>, CancelToken) {
+    let (evidence, admission) = evidence;
+    let invocation = RunInvocationId::new();
+    EvidenceAdmissionService::new()
+        .admit_run_context(
+            admission,
+            ego_core::evidence::RunContextEvidence::new(
+                id,
+                invocation,
+                ego_core::run::RunId::new(id, invocation.uuid()),
+                ego_core::evidence::ConfigProvenance::default(),
+            ),
+        )
+        .expect("run context evidence is committed before generation admission");
     let clock = Box::leak(Box::new(COMPACTION_CLOCK));
     let sink = Box::leak(Box::new(CollectingSink::new()));
     let gate = SharedBudgetGate::new(BudgetGate::new(Money::new(
@@ -1567,7 +1658,6 @@ fn compaction_turn_with_registry(
     )));
     let fs = Box::leak(Box::new(FakeFs::default()));
     let process = Box::leak(Box::new(CompactionNoProcess));
-    let evidence = Box::leak(Box::new(CompactionNoEvidence));
     let tools = Tools::new(
         &registry,
         ToolEffectPorts::new(
@@ -1583,10 +1673,10 @@ fn compaction_turn_with_registry(
     let cancel = CancelToken::new();
     let turn = TurnLoop::new(
         Session {
-            id: SessionId::new(),
+            id,
             state,
             store,
-            evidence,
+            evidence: admission,
             clock,
             sink,
             cancel: cancel.clone(),
@@ -1604,13 +1694,13 @@ fn compaction_turn_with_registry(
                 fallbacks: Vec::new(),
             },
             admission: Arc::new(EvidenceAdmissionService::new()),
-            invocation: RunInvocationId::new(),
+            invocation,
             retry_pause: Arc::new(NoRetryPause),
         },
         tools,
     )
     .expect("budget gate is available");
-    (turn, store, cancel)
+    (turn, cancel)
 }
 
 fn compaction_turn(
@@ -1854,8 +1944,8 @@ fn prepare_compaction_captures_prefix_and_keeps_compaction_text_private() {
     assert_ne!(prepared.source(), SessionId::default());
     assert_eq!(
         prepared.prompt_revision(),
-        4,
-        "revision carried into the successor"
+        5,
+        "revision carried into the checkpoint"
     );
     assert_eq!(prepared.checkpoint().text(), checkpoint());
     assert_eq!(
@@ -4323,7 +4413,7 @@ fn latest_user_request_survives_chained_compactions_without_rewriting_or_accumul
         let prepared = prepare_constraint_summary(state, &checkpoint());
         let (replayed, frame) = latest_request_replay(&prepared);
         assert_eq!(frame["latest_user_request"], quote);
-        assert_eq!(frame["revision"], 4);
+        assert_eq!(frame["revision"], 5);
         assert_eq!(replayed.items.len(), 1);
         assert_eq!(
             prepared.baseline().messages,
@@ -5304,3 +5394,5 @@ mod ancillary_search {
         check(Consumer::SideQuestion, &[true]);
     }
 }
+
+mod stable_identity;

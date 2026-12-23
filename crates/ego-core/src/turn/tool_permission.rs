@@ -234,10 +234,20 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         policy: &PolicyEngine,
         turn: TurnId,
         call: &PendingCall,
-        tool: &str,
-        op: crate::permit::OpName,
-        path: &crate::permit::CanonPath,
+        denial: &crate::permit::PolicyDenied,
     ) -> Result<Option<ToolOutcome>, StoreError> {
+        // Only a read-only root refusal explains itself to the owner: the
+        // outside-workspace text addresses the model, repeats the path and
+        // names remedies the question itself offers.
+        let (tool, op, path, reason) = match denial {
+            crate::permit::PolicyDenied::OutsideWorkspace { tool, op, path } => {
+                (tool, *op, path, None)
+            }
+            crate::permit::PolicyDenied::ReadOnlyRoot { tool, op, path, .. } => {
+                (tool, *op, path, Some(denial.clone()))
+            }
+            _ => return Ok(None),
+        };
         let answered = |ok, text: String| {
             Some(ToolOutcome::Answered {
                 ok,
@@ -265,6 +275,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             path
         };
         let request = RootGrantRequest {
+            reason,
             continuation: Some(turn),
             tool: tool.to_owned(),
             operation: op,

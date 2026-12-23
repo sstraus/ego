@@ -76,14 +76,19 @@ catalogue. Reload changes a future boundary, not an active call's authority.
 On Anthropic Messages routes, the model uses a fixed `mcp` tool for ordinary MCP operations. It searches by
 name or capability, loads an exact schema when needed, then calls with the
 returned schema token. A small, unambiguous search match includes the schema
-directly. Catalogue changes and bounded server guidance are appended to the
+directly. A tool whose schema fits in 2 KiB is listed under
+`call_without_schema` in the context and can be called without a token; its
+arguments are validated against the current schema. A supplied token must still
+be current. When a search matches no admitted tool and a server fronts its
+catalogue with `call_tool`, the answer names that server, the `search_tools`
+call to make, and the direct `call_tool` route. Catalogue changes and bounded server guidance are appended to the
 session context, allowing the provider to reuse the older prefix. Small
 catalogues include tool names and short definition fingerprints. The context
 delta shows additions, removals and changed fingerprints by name. Larger
 catalogues use a count and revision, then rely on search for names. If a tool
 changes, reload its schema. If it disappears, search again. Normal permission
 rules still apply to the original operation. Each `mcp_batch` member needs the
-same schema token on these routes. Tool allowlists still refer to the original
+same schema token on these routes, except a tool small enough to be called without one. Tool allowlists still refer to the original
 tool names. A batch member can specify `output_fields` to keep only selected
 top-level fields from a successful result containing a JSON object as text.
 Include any pagination field you need. If a requested field is missing or the
@@ -94,12 +99,22 @@ Servers that expose a collapsed catalogue also provide bootstrap operations for
 catalogue inspection and call selection. A `search_tools` response can include a
 complete MCP definition in the sibling `top_schema` field, with its `name`
 matching `results[0].name`.
-Ego admits that top hit before the next generation, so the model can call
-`call_tool` without a separate `get_tool_schema` round. The complete inline hit
+Ego admits that top hit before the next generation. The complete inline hit
 must fit within 16 KiB of serialized JSON. Optional tool metadata is preserved.
-Other hits and summary-only responses
-still need an exact schema lookup. Servers own ranking and inline publication;
-ego does not issue hidden lookup calls or pin server-specific tools.
+Servers own ranking and inline publication; ego does not pin server-specific tools.
+
+The model does not need a lookup before `call_tool`. When the named inner tool
+has no admitted schema, the call's permit also seals ego's own
+`get_tool_schema` lookup for that one tool name, so a rule that denies
+`get_tool_schema` still applies. Before sending the dispatch, ego fetches the
+current definition on the same connection, compiles it and validates the
+arguments. The definition is not added to the model context and is not admitted
+for later calls. Invalid arguments fail with the validator error, and a failed
+lookup fails the call; in both cases the dispatch is not sent. The lookup
+passes the same egress filter as the dispatch. When the dispatch waits for
+input, the resumed call fetches the schema again and is refused, unsent, if it
+changed while it waited or if this process no longer knows the schema the call
+was checked against.
 
 Inline admission uses the captured search fingerprint and the same live-server
 and current-generation checks as an exact lookup. Tool-list changes invalidate

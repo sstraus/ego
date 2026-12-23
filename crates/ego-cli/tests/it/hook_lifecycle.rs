@@ -397,6 +397,7 @@ fn catalogue() -> Arc<ModelCatalogueSnapshot> {
     let rows = ["openai/old", "openai/new"]
         .into_iter()
         .map(|slug| ModelCatalogueEntry {
+            display_name: None,
             purpose: None,
             slug: ModelSlug::parse(slug).expect("current model slug"),
             capabilities: capabilities(),
@@ -1069,6 +1070,7 @@ fn resume_uses_last_successful_session_model_switch() {
         let provenance = ModelFactProvenance::supplied(SuppliedAuthority::System);
         let snapshot = Arc::new(ModelCatalogueSnapshot::from_entries_and_sources(
             vec![ModelCatalogueEntry {
+                display_name: None,
                 purpose: None,
                 slug: ModelSlug::parse("ollama/switched").unwrap(),
                 capabilities: capabilities(),

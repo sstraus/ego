@@ -27,7 +27,7 @@ The pair `(session, id)` identifies an event across repeated exports. Sequence
 gaps are normal: internal events are omitted. Sequence, not timestamp, orders
 records. Never use item identity to deduplicate different events.
 
-`event` reuses ego's [public event projection](schemas.md#public-event-stream-version-21):
+`event` reuses ego's [public event projection](schemas.md#public-event-stream-version-22):
 `item_started`, `item_delta`, `item_completed`, `turn_completed`, usage and
 other public facts. A completed `user_message` holds the user prompt; a completed
 `agent_message` holds the full answer. Deltas are incremental previews: replace

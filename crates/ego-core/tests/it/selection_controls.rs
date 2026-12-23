@@ -13,6 +13,7 @@ use ego_core::permit::Confinement;
 #[test]
 fn model_and_effort_absence_are_typed_and_independent_from_chosen() {
     let state = SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: None,
             chosen: None,
@@ -46,6 +47,7 @@ fn model_and_effort_absence_are_typed_and_independent_from_chosen() {
 #[test]
 fn a_configured_default_is_current_without_becoming_an_explicit_choice() {
     let state = SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("ollama/qwen3".to_owned())),
             chosen: None,
@@ -80,6 +82,7 @@ fn a_configured_default_is_current_without_becoming_an_explicit_choice() {
 #[test]
 fn an_explicit_effort_remains_distinct_from_a_resolved_current_value() {
     let state = SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("ollama/qwen3".to_owned())),
             chosen: Some(ModelRef("ollama/qwen3".to_owned())),

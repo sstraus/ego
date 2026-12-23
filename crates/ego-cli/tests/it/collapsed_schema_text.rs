@@ -165,28 +165,21 @@ fn run_lookup(mode: &str) -> (support::Finished, Vec<Value>) {
     } else {
         r#"{"tool_name":"repo","arguments":{"action":"list"}}"#
     };
-    let mut completions = vec![
-        Reply::Sse(tool_call(
-            "unadmitted-call",
-            "call_tool",
-            dispatch_arguments,
-        )),
-        Reply::Sse(tool_call(
-            "schema-call",
-            if mode.starts_with("search") {
-                "search_tools"
-            } else {
-                "get_tool_schema"
-            },
-            if mode.starts_with("search") {
-                r#"{"query":"list repositories"}"#
-            } else if mode.starts_with("captured") {
-                r#"{"tool_name":"progress"}"#
-            } else {
-                r#"{"tool_name":"repo"}"#
-            },
-        )),
-    ];
+    let mut completions = vec![Reply::Sse(tool_call(
+        "schema-call",
+        if mode.starts_with("search") {
+            "search_tools"
+        } else {
+            "get_tool_schema"
+        },
+        if mode.starts_with("search") {
+            r#"{"query":"list repositories"}"#
+        } else if mode.starts_with("captured") {
+            r#"{"tool_name":"progress"}"#
+        } else {
+            r#"{"tool_name":"repo"}"#
+        },
+    ))];
     if matches!(
         mode,
         "text" | "both" | "search" | "search-invalid" | "captured" | "captured-question"
@@ -279,7 +272,6 @@ fn run_lookup(mode: &str) -> (support::Finished, Vec<Value>) {
             "schema admission must not change the generator catalogue"
         );
     }
-    assert_dispatch_refused(&generations, "unadmitted-call");
     (finished, generations)
 }
 
@@ -289,18 +281,13 @@ fn offers_tool(generation: &Value, name: &str) -> bool {
         .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
 }
 
+/// The dispatch failed on ego's own schema lookup and was never sent.
 fn assert_dispatch_refused(generations: &[Value], call_id: &str) {
-    let messages = generations.last().expect("final generation")["messages"]
-        .as_array()
-        .expect("messages");
-    let response = messages
-        .iter()
-        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
-        .expect("dispatch result");
+    let content = tool_message(generations, call_id);
     assert!(
-        response["content"].as_str().is_some_and(|content| content
-            .contains("has no admitted schema; call get_tool_schema with tool_name")),
-        "unadmitted dispatch was not refused: {response:?}"
+        content.contains("collapsed schema lookup")
+            && content.contains("The request was not sent, so the tool did not run"),
+        "unadmitted dispatch was not refused: {content}"
     );
 }
 
@@ -374,8 +361,8 @@ fn collapsed_search_inline_schema_removes_the_lookup_hop() {
     );
     assert_eq!(
         generations.len(),
-        4,
-        "refused bootstrap dispatch, search, admitted call, answer: {generations:?}"
+        3,
+        "search, admitted call, answer: {generations:?}"
     );
 }
 

@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use super::caps::{Capabilities, Depth, OscProfile};
+use super::chart;
 use super::line::{Line, Span};
 use super::style::{Palette, Style};
 use super::table::{Align, Table};
@@ -157,6 +158,9 @@ struct Renderer {
     quote: usize,
     /// Set while inside a fenced block, so text events are taken verbatim.
     code: Option<Vec<String>>,
+    /// The chart form and info string of the open fence, when it names one.
+    /// Its label waits for the close: a chart that parses prints none.
+    chart: Option<(chart::Kind, String)>,
     table: Option<TableBuilder>,
     /// The link the current spans belong to, if any.
     link: Option<String>,
@@ -193,6 +197,7 @@ impl Renderer {
             indent: 0,
             quote: 0,
             code: None,
+            chart: None,
             table: None,
             link: None,
             link_destination: None,
@@ -434,10 +439,10 @@ impl Renderer {
                 if let CodeBlockKind::Fenced(language) = &kind
                     && !language.is_empty()
                 {
-                    self.out.push(Line::styled(
-                        language.to_string(),
-                        Style::fg(Palette::QUOTE).dim(),
-                    ));
+                    match chart::Kind::of(language) {
+                        Some(form) => self.chart = Some((form, language.to_string())),
+                        None => self.fence_label(language),
+                    }
                 }
                 self.code = Some(vec![String::new()]);
             }
@@ -550,6 +555,14 @@ impl Renderer {
                 if block.last().is_some_and(String::is_empty) {
                     block.pop();
                 }
+                if let Some((form, language)) = self.chart.take() {
+                    if let Some(lines) = chart::render(form, &block, self.width) {
+                        self.out.extend(lines);
+                        self.blank();
+                        return;
+                    }
+                    self.fence_label(&language);
+                }
                 for row in block {
                     let mut line = Line::plain("  ");
                     line.push(Span::new(row, Style::fg(Palette::CODE_FG)));
@@ -618,6 +631,13 @@ impl Renderer {
             }
             _ => {}
         }
+    }
+
+    fn fence_label(&mut self, language: &str) {
+        self.out.push(Line::styled(
+            language.to_string(),
+            Style::fg(Palette::QUOTE).dim(),
+        ));
     }
 
     fn finish(mut self) -> Vec<Line> {

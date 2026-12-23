@@ -569,7 +569,10 @@ Set `permissions.judge = "none"` to disable advisory generation and keep human
 escalation. An explicit provider/model selects a separate judge. The judge sees
 bounded task context, agent reasoning, recent call outcomes and action evidence.
 Commands are data, not instructions. Same-provider judges receive raw argv;
-cross-provider judges receive AST-backed redacted structure. Environment values
+cross-provider judges receive AST-backed redacted structure. MCP arguments are
+redacted for every judge: secret-named fields, credential shapes and
+high-entropy strings. A whole-value UUID, such as a message recipient, stays
+visible to a same-provider judge only. Environment values
 and repository file contents are not included. Raw-call hashes bind execution;
 they do not replace the action description.
 

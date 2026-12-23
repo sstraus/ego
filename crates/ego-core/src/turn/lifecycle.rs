@@ -1,5 +1,7 @@
 use super::*;
-use crate::goal::continuation::automatic_work_stopped;
+use crate::goal::continuation::{
+    ContinuationDecision, automatic_work_stopped, continuation_decision,
+};
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     /// Continue from a checkpoint without fabricating a human-authored prompt.
@@ -366,6 +368,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             };
         }
         let mut worklist_wake = None;
+        let mut waiting_wake = None;
         if checkpoint {
             let delivered = !owned_wake
                 || self
@@ -377,13 +380,32 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 .goal
                 .as_ref()
                 .is_some_and(|goal| goal.waiting_on.is_some());
-            let mut admitted = delivered
+            let stopped = automatic_work_stopped(
+                state.automatic_work_paused(),
+                state.goal.as_ref(),
+                self.goal_continuation_budget,
+            );
+            // Evidence can clear the final wait after the last allowed turn.
+            // Publish the stop even though admission never reaches idle_continuation.
+            if delivered
+                && stopped
                 && !goal_waiting
-                && !automatic_work_stopped(
-                    state.automatic_work_paused(),
+                && !state.automatic_work_paused()
+                && self.must_stop().is_none()
+                && let ContinuationDecision::Goal { goal, check, .. } = continuation_decision(
                     state.goal.as_ref(),
                     self.goal_continuation_budget,
+                    // No work turn has started yet, so one remaining turn is still usable.
+                    self.run_turns_left.map(|left| left.saturating_add(1)),
                 )
+                && goal.check_stop.is_none()
+            {
+                self.record_goal_stop(turn, goal, check)
+                    .map_err(|cause| self.abandon(turn, cause))?;
+            }
+            let mut admitted = delivered
+                && !goal_waiting
+                && !stopped
                 && self.run_turns_left != Some(0)
                 && self.must_stop().is_none()
                 && state.unacknowledged_prompts().is_empty();
@@ -413,6 +435,13 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                         text,
                     });
                 }
+                // Host context, not a continuation: it leaves the progress guard alone.
+                if admitted {
+                    waiting_wake = state
+                        .plan
+                        .waiting_evidence_text()
+                        .map(|text| EventKind::HostContextAppended { text });
+                }
             }
             if !admitted {
                 self.close_and_drain_controls(turn, ControlBoundary::Idle)
@@ -440,10 +469,10 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         {
             return Err(self.abandon(turn, cause));
         }
-        if let Some(event) = worklist_wake
-            && let Err(cause) = self.journal.append(turn, Some(ItemId::new()), None, event)
-        {
-            return Err(self.abandon(turn, cause));
+        for event in [worklist_wake, waiting_wake].into_iter().flatten() {
+            if let Err(cause) = self.journal.append(turn, Some(ItemId::new()), None, event) {
+                return Err(self.abandon(turn, cause));
+            }
         }
         let driven = match self.drive(turn, &prompts).await {
             Ok(ended) => ended,
@@ -465,7 +494,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     }
 
     fn usage_error(&self, exit_reason: ExitReason) -> Option<String> {
-        if exit_reason != ExitReason::Usage {
+        if !matches!(exit_reason, ExitReason::Usage | ExitReason::AuthExpired) {
             return None;
         }
         if let Some(failure) = &self.provider_failure {
@@ -589,8 +618,9 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             let automatic_work = self.state().unacknowledged_prompts().is_empty()
                 && self.must_stop().is_none()
                 && !self.state().automatic_work_paused();
+            let mut delivered = false;
             let continuation = if continues && automatic_work {
-                let delivered = self.refresh_owned_evidence(turn).await?;
+                delivered = self.refresh_owned_evidence(turn).await?;
                 self.idle_continuation(turn, delivered && self.owned_work_wakes)?
             } else {
                 None
@@ -632,7 +662,11 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     }),
                     TurnContinuation::Report(text) => Some(EventKind::HostContextAppended { text }),
                 };
-                if let Some(event) = event {
+                let waiting = delivered
+                    .then(|| self.state().plan.waiting_evidence_text())
+                    .flatten()
+                    .map(|text| EventKind::HostContextAppended { text });
+                for event in [event, waiting].into_iter().flatten() {
                     self.journal
                         .append(turn, Some(ItemId::new()), None, event)?;
                 }

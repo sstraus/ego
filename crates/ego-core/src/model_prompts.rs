@@ -60,7 +60,7 @@ const TOOL_USE: &str = "Tool use. Check tool calls per response in runtime facts
 - If background completion cannot wake this session, keep working; outcomes arrive at the next boundary. Do not end the turn to wait.\n\
 - Page truncated output, MCP spill and child answers with read_tool_result; do not rerun.\n\
 - Read a child transcript with the history-open tool and task ID. Only the user can cancel a child.\n\
-- Find MCP tools with mcp search; call with its schema token.";
+- Find MCP tools with mcp search; call with its schema token unless context lists the tool under call_without_schema. Call an inner tool of a server through call_tool with its name and arguments; no lookup is needed.";
 
 /// TurnLoop::recap; one-off, tool-free user recap.
 pub(crate) const RECAP_PROMPT: &str = "The user is back after a break. In at most five short lines of plain \
@@ -83,7 +83,7 @@ pub(crate) const RESIDUAL_INSTRUCTIONS: &str =
 /// `compact::PreparedCompaction`; model text cannot mint standing authority.
 /// `COMPACTION_PROMPT_REVISION` and the strict heading parser stay with compact.
 pub const COMPACTION_PROMPT: &str = r###"Produce one self-contained context checkpoint for continuing this work in a
-new session. Preserve every material fact from the complete context above, but
+fresh model context. Preserve every material fact from the complete context above, but
 do not continue the task, address the operator, call tools, or invent missing
 information.
 

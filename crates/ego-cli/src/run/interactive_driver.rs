@@ -1160,7 +1160,7 @@ impl<'a> Announce<'a> {
                     .as_ref()
                     .and_then(crate::output::TurnFailure::refusal);
                 let activity = match (native_activity(state, false), &refusal) {
-                    (State::Idle, Some(_)) => State::Error,
+                    (State::Idle | State::Awaiting, Some(_)) => State::Error,
                     (activity, _) => activity,
                 };
                 // A context-limit turn is followed at once by the automatic
@@ -1193,6 +1193,22 @@ impl<'a> Announce<'a> {
                 } else {
                     [self.clear_recovery(), message, state(&self.osc)].concat()
                 }
+            }
+            PublicEvent::Error { message, .. }
+                if state
+                    .goal
+                    .as_ref()
+                    .and_then(|goal| goal.check_stop.as_deref())
+                    == Some(message.as_str()) =>
+            {
+                // A goal stop is an operator pause, not a refusal: the host's
+                // `error` verb would paint it as a failure. The stop reason
+                // stays on screen; the state says owned work or the operator.
+                [
+                    self.clear_recovery(),
+                    self.osc.state(native_activity(state, false)),
+                ]
+                .concat()
             }
             _ => String::new(),
         };
@@ -1304,7 +1320,15 @@ fn excerpt(text: Option<&str>, cells: usize) -> Option<String> {
 /// Shared host activity for the event and terminal presentation owners.
 pub(crate) fn native_activity(state: &SessionState, turn_running: bool) -> State {
     if turn_running || owned_work_running(state) {
+        // Owned work still runs after a goal stop; it settles without
+        // admitting model work beyond the stop.
         State::Busy
+    } else if state.goal.as_ref().is_some_and(|goal| {
+        goal.state == ego_core::goal::GoalState::Active && goal.check_stop.is_some()
+    }) {
+        // A stopped goal resumes only on operator action (resume, cancel or a
+        // new request), so the host shows it as waiting on the operator.
+        State::Awaiting
     } else {
         State::Idle
     }

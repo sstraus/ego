@@ -202,6 +202,9 @@ fn conversation_from_inner(
     let mut items: Vec<&ItemState> = state.items.values().chain(&interruption_notices).collect();
     // By `seq`, not by `ItemId` — see `ItemState::seq`.
     items.sort_by_key(|item| item.seq);
+    if let Some(boundary) = state.context_checkpoint_seq() {
+        items.retain(|item| item.seq >= boundary);
+    }
 
     let mut messages: Vec<Message> = Vec::new();
     if standalone_constraints
@@ -429,10 +432,14 @@ fn conversation_from_inner(
             ItemKind::ToolCall if item.command_capture => {}
             ItemKind::ToolCall if item.context_command => {
                 if let Some(result) = &item.tool_result {
-                    let source = format!(
-                        "selected MCP context {:?}",
-                        item.tool_name.as_deref().unwrap_or("server")
-                    );
+                    let source = if item.tool_name.as_deref() == Some("owner_shell") {
+                        "owner-run shell command".to_owned()
+                    } else {
+                        format!(
+                            "selected MCP context {:?}",
+                            item.tool_name.as_deref().unwrap_or("server")
+                        )
+                    };
                     let data = serde_json::json!({"output": result.model_text()});
                     push(
                         &mut messages,

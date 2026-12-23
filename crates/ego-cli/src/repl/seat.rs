@@ -743,9 +743,17 @@ impl SurfaceStatus {
             }
             _ => {}
         }
+        self.refresh_native_activity(state);
+    }
+
+    fn refresh_native_activity(&mut self, state: &SessionState) {
         self.native_activity = match crate::run::native_activity(state, self.native_turn.is_some())
         {
-            crate::render::osc::State::Idle if self.refused => crate::render::osc::State::Error,
+            crate::render::osc::State::Idle | crate::render::osc::State::Awaiting
+                if self.refused =>
+            {
+                crate::render::osc::State::Error
+            }
             activity => activity,
         };
     }
@@ -1774,6 +1782,27 @@ impl Seat {
         }
     }
 
+    pub(crate) fn refresh_owned_activity(&self, state: &SessionState, notice: Option<&str>) {
+        if let SeatKind::Live(live) = &self.kind {
+            let changed = {
+                let mut status = live.status.lock().expect("surface status lock");
+                let previous = status.native_activity;
+                status.refresh_native_activity(state);
+                previous != status.native_activity
+            };
+            question::tell_host_current(&live.status, |osc, quiet, current| {
+                let mut signal = String::new();
+                if changed {
+                    signal.push_str(&osc.state(current.native_activity));
+                }
+                if let Some(message) = notice.filter(|_| !quiet) {
+                    signal.push_str(&osc.notify(crate::DISPLAY_NAME, message));
+                }
+                signal
+            });
+        }
+    }
+
     pub(crate) fn observe_native_turn(
         &self,
         event: &ego_core::public::PublicEvent,
@@ -2784,7 +2813,10 @@ impl crate::run::InteractiveSeat for Seat {
             {
                 let mut status = live.status.lock().expect("surface status lock");
                 status.refused = true;
-                if status.native_activity == crate::render::osc::State::Idle {
+                if matches!(
+                    status.native_activity,
+                    crate::render::osc::State::Idle | crate::render::osc::State::Awaiting
+                ) {
                     status.native_activity = crate::render::osc::State::Error;
                 }
             }
@@ -3262,6 +3294,20 @@ fn own_terminal(
         } else {
             line
         };
+        let line = if let Line::HostCommand(HostCommand::Shell(command)) = line {
+            if phase.get() != EditPhase::Idle {
+                commit_to_transcript(&status, "shell escapes require an idle terminal");
+                continue;
+            }
+            Line::HostCommand(HostCommand::ShellCompleted(owner_shell::run(
+                &mut editor,
+                &status,
+                command,
+                &cancel,
+            )))
+        } else {
+            line
+        };
         if let Line::HostCommand(HostCommand::Tasks(arguments)) = &line
             && background::attachment_command(&status, arguments, &mut drafts)
         {
@@ -3461,6 +3507,7 @@ mod background_notice;
 mod edit_mode;
 mod ingress_wait;
 mod native_wait;
+mod owner_shell;
 mod permission;
 mod permission_form;
 mod permission_modal;
@@ -3468,6 +3515,7 @@ mod permission_request;
 mod picker_surface;
 mod question;
 mod suspend;
+pub use owner_shell::ShellReceipt;
 #[path = "status/waiting.rs"]
 mod waiting;
 

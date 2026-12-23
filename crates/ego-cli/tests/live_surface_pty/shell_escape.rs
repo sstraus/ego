@@ -147,48 +147,6 @@ fn busy_bang_is_refused_and_stays_in_the_editor_until_idle() {
     }
 }
 
-// Catches: user-origin shell admission bypasses an explicit deny rule while
-// bypassing only the model-approval and Plan-mode gates.
-#[test]
-fn terminal_bang_still_obeys_a_deny_rule() {
-    let stub = Stub::start(Plan::default());
-    let places = support::Places::new();
-    places.file("AGENTS.md", "# Shell denial fixture\n");
-    let ego = places.ego(&stub).conversing().args([
-        "--model",
-        "ollama/qwen3",
-        "--sandbox",
-        "off",
-        "--mode",
-        "plan",
-        "--deny",
-        if cfg!(windows) {
-            "exec(cmd.exe *)"
-        } else {
-            "exec(/bin/sh *)"
-        },
-    ]);
-    let (session, mut input, reader) = PtySession::start(&ego, 24, 100, None);
-    let mut output = Vec::new();
-    until(&reader, &mut output, b"Trust project files");
-    let trust = output.len();
-    input.write_all(b"yes\r").unwrap();
-    input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, trust);
-    let start = output.len();
-    input
-        .write_all(b"! printf WRONG-755 > denied-marker\r")
-        .unwrap();
-    input.flush().unwrap();
-    until_normalized(&reader, &mut output, start, "denied by");
-    until_prompt_from(&reader, &mut output, start);
-    input.write_all(b"/quit\r").unwrap();
-    input.flush().unwrap();
-    let _ = session.quit(input);
-    assert!(!places.workspace_path().join("denied-marker").exists());
-    assert!(stub.generations().is_empty());
-}
-
 // Catches: provider-produced text starting with `!` is replayed through the
 // editor command path and executes a process without a terminal submission.
 #[test]

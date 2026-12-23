@@ -908,7 +908,7 @@ impl CliCompactionCommand {
         prepare_with_pre_compact(
             &hooks,
             request.request_id,
-            loop_.prepare_compaction(system, target_tools),
+            loop_.compact_in_place(request.request_id, system, target_tools),
         )
         .await
     }
@@ -1006,7 +1006,6 @@ impl CompactionCommand for CliCompactionCommand {
         request: CompactionTransitionRequest,
     ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>> {
         Box::pin(publish_compaction(
-            SystemClock,
             self.store.as_ref(),
             request,
             self.prepare_source(request),

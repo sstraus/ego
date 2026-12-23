@@ -37,6 +37,7 @@ fn capabilities() -> ModelCapabilities {
 
 fn row(slug: &str, provenance: ModelFactProvenance, metering: MeteringKind) -> ModelCatalogueEntry {
     ModelCatalogueEntry {
+        display_name: None,
         purpose: None,
         slug: ModelSlug::parse(slug).unwrap(),
         capabilities: capabilities(),
@@ -373,6 +374,7 @@ fn resolver_selected_supplied_enumeration_uses_facts_without_transport() {
         .with_hosted(
             "openai/gpt-5.6",
             ego_ai::catalogue::HostedModel {
+                display_name: None,
                 capabilities: capabilities(),
                 authority: SuppliedAuthority::System,
                 metering: ego_ai::catalogue::tabulated(),
@@ -407,6 +409,7 @@ fn resolver_selected_subscription_enumeration_projects_subscription_metering() {
         .with_hosted(
             "github-copilot/gpt-5.6",
             ego_ai::catalogue::HostedModel {
+                display_name: None,
                 capabilities: capabilities(),
                 authority: SuppliedAuthority::User,
                 metering: ego_ai::catalogue::subscription("subscription-v1"),
@@ -462,6 +465,7 @@ fn resolver_selected_ollama_enumeration_uses_tags_only_and_leaves_ceilings_unkno
 
 fn discovered_entry(slug: &str) -> ModelDiscoveryEntry {
     ModelDiscoveryEntry {
+        display_name: None,
         slug: ModelSlug::parse(slug).unwrap(),
         capabilities: capabilities(),
         metering: MeteringKind::Unmetered,

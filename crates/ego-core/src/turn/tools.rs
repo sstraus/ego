@@ -439,6 +439,10 @@ impl<'a> ToolEffectPorts<'a> {
         resume: PreparedResume,
         context: Option<McpResumeContext<'session>>,
     ) -> (PreparedCall, GuardedEffects<'a, GuardedMcpResume<'session>>) {
+        let item_id = context
+            .as_ref()
+            .and_then(|context| context.causality().item_id())
+            .map(|item| item.to_string());
         let (call, permit) = authorized.into_parts();
         let guarded = GuardedEffects::new_with_resume(
             permit,
@@ -451,7 +455,8 @@ impl<'a> ToolEffectPorts<'a> {
             Some(GuardedMcpResume::new(resume, context)),
         )
         .with_cancel(self.cancel)
-        .with_egress(self.egress);
+        .with_egress(self.egress)
+        .with_tool_call_item_id(item_id);
         (call, guarded)
     }
 

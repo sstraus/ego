@@ -67,7 +67,7 @@ crossterm = "0.29.0"
 crossbeam = "0.8.2"
 futures = "0.3.34"
 fd-lock = "4.0.4"
-jsonschema = "0.49.9"
+jsonschema = { version = "0.49.9", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10.9"

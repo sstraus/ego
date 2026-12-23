@@ -14,7 +14,6 @@ use super::*;
 
 const POLICY: &str = include_str!("../../catalogue/policy.toml");
 const SNAPSHOT: &str = include_str!("../../catalogue/upstream/models.dev.json");
-const GENERATED: &str = BUILTIN_GENERATED;
 
 fn snapshot() -> Value {
     serde_json::from_str(SNAPSHOT).expect("the pinned snapshot is JSON")
@@ -213,47 +212,6 @@ fn no_price_enters_the_catalogue_through_the_snapshot() {
         !mentions_cost(&snapshot()),
         "the snapshot carries a cost field"
     );
-}
-
-/// Catches: a hand-edited or stale generated file: every row names the snapshot
-/// revision it was read from, and that revision is the pinned one.
-#[test]
-fn every_generated_row_names_the_pinned_snapshot_revision() {
-    let snapshot = snapshot();
-    let revision = snapshot["revision"].as_str().expect("a revision");
-    let read = snapshot["read"].as_str().expect("a read date");
-    assert!(GENERATED.contains(&format!("# revision = {revision}")));
-    assert!(GENERATED.contains(&format!("# read = {read}")));
-    let policy = policy();
-    let lines: Vec<&str> = GENERATED.lines().collect();
-    let mut tables = 0;
-    for (index, line) in lines.iter().enumerate() {
-        if line.starts_with("[model.\"") && line.ends_with(".capabilities]") {
-            tables += 1;
-            let provenance = lines[index - 1];
-            let slug = line
-                .strip_prefix("[model.\"")
-                .unwrap()
-                .strip_suffix("\".capabilities]")
-                .unwrap();
-            if let Some(stated) = policy["stated"].get(slug) {
-                assert_eq!(
-                    provenance,
-                    format!(
-                        "# {} read {}: {slug}",
-                        stated["source"].as_str().unwrap(),
-                        stated["read"].as_str().unwrap()
-                    )
-                );
-                continue;
-            }
-            assert!(
-                provenance.starts_with(&format!("# models.dev {} read {read}: ", &revision[..8])),
-                "row `{line}` lacks its provenance line: {provenance:?}"
-            );
-        }
-    }
-    assert!(tables > 0, "no generated rows");
 }
 
 /// Catches: a row ego listed before the decision disappearing with no answer

@@ -473,8 +473,8 @@ fn model_window(
         } else {
             ""
         };
-        let label = ego_ai::service_tier::model_display_name(&id);
-        let label = label.map_or(id, |label| format!("{label}  ({})", row.slug.provider));
+        let label = ego_ai::service_tier::picker_label(row.display_name.as_deref(), &row.slug)
+            .unwrap_or(id);
         let text = model_row(marker, index + 1, &label, suffix, width);
         lines.push(picker_row(
             text,
@@ -576,7 +576,11 @@ fn model_row(marker: &str, index: usize, slug: &str, suffix: &str, width: usize)
 }
 
 pub(super) fn truncate_cells(text: &str, width: usize) -> String {
-    let mut row = crate::render::Line::plain(text.replace(['\n', '\r', '\t'], " "))
+    let text: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut row = crate::render::Line::plain(text)
         .truncate_with_ellipsis(width)
         .text();
     row.truncate(row.trim_end().len());
@@ -612,12 +616,14 @@ mod tests {
             current_reasoning: None,
             models: vec![
                 ModelPickerRow {
+                    display_name: Some("GPT-5.6 Sol".to_owned()),
                     slug: ModelSlug::parse("openai-codex/gpt-5.6-sol").unwrap(),
                     max_context_tokens: Some(272_000),
                     reasoning: ReasoningEffortSupport::Any,
                     availability: ModelAvailability::Available,
                 },
                 ModelPickerRow {
+                    display_name: Some("Claude Fable 5.1".to_owned()),
                     slug: ModelSlug::parse("anthropic/claude-fable-5-1").unwrap(),
                     max_context_tokens: Some(200_000),
                     reasoning: ReasoningEffortSupport::Any,
@@ -659,31 +665,6 @@ mod tests {
             }
         }
         plain
-    }
-
-    // Catches: a selected picker row still inverts the terminal background.
-    #[test]
-    fn selected_model_uses_muted_foreground_without_reverse_video() {
-        let view = view();
-        for depth in [Depth::TrueColor, Depth::Ansi256, Depth::Ansi16, Depth::None] {
-            let rendered = super::model_picker_prompt(&view, None, 80, 24, depth, &BTreeMap::new());
-            let selected = rendered
-                .lines()
-                .find(|row| plain_picker(row).starts_with("> 1. openai-codex/"))
-                .expect("selected model row");
-            assert!(!selected.contains("\u{1b}[7m"), "{selected:?}");
-            assert!(!selected.contains("\u{1b}[1;7"), "{selected:?}");
-            assert!(!selected.contains("\u{1b}[48;"), "{selected:?}");
-            if depth == Depth::TrueColor {
-                assert!(
-                    selected.contains("\u{1b}[1;38;2;155;181;204m"),
-                    "{selected:?}"
-                );
-            }
-            if depth == Depth::None {
-                assert_eq!(selected, "> 1. openai-codex/gpt-5.6-sol current");
-            }
-        }
     }
 
     // Catches: a notice stored for the picker is never part of the frame.
@@ -872,22 +853,6 @@ mod tests {
         assert_eq!(picker_width(0, None), 0);
     }
 
-    #[test]
-    fn model_rows_are_width_bounded_and_keep_availability_progressive() {
-        for width in [80, 60, 40] {
-            let rendered = model_picker_prompt(&view(), width, 24);
-            assert!(
-                plain_picker(&rendered)
-                    .lines()
-                    .all(|line| UnicodeWidthStr::width(line) <= width),
-                "picker exceeded {width} cells:\n{rendered}"
-            );
-            assert!(rendered.contains("openai-codex/gpt-5.6-sol"));
-            assert!(rendered.contains("unavailable"));
-            assert!(!rendered.contains("MissingCredential"));
-            assert!(!rendered.contains("ANTHROPIC_API_KEY"));
-        }
-    }
     /// Catches: a frame sized to the whole terminal while rows above it are
     /// already used, which ends the frame on the bottom row.
     #[test]

@@ -33,6 +33,11 @@ use crate::repl::SurfaceOutput;
 pub trait Diagnostics: Send + Sync {
     fn note(&self, message: &str);
 
+    /// Side-branch output is distinct on a terminal and plain on other adapters.
+    fn side_notice(&self, message: &str) {
+        self.note(message);
+    }
+
     fn terminal_capabilities(&self) -> Capabilities {
         Capabilities::plain()
     }
@@ -393,6 +398,16 @@ impl Diagnostics for InteractiveOutput {
         self.line(&paint_error(&text, self.caps.coloured()));
     }
 
+    fn side_notice(&self, message: &str) {
+        let width = terminal_size::terminal_size().map(|(width, _)| usize::from(width.0));
+        let text = wrap_notice(&format!("{DISPLAY_NAME}: {message}"), width);
+        if self.caps.coloured() {
+            self.line(&format!("\x1b[33m{text}\x1b[0m"));
+        } else {
+            self.line(&text);
+        }
+    }
+
     fn notice_block(&self, message: &str) {
         self.line(&format!("{DISPLAY_NAME}: {message}"));
     }
@@ -592,6 +607,14 @@ pub(crate) fn plan_block(plan: &ego_core::plan::Plan, caps: Capabilities) -> Str
         );
         let mut row = Line::styled(symbol, Style::fg(colour));
         row.push(crate::render::Span::plain(format!(" {text}")));
+        if matches!(step.status, StepStatus::Waiting | StepStatus::Blocked)
+            && let Some(reason) = &step.reason
+        {
+            let reason = ego_core::permit::terminal_safe(
+                &reason.split_whitespace().collect::<Vec<_>>().join(" "),
+            );
+            row.push(crate::render::Span::plain(format!(" — {reason}")));
+        }
         rows.extend(
             row.wrap_hanging(caps.width, 2)
                 .into_iter()
@@ -784,7 +807,8 @@ impl TurnFailure {
 /// A turn that the request itself made fail (preflight gap, invalid request,
 /// policy). Unlike a provider failure, waking the session again repeats it.
 pub(crate) fn refused(ok: bool, exit_reason: ego_core::event::domain::ExitReason) -> bool {
-    !ok && exit_reason == ego_core::event::domain::ExitReason::Usage
+    use ego_core::event::domain::ExitReason;
+    !ok && matches!(exit_reason, ExitReason::Usage | ExitReason::AuthExpired)
 }
 
 impl ProviderTurnNotices {
@@ -1370,6 +1394,12 @@ impl EventSink for TextSink<'_> {
                 text,
                 ..
             } => self.stream(&mut output, text),
+            // The terminal owner already printed this command and its output.
+            PublicEvent::ItemStarted {
+                kind: ItemKind::Tool,
+                name: Some(name),
+                ..
+            } if name == "owner_shell" => {}
             PublicEvent::ItemStarted {
                 kind: ItemKind::Tool,
                 name,
@@ -3327,6 +3357,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Catches: same-status suspension updates repaint an identical row because
+    // the consumer drops the durable reason, including its wrapped continuation.
+    #[test]
+    fn worklist_reason_updates_reach_the_cli() {
+        use ego_core::plan::{PlanStep, PlanUpdate, StepStatus};
+        let mut state = SessionState::default();
+        let out = Recorded::default();
+        let mut caps = Capabilities::plain();
+        caps.width = 80;
+        let sink = TextSink::new(&out, false, caps, None);
+        let updates = [
+            PlanUpdate::Replace {
+                steps: vec![PlanStep {
+                    id: "verify".into(),
+                    text: "Verify".into(),
+                    status: StepStatus::Waiting,
+                    reason: Some("receipt pending".into()),
+                }],
+            },
+            PlanUpdate::Step {
+                id: "verify".into(),
+                status: StepStatus::Waiting,
+                reason: Some("receipt arrived;\n review\tneeded".into()),
+            },
+            PlanUpdate::Step {
+                id: "verify".into(),
+                status: StepStatus::Blocked,
+                reason: Some("operator approval needed".into()),
+            },
+            PlanUpdate::Step {
+                id: "verify".into(),
+                status: StepStatus::Completed,
+                reason: None,
+            },
+        ];
+        for update in updates {
+            state.plan.apply(&update).unwrap();
+            sink.publish(
+                &PublicEvent::PlanUpdated {
+                    turn: TurnId::new(),
+                    update,
+                },
+                &state,
+            );
+        }
+        assert_eq!(
+            *out.notes.lock().unwrap(),
+            [
+                "Worklist 0/1\n… Verify — receipt pending",
+                "Worklist 0/1\n… Verify — receipt arrived; review needed",
+                "Worklist 0/1\n! Verify — operator approval needed",
+                "Worklist 1/1\n✓ Verify",
+            ]
+        );
     }
 
     // Catches: embedded newlines split a step into blank blocks, or narrow

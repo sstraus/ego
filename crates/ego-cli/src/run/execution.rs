@@ -1523,6 +1523,7 @@ mod missing_file_grant_tests {
                 ego_core::event::id::SessionId::new(),
                 ego_core::event::id::ItemId::new(),
                 ego_core::turn::RootGrantRequest {
+                    reason: None,
                     continuation: None,
                     tool: "write".into(),
                     operation: ego_core::permit::OpName::Write,

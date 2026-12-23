@@ -114,7 +114,8 @@ fn render(
                     message(output, text, capabilities, workspace);
                 }
             }
-            EventKind::CompactionSeeded { checkpoint, .. } => {
+            EventKind::CompactionSeeded { checkpoint, .. }
+            | EventKind::ContextCompacted { checkpoint, .. } => {
                 tools.separate();
                 message(output, checkpoint, capabilities, workspace)
             }

@@ -3,8 +3,9 @@
 
 Rules cover recognizable credentials and labeled secrets in JSON string
 values and pasted developer files/logs. This is not a complete secret detector.
-Originals stay in this process: one process masks one request and restores its
-response, then exits. Nothing is written to filter state or the journal.
+Originals stay in each attempt: resident mode retains compiled code and regexes,
+then discards the mapping/response state before the next attempt. Legacy mode
+exits after one attempt. Nothing is written to filter state or the journal.
 """
 import base64
 import json
@@ -279,8 +280,7 @@ class Response:
                 "body_base64": base64.b64encode(out).decode()}
 
 
-def main():
-    line = sys.stdin.buffer.readline(22_435_161)
+def attempt(line, resident=False):
     hello = json.loads(line)
     if hello.get("direction") in {"mcp_call", "hook_payload"}:
         if (not line.endswith(b"\n") or hello.get("version") != 1
@@ -289,7 +289,7 @@ def main():
             raise ValueError("invalid v1 egress input")
         sys.stdout.buffer.write(encode(egress(hello)) + b"\n")
         sys.stdout.buffer.flush()
-        if sys.stdin.buffer.read(1):
+        if not resident and sys.stdin.buffer.read(1):
             raise ValueError("unexpected input after egress")
         return
     if (not line.endswith(b"\n") or hello.get("version") != 1
@@ -316,11 +316,18 @@ def main():
         sys.stdout.buffer.write(encode(response.frame(frame)) + b"\n")
         sys.stdout.buffer.flush()
         if frame["eof"]:
-            if sys.stdin.buffer.read(1):
+            if not resident and sys.stdin.buffer.read(1):
                 raise ValueError("unexpected input after EOF")
             break
         line = sys.stdin.buffer.readline(22_435_161)
         frame = json.loads(line)
+
+    return hello["attempt_id"]
+
+
+def main():
+    from resident import serve
+    serve(attempt)
 
 
 if __name__ == "__main__":

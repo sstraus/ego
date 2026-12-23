@@ -816,6 +816,11 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// The MCP server that admitted this tool, for a foreign tool.
+    fn mcp_server(&self) -> Option<&str> {
+        None
+    }
+
     fn prepare(&self, params: Value, ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError>;
 
     /// Prepare a call under its live run lifetime, before it is authorized.

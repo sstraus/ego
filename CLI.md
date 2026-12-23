@@ -294,7 +294,7 @@ omitted when empty: two states, identical bytes.
 | `ego ls` | **yes** | this workspace by default, `--all` for the whole store; `--output json\|jsonl` per §4.6 |
 | `ego fork` | **yes** | creates a durable lineage branch at the idle tip or after the completed turn containing `--at ITEM_ID`, without copying source spend or run state |
 | `ego rewind` | **yes** | restores the files that the session's builtin writes changed after the completed turn containing `--at ITEM_ID`, newest first, then forks the conversation after that turn; refuses before any change when a file changed outside ego (§6.7) |
-| `ego compact` | **yes** | publishes one idempotent clean target from the idle compaction operation and supports later continuation; `--request-id` optionally reuses an existing ID, otherwise the parser generates one |
+| `ego compact` | **yes** | appends one idempotent replacement-context event to the original session and supports later continuation; `--request-id` optionally reuses an existing ID, otherwise the parser generates one |
 | `ego export` | **yes** | local transcript export plus the producer-only version-1 structural bundle under `--sanitize`; Markdown, JSON, JSONL, stdout, and atomic file publication follow §2.1 |
 | `ego mcp` | **yes** | `add`, `rm`, `ls [--json]`, and `reload [NAME]` use one live admitted registry and truthful health projection. `login NAME --client-id ID`, `login NAME --cimd URL`, or `login NAME --dcr` selects an explicit public-client registration strategy, prints a copyable authorization URL, and waits up to 120 seconds on an exact loopback callback; `--callback-port PORT` selects a registered callback port |
 | `ego mcp-server` | **yes** | serves scoped `run`/`continue`/`cancel`/`status`/`compact` tools and sanitized summary/output resources on stdio. `--max-concurrent-runs` (default 1), `--retained-requests` (default 16), and `--max-resource-bytes` (default 65536) are optional non-zero deployment bounds; `-C`/the current directory is always an allowed root, and the repeatable `--allow-root`, `--allow-model` and `--allow-mode` add reviewed alternatives; stdout remains protocol-only |
@@ -1153,7 +1153,7 @@ them; the flags with none are waiting on a subsystem that table does not place.
 
 ```json
 {
-  "v": 21,
+  "v": 22,
   "session": "s_9f2k…",
   "result": "…final assistant text or --schema-validated object…",
   "exit_reason": "done|budget|max_turns|timeout|permission|question|paused|error",
@@ -1559,6 +1559,9 @@ headers), OSC 9;4 for the progress indicator — cleared on every exit path,
 including failure — the window title, a desktop notification for a run that
 took longer than a minute (suppressed by `-q`), and OSC 7770 `state`
 under TUICommander, which is proven by `TUIC_SOCKET` and not by `TERM_PROGRAM`.
+A goal stopped by its continuation, token or run limit is `busy` while ego-owned
+background work runs and `awaiting` after it settles, never `error`; a refused
+or failed turn still sends `error` with its reason.
 New user messages do not emit synthetic intent metadata. Assistant-declared
 `intent: text (title)` markers own the contextual host title; automatic messages
 must not replace it with the product name.
@@ -1813,30 +1816,50 @@ selected child when that turn finishes. Other state-changing commands
 remain on their existing host-command path; an inspection does not cancel,
 restart, or complete the active turn.
 
-`/side QUESTION` asks a side question while a turn runs. The model answers from
+Slash-command names are highlighted in light blue while typing; their arguments keep the ordinary text color.
+
+`/side QUESTION` asks a side question while a turn runs. Its terminal notices
+(question, answer and usage, or a failure) are yellow, distinct from the main answer;
+plain-output adapters and terminals without color retain unstyled text. The model answers from
 the turn's newest request and its context. The request keeps the tool list,
 including any provider-hosted web search, to preserve the cache prefix. The
 provider can run hosted search if the turn already offered it. Ego never runs
 local function tools for `/side`: a function call fails the question. The
 question and the answer are a notice only. They do not enter the
 session history, a later request, or the turn that runs. The answer is followed
-by a usage line (uncached input, cached input, output tokens). `/usage` counts
+by a usage line (uncached input, cached input, nonzero cache writes, output tokens).
+These are that answer's additional tokens, not cumulative session totals. The
+current implementation sends the conversation again on a fresh side request;
+it is not yet a provider-side fork and can incur substantial uncached input.
+Subscription USD amounts are equivalent-price estimates, not invoices. `/usage` counts
 the same usage with the main model. The question runs on the same budget and
 admission gate as the turn. An idle session refuses `/side` and asks for a
 normal prompt. A turn that has not yet sent its first request, or whose model
 changed since that request, refuses it with a retry hint.
 
-In the interactive terminal, a line beginning `!` runs its remaining text as a
-local shell command through the same guarded exec admission as tools. It does
-not request a model generation. The command and its output become user-run
-context for the next turn. `!!` sends a literal leading `!` to the model;
+In the interactive terminal, a line beginning `!` runs its remaining text as an
+owner shell command, not a model `exec` tool call. It does not request a model
+generation. The native terminal owner releases the editor, runs `/bin/sh -c`
+(`cmd.exe /C` on Windows) in the active workspace with the user's inherited
+environment and stdin, and forwards all stdout/stderr without a preview limit.
+The exit status is printed before the composer resumes. Ctrl+C interrupts the
+command; a stopped command (including Ctrl+Z) is terminated rather than kept as
+a suspended job, then the composer resumes. Output streams are
+piped for capture, not presented to the child as a separate terminal/PTY.
+The command, status, and up to 256 KiB of output become masked user-run context
+for the next turn; any context truncation is explicit and does not truncate
+terminal output. `!!` sends a literal leading `!` to the model;
 multiline prompts are not shell escapes. A shell escape submitted during a
 busy turn is refused and stays in the editor; submit it again after the turn
 is idle. The terminal editor is the authority: text returned by a model,
 tool, or replay does not run a command. Anyone who can control terminal input
-can act as that user; this is not proof of physical keystrokes. Deny rules and
-process confinement still apply. Headless and ACP prompts do not have this
-editor escape.
+can act as that user; this is not proof of physical keystrokes. Ego's model
+permission modes, deny rules, tool hooks and sandbox configuration do not apply
+to this separate owner path; operating-system restrictions still apply. No
+model permit is created or broadened. Headless, piped and ACP prompts do not
+have this editor escape. The driver accepts only a completed terminal receipt,
+never a request to execute an owner command. Normal model tools retain their
+existing admission and confinement.
 
 `/help` renders task-oriented Discover, Model, Control, Session, Integrations
 and Surface groups from that registry into transcript scrollback. `/doctor`
@@ -3154,8 +3177,11 @@ it, and its ancestors cannot be renamed to bypass the restriction. On Linux,
 Landlock grants are additive: the writable ancestor wins for exec children,
 including execution in the read subtree. Ego reports that limitation without
 exiting; built-in tools still enforce read-only access. With `sandbox=ro`, the
-global native write denial remains in force. With `sandbox=off`, native writes
-are not confined. A missing or unresolvable configured root never stops ego (story 966-97ad). Each
+global native write denial remains in force. With `sandbox=off`, OS filesystem
+confinement is disabled, but configured read-only roots still restrict built-in
+file writes, including in `yolo`. A terminal can offer an exact-file write grant
+for a configured read-only root; a launch-owned read root or system root ceiling
+cannot be lifted by that question. A missing or unresolvable configured root never stops ego (story 966-97ad). Each
 skipped or narrowed entry is reported once on stderr, once in the model's first
 request (`Configuration notices` among the runtime facts), and by `ego config ls
 --effective` and `ego doctor`, with path, reason and effect. A skip never widens
@@ -3903,6 +3929,12 @@ the evidence and uses the `goal` tool with the exact active `goal_id`:
 - `complete` with `evidence` records achievement attributed to the executor.
 - `wait` with `reason` names a known dependency and leaves the goal active without
   scheduling a polling turn. New user input or owned background evidence can wake it.
+  When user input wakes it and the next automatic continuation makes no tool
+  call, the goal returns to the same wait instead of spending its allowance.
+  A standalone mail or child idle/recovery-ended notice still gets its own turn.
+  If it uses no tools and no worklist action is ready, the goal returns to the
+  wait immediately, without spending a continuation.
+  Owned evidence, a new wait, `/goal resume` or a terminal state ends that wait.
 - `needs_operator` with `reason` records the action required and blocks the goal.
   Set a new operator goal after resolving a terminal block.
 

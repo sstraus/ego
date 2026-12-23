@@ -223,6 +223,10 @@ pub enum ExitReason {
     ///
     /// [`Internal`]: ExitReason::Internal
     Provider,
+    /// The provider refused to refresh the login, and only a new login can
+    /// continue. A [`Usage`](ExitReason::Usage) refinement: retrying unchanged
+    /// cannot help, and the process exit stays 2.
+    AuthExpired,
     /// A local generation guard stopped unsafe or degenerate tool output.
     Guard,
     /// **We** failed. Never reported as a provider error: telling a script to
@@ -282,7 +286,7 @@ pub struct ToolTiming {
 /// SessionRootGranted | PermanentRootGrantPending | PermanentRootGranted | RootRevoked | TaskProfileSelected | GenerationStarted | FallbackDecision | ExecutionObserved |
 /// ExecutionMeasured | JudgeResponse | SandboxResidualDecided | SandboxOwnerGranted |
 /// AttemptSettled | CostAnomaly | UsageUpdated | UsageCorrected | ContextWindowUpdated | ProviderLimitsObserved |
-/// CheckpointContinued | TurnCompleted | PinsChanged | CompactionSeeded | Compacted | Forked |
+/// CheckpointContinued | TurnCompleted | PinsChanged | CompactionSeeded | ContextCompacted | Compacted | Forked |
 /// HookCatalogueAdmitted | HookLifecycleReached | HookInvocationStarted |
 /// HookInvocationSettled | SubagentRequested | SubagentSpawned |
 /// SubagentSettled | BackgroundTaskRequested | SubagentCompletionDelivered |
@@ -829,6 +833,17 @@ pub enum EventKind {
         )]
         constraints: crate::compact::ConstraintLedger,
     },
+    /// One atomic replacement model context in the existing conversation.
+    /// The original transcript, authority, tasks and evidence remain session-owned.
+    ContextCompacted {
+        request_id: crate::run::RequestId,
+        source_seq: Seq,
+        prompt_revision: u32,
+        checkpoint: String,
+        latest_user_request: Option<String>,
+        earlier_user_requests: Vec<String>,
+        cooldown: Option<u32>,
+    },
     /// The session log was compacted; `summary` replaces the compacted span.
     Compacted {
         summary: String,
@@ -1100,6 +1115,7 @@ impl EventKind {
             EventKind::TurnCompleted { .. } => "turn_completed",
             EventKind::PinsChanged { .. } => "pins_changed",
             EventKind::CompactionSeeded { .. } => "compaction_seeded",
+            EventKind::ContextCompacted { .. } => "context_compacted",
             EventKind::Compacted { .. } => "compacted",
             EventKind::Forked { .. } => "forked",
             EventKind::HookCatalogueAdmitted { .. } => "hook_catalogue_admitted",

@@ -66,7 +66,6 @@ use ego_acp::errors::{
 use ego_acp::wire::{
     AcpCompactRequest, AcpHoldRequest, AcpRetryRequest, AcpSteerRequest, hold_method,
 };
-use ego_core::event::domain::ExitReason;
 
 mod bindings;
 mod capabilities;

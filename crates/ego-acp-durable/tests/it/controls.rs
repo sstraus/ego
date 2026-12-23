@@ -23,6 +23,7 @@ const UNSELECTED: &str = "__ego_unselected__";
 
 fn state() -> SessionControlState {
     SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("ollama/gemma4:e4b-mlx".to_owned())),
             chosen: None,

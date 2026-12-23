@@ -772,6 +772,8 @@ pub enum SubagentEvent {
 /// Durable rendered skill evidence retained by the reducer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillInstructionEvent {
+    #[serde(default)]
+    pub seq: Seq,
     pub event: EventId,
     pub turn: TurnId,
     pub item: Option<ItemId>,
@@ -1233,6 +1235,9 @@ pub struct SessionState {
     pub goal: Option<GoalRecord>,
     #[serde(default)]
     pub plan: crate::plan::Plan,
+    /// Historical task-owned rows for replay only. Live admission requires a running future.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub recorded_task_rows: BTreeSet<String>,
     /// Tool calls of the main agent since the plan was last updated; the plan tool itself
     /// is not counted. Derived from the journal only, so replay reproduces it.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -1348,6 +1353,8 @@ pub struct SessionState {
     pub non_hook_errors: Vec<String>,
     /// Compaction summaries, in application order.
     pub compactions: Vec<String>,
+    #[serde(default)]
+    pub last_compaction_request: Option<crate::run::RequestId>,
     /// Fork records, in application order.
     pub forks: Vec<ForkRecord>,
     /// Every unique queue acceptance, retained in authoritative event order.
@@ -1415,6 +1422,7 @@ impl Default for SessionState {
             holds: HoldReceipts::default(),
             goal: None,
             plan: crate::plan::Plan::default(),
+            recorded_task_rows: BTreeSet::new(),
             plan_calls_since_update: 0,
             turns: HashMap::default(),
             items: HashMap::default(),
@@ -1450,6 +1458,7 @@ impl Default for SessionState {
             errors: Vec::default(),
             non_hook_errors: Vec::default(),
             compactions: Vec::default(),
+            last_compaction_request: None,
             forks: Vec::default(),
             queued_prompt_ledger: Vec::default(),
             consumed_prompts: Vec::default(),
@@ -1499,6 +1508,16 @@ impl SessionState {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    /// Last durable replacement context. Earlier transcript remains available
+    /// for display, export and evidence, but is no longer provider input.
+    pub fn context_checkpoint_seq(&self) -> Option<Seq> {
+        self.items
+            .values()
+            .filter(|item| item.kind == ItemKind::ContextCheckpoint)
+            .map(|item| item.seq)
+            .max()
     }
 
     /// Verbatim user text, newest first, up to and including the latest checkpoint.
@@ -2171,6 +2190,7 @@ impl SessionState {
                             .then_some(crate::goal::AUTOMATIC_CONTINUATION_LIMIT),
                         check_stop: None,
                         waiting_on: None,
+                        released_wait: None,
                         blocker_reason: None,
                         blocker_observations: 0,
                         achieved_by: None,
@@ -2339,7 +2359,27 @@ impl SessionState {
                 }
             }
             EventKind::PlanUpdated { update } => {
-                let _ = self.plan.apply(update);
+                use crate::plan::{PlanUpdate, StepStatus};
+                if self.plan.apply(update).is_ok() {
+                    // Only a task start journals a parented InProgress step. An open
+                    // tool call alone is not evidence that it acquired the row.
+                    if ev.env.parent.is_some()
+                        && let PlanUpdate::Step {
+                            id,
+                            status: StepStatus::InProgress,
+                            ..
+                        } = update
+                    {
+                        self.recorded_task_rows.insert(id.clone());
+                    }
+                    self.recorded_task_rows.retain(|id| {
+                        self.plan
+                            .steps
+                            .iter()
+                            .any(|step| &step.id == id && step.status == StepStatus::InProgress)
+                    });
+                    self.release_actionable_wait();
+                }
                 self.plan_calls_since_update = 0;
             }
             EventKind::CheckpointContinued => {
@@ -2400,10 +2440,16 @@ impl SessionState {
                 images,
                 queued_prompt,
             } => {
-                self.plan.continuation_completed = None;
+                let notice =
+                    images.is_empty() && audio.is_empty() && crate::goal::wake_notice(text);
+                if !notice {
+                    self.plan.continuation_completed = None;
+                }
                 if let Some(goal) = &mut self.goal {
-                    goal.automatic_work_paused = false;
-                    goal.release_wait();
+                    if !notice {
+                        goal.automatic_work_paused = false;
+                    }
+                    goal.release_wait_for_input();
                 }
                 if let Some(id) = queued_prompt {
                     self.consume_prompt(*id);
@@ -2832,6 +2878,33 @@ impl SessionState {
                 }
                 self.summary = Some(synopsis_excerpt(checkpoint, 300));
             }
+            EventKind::ContextCompacted {
+                request_id,
+                checkpoint,
+                latest_user_request,
+                earlier_user_requests,
+                cooldown,
+                ..
+            } => {
+                self.last_compaction_request = Some(*request_id);
+                self.prompt_snapshot = None;
+                self.context = ContextWindow::default();
+                self.context_measured_seq = ev.env.seq;
+                self.context_prev_measured_seq = ev.env.seq;
+                self.prompt_cache = None;
+                self.context_request = None;
+                if let Some(turns) = cooldown {
+                    self.context_cooldown = *turns;
+                }
+                if let Some(item) = self.item_mut(ev, ItemKind::ContextCheckpoint) {
+                    item.text = checkpoint.clone();
+                    item.latest_user_request = latest_user_request.clone();
+                    item.earlier_user_requests = earlier_user_requests.clone();
+                    item.completed = true;
+                    item.ok = Some(true);
+                }
+                self.summary = Some(synopsis_excerpt(checkpoint, 300));
+            }
             EventKind::Compacted { summary } => {
                 self.prompt_snapshot = None;
                 self.summary = Some(synopsis_excerpt(summary, 300));
@@ -2905,6 +2978,7 @@ impl SessionState {
             } => self
                 .skill_events
                 .push(SkillEvent::Instruction(Box::new(SkillInstructionEvent {
+                    seq: ev.env.seq,
                     event: ev.env.id,
                     turn: ev.env.turn,
                     item: ev.env.item,
@@ -3005,6 +3079,20 @@ impl SessionState {
         }
     }
 
+    fn release_actionable_wait(&mut self) {
+        if let Some(goal) = &mut self.goal
+            && goal.state == GoalState::Active
+            && goal.waiting_on.is_some()
+            && !goal.automatic_work_paused
+            && goal.check_stop.is_none()
+            && self
+                .plan
+                .has_independent_work(|id| self.recorded_task_rows.contains(id))
+        {
+            goal.release_wait_for_input();
+        }
+    }
+
     fn transition_goal(
         &mut self,
         ev: &DomainEvent,
@@ -3032,10 +3120,15 @@ impl SessionState {
                         + turns,
                 );
                 goal.check_stop = None;
+                // An explicit operator grant is not undone by an idle reply.
+                goal.released_wait = None;
             }
             GoalTransition::Waiting { reason } => {
+                goal.release_wait();
                 goal.waiting_on = Some(reason.clone());
                 goal.check_stop = None;
+                // Older journals could accept a wait with ready work already present.
+                self.release_actionable_wait();
             }
             GoalTransition::Blocked { reason } => {
                 goal.release_wait();

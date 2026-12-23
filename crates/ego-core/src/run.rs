@@ -312,8 +312,10 @@ impl RunTermination {
                     .unwrap_or_else(|| "a local generation guard stopped the turn".into()),
             });
         }
-        if outcome.exit_reason == ExitReason::Usage
-            && let Some(message) = &outcome.usage_error
+        if matches!(
+            outcome.exit_reason,
+            ExitReason::Usage | ExitReason::AuthExpired
+        ) && let Some(message) = &outcome.usage_error
         {
             return Some(Self::UsageError {
                 message: message.clone(),
@@ -368,6 +370,10 @@ impl RunTermination {
             // is what a caller reads when it reads nothing else.
             ExitReason::Usage => Some(RunTermination::UsageError {
                 message: "the model does not accept the request this run asks for".to_string(),
+            }),
+            ExitReason::AuthExpired => Some(RunTermination::UsageError {
+                message: "the provider login expired; sign in again with 'ego auth login'"
+                    .to_string(),
             }),
             ExitReason::Internal => Some(RunTermination::Failed {
                 message: "the turn failed for an internal reason".to_string(),

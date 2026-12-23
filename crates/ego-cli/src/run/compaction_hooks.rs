@@ -2,7 +2,6 @@ use super::*;
 
 /// Publish one compaction from any CLI runtime using the core receipt contract.
 pub(super) async fn publish_compaction(
-    clock: SystemClock,
     store: &JsonlStore,
     request: CompactionTransitionRequest,
     prepare: impl Future<Output = Result<PreparedCompaction, CompactionError>> + Send,
@@ -11,7 +10,7 @@ pub(super) async fn publish_compaction(
         source: request.source,
         future: Some(Box::pin(prepare)),
     };
-    CompactionTransitionService::new(clock)
+    CompactionTransitionService
         .compact(request, &mut preparation, store)
         .await
 }
@@ -70,26 +69,34 @@ pub(super) async fn post_compact_on_adoption(
     diagnostics: &dyn Diagnostics,
 ) {
     let identity = hooks.state.inspect(|state| {
-        if !matches!(
-            state.lineage,
-            Some(ego_core::session::SessionLineage::Compaction { .. })
-        ) {
+        let requested = request.or(state.last_compaction_request);
+        if requested.is_none()
+            && !matches!(
+                state.lineage,
+                Some(ego_core::session::SessionLineage::Compaction { .. })
+            )
+        {
             return None;
         }
-        let existing = state.hook_occurrences().iter().find_map(|occurrence| {
-            let key = occurrence.key();
-            match key.owner() {
-                HookOccurrenceOwner::Request { request }
-                    if key.lifecycle() == HookLifecycle::PostCompact =>
-                {
-                    Some((*request, occurrence.turn()))
+        let existing = state
+            .hook_occurrences()
+            .iter()
+            .rev()
+            .find_map(|occurrence| {
+                let key = occurrence.key();
+                match key.owner() {
+                    HookOccurrenceOwner::Request { request }
+                        if key.lifecycle() == HookLifecycle::PostCompact
+                            && requested.is_none_or(|id| id == *request) =>
+                    {
+                        Some((*request, occurrence.turn()))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        });
+            });
         existing.or_else(|| {
             Some((
-                request.unwrap_or_else(|| RequestId::from_uuid(session.uuid())),
+                requested.unwrap_or_else(|| RequestId::from_uuid(session.uuid())),
                 hooks.turn,
             ))
         })

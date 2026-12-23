@@ -153,6 +153,10 @@ pub struct McpContinuationOwner {
     clock: Arc<dyn Clock>,
     pinned: Mutex<BTreeMap<String, PinnedContinuation>>,
     acknowledged: Mutex<HashSet<String>>,
+    /// The fingerprint of the inner schema a suspended collapsed dispatch was
+    /// checked against, by durable tool item and server request state. This is
+    /// process-local; a resume without its binding is refused.
+    inner_schemas: Mutex<HashMap<(String, Vec<u8>), String>>,
 }
 
 #[derive(Clone)]
@@ -177,7 +181,29 @@ impl McpContinuationOwner {
             clock,
             pinned: Mutex::new(BTreeMap::new()),
             acknowledged: Mutex::new(HashSet::new()),
+            inner_schemas: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn bind_inner_schema(
+        &self,
+        tool_item: &str,
+        request_state: &[u8],
+        fingerprint: String,
+    ) -> Result<(), McpError> {
+        self.inner_schemas
+            .lock()
+            .map_err(|_| authority("MCP inner schema binding lock poisoned"))?
+            .insert((tool_item.to_owned(), request_state.to_vec()), fingerprint);
+        Ok(())
+    }
+
+    fn inner_schema(&self, tool_item: &str, request_state: &[u8]) -> Option<String> {
+        self.inner_schemas
+            .lock()
+            .ok()?
+            .get(&(tool_item.to_owned(), request_state.to_vec()))
+            .cloned()
     }
 
     pub fn load_pending_foreign_policy(
@@ -1157,6 +1183,7 @@ impl McpOperationFactory for McpAcpOperationFactory {
             }
             let request = operation_request(
                 &envelope,
+                call.ops(),
                 io.tool_call_correlation_id(),
                 io.tool_call_item_id(),
             )
@@ -1177,7 +1204,8 @@ impl McpOperationFactory for McpAcpOperationFactory {
             let deadline = Instant::now()
                 .checked_add(self.limits.timeout)
                 .ok_or_else(|| execution_error("ACP MCP operation deadline overflowed"))?;
-            let mut invoke = Box::pin(request.invoke(&mut client, None));
+            let mut invoke =
+                Box::pin(request.invoke(&mut client, None, Some(self.continuations.as_ref())));
             let outcome = loop {
                 if io.is_cancelled() {
                     cancellation.cancel();
@@ -1351,10 +1379,12 @@ async fn execute_http(
     }
     let request = operation_request(
         &envelope,
+        call.ops(),
         io.tool_call_correlation_id(),
         io.tool_call_item_id(),
     )?;
     let expected_wire_params = request.wire_params()?;
+    let lookup_wire_params = request.lookup_wire_params()?;
     let claim = io.claim_mcp_http(call).map_err(McpError::from)?;
     if claim.envelope() != &envelope {
         return Err(authority("guarded MCP HTTP claim changed its envelope"));
@@ -1372,7 +1402,8 @@ async fn execute_http(
                 .await?,
             admission.oauth_session().cloned(),
         )
-        .with_tasks(factory.tasks),
+        .with_tasks(factory.tasks)
+        .with_lookup(lookup_wire_params),
     );
     let effects: Arc<dyn McpHttpEffects> = broker.clone();
     let mut client = McpClient::connect_http(
@@ -1386,7 +1417,13 @@ async fn execute_http(
         let _ = client.settle().await;
         return Err(error);
     }
-    let outcome = request.invoke(&mut client, io.egress_filter()).await;
+    let outcome = request
+        .invoke(
+            &mut client,
+            io.egress_filter(),
+            Some(factory.continuations.as_ref()),
+        )
+        .await;
     let settlement = client.settle().await;
     let outcome = outcome?;
     settlement?;
@@ -1455,6 +1492,7 @@ async fn execute_stdio(
     }
     let request = operation_request(
         &envelope,
+        call.ops(),
         io.tool_call_correlation_id(),
         io.tool_call_item_id(),
     )?;
@@ -1469,7 +1507,9 @@ async fn execute_stdio(
         let _ = client.settle().await;
         return Err(error);
     }
-    let outcome = request.invoke(&mut client, None).await;
+    let outcome = request
+        .invoke(&mut client, None, Some(factory.continuations.as_ref()))
+        .await;
     let settlement = client.settle().await;
     let outcome = outcome?;
     let settlement = settlement?;
@@ -1520,24 +1560,28 @@ async fn execute_http_hook(
     if envelope.transport() != &transport || envelope.transport_fingerprint() != fingerprint {
         return Err(authority("selected MCP hook transport fingerprint changed"));
     }
-    let request = hook_operation_request(&envelope)?;
+    let request = hook_operation_request(&envelope, call.ops())?;
     let expected_wire_params = request.wire_params()?;
+    let lookup_wire_params = request.lookup_wire_params()?;
     let claim = io.claim_mcp_http(call).map_err(McpError::from)?;
     if claim.envelope() != &envelope {
         return Err(authority("guarded MCP hook claim changed its envelope"));
     }
-    let broker = Arc::new(SplitMcpHttpEffects::new(
-        claim,
-        server.clone(),
-        profile.fingerprint(),
-        route,
-        envelope,
-        expected_wire_params,
-        admission
-            .authorization_headers(None, Instant::now() + limits.timeout)
-            .await?,
-        admission.oauth_session().cloned(),
-    ));
+    let broker = Arc::new(
+        SplitMcpHttpEffects::new(
+            claim,
+            server.clone(),
+            profile.fingerprint(),
+            route,
+            envelope,
+            expected_wire_params,
+            admission
+                .authorization_headers(None, Instant::now() + limits.timeout)
+                .await?,
+            admission.oauth_session().cloned(),
+        )
+        .with_lookup(lookup_wire_params),
+    );
     let effects: Arc<dyn McpHttpEffects> = broker.clone();
     let client = McpClient::connect_http(
         server,
@@ -1558,8 +1602,9 @@ async fn execute_http_hook(
 
 fn hook_operation_request(
     envelope: &ego_core::permit::McpPreparedEnvelope,
+    ops: &[ego_core::permit::Op],
 ) -> Result<OperationRequest, McpError> {
-    let request = operation_request(envelope, None, None)?;
+    let request = operation_request(envelope, ops, None, None)?;
     if !matches!(&request, OperationRequest::Tool(..)) {
         return Err(authority("MCP hook operation is not a tool call"));
     }
@@ -1593,7 +1638,7 @@ async fn execute_stdio_hook(
     {
         return Err(authority("selected MCP hook transport fingerprint changed"));
     }
-    let request = hook_operation_request(&envelope)?;
+    let request = hook_operation_request(&envelope, call.ops())?;
     let duplex = io.guarded_duplex(call).await.map_err(McpError::from)?;
     let effects: Box<dyn McpDuplexEffects> = Box::new(ClaimedDuplexEffects {
         server: server.clone(),
@@ -1625,7 +1670,7 @@ async fn invoke_in_scope(
     scope: &EffectScope,
 ) -> Result<OperationOutcome, McpError> {
     let cancellation = client.cancellation();
-    let mut invoke = Box::pin(request.invoke(client, None));
+    let mut invoke = Box::pin(request.invoke(client, None, None));
     loop {
         tokio::select! {
             outcome = &mut invoke => return outcome,
@@ -1693,9 +1738,114 @@ fn ensure_hook_scope(scope: &EffectScope) -> Result<(), McpError> {
     Ok(())
 }
 
+/// A collapsed dispatch whose inner schema was not admitted when it was
+/// prepared. Its permit seals ego's own lookup of the current definition;
+/// the arguments are validated against it before the dispatch is sent.
+struct PendingInnerSchema {
+    inner: String,
+    arguments: Value,
+}
+
+impl PendingInnerSchema {
+    /// Derive the pending lookup from the sealed permit operations only.
+    fn sealed(
+        ops: &[ego_core::permit::Op],
+        envelope: &ego_core::permit::McpPreparedEnvelope,
+    ) -> Result<Option<Self>, McpError> {
+        let McpSubject::Tool { server, name } = envelope.subject() else {
+            return Ok(None);
+        };
+        if name != McpCollapsedBootstrap.dispatch_name() {
+            return Ok(None);
+        }
+        let parameters: Value = serde_json::from_slice(envelope.parameters())?;
+        let Some(inner) = parameters.get("tool_name").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let (lookup, digest) = crate::dynamic::collapsed_lookup_invocation(server, inner)?;
+        let sealed = ops.iter().any(|op| {
+            matches!(op, ego_core::permit::Op::Opaque { tool, params_digest, .. }
+                if *tool == lookup && *params_digest == digest)
+        });
+        if !sealed {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            inner: inner.to_owned(),
+            arguments: parameters
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        }))
+    }
+
+    fn wire_params(&self) -> Result<Value, McpError> {
+        serde_json::to_value(
+            CallToolRequestParams::new(McpCollapsedBootstrap.lookup_name())
+                .with_arguments(crate::dynamic::collapsed_lookup_arguments(&self.inner)),
+        )
+        .map_err(McpError::from)
+    }
+
+    /// Fetch, compile and check, and return the fingerprint of the fetched
+    /// input schema. A resumed dispatch passes the fingerprint bound at its
+    /// suspension and is refused when the schema changed since. Every failure
+    /// leaves the dispatch unsent.
+    async fn resolve(
+        &self,
+        client: &mut McpClient,
+        egress: Option<&dyn ego_core::egress::EgressFilter>,
+        expected: Option<&str>,
+    ) -> Result<String, McpError> {
+        let unsent = |error: McpError| {
+            McpError::with_delivery(
+                error.failure(),
+                error.to_string(),
+                DeliveryCertainty::DefinitelyUnsent,
+            )
+        };
+        let result = client
+            .lookup_tool_schema_once(
+                McpCollapsedBootstrap.lookup_name(),
+                crate::dynamic::collapsed_lookup_arguments(&self.inner),
+                egress,
+            )
+            .await
+            .map_err(unsent)?;
+        let checked = (|| {
+            let definition = schema_lookup_content(&result)?;
+            let mut catalogue = crate::McpCollapsedCatalogue::bootstrap();
+            catalogue.insert_structured_content(&self.inner, definition)?;
+            let fingerprint = catalogue
+                .schema_fingerprint(&self.inner)
+                .ok_or_else(|| protocol("collapsed schema lookup admitted no definition"))?
+                .to_owned();
+            if expected.is_some_and(|expected| expected != fingerprint) {
+                return Err(McpError::new(
+                    McpFailure::InvalidValue,
+                    format!(
+                        "the schema of MCP tool `{}` changed while the call waited for input, \
+                         so the resumed call was not sent. Retrying unchanged cannot help; call \
+                         the tool again with arguments for its current schema.",
+                        self.inner
+                    ),
+                ));
+            }
+            catalogue.validate_arguments(&self.inner, &self.arguments)?;
+            Ok(fingerprint)
+        })();
+        checked.map_err(unsent)
+    }
+}
+
 enum OperationRequest {
-    /// The params and the durable tool item, absent for hook calls.
-    Tool(CallToolRequestParams, Option<String>),
+    /// The params, the durable tool item (absent for hook calls), and the
+    /// sealed inner schema lookup of a collapsed dispatch.
+    Tool(
+        CallToolRequestParams,
+        Option<String>,
+        Option<PendingInnerSchema>,
+    ),
     Resource(ReadResourceRequestParams),
     Prompt(GetPromptRequestParams),
     /// `skills/get` (SEP-2640) for one `SKILL.md` URI.
@@ -1705,7 +1855,7 @@ enum OperationRequest {
 impl OperationRequest {
     fn wire_params(&self) -> Result<Value, McpError> {
         match self {
-            Self::Tool(params, _) => serde_json::to_value(params),
+            Self::Tool(params, ..) => serde_json::to_value(params),
             Self::Resource(params) => serde_json::to_value(params),
             Self::Prompt(params) => serde_json::to_value(params),
             Self::Skill(params) => serde_json::to_value(params),
@@ -1713,16 +1863,60 @@ impl OperationRequest {
         .map_err(McpError::from)
     }
 
+    /// The wire params of the sealed schema lookup, when one precedes the call.
+    fn lookup_wire_params(&self) -> Result<Option<Value>, McpError> {
+        match self {
+            Self::Tool(_, _, Some(pending)) => pending.wire_params().map(Some),
+            _ => Ok(None),
+        }
+    }
+
     async fn invoke(
         self,
         client: &mut McpClient,
         egress: Option<&dyn ego_core::egress::EgressFilter>,
+        continuations: Option<&McpContinuationOwner>,
     ) -> Result<OperationOutcome, McpError> {
         match self {
-            Self::Tool(params, tool_call) => client
-                .call_tool_once_for(params, egress, tool_call.as_deref())
-                .await
-                .map(|outcome| map_manual(outcome, CompleteResult::Tool)),
+            Self::Tool(params, tool_call, pending) => {
+                let fetched = match &pending {
+                    Some(pending) => {
+                        let expected = match params.request_state.as_deref() {
+                            Some(state) => Some(
+                                continuations
+                                    .and_then(|owner| {
+                                        owner.inner_schema(tool_call.as_deref()?, state.as_bytes())
+                                    })
+                                    .ok_or_else(|| {
+                                        McpError::with_delivery(
+                                            McpFailure::Authority,
+                                            "the schema the suspended call was checked against \
+                                             is no longer known to this process, so the resumed \
+                                             call was not sent. Call the tool again.",
+                                            DeliveryCertainty::DefinitelyUnsent,
+                                        )
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        Some(pending.resolve(client, egress, expected.as_deref()).await?)
+                    }
+                    None => None,
+                };
+                let outcome = client
+                    .call_tool_once_for(params, egress, tool_call.as_deref())
+                    .await
+                    .map(|outcome| map_manual(outcome, CompleteResult::Tool))?;
+                if let (Some(fingerprint), OperationOutcome::InputRequired(required), Some(owner)) =
+                    (fetched, &outcome, continuations)
+                {
+                    let tool_item = tool_call
+                        .as_deref()
+                        .ok_or_else(|| authority("MCP input required has no owning tool item"))?;
+                    owner.bind_inner_schema(tool_item, required.request_state(), fingerprint)?;
+                }
+                Ok(outcome)
+            }
             Self::Resource(params) => client
                 .read_resource_once(params)
                 .await
@@ -1741,6 +1935,7 @@ impl OperationRequest {
 
 fn operation_request(
     envelope: &ego_core::permit::McpPreparedEnvelope,
+    ops: &[ego_core::permit::Op],
     correlation_id: Option<&str>,
     tool_call_id: Option<&str>,
 ) -> Result<OperationRequest, McpError> {
@@ -1778,6 +1973,7 @@ fn operation_request(
             Ok(OperationRequest::Tool(
                 params,
                 tool_call_id.map(str::to_owned),
+                PendingInnerSchema::sealed(ops, envelope)?,
             ))
         }
         (McpOperationKind::ReadResource, McpSubject::Resource { uri, .. }) => {
@@ -1961,14 +2157,29 @@ pub(super) fn search_inline_definitions(
 }
 
 fn schema_lookup_content(result: &CallToolResult) -> Result<Value, McpError> {
-    if result.is_error == Some(true)
-        || !result
-            .result_type
-            .as_ref()
-            .is_some_and(rmcp::model::ResultType::is_complete)
+    if result.is_error == Some(true) {
+        let detail = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(protocol(format!(
+            "MCP get_tool_schema failed before dispatch; the tool call was not sent. \
+             This is a server lookup failure, not an argument validation error; \
+             resolve the server diagnostic before retrying: {}",
+            detail.chars().take(2048).collect::<String>()
+        )));
+    }
+    if !result
+        .result_type
+        .as_ref()
+        .is_some_and(rmcp::model::ResultType::is_complete)
     {
         return Err(protocol(
-            "collapsed schema lookup did not return a successful complete result",
+            "MCP get_tool_schema returned an incomplete lookup result; the tool call was not sent. \
+             Retrying unchanged cannot complete this lookup; request a complete schema from the server.",
         ));
     }
     let structured_content = match &result.structured_content {
@@ -2213,6 +2424,7 @@ struct SelectedHttpState {
     delivery: DeliveryCertainty,
     settlement: Option<McpHttpSettlement>,
     management: HashMap<McpRequestId, ManagedHttpRequest>,
+    lookup_spent: bool,
 }
 
 struct ManagedHttpRequest {
@@ -2232,11 +2444,15 @@ struct SplitMcpHttpEffects {
     oauth: Option<Arc<crate::oauth::McpOAuthSession>>,
     /// The session declared MCP Tasks, so its per-request metadata says so.
     tasks: bool,
+    /// The wire params of the one schema lookup the permit seals before the
+    /// selected collapsed dispatch.
+    lookup: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
 enum HttpLane {
     Management,
+    Lookup,
     Selected,
 }
 
@@ -2259,6 +2475,7 @@ impl SplitMcpHttpEffects {
                 delivery: DeliveryCertainty::DefinitelyUnsent,
                 settlement: None,
                 management: HashMap::new(),
+                lookup_spent: false,
             })),
             server,
             profile_fingerprint,
@@ -2268,11 +2485,17 @@ impl SplitMcpHttpEffects {
             headers: headers.into(),
             oauth,
             tasks: false,
+            lookup: None,
         }
     }
 
     fn with_tasks(mut self, tasks: bool) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    fn with_lookup(mut self, lookup: Option<Value>) -> Self {
+        self.lookup = lookup;
         self
     }
 
@@ -2290,6 +2513,18 @@ impl SplitMcpHttpEffects {
             .and_then(Value::as_str)
             .ok_or_else(|| authority("MCP HTTP POST has no request method"))?;
         if method == self.envelope.operation().method() {
+            let lookup_name = self
+                .lookup
+                .as_ref()
+                .and_then(|lookup| lookup.get("name"))
+                .and_then(Value::as_str);
+            let name = body
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(Value::as_str);
+            if lookup_name.is_some() && name == lookup_name {
+                return Ok(HttpLane::Lookup);
+            }
             return Ok(HttpLane::Selected);
         }
         if matches!(
@@ -2334,6 +2569,23 @@ impl SplitMcpHttpEffects {
             || self.envelope.transport_fingerprint() != fingerprint
         {
             return Err(authority("selected MCP HTTP authority changed"));
+        }
+        Ok(())
+    }
+
+    fn validate_lookup(&self, parts: &McpPreparedHttpParts) -> Result<(), McpError> {
+        self.validate_lifecycle(parts)?;
+        let body: Value = serde_json::from_slice(parts.request.body())?;
+        let params = body.get("params").cloned().unwrap_or(Value::Null);
+        let expected = self
+            .lookup
+            .as_ref()
+            .ok_or_else(|| authority("MCP HTTP permit seals no schema lookup"))?;
+        if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || body.get("id").is_none()
+            || !selected_wire_params_match(params, expected, self.tasks)
+        {
+            return Err(authority("collapsed schema lookup parameters changed"));
         }
         Ok(())
     }
@@ -2445,6 +2697,7 @@ impl McpHttpEffects for SplitMcpHttpEffects {
         let parts = call.into_parts();
         let validation = match lane {
             HttpLane::Management => self.validate_lifecycle(&parts),
+            HttpLane::Lookup => self.validate_lookup(&parts),
             HttpLane::Selected => self.validate_selected(&parts),
         };
         if let Err(error) = validation {
@@ -2470,7 +2723,15 @@ impl McpHttpEffects for SplitMcpHttpEffects {
                     state.request_id = Some(request_id.clone());
                     state.delivery = DeliveryCertainty::PossiblySent;
                 }
-                HttpLane::Management => {
+                HttpLane::Lookup if state.request_id.is_some() || state.lookup_spent => {
+                    return Box::pin(future::ready(Err(authority(
+                        "collapsed schema lookup authority was already spent",
+                    ))));
+                }
+                HttpLane::Management | HttpLane::Lookup => {
+                    if matches!(lane, HttpLane::Lookup) {
+                        state.lookup_spent = true;
+                    }
                     if state
                         .management
                         .insert(
@@ -2506,7 +2767,7 @@ impl McpHttpEffects for SplitMcpHttpEffects {
             if let Ok(mut state) = state.lock() {
                 match lane {
                     HttpLane::Selected => state.delivery = delivery,
-                    HttpLane::Management => {
+                    HttpLane::Management | HttpLane::Lookup => {
                         if let Some(request) = state.management.get_mut(&request_id) {
                             request.delivery = delivery;
                             if response.is_err() {

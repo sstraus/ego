@@ -111,6 +111,7 @@ pub struct ModelPickerView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPickerRow {
     pub slug: ModelSlug,
+    pub display_name: Option<String>,
     pub max_context_tokens: Option<u64>,
     pub reasoning: ReasoningEffortSupport,
     pub availability: ModelAvailability,
@@ -498,6 +499,7 @@ impl ModelPicker {
                 .into_iter()
                 .map(|row| ModelPickerRow {
                     slug: row.slug.clone(),
+                    display_name: row.display_name.clone(),
                     max_context_tokens: row.capabilities.max_context_tokens,
                     reasoning: row.capabilities.reasoning_efforts.clone(),
                     availability: row.availability.clone(),
@@ -894,8 +896,8 @@ fn reasoning_configuration(
     Ok((levels, row.capabilities.default_reasoning_effort))
 }
 
-/// The rows whose slug contains every whitespace-separated word of `filter`,
-/// ignoring case, in the order the picker lists them.
+/// The rows whose slug or visible name contains every whitespace-separated
+/// word of `filter`, ignoring case, in the order the picker lists them.
 fn filtered_rows<'a>(
     snapshot: &'a ModelCatalogueSnapshot,
     filter: &str,
@@ -906,7 +908,14 @@ fn filtered_rows<'a>(
         .into_iter()
         .filter(|row| {
             let slug = row.slug.to_string().to_lowercase();
-            words.iter().all(|word| slug.contains(word))
+            let name = row
+                .display_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            words
+                .iter()
+                .all(|word| slug.contains(word) || name.contains(word))
         })
         .collect()
 }

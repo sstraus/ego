@@ -122,7 +122,7 @@ where
                 Ok(receipt) => receipt,
                 Err(error) => return responder.respond_with_error(error),
             };
-            let compaction_id = receipt.target.to_string();
+            let compaction_id = receipt.successor_start_request_id.uuid().to_string();
             let update = v2::CompactionUpdate::new(compaction_id.clone());
             let update = if receipt.publication.switch_target() {
                 let named = wire.0.parse().expect("compaction validated the wire id");

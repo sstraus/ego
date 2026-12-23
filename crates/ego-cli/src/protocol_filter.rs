@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 use std::time::{Duration, Instant};
 
 pub(crate) struct OsProtocolFilter {
+    pub resident_filters: std::sync::Arc<crate::resident_filter::Registry>,
     pub config: ProtocolFilterConfig,
     pub cancel: CancelToken,
     pub deadline: Option<Instant>,
@@ -18,6 +19,11 @@ pub(crate) struct OsProtocolFilter {
 impl ProtocolFilterCommand for OsProtocolFilter {
     fn open_response(&self) -> Result<Box<dyn ProtocolFilterResponse>, ChildFailure> {
         self.check_live()?;
+        if self.config.resident {
+            return self
+                .resident_filters
+                .open(&self.config, self.cancel.clone(), self.deadline);
+        }
         let child = ego_tools::exec::start_protocol_session(
             SecretChildRequest {
                 argv: vec![self.config.command.as_os_str().to_owned()],
@@ -47,7 +53,7 @@ impl ProtocolFilterCommand for OsProtocolFilter {
     }
 }
 
-fn child_error(error: SecretChildError) -> ChildFailure {
+pub(crate) fn child_error(error: SecretChildError) -> ChildFailure {
     match error {
         SecretChildError::Launch(_) => ChildFailure::Spawn,
         SecretChildError::Io(_) => ChildFailure::Io,
@@ -106,6 +112,7 @@ impl ego_core::egress::EgressFilter for OsEgressFilter<'_> {
             let (snapshot, latest_turn) = self.journal.egress_filter_snapshot(&namespace)?;
             let turn = request.turn.or(latest_turn).unwrap_or_default();
             let command = OsProtocolFilter {
+                resident_filters: std::sync::Arc::clone(&self.source.resident_filters),
                 config,
                 cancel: request
                     .scope

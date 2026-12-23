@@ -7,6 +7,33 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         self
     }
 
+    /// Commit one replacement context through the existing session writer.
+    /// The checkpoint itself records the request, so retries need neither a
+    /// PID index nor a second durable journal.
+    pub async fn compact_in_place(
+        &mut self,
+        request: crate::run::RequestId,
+        target_system: Option<SystemPrompt>,
+        target_tools: Vec<ToolDescriptor>,
+    ) -> Result<PreparedCompaction, CompactionError> {
+        let prepared = self.prepare_compaction(target_system, target_tools).await?;
+        self.journal.append(
+            TurnId::new(),
+            Some(crate::event::id::ItemId::new()),
+            None,
+            EventKind::ContextCompacted {
+                request_id: request,
+                source_seq: prepared.source_seq,
+                prompt_revision: crate::compact::COMPACTION_PROMPT_REVISION,
+                checkpoint: prepared.checkpoint.text().to_owned(),
+                latest_user_request: prepared.latest_user_request.clone(),
+                earlier_user_requests: prepared.earlier_user_requests.clone(),
+                cooldown: prepared.context_interval,
+            },
+        )?;
+        Ok(prepared)
+    }
+
     /// Produce and validate one clean-session checkpoint without publishing a target.
     pub async fn prepare_compaction(
         &mut self,
@@ -62,11 +89,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             Err(CompactionError::Budget(_)) => (false, ExitReason::Budget),
             Err(CompactionError::Resolution { error, .. }) => (
                 false,
-                match error.class {
-                    GenerationModelErrorClass::Usage => ExitReason::Usage,
-                    GenerationModelErrorClass::Provider => ExitReason::Provider,
-                    GenerationModelErrorClass::Internal => ExitReason::Internal,
-                },
+                self.resolution_exit(turn, error)
+                    .map_err(|error| CompactionError::Store(error.into()))?,
             ),
             Err(CompactionError::Capability { .. } | CompactionError::Expressibility { .. }) => {
                 (false, ExitReason::Usage)
@@ -537,7 +561,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         Ok(answered(
             true,
             format!(
-                "Model-authored {:?} requested: {}. Runs only at idle after this batch; work then continues in the successor.",
+                "Model-authored {:?} requested: {}. Runs only at idle after this batch; work then continues in the same conversation.",
                 request.action, request.reason
             ),
         ))

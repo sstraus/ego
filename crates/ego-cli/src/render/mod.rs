@@ -29,6 +29,7 @@
 
 pub(crate) mod attachments;
 pub mod caps;
+mod chart;
 pub mod diff;
 pub mod line;
 pub mod markdown;

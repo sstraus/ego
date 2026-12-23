@@ -154,7 +154,7 @@ fn compaction_target_carries_old_skill_history_and_reopens_with_fresh_catalogue(
         .as_str()
         .expect("compact JSON has target_session_id")
         .to_owned();
-    assert_ne!(target, FIXTURE_SESSION_ID);
+    assert_eq!(target, FIXTURE_SESSION_ID);
 
     let resumed = places
         .ego(&stub)

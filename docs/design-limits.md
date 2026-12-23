@@ -2,6 +2,21 @@
 
 Check this record before filing an ego bug. Add an entry when a reported behavior is verified as part of the design, not a defect. State what was observed, why it is intentional, a practical workaround if one exists, the source location or commit, and the date. Update an entry if the design changes.
 
+## Owned completions do not renew an exhausted goal allowance
+
+- **Observed (2026-12-10):** A background process settled after its goal reached
+  the automatic-continuation limit. The completion wake collected and journaled
+  its result, but did not start another model turn.
+- **Intent:** Evidence delivery is not a new operator grant. The turn boundary
+  collects owned evidence before applying `automatic_work_stopped`
+  (`crates/ego-core/src/turn/lifecycle.rs`, `crates/ego-core/src/goal/continuation.rs`;
+  admission guard `85492acf7`). A new operator request or allowance is needed
+  for further work. The native host sees owned work as busy and the stopped goal
+  as awaiting the operator, not plain idle or a failure (#1474-b86c, #1483-0394);
+  direct coordinator mail remains model-owned.
+- **Evidence:** a maintainer investigation distinguishes the completed wake from
+  the missing host error signal.
+
 ## Windows has no confined execution backend
 
 - **Observed:** A native Windows interactive launch with explicit `--sandbox workspace` refuses startup before any provider request, reporting that no confinement backend can demonstrate the required read/write guarantees. The retained story 732 producer-cluster capture proves this refusal after project trust; permission mode `yolo` does not bypass it.

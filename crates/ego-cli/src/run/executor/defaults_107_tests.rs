@@ -48,6 +48,7 @@ fn capabilities(default_reasoning_effort: Option<ThinkingLevel>) -> ModelCapabil
 pub(super) fn catalogue(default_reasoning_effort: Option<ThinkingLevel>) -> ModelCatalogueSnapshot {
     ModelCatalogueSnapshot::from_entries_and_sources(
         vec![ModelCatalogueEntry {
+            display_name: None,
             purpose: None,
             slug: ModelSlug::parse("openai/fixture").expect("fixture slug"),
             capabilities: capabilities(default_reasoning_effort),

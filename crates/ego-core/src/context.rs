@@ -48,7 +48,7 @@ impl ContextRequest {
 pub fn descriptor() -> crate::generator::types::ToolDescriptor {
     crate::generator::types::ToolDescriptor {
         name: "context".into(),
-        description: "Request compact or clear after this complete tool batch, then continue in a new session. Read the context-management skill first. Supply a reason and a short handoff. Clear requires operator opt-in and an active goal. Never request with unfinished effects or pending questions.".into(),
+        description: "Request compact or clear after this complete tool batch, then continue in the same conversation with replaced model context. Read the context-management skill first. Supply a reason and a short handoff. Clear requires operator opt-in and an active goal. Never request with unfinished effects or pending questions.".into(),
         parameters: serde_json::json!({"type":"object","additionalProperties":false,"required":["action","reason","handoff"],"properties":{"action":{"type":"string","enum":["compact","clear"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"handoff":{"type":"string","minLength":1,"maxLength":16384}}}),
     }
 }

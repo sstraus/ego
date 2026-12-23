@@ -48,8 +48,11 @@ impl Registered {
         }
     }
 
-    fn adopt_successor(&mut self, target: SessionId) {
-        // The retained run and request IDs belong to the source journal.
+    fn adopt_successor(&mut self, source: SessionId, target: SessionId) {
+        if source == target {
+            return;
+        }
+        // A different journal cannot reuse the source run and request IDs.
         self.durable = Some(target);
         self.run = None;
         self.start_request = None;
@@ -592,7 +595,7 @@ impl Sessions {
             let cancel_requested = session.cancel_requested;
             session.run = Some((snapshot.run_id(), snapshot.revision()));
             if let Some(target) = successor {
-                session.adopt_successor(target);
+                session.adopt_successor(snapshot.session_id(), target);
             }
             session.settle();
             session.cancel_requested = false;
@@ -654,7 +657,7 @@ impl Sessions {
         if let Some(session) = self.lock().sessions.get_mut(id)
             && session.durable.unwrap_or(named) == source
         {
-            session.adopt_successor(target);
+            session.adopt_successor(source, target);
         }
     }
 

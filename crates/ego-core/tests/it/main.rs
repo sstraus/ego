@@ -21,7 +21,6 @@ mod ceiling;
 mod child_public;
 mod codec;
 mod compaction;
-mod compaction_transition;
 mod config;
 mod config_mutation;
 mod config_projection;

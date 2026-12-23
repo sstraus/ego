@@ -1,4 +1,12 @@
 {
+ "overlay": {
+  "note": "Applied on top of the pinned revision: every row's `name`, and the whole row listed in `rows`. Verified identical to this models.dev revision; every other field keeps the pinned revision's value. A full `fetch` replaces the snapshot and drops this overlay.",
+  "read": "2026-12-12",
+  "revision": "684c6c62f511b68b4af3f65ce3f0d37503f84a64",
+  "rows": [
+   "openai/gpt-6.3-astra"
+  ]
+ },
  "providers": {
   "anthropic": {
    "claude-fable-5": {
@@ -17,6 +25,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -49,6 +58,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5.1",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -81,6 +91,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5.2",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -113,6 +124,7 @@
       "text"
      ]
     },
+    "name": "Claude Haiku 4.5 (latest)",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -139,6 +151,7 @@
       "text"
      ]
     },
+    "name": "Claude Haiku 4.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -165,6 +178,7 @@
       "text"
      ]
     },
+    "name": "Claude Haiku 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -200,6 +214,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.5 (latest)",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -234,6 +249,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -268,6 +284,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -303,6 +320,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.7",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -335,6 +353,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.8",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -367,6 +386,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -399,6 +419,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -485,6 +506,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 4.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -520,6 +542,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -555,6 +578,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -588,6 +612,7 @@
       "text"
      ]
     },
+    "name": "DeepSeek V4.1 Flash 1017",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -620,6 +645,7 @@
       "text"
      ]
     },
+    "name": "DeepSeek V4 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -653,6 +679,7 @@
       "text"
      ]
     },
+    "name": "DeepSeek V4 Flash Vision Exp",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -685,6 +712,7 @@
       "text"
      ]
     },
+    "name": "DeepSeek V4 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -720,6 +748,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -752,6 +781,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5.1",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -784,6 +814,7 @@
       "text"
      ]
     },
+    "name": "Claude Fable 5.2",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -817,6 +848,7 @@
       "text"
      ]
     },
+    "name": "Claude Haiku 4.5 (latest)",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -844,6 +876,7 @@
       "text"
      ]
     },
+    "name": "Claude Haiku 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -911,6 +944,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 4.8",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -976,6 +1010,7 @@
       "text"
      ]
     },
+    "name": "Claude Opus 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1009,6 +1044,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 4.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1045,6 +1081,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1077,6 +1114,7 @@
       "text"
      ]
     },
+    "name": "Claude Sonnet 5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1219,6 +1257,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.8 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1249,6 +1288,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Argon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1279,6 +1319,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Carbon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1309,6 +1350,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Hydrogen",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1340,6 +1382,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Neon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1403,6 +1446,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.3 Codex",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1501,6 +1545,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.4 nano",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1568,6 +1613,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6 Luna",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1602,6 +1648,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1670,6 +1717,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Astra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1703,6 +1751,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Luna",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1737,6 +1786,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1771,6 +1821,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.1 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1804,6 +1855,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.1 Terra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1838,6 +1890,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.2 Astra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1871,6 +1924,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.2 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1903,6 +1957,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1933,6 +1988,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -1964,6 +2020,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.7",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2016,6 +2073,7 @@
       "text"
      ]
     },
+    "name": "Kimi K3",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2047,6 +2105,7 @@
       "text"
      ]
     },
+    "name": "MAI-Code-1.1-Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2077,6 +2136,7 @@
       "text"
      ]
     },
+    "name": "MAI Code 2",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2109,6 +2169,7 @@
       "text"
      ]
     },
+    "name": "MAI Code 2 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2146,6 +2207,7 @@
       "image"
      ]
     },
+    "name": "Deep Research Max Preview (Apr-21-2026)",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-04-21",
@@ -2170,6 +2232,7 @@
       "image"
      ]
     },
+    "name": "Deep Research Preview (Apr-21-2026)",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-04-21",
@@ -2213,6 +2276,7 @@
       "text"
      ]
     },
+    "name": "Gemini 2.5 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2245,6 +2309,7 @@
       "text"
      ]
     },
+    "name": "Gemini 2.5 Flash-Lite",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2277,6 +2342,7 @@
       "text"
      ]
     },
+    "name": "Gemini 2.5 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2306,6 +2372,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3 Flash Preview",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2339,6 +2406,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.1 Flash Lite",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2370,6 +2438,7 @@
       "image"
      ]
     },
+    "name": "Nano Banana 2 Lite",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2435,6 +2504,7 @@
       "audio"
      ]
     },
+    "name": "Gemini 3.1 Flash Live Preview",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2468,6 +2538,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.1 Pro Preview",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2500,6 +2571,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.1 Pro Preview Custom Tools",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2532,6 +2604,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.5 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2565,6 +2638,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.5 Flash Lite",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2598,6 +2672,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.6 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2631,6 +2706,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.7 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2663,6 +2739,7 @@
       "text"
      ]
     },
+    "name": "Gemini 3.8 Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2695,6 +2772,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Argon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2727,6 +2805,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Carbon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2759,6 +2838,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Hydrogen",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2792,6 +2872,7 @@
       "text"
      ]
     },
+    "name": "Gemini 4 Neon",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2825,6 +2906,7 @@
       "text"
      ]
     },
+    "name": "Gemini Flash Latest",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2857,6 +2939,7 @@
       "text"
      ]
     },
+    "name": "Gemini Flash-Lite Latest",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2890,6 +2973,7 @@
       "text"
      ]
     },
+    "name": "Gemini Pro Latest",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2919,6 +3003,7 @@
       "text"
      ]
     },
+    "name": "Gemma 4 26B A4B IT",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2943,6 +3028,7 @@
       "text"
      ]
     },
+    "name": "Gemma 4 31B IT",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -2968,6 +3054,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2025-10-27",
@@ -2988,6 +3075,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2.1",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2025-12-23",
@@ -3008,6 +3096,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2.5",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-02-12",
@@ -3028,6 +3117,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2.5-highspeed",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-02-13",
@@ -3048,6 +3138,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2.7",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-03-18",
@@ -3068,6 +3159,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M2.7-highspeed",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-03-18",
@@ -3090,6 +3182,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M3",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3115,6 +3208,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M3.1-Flash",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3147,6 +3241,7 @@
       "text"
      ]
     },
+    "name": "MiniMax-M3.1-Flash-Preview",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3221,6 +3316,7 @@
       "text"
      ]
     },
+    "name": "GPT-4.1",
     "reasoning": false,
     "release_date": "2025-04-14",
     "tool_call": true
@@ -3241,6 +3337,7 @@
       "text"
      ]
     },
+    "name": "GPT-4.1 mini",
     "reasoning": false,
     "release_date": "2025-04-14",
     "tool_call": true
@@ -3281,6 +3378,7 @@
       "text"
      ]
     },
+    "name": "GPT-4o",
     "reasoning": false,
     "release_date": "2024-05-13",
     "tool_call": true
@@ -3320,6 +3418,7 @@
       "text"
      ]
     },
+    "name": "GPT-4o (2024-08-06)",
     "reasoning": false,
     "release_date": "2024-08-06",
     "tool_call": true
@@ -3339,6 +3438,7 @@
       "text"
      ]
     },
+    "name": "GPT-4o (2024-11-20)",
     "reasoning": false,
     "release_date": "2024-11-20",
     "tool_call": true
@@ -3359,6 +3459,7 @@
       "text"
      ]
     },
+    "name": "GPT-4o mini",
     "reasoning": false,
     "release_date": "2024-07-18",
     "tool_call": true
@@ -3379,6 +3480,7 @@
       "text"
      ]
     },
+    "name": "GPT-5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3410,6 +3512,7 @@
       "text"
      ]
     },
+    "name": "GPT-5 Mini",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3441,6 +3544,7 @@
       "text"
      ]
     },
+    "name": "GPT-5 Nano",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3472,6 +3576,7 @@
       "text"
      ]
     },
+    "name": "GPT-5 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3500,6 +3605,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.1",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3531,6 +3637,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.2",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3563,6 +3670,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.2 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3594,6 +3702,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.3 Codex",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3660,6 +3769,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.4",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3692,6 +3802,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.4 mini",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3724,6 +3835,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.4 nano",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3756,6 +3868,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.4 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3787,6 +3900,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3820,6 +3934,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.5 Pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3851,6 +3966,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3885,6 +4001,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6 Luna",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3919,6 +4036,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3953,6 +4071,7 @@
       "text"
      ]
     },
+    "name": "GPT-5.6 Terra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -3987,6 +4106,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Astra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4020,6 +4140,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Luna",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4054,6 +4175,7 @@
       "text"
      ]
     },
+    "name": "GPT-6 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4088,6 +4210,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.1 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4121,6 +4244,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.1 Terra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4155,6 +4279,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.2 Astra",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4188,6 +4313,7 @@
       "text"
      ]
     },
+    "name": "GPT-6.2 Sol",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4202,6 +4328,41 @@
      }
     ],
     "release_date": "2026-11-17",
+    "tool_call": true
+   },
+   "gpt-6.3-astra": {
+    "id": "gpt-6.3-astra",
+    "limit": {
+     "context": 1050000,
+     "input": 922000,
+     "output": 128000
+    },
+    "modalities": {
+     "input": [
+      "text",
+      "image",
+      "pdf",
+      "audio"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "name": "GPT-6.3 Astra",
+    "reasoning": true,
+    "reasoning_options": [
+     {
+      "type": "effort",
+      "values": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     }
+    ],
+    "release_date": "2026-12-11",
     "tool_call": true
    },
    "gpt-daybreak-blue-latest": {
@@ -4221,6 +4382,7 @@
       "text"
      ]
     },
+    "name": "Daybreak Blue",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4254,6 +4416,7 @@
       "text"
      ]
     },
+    "name": "Daybreak Red",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4382,6 +4545,7 @@
       "text"
      ]
     },
+    "name": "o3",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4440,6 +4604,7 @@
       "text"
      ]
     },
+    "name": "o3-pro",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4502,6 +4667,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.20 (Non-Reasoning)",
     "reasoning": false,
     "release_date": "2026-03-09",
     "tool_call": true
@@ -4522,6 +4688,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.20 (Reasoning)",
     "reasoning": true,
     "reasoning_options": [],
     "release_date": "2026-03-09",
@@ -4543,6 +4710,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.3",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4575,6 +4743,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.5",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4606,6 +4775,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.6",
     "reasoning": true,
     "reasoning_options": [
      {
@@ -4637,6 +4807,7 @@
       "text"
      ]
     },
+    "name": "Grok 4.7",
     "reasoning": true,
     "reasoning_options": [
      {

@@ -54,7 +54,8 @@ use crate::state::Usage;
 // Version 19 adds typed child lifecycle identity and outcome.
 // Version 20 adds the headless compaction lineage event.
 // Version 21 adds worklist suspension causes and host-owned seed history.
-pub const PUBLIC_EVENT_VERSION: u32 = 21;
+// Version 22 adds the live expired-login event and the `AuthExpired` exit.
+pub const PUBLIC_EVENT_VERSION: u32 = 22;
 
 /// Shared warning text for terminal and ACP projections of the same notice.
 pub fn cost_anomaly_message(
@@ -391,6 +392,13 @@ pub enum PublicEvent {
     /// A previously announced provider wait ended and its next request is dispatching.
     /// Live presentation only, like `ProviderRetry`; never persisted or replayed.
     ProviderRetrying { turn: TurnId, attempt: u32 },
+    /// The provider refused to refresh this login. When no fallback model
+    /// resolves, the turn ends `AuthExpired`. Live only, like `ProviderRetry`:
+    /// it names the account a host offers to renew, and a replay never shows it.
+    LoginExpired {
+        turn: TurnId,
+        login: crate::generation_model_source::ExpiredLogin,
+    },
     /// A fallback was sanitized or skipped before any network effect.
     FallbackDecision {
         turn: TurnId,
@@ -625,7 +633,8 @@ pub fn project_public(ev: &DomainEvent) -> Option<PublicEvent> {
         | EventKind::DetachedExecSettled { .. }
         | EventKind::HostContextAppended { .. }
         | EventKind::McpTaskResultDelivered { .. } => None,
-        EventKind::CompactionSeeded { checkpoint, .. } => Some(PublicEvent::ItemCompleted {
+        EventKind::CompactionSeeded { checkpoint, .. }
+        | EventKind::ContextCompacted { checkpoint, .. } => Some(PublicEvent::ItemCompleted {
             turn,
             item: item?,
             kind: ItemKind::ContextCheckpoint,

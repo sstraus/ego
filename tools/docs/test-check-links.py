@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Protect the Markdown link gate against unpublished local files."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+
+# A caller's exported GIT_DIR or GIT_WORK_TREE would send the fixture's git commands
+# into the caller's repository (see scripts/test-check-changelog.py).
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                           check=True, capture_output=True, text=True).stdout.split():
+    os.environ.pop(name, None)
 
 CHECKER = Path(__file__).with_name("check-links.py")
 TEMP_ROOT = Path.home() / "Gits" / ".tmp"

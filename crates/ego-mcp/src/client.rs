@@ -1343,24 +1343,7 @@ impl McpClient {
     ) -> Result<McpManualOutcome<CallToolResult>, McpError> {
         self.claim_operation()?;
         let wire = serde_json::to_value(&params)?;
-        if let Some(filter) = egress {
-            filter
-                .filter(ego_core::egress::EgressRequest {
-                    direction: "mcp_call",
-                    destination: self.server.as_str(),
-                    payload: wire.clone(),
-                    turn: None,
-                    scope: None,
-                })
-                .await
-                .map_err(|message| {
-                    McpError::with_delivery(
-                        McpFailure::Authority,
-                        message,
-                        ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent,
-                    )
-                })?;
-        }
+        Self::filter_egress(self.server.as_str(), &wire, egress).await?;
         let action = identity_action(&wire);
         let gate = Arc::clone(&self.identity_retry);
         // Serialize identity reads/repairs so concurrent identical inbox calls
@@ -1406,6 +1389,64 @@ impl McpClient {
             tracing::info!(client_call_id = %id, server = %self.server, observation, "MCP tool call settled");
         }
         outcome
+    }
+
+    /// Fetch the current definition of a collapsed inner tool before the
+    /// selected dispatch. The selected permit seals this one read; it spends
+    /// no operation authority and is refused once the dispatch was claimed.
+    pub(crate) async fn lookup_tool_schema_once(
+        &mut self,
+        lookup: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        egress: Option<&dyn ego_core::egress::EgressFilter>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.control.operation_claimed.load(Ordering::Acquire) {
+            return Err(McpError::new(
+                McpFailure::Authority,
+                "collapsed schema lookup must precede the selected dispatch",
+            ));
+        }
+        let params = CallToolRequestParams::new(lookup.to_owned()).with_arguments(arguments);
+        Self::filter_egress(
+            self.server.as_str(),
+            &serde_json::to_value(&params)?,
+            egress,
+        )
+        .await?;
+        match self.call_tool_round(params).await? {
+            McpManualOutcome::Complete(result) => Ok(result),
+            _ => Err(McpError::new(
+                McpFailure::Protocol,
+                "collapsed schema lookup did not return a complete result",
+            )),
+        }
+    }
+
+    /// The user's egress filter may refuse a tools/call before any byte is sent.
+    async fn filter_egress(
+        server: &str,
+        wire: &serde_json::Value,
+        egress: Option<&dyn ego_core::egress::EgressFilter>,
+    ) -> Result<(), McpError> {
+        let Some(filter) = egress else {
+            return Ok(());
+        };
+        filter
+            .filter(ego_core::egress::EgressRequest {
+                direction: "mcp_call",
+                destination: server,
+                payload: wire.clone(),
+                turn: None,
+                scope: None,
+            })
+            .await
+            .map_err(|message| {
+                McpError::with_delivery(
+                    McpFailure::Authority,
+                    message,
+                    ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent,
+                )
+            })
     }
 
     async fn call_tool_round(

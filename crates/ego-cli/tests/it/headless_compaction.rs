@@ -87,11 +87,11 @@ fn assert_recovered(finished: &support::Finished, stub: &Stub) {
     let compacted = compacted[0];
     assert_eq!(compacted["source"], support::FIXTURE_SESSION_ID);
     let target = compacted["target"].as_str().expect("target session id");
-    assert_ne!(target, support::FIXTURE_SESSION_ID);
+    assert_eq!(target, support::FIXTURE_SESSION_ID);
     assert!(compacted["source_seq"].as_u64().is_some(), "{compacted}");
     let started = of_type(&events, "session_started");
-    assert_eq!(started.len(), 2, "source and successor headers: {events:?}");
-    assert_eq!(started[1]["session"], target);
+    assert_eq!(started.len(), 1, "one same-session header: {events:?}");
+    assert_eq!(started[0]["session"], target);
     let answer = of_type(&events, "item_completed")
         .into_iter()
         .rev()
@@ -176,7 +176,9 @@ fn a_failed_headless_compaction_keeps_the_typed_overflow_and_exit_four() {
         "the source turn keeps its typed overflow: {settled:?}"
     );
     assert!(
-        finished.stderr.contains("compaction failed"),
+        finished
+            .stderr
+            .contains("compaction could not be completed:"),
         "stderr: {}",
         finished.stderr
     );
@@ -494,10 +496,24 @@ fn a_compacted_background_child_keeps_its_task_identity_and_worklist() {
         settled[0].2
     );
     let source = spawned[0].1.session_id().to_string();
+    assert_eq!(journals.len(), 2, "parent and one stable child journal");
     let successor = journals
         .iter()
-        .find(|(session, _)| session != parent && *session != source)
-        .expect("compaction created a successor session for the child");
+        .find(|(session, _)| *session == source)
+        .expect("compaction retained the spawned child's journal");
+    assert_ne!(
+        &successor.0, parent,
+        "the child keeps its independent identity"
+    );
+    assert_eq!(
+        successor
+            .1
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ContextCompacted { .. }))
+            .count(),
+        1,
+        "the child committed one checkpoint",
+    );
     assert!(
         successor
             .1
