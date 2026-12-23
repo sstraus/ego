@@ -54,6 +54,22 @@ impl SessionTable {
         // A long index writer must not stall a listing: it scans the manifests.
         connection.busy_timeout(Duration::from_millis(250))?;
         connection.execute_batch(SCHEMA)?;
+        let legacy_search: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('history','sources','records','episodes'))",
+            [], |row| row.get(0),
+        )?;
+        if legacy_search {
+            // Conversation search moved to its own disposable database. Do not
+            // retain the old transcript copy in the metadata catalogue.
+            connection.execute_batch(
+                "PRAGMA secure_delete=ON; BEGIN IMMEDIATE;
+                DROP TABLE IF EXISTS history;
+                DROP TABLE IF EXISTS episodes;
+                DROP TABLE IF EXISTS records;
+                DROP TABLE IF EXISTS sources;
+                COMMIT; VACUUM;",
+            )?;
+        }
         Ok(Self(connection))
     }
 
@@ -119,21 +135,9 @@ impl SessionTable {
     /// history index beside it, then compact the file.
     pub(super) fn forget(&mut self, ids: &[SessionId]) -> rusqlite::Result<()> {
         let transaction = self.0.transaction()?;
-        let history: Vec<String> = {
-            let mut statement = transaction.prepare(
-                "SELECT name FROM sqlite_master WHERE type='table'
-                 AND name IN ('sources', 'records', 'episodes')",
-            )?;
-            statement
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
         for id in ids {
             let id = id.to_string();
             transaction.execute("DELETE FROM sessions WHERE id=?1", [&id])?;
-            for table in &history {
-                transaction.execute(&format!("DELETE FROM {table} WHERE session=?1"), [&id])?;
-            }
         }
         transaction.commit()?;
         self.0.busy_timeout(Duration::from_secs(10))?;

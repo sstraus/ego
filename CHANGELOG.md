@@ -14,11 +14,155 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-23
+
+<!-- internal: #1492-a7ff, #1493-99bf, #1518-4dd2 and #1523-2d71 were included in 0.5.7 after its version bump. -->
+
+### Added
+
+- Reuse explicitly selected resident external protocol filters across turns; add persistent CPython DLP execution with per-attempt state and verified cleanup (#1532-695e, #1023-3c25).
+- End an ACP turn whose provider refused to refresh the login with code 1020 and `data.kind` `auth_expired`, naming the `provider` and `account` number as `ego auth status` does, in v1 and v2; the public event stream (version 22) adds the live `login_expired` event and the `AuthExpired` exit reason, and the process exit stays 2 (#1531-f243).
+- Draw `chart` and `chart line` fenced blocks in answers: bars computed from the numbers in series colours within the terminal width, multi-series bars named per row, sparkline trends with their last value and range; the numbers stay printed without colour, and a block that is not a valid chart stays a plain code block (#1530-83c7).
+- Add stable account numbers and local machine-readable quota reasons to `ego auth status --json` without changing existing fields (#1529-3525).
+
+### Changed
+
+- Explain that the next model run refreshes an expired access token in auth usage output, with login renewal only as a fallback (#1537-0aad).
+- Record live pinned OpenRouter receipts for Mistral, Together AI, Fireworks, MiniMax and Alibaba/Qwen in the provider guide, and mark DeepSeek, Groq, Cerebras, Z.ai/GLM and Moonshot/Kimi not verified live because the key owner's OpenRouter allowed-providers setting refused them (#1462-ca33).
+- Explain read-only-root access questions with the original refusal, governing root and configuration source (#1528-b9e3).
+- Clarify that configured read-only roots still restrict built-in file writes with sandbox off and yolo; disabling OS confinement does not remove those root restrictions (#1528-b9e3).
+- Page through a history episode without rebuilding its selection from the whole journal on every `history.open` continuation; a 48 MB journal took about 415 ms per page (#1496-79ae).
+- Freeze 0.5.2 codec-v13 wire bytes and a released-writer compaction journal, verifying current decoding and checkpoint resume (#1522-5348).
+- Erase obsolete conversation search tables from the metadata database on upgrade and reclaim their pages (#1503-e41f).
+- Read archived session headers without decompressing the rest of each journal during resume maintenance (#1499-40dc).
+- Scan the checkpoint boundary once rather than once per durable skill receipt (#1510-add5).
+- Avoid accumulating search invalidation markers before archive search is first used (#1508-c3ae).
+- Make context-tool receipts describe same-conversation continuation consistently (#1502-eb9a).
+
+### Fixed
+
+- Report quota availability for OpenAI OAuth accounts using the same subscription route as usage reads, while preserving API-key and unsupported-vendor reasons (#1536-8277).
+- Remove a dead probe owner's workspace fixture even when forked children still hold its marker lock before exec; preserve live owners and unowned directories (#1535-dfd1).
+- Allow standard runtime character devices in Linux Landlock confinement without granting the `/dev` directory, so Git and ordinary shell redirection work (#1534-2543).
+- Keep reporting `auth_expired` with the selected provider and account on later ACP prompts after a refused refresh, until that account logs in again; discard its secret material while retaining only a non-secret expiry marker (#1533-f3b3).
+- Rebuild older snapshot caches for the persisted `AuthExpired` turn exit reason, and align the CLI output example and transcript schema link with public event version 22 (#1531-f243).
+- Resolve shared skill family aliases with their implicit Anthropic provider, refuse unavailable scoped routes before durable admission so recovery cannot activate refused skills, and report identical diagnostics for a linked file once without suppressing a later permitted source (#1527-db9c).
+- Refuse unresolved skill model names before admission, with a correction that preserves the caller's model (#1526-0348).
+- Keep a dependency goal wait armed after an unrelated operator turn, without spending an idle automatic continuation; actual dependency evidence and independent work still resume the goal (#1484-3344).
+- Count both standard and extended cache writes in side-question and recap usage labels (#1480-0d4f).
+- Preserve cached resume ordering on I/O errors, retain entries with unknown workspace for corrupt headers, and scan authoritative metadata when dirty ordering is unavailable (#1507-dc2a).
+- Preserve server schema-lookup diagnostics and distinguish lookup failures from invalid tool arguments (#1500-6155).
+- Keep queued input after a committed compaction and avoid claiming failed finalization left the session unchanged (#1504-6b18).
+- Do not emit another session-start event after same-session headless compaction, and remove its unused continuation callback (#1505-e7c6).
+- Identify the requested session when a history source is missing (#1511-ed6b).
+- Retry transient history indexing failures without requiring a new session write (#1506-7fc4).
+- Remove terminal control characters from discovered model picker labels (#1501-6608).
+- Keep matching sessions visible in interactive history searches and report unreadable, incomplete, or pending sources (#1495-bf44).
+- Keep protocol-filter turn indices distinct after in-place checkpoint continuation (#1494-8384).
+
+### Security
+
+- Disable automatic HTTP and file retrieval from server-provided JSON Schema references, retaining local schema references (#1521-7fbf).
+
+<!-- internal: #1520-0b33 changes only the maintainer catalogue generator; the shipped catalogue holds no non-BMP display name and stays byte-identical. -->
+
+## [0.5.7] - 2026-12-17
+
+### Changed
+
+- Run native terminal `!` commands as owner shell actions, outside model tool policy and sandbox settings, with complete terminal output and a separate bounded history receipt (#1491-7137).
+- Display side-question notices in yellow and slash-command names in light blue while composing, leaving command arguments unchanged (#1480-0d4f).
+- Label side-question input as uncached and show nonzero cache writes; document that the current side request is not yet a provider fork (#1480-0d4f).
+- Separate submitted user prompts from preceding terminal output with a blank line after Enter, without moving the live composer away from the status line (#1492-a7ff).
+
+### Fixed
+
+- Cache unchanged invalid history bytes while still retrying transient archive read and indexing failures (#1523-2d71).
+
+- Erase deleted conversation content from search database pages during retention, with a byte-level regression oracle (#1518-4dd2).
+
+- Open history by session ID without waiting for archive indexing, isolate full-text search from session metadata, and reuse last-write ordering for resume (#1490-3b62).
+- Keep `make release-local` and the repository test scripts from committing into, or rewriting the configuration of, the caller's repository when `GIT_DIR` or `GIT_WORK_TREE` is exported (#1493-99bf).
+
+<!-- internal: the evidence merges of fix/goal-stop-host-idle and fix/worklist-waiting-evidence carry fix commits that 0.5.6 already lists (#1483-0394, #1488-742f). -->
+
+## [0.5.6] - 2026-12-16
+
+### Changed
+
+- Distinguish the verified local gateway deployments from native accounts and OpenRouter upstream rows that remain unverified live; preserve the exact missing-credential evidence and the approved routed-verification scope (#1462-ca33).
+
+### Fixed
+
+- Refresh host activity after stopping, achieving or blocking a paused goal without flashing idle on resume (#1483-0394).
+- Remind the model to reconcile waiting worklist actions when background results arrive, without automatically completing them (#1488-742f).
+- Restore default cache routing or markers for xAI OAuth, MiniMax OAuth, discovered OpenRouter models and managed Kimi models. Explicit `cache = "none"` still suppresses these controls (#1489-37f1).
+
+## [0.5.5] - 2026-12-15
+
+<!-- internal: #1483-0394, #1484-3344, #1485-2226, #1486-2995 and #1487-e356 were included in 0.5.4 after its version bump. -->
+
+### Fixed
+
+- Restore prompt-cache routing across turns for all built-in `openai-codex` models, including GPT-6.3 Astra. Explicit `cache = "none"` still disables routing (#1482-3fa2).
+
+## [0.5.4] - 2026-12-14
+
+<!-- internal: #1481-b055 is already listed in 0.5.3; its post-preparation model-label correction and non-nucleus test cleanup remain part of that existing entry. -->
+
+### Fixed
+
+- Show waiting and blocked reasons in the CLI worklist, including same-status reason updates (#1487-e356).
+- Reject goal waits immediately when automatic continuation is exhausted or stopped, including zero and inherited allowances; keep the stop and retained background results, and prevent idle re-parking from bypassing the limit (#1484-3344).
+
+<!-- internal: renew the v26 snapshot source guard after adding non-serialized goal refusal variants; persisted state and reduction are unchanged (#1484-3344). -->
+
+- Guide goal continuations to wait again after checking a wake notice when the dependency is still pending and no work is actionable (#1484-3344).
+
+- Require a successful durability barrier before confirming an in-place compaction retry; remove the retired successor-only confirmation protocol without changing shipped session reads (#1486-2995).
+
+<!-- internal: reconcile the combined checkpoint and remembered goal-wait snapshot cache as v26; standalone v24 and v25 caches replay the journal (#1486-2995, #1483-0394, #1484-3344). -->
+
+- Sync in-place checkpoints and update their catalogue synopsis, keep pre-checkpoint skill instructions out of fresh requests, and omit the recovered overflow error from ACP replay even when the checkpoint has its own completed turn (#1486-2995).
+- Retain the active ACP run after same-session compaction so the next prompt continues without reopening or a run-identity collision. Keep the existing run-context evidence rather than rebinding it to a successor, and refresh the saved synopsis from the committed checkpoint (#1486-2995).
+
+- Keep one session UUID, append-only transcript and evidence store through manual and automatic compaction. Persist replacement context in the original log, retain background effects and their complete stdout/stderr evidence, and resume by the original UUID without a PID index. Explicit forks still receive a new identity; shipped v12 and v13 logs and existing successor sessions remain readable (#1486-2995).
+
+- Keep cross-provider judge redaction active for UUIDs under digest-suffixed MCP parameter keys; only Ego-generated action digests are exempt (#1485-2226).
+
+- Show a whole-value UUID in MCP tool arguments, such as a message recipient, to an auto-mode judge from the same provider instead of redacting it as a high-entropy secret, so the judge can match the target the task names. Secret-named fields, other high-entropy strings and every cross-provider judge stay redacted, and the call still needs a judge or human answer (#1485-2226).
+- Mail and child-status notices no longer undo an operator stop. A result arriving after the last allowed goal turn now records the stop without starting another turn (#1484-3344).
+
+- Goals keep working when a worklist action is ready, including after a restart. Actions owned by running tasks do not prevent a wait (#1484-3344).
+- A mail or child-status notice answered without tools while a goal waits no longer costs an extra automatic turn when no worklist action is ready (#1484-3344).
+
+- Show when background results await a prompt after a goal reaches its turn limit, and refresh host activity when work settles without starting a turn (#1483-0394).
+
+- Invalidate session snapshots created before released goal waits were remembered, so resume derives that wait from the journal (#1484-3344).
+
+- Under TUICommander, a goal stopped by its continuation, token or run limit is now reported as busy while ego-owned background work runs, then as awaiting the operator. It is no longer reported as an error. Refused and failed turns still report their error (#1483-0394).
+
+- A question asked while a goal waits no longer spends the goal's allowance on automatic turns that only restate the wait. The first continuation without a tool call returns the goal to its wait. Productive continuations, owned background evidence and `/goal resume` still continue the work (#1484-3344).
+
+## [0.5.3] - 2026-12-12
+
+- Add GPT-6.3 Astra for the `openai` and `openai-codex` providers, with Fast, and show every model in the model picker by the name its catalogue source publishes (bundled models from models.dev, OpenRouter and Kimi discovery), followed by its provider and any Fast or Ultrafast badge, in the terminal picker and in the model selector that ACP hosts show, and let the picker's search match the visible name as well as the id. A model without a published name, such as a local one, keeps its provider/model id. `ego models` rows gain an optional `display_name`. Model ids, defaults and routing are unchanged (#1481-b055).
+
+- Call a collapsed MCP server's inner tool with one `call_tool`: ego fetches and validates the current inner schema itself, under the same permit and without adding it to the model context, and invalid arguments still fail before dispatch. The lookup passes the egress filter, and a call resumed after input is refused when the inner schema changed while it waited. Small MCP tools no longer need a separate `mcp schema` call, and an `mcp search` that matches nothing points to the server behind `call_tool` (#1476-e8ce).
+
+<!-- internal: keep private development aligned with the validated 0.5.2 JSON dependency, Rust 1.95, executable-admission, public-source reference, and snapshot/PTY regression corrections (#1462-ca33); #1479-1c3b is already listed in 0.5.2. -->
+
+- Keep the interactive session open when a turn ends or is interrupted after a deferred root grant; consume the obsolete same-turn measurement without applying it to the next admission (#1475-2116).
+
+- Signal exhausted automatic goals and their stop reason to the native host, preserving the error state after background results settle without granting extra model turns (#1474-b86c).
+
+- Publish canonical target seeds that preserve a goal's waiting, blocked or operator-cancelled state, instead of rejecting compaction at the durable-store boundary (#1473-968a).
+
 ## [0.5.2] - 2026-12-10
 
-- Internal: wait for the returned Settings seat before discard navigation in the paged setup PTY regression, preserving every review and configuration assertion (#1462-ca33).
+<!-- internal: wait for the returned Settings seat before discard navigation in the paged setup PTY regression, preserving every review and configuration assertion (#1462-ca33). -->
 
-- Internal: verify snapshot replay through existing native store accounting instead of tracing observations, preserving exact replay and reconstructed-state assertions (#1462-ca33).
+<!-- internal: verify snapshot replay through existing native store accounting instead of tracing observations, preserving exact replay and reconstructed-state assertions (#1462-ca33). -->
 
 - Update the JSON parser to 1.0.157 to include fixes for malformed raw JSON values, excessive nesting, and non-UTF-8 map-key diagnostics; refresh the serialization dependencies to non-yanked 1.0.230 releases (#1462-ca33).
 
@@ -29,59 +173,59 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 - Preserve Unix picker cursor budgeting and startup-byte observations while keeping native Windows prompt anchors and modal viewport compensation platform-specific (#732-5e09).
 
-- Internal: reconcile the audited snapshot source guard with current version 23 and the version-derived replay fixture after master integration (#732-5e09).
+<!-- internal: reconcile the audited snapshot source guard with current version 23 and the version-derived replay fixture after master integration (#732-5e09). -->
 
-- Internal: recognize native mixed erased/padded empty rows without admitting visible text, compare complete picker frames at equal available modal geometry, and wait for the export reply tail before authorizing idle actions (#732-5e09).
+<!-- internal: recognize native mixed erased/padded empty rows without admitting visible text, compare complete picker frames at equal available modal geometry, and wait for the export reply tail before authorizing idle actions (#732-5e09). -->
 
-- Internal: use the existing geometry-aware ready-composer helper in the native catalogue PTY test so its import compiles (#732-5e09).
+<!-- internal: use the existing geometry-aware ready-composer helper in the native catalogue PTY test so its import compiles (#732-5e09). -->
 
 - Size the model picker from the editor-owned prompt anchor rather than the insertion cursor, preserving the rows available to the rendered modal (#732-5e09).
 
-- Internal: observe the completed image-admission race frame without waiting for a duplicate prompt and exit the clipboard regression through explicit editor EOF (#732-5e09).
+<!-- internal: observe the completed image-admission race frame without waiting for a duplicate prompt and exit the clipboard regression through explicit editor EOF (#732-5e09). -->
 
 - Recognize native Windows executable path separators when requiring owner approval for commands that change Ego's own authority or configuration, including under wildcard exec allow rules (#732-5e09).
 
-- Internal: establish and verify equal native cursor origins before comparing the complete slash and shortcut model picker frames (#732-5e09).
+<!-- internal: establish and verify equal native cursor origins before comparing the complete slash and shortcut model picker frames (#732-5e09). -->
 
 - Fix clipboard image-file paths being inserted as draft text instead of following the same image admission as terminal paste; preserve ordinary-text and invalid-header fallback (#732-5e09).
 
-- Internal: observe the short-terminal picker banner from retained terminal rows and preserve raw bytes for unresolved picker geometry failures (#732-5e09).
+<!-- internal: observe the short-terminal picker banner from retained terminal rows and preserve raw bytes for unresolved picker geometry failures (#732-5e09). -->
 
-- Internal: preserve native empty-composer, one-row footer, unstyled-logo and wrapped-key-banner assertions using measured terminal cells and control bytes (#732-5e09).
+<!-- internal: preserve native empty-composer, one-row footer, unstyled-logo and wrapped-key-banner assertions using measured terminal cells and control bytes (#732-5e09). -->
 
-- Internal: prepare native image draft, receipt, race and queue-recall fixtures with real serialized clipboard producers while retaining their exact behavior assertions (#732-5e09).
+<!-- internal: prepare native image draft, receipt, race and queue-recall fixtures with real serialized clipboard producers while retaining their exact behavior assertions (#732-5e09). -->
 
-- Internal: preserve native task output with measured printf escapes and recognize the captured native cursor-restoration completion frame (#732-5e09).
+<!-- internal: preserve native task output with measured printf escapes and recognize the captured native cursor-restoration completion frame (#732-5e09). -->
 
-- Internal: report the actual first-row native host cursor origin and recognize wrapped acknowledgement questions without bypassing admission (#732-5e09).
+<!-- internal: report the actual first-row native host cursor origin and recognize wrapped acknowledgement questions without bypassing admission (#732-5e09). -->
 
-- Internal: observe owned drafts at their real terminal size and produce native multiline queue-recall pastes through the serialized clipboard (#732-5e09).
+<!-- internal: observe owned drafts at their real terminal size and produce native multiline queue-recall pastes through the serialized clipboard (#732-5e09). -->
 
-- Internal: distinguish trailing native terminal padding from task activity content and retain raw task-frame diagnostics (#732-5e09).
+<!-- internal: distinguish trailing native terminal padding from task activity content and retain raw task-frame diagnostics (#732-5e09). -->
 
-- Internal: import the native cursor-probe constant explicitly and give the Windows external-row fixture explicit unconfined startup admission (#732-5e09).
+<!-- internal: import the native cursor-probe constant explicitly and give the Windows external-row fixture explicit unconfined startup admission (#732-5e09). -->
 
-- Internal: wait for the completed idle frame before the goal-stop fixture submits its next idle-only goal command (#732-5e09).
+<!-- internal: wait for the completed idle frame before the goal-stop fixture submits its next idle-only goal command (#732-5e09). -->
 
-- Internal: explicitly answer native unconfined startup admission and verify its actual sandbox provenance (#732-5e09).
+<!-- internal: explicitly answer native unconfined startup admission and verify its actual sandbox provenance (#732-5e09). -->
 
-- Internal: drive pasted slash recall and tab receipts through the real serialized native clipboard, retaining delivery and scrollback assertions (#732-5e09).
+<!-- internal: drive pasted slash recall and tab receipts through the real serialized native clipboard, retaining delivery and scrollback assertions (#732-5e09). -->
 
-- Internal: attribute resized native tool rows to their own command and probe the real console host first-row cursor origin (#732-5e09).
+<!-- internal: attribute resized native tool rows to their own command and probe the real console host first-row cursor origin (#732-5e09). -->
 
-- Internal: record raw native layout/width failures and drive the image-path refusal fixture through the real Windows clipboard (#732-5e09).
+<!-- internal: record raw native layout/width failures and drive the image-path refusal fixture through the real Windows clipboard (#732-5e09). -->
 
-- Internal: wait for current setup pages and coherent review scrollbar ranges without skipping review content (#732-5e09).
+<!-- internal: wait for current setup pages and coherent review scrollbar ranges without skipping review content (#732-5e09). -->
 
-- Internal: distinguish the captured native cursor-hide control from logo rendition while retaining exact no-colour and logo assertions (#732-5e09).
+<!-- internal: distinguish the captured native cursor-hide control from logo rendition while retaining exact no-colour and logo assertions (#732-5e09). -->
 
-- Internal: complete the native console host cursor handshake before testing suppression of application cursor replies (#732-5e09).
+<!-- internal: complete the native console host cursor handshake before testing suppression of application cursor replies (#732-5e09). -->
 
-- Internal: produce native whitespace pastes through the real serialized Windows clipboard while preserving exact draft and history assertions (#732-5e09).
+<!-- internal: produce native whitespace pastes through the real serialized Windows clipboard while preserving exact draft and history assertions (#732-5e09). -->
 
-- Internal: keep native root-continuation effects covered in unconfined mode and verify explicit workspace confinement refuses before effects on Windows (#732-5e09).
+<!-- internal: keep native root-continuation effects covered in unconfined mode and verify explicit workspace confinement refuses before effects on Windows (#732-5e09). -->
 
-- Internal: assert the native console keyboard fallback and real input-mode unwind cleanup while retaining keyboard protocol assertions on supported hosts (#732-5e09).
+<!-- internal: assert the native console keyboard fallback and real input-mode unwind cleanup while retaining keyboard protocol assertions on supported hosts (#732-5e09). -->
 
 <!-- internal: #732-5e09 waits for the real steered-turn stop receipt on the native Windows console rather than legacy pending text absent from the native footer; exact delivery, interruption, continuation and settled-status assertions remain unchanged. -->
 
@@ -132,6 +276,8 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 ### Fixed
 
+- Keep suspended collapsed MCP schema bindings separate per tool invocation, include the required token in no-hit discovery recovery, and allow supported tokenless calls in the stable batch schema (#1479-1c3b).
+
 - Continue native interactive work exactly once when a background result first settles after turn completion, without enabling automatic owned-evidence wakes for headless or ACP hosts (#732-5e09).
 
 - Publish native compaction start and end events so terminal hosts can keep foreground compaction busy without inferring activity from screen text (#1467-39e5).
@@ -162,9 +308,7 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 - The CLI's verbose-flag refusal now points directly to `EGO_LOG` and `EGO_LOG_FILE` (#1378-26ce).
 
-### Removed
-
-- Retired the standalone scratch-copy version-bump test runner from #570-9159. Regular workspace tests and the release tag check remain in place.
+<!-- internal: Retired the standalone scratch-copy version-bump test runner from #570-9159. Regular workspace tests and the release tag check remain in place. -->
 
 ### Fixed
 
@@ -193,7 +337,7 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 - Publish the ACP version policy, deviation register, and crate design with the guide, and remove links to private reports. (#1451-4d09)
 
-- Replace operator home paths in recorded test fixtures with a neutral fixture home. (#1449-3e3a)
+<!-- internal: Replace operator home paths in recorded test fixtures with a neutral fixture home (#1449-3e3a). -->
 
 - Keep deterministic read-only proof for ordinary source paths containing previously reserved operator-specific names. (#1453-5e29)
 

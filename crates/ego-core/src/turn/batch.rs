@@ -109,8 +109,7 @@ impl BatchTool {
             }
         });
         if self.stable {
-            member["properties"]["schema"] = json!({"type": "string", "description": "Current token from MCP discovery or schema lookup."});
-            member["required"] = json!(["tool", "schema", "arguments"]);
+            member["properties"]["schema"] = json!({"type": "string", "description": "Current token from MCP discovery or schema lookup. Optional for tools listed under call_without_schema; required for other tools."});
         }
         crate::generator::types::ToolDescriptor {
             name: TOOL_NAME.to_owned(),
@@ -138,7 +137,7 @@ impl BatchTool {
 
     pub(crate) fn parse(&self, params: Value) -> Result<BatchRequest, String> {
         let example = if self.stable {
-            r#"{"calls":[{"tool":"<mcp tool>","schema":"<token>","arguments":{}},{"tool":"<mcp tool>","schema":"<token>","arguments":{}}]}"#
+            r#"{"calls":[{"tool":"<call_without_schema tool>","arguments":{}},{"tool":"<other mcp tool>","schema":"<token>","arguments":{}}]}"#
         } else {
             r#"{"calls":[{"tool":"<mcp tool>","arguments":{}},{"tool":"<mcp tool>","arguments":{}}]}"#
         };
@@ -187,11 +186,10 @@ impl BatchTool {
                 })?;
             if self.stable {
                 let definition = RegisteredTool::from(Arc::clone(&tool)).descriptor();
-                mcp_catalogue::require_schema(
+                mcp_catalogue::require_call_schema(
                     &format!("{TOOL_NAME} call {index}"),
-                    &member.tool,
+                    &definition,
                     member.schema.as_deref(),
-                    &mcp_catalogue::schema_token(&definition),
                 )
                 .map_err(|error| format!("{error} No members ran."))?;
             }
@@ -751,5 +749,26 @@ impl<'s: 't, 't> TurnLoop<'s, 't> {
             ok: !stopped,
             result: ToolResult::builtin(render(&answers)),
         })
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+
+    // Catches: the published stable-batch schema rejects supported tokenless members.
+    #[test]
+    fn stable_batch_schema_accepts_tokenless_members() {
+        let descriptor = BatchTool::new(vec![], true).unwrap().descriptor();
+        let schema = jsonschema::validator_for(&descriptor.parameters).unwrap();
+        let input = json!({"calls":[
+            {"tool":"small_a","arguments":{}},
+            {"tool":"small_b","arguments":{}}
+        ]});
+        assert!(schema.is_valid(&input));
+        assert_eq!(
+            descriptor.parameters["properties"]["calls"]["items"]["required"],
+            json!(["tool", "arguments"])
+        );
     }
 }

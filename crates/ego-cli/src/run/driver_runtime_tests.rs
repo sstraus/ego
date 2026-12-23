@@ -1,4 +1,4 @@
-//! Observable publication contracts for the live skill-rescan command.
+//! Observable driver notices and skill-rescan publication contracts.
 use super::*;
 
 use crate::diagnostics::RecordedNotes as Notes;
@@ -171,4 +171,27 @@ fn silent_checkpoint_continuation_is_taken_once() {
         Some(InteractiveTurnInput::Checkpoint)
     ));
     assert!(take_pending_checkpoint(&mut pending).is_none());
+}
+
+#[test]
+fn usage_label_counts_both_cache_write_buckets() {
+    use ego_ai::wire::anthropic_messages::StreamDecoder;
+    use ego_core::generator::port::AiEvent;
+
+    let transcript =
+        include_bytes!("../../../ego-ai/tests/goldens/profile/anthropic/stream/text.sse");
+    let mut decoder = StreamDecoder::default();
+    let mut events = decoder.push(transcript);
+    events.extend(decoder.finish(None));
+    let usage = events
+        .into_iter()
+        .find_map(|event| match event {
+            AiEvent::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .expect("usage from the split-retention stream");
+    assert_eq!(
+        render_usage_label(Some(&usage)),
+        "usage: 500 uncached input, 400 cached, 100 cache writes, 250 output tokens"
+    );
 }

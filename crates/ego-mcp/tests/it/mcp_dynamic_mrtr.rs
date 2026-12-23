@@ -56,6 +56,82 @@ fn collapsed_management() -> Vec<ToolDescriptor> {
     ]
 }
 
+// Catches: server-provided $ref values perform network or file I/O without admission.
+#[test]
+fn mcp_schema_admission_refuses_external_http_and_file_references() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let admit = |schema| {
+        McpCollapsedCatalogue::from_schema_response(
+            McpCollapsedBootstrap,
+            "external",
+            json!({"structuredContent":{
+                "name":"external", "description":"Reference fixture", "inputSchema":schema
+            }}),
+        )
+    };
+    let file = std::env::temp_dir().join(format!("ego-schema-ref-{}.json", uuid::Uuid::now_v7()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .unwrap()
+        .write_all(br#"{"type":"object"}"#)
+        .unwrap();
+    let uri = url::Url::from_file_path(&file).unwrap();
+    let file_result = admit(json!({"$ref":uri.as_str()}));
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(
+        file_result.err().map(|error| error.failure()),
+        Some(ego_mcp::McpFailure::InvalidValue)
+    );
+
+    // This endpoint would serve a valid schema if the compiler attempted to
+    // fetch it. No egress grant exists for the schema-driven request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 8192];
+        let received = stream.read(&mut request).unwrap();
+        if received != 0 {
+            let body = r#"{"type":"object"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        received
+    });
+    let http_result = admit(json!({"$ref":format!("http://{address}/schema")}));
+    // Wake an untouched listener with an empty connection, never a request.
+    let _ = TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    let received = server.join().unwrap();
+    assert_eq!(
+        received, 0,
+        "schema compilation sent an unadmitted HTTP request"
+    );
+    assert_eq!(
+        http_result.err().map(|error| error.failure()),
+        Some(ego_mcp::McpFailure::InvalidValue)
+    );
+    assert_eq!(
+        admit(json!({
+            "type":"object", "$defs":{"word":{"type":"string"}},
+            "properties":{"answer":{"$ref":"#/$defs/word"}}
+        }))
+        .unwrap()
+        .tool_names()
+        .collect::<Vec<_>>(),
+        ["call_tool", "external"],
+    );
+}
+
 #[test]
 fn collapsed_bootstrap_keeps_dispatch_visible_before_exact_schema_lookup() {
     let bootstrap = McpCollapsedBootstrap::new(collapsed_management()).expect("bootstrap");

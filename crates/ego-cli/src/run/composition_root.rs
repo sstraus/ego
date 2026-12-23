@@ -579,16 +579,11 @@ impl CliPrepared {
         // Only the first segment takes host steering. The driver closes
         // admission before summarizing rather than acknowledging undeliverable input.
         let mut control = bindings.take_interactive_control();
-        let run_context = Some(self.run_context.clone());
         let driven = drive_headless_segments!(
             &mut active,
             HeadlessInput::Prompt(prompt),
             &turns,
-            self.store.as_ref(),
-            &clock,
-            (self.admission.as_ref(), &run_context),
             sink.as_ref(),
-            session_started,
             |termination| run_settlement(termination, self.child),
             |active, input, segment_turns| {
                 let (ports, observation, probe_evidence) = match effects.take() {
@@ -840,7 +835,7 @@ pub(super) enum InteractiveTurnInput {
     },
     Skill(AdmittedSkillOperation),
     McpContext(repl::actions::McpContextCommand),
-    Shell(String),
+    Shell(repl::ShellReceipt),
 }
 
 pub(super) struct ExecutionPreflight {

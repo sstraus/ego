@@ -89,6 +89,7 @@ fn resolve_minimax() -> (
     let catalogue = Catalogue::new([ProviderRow::minimax_oauth_default()]).with_hosted(
         "minimax-oauth/MiniMax-M2.7",
         HostedModel {
+            display_name: None,
             capabilities: serde_json::from_value(json!({
                 "schema_version":ModelCapabilities::SCHEMA_VERSION,"max_context_tokens":131072,"max_output_tokens":4096,
                 "max_tools":16,"supports_parallel_tool_calls":false,

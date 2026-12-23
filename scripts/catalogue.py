@@ -34,7 +34,7 @@ GENERATED = CATALOGUE / "models.generated.toml"
 API_URL = "https://models.dev/api.json"
 REPOSITORY = "sst/models.dev"
 BRANCH = "dev"
-KEPT = ("id", "release_date", "status", "tool_call", "reasoning", "reasoning_options", "limit", "modalities")
+KEPT = ("id", "name", "release_date", "status", "tool_call", "reasoning", "reasoning_options", "limit", "modalities")
 
 
 def usable(model):
@@ -118,8 +118,26 @@ def efforts(name, model_id, model, dropped):
     return sorted(set(levels) - set(dropped), key=order.index)
 
 
+def toml_string(value):
+    # JSON escapes a non-BMP character as a surrogate pair, which TOML rejects;
+    # left unescaped, it is valid in a TOML basic string.
+    return json.dumps(value, ensure_ascii=False)
+
+
 def toml_list(values):
-    return "[" + ", ".join(json.dumps(v) for v in values) + "]"
+    return "[" + ", ".join(toml_string(v) for v in values) + "]"
+
+
+def origin(snapshot, key):
+    """The provenance comment of one snapshot row, honest about its overlay."""
+    pin = f"{snapshot['source']} {snapshot['revision'][:8]} read {snapshot['read']}"
+    overlay = snapshot.get("overlay")
+    if not overlay:
+        return f"# {pin}: {key}"
+    late = f"{snapshot['source']} {overlay['revision'][:8]} read {overlay['read']}"
+    if key in overlay["rows"]:
+        return f"# {late} (row added after the pinned revision): {key}"
+    return f"# {pin}, name from {late}: {key}"
 
 
 def row(name, provider, wire, model_id, model, snapshot, provenance=None):
@@ -136,8 +154,9 @@ def row(name, provider, wire, model_id, model, snapshot, provenance=None):
     if default is not None and (levels is None or default not in levels):
         raise SystemExit(f"{slug}: default effort {default!r} is outside {levels}")
     lines = [
-        provenance or f"# {snapshot['source']} {snapshot['revision'][:8]} read {snapshot['read']}: "
-        f"{provider['models_dev']}/{model_id}",
+        provenance or origin(snapshot, f"{provider['models_dev']}/{model_id}"),
+        *([f'[model."{slug}"]', f"display_name = {toml_string(model['name'])}", ""]
+          if model.get("name") else []),
         f'[model."{slug}".capabilities]',
         "schema_version = 6",
         f"max_context_tokens = {context}",
@@ -177,6 +196,10 @@ def generate():
         f"# repository = {snapshot['repository']}",
         f"# revision = {snapshot['revision']}",
         f"# read = {snapshot['read']}",
+        *([f"# overlay revision = {snapshot['overlay']['revision']}",
+           f"# overlay read = {snapshot['overlay']['read']}",
+           "# overlay = every row's display name and the rows listed in the snapshot's overlay.rows",
+           ] if snapshot.get("overlay") else []),
         "",
     ]
     for name in sorted(policy["provider"]):
@@ -224,9 +247,9 @@ def main():
     if args.command == "fetch":
         fetch(args.out)
     elif args.command == "generate":
-        GENERATED.write_text(generate())
+        GENERATED.write_text(generate(), encoding="utf-8")
     elif args.command == "check":
-        if GENERATED.read_text() != generate():
+        if GENERATED.read_text(encoding="utf-8") != generate():
             sys.exit("models.generated.toml is not what the generator writes; run `generate`")
     else:
         diff(args.old, args.new)

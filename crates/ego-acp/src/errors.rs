@@ -63,6 +63,11 @@ pub const TURN_FAILED: i32 = 1020;
 /// window. v1 answers it as the prompt's error; v2 on `state_update idle`.
 pub const KIND_CONTEXT_OVERFLOW: &str = "context_overflow";
 
+/// The [`TURN_FAILED`] kind of a turn whose provider refused to refresh the
+/// login. `data` also names the `provider` and its `account` number, as
+/// `ego auth status` reports them, and never a token or a credential path.
+pub const KIND_AUTH_EXPIRED: &str = "auth_expired";
+
 /// A request refused for what it carried, before any session was reached.
 ///
 /// Root resolution and MCP admission both reject something the caller sent, so

@@ -117,6 +117,52 @@ fn target_seed_is_durable_before_publication_and_carries_one_lineage_event() {
     drop(open);
 }
 
+// Catches: the publisher rejects the GoalTransitioned suffix produced for a waiting goal.
+#[test]
+fn canonical_waiting_goal_seed_publishes_and_reopens_with_its_wait() {
+    use ego_core::event::id::GoalId;
+    use ego_core::goal::{GoalOwner, GoalTransition};
+    use ego_core::session::PreparedFork;
+    use ego_core::state::SessionState;
+
+    for title in [None, Some("Waiting goal")] {
+        let root = tempdir().unwrap();
+        let store = JsonlStore::new(root.path(), "/ws", Box::new(OsIo));
+        let id = GoalId::new();
+        let source = SessionState::replay([
+            event(EventKind::SessionTitleChanged {
+                title: title.map(str::to_owned),
+            }),
+            event(EventKind::GoalSet {
+                id,
+                objective: "Collect the completed build".into(),
+                owner: GoalOwner::Automated,
+                ceilings: Default::default(),
+                derived_from: None,
+            }),
+            event(EventKind::GoalTransitioned {
+                id,
+                transition: GoalTransition::Waiting {
+                    reason: "Build completion".into(),
+                },
+            }),
+        ]);
+        let fork = PreparedFork::new(SessionId::new(), &source, Timestamp::EPOCH).unwrap();
+        let target = SessionId::new();
+        let open = store.open_writer(&target, lease_inputs()).unwrap();
+        assert_eq!(
+            open.writer.publish_target(fork.seed()),
+            TargetPublication::PublishedDurably { diagnostic: None },
+        );
+        drop(open);
+        let reopened = store.resume(&target).unwrap().0;
+        let goal = reopened.goal.unwrap();
+        assert_eq!(goal.waiting_on.as_deref(), Some("Build completion"));
+        assert_eq!(goal.derived_from, Some(id));
+        assert_eq!(reopened.title.as_deref(), title);
+    }
+}
+
 // Catches: the durable publisher rejects the canonical account suffix, or copies source policy.
 #[test]
 fn named_connections_target_seeds_publish_account_before_reopen_with_other_metadata() {

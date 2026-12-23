@@ -189,6 +189,7 @@ fn credential_presence_exhausts_strategies_without_commands_or_secret_values() {
 
 fn entry(slug: &str, availability: ModelAvailability) -> ModelCatalogueEntry {
     ModelCatalogueEntry {
+        display_name: None,
         purpose: None,
         slug: ModelSlug::parse(slug).expect("a provider/model slug"),
         capabilities: ModelCapabilities {

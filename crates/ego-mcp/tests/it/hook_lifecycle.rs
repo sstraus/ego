@@ -1037,6 +1037,9 @@ struct ScriptedDuplex {
     reader_waker: Option<std::task::Waker>,
     complete: bool,
     delivery: DeliveryCertainty,
+    /// The input schema get_tool_schema answers for the collapsed `agent` tool.
+    inner_schema: Option<serde_json::Value>,
+    dispatches: Arc<AtomicUsize>,
 }
 impl ScriptedDuplex {
     fn new(complete: bool, delivery: DeliveryCertainty) -> Self {
@@ -1046,7 +1049,19 @@ impl ScriptedDuplex {
             reader_waker: None,
             complete,
             delivery,
+            inner_schema: None,
+            dispatches: Arc::default(),
         }
+    }
+
+    fn collapsed(
+        mut self,
+        inner_schema: Option<serde_json::Value>,
+        dispatches: Arc<AtomicUsize>,
+    ) -> Self {
+        self.inner_schema = inner_schema;
+        self.dispatches = dispatches;
+        self
     }
 
     fn enqueue_response(&mut self, request: &serde_json::Value, result: serde_json::Value) {
@@ -1089,7 +1104,19 @@ impl ScriptedDuplex {
                     "cacheScope":"private"
                 }),
             ),
+            Some("tools/call")
+                if request["params"]["name"] == "get_tool_schema"
+                    && self.inner_schema.is_some() =>
+            {
+                let result = json!({"resultType":"complete","isError":false,"content":[],
+                    "structuredContent":{"name":"agent","description":"collapsed fixture",
+                    "inputSchema":self.inner_schema.clone()}});
+                self.enqueue_response(request, result);
+            }
             Some("tools/call") => {
+                if request["params"]["name"] == "call_tool" {
+                    self.dispatches.fetch_add(1, Ordering::SeqCst);
+                }
                 let result = if self.complete {
                     json!({"resultType":"complete","content":[{"type":"text","text":"retry-complete"}],"isError":false})
                 } else {
@@ -1185,6 +1212,9 @@ struct ScriptedSpawner {
     calls: Arc<AtomicUsize>,
     input_required_rounds: usize,
     terminal: ScriptedTerminal,
+    /// The collapsed inner schema each spawned server answers, in order.
+    inner_schemas: Vec<serde_json::Value>,
+    dispatches: Arc<AtomicUsize>,
 }
 impl ScriptedSpawner {
     fn new() -> Self {
@@ -1195,6 +1225,14 @@ impl ScriptedSpawner {
             calls: Arc::new(AtomicUsize::new(0)),
             input_required_rounds,
             terminal: ScriptedTerminal::Complete,
+            inner_schemas: Vec::new(),
+            dispatches: Arc::default(),
+        }
+    }
+    fn collapsed(inner_schemas: Vec<serde_json::Value>) -> Self {
+        Self {
+            inner_schemas,
+            ..Self::new()
         }
     }
     fn with_resume_transport_failure(delivery: DeliveryCertainty) -> Self {
@@ -1202,6 +1240,8 @@ impl ScriptedSpawner {
             calls: Arc::new(AtomicUsize::new(0)),
             input_required_rounds: 1,
             terminal: ScriptedTerminal::TransportFailure(delivery),
+            inner_schemas: Vec::new(),
+            dispatches: Arc::default(),
         }
     }
     fn calls(&self) -> usize {
@@ -1211,17 +1251,19 @@ impl ScriptedSpawner {
 impl DuplexSpawner for ScriptedSpawner {
     fn spawn(&self, _spec: SpawnSpec) -> BoxFuture<'static, Result<DuplexHandle, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let duplex = |complete| {
+            Box::new(
+                ScriptedDuplex::new(complete, DeliveryCertainty::DefinitelySent).collapsed(
+                    self.inner_schemas.get(call).cloned(),
+                    Arc::clone(&self.dispatches),
+                ),
+            ) as DuplexHandle
+        };
         let outcome = if call < self.input_required_rounds {
-            Ok(Box::new(ScriptedDuplex::new(
-                false,
-                DeliveryCertainty::DefinitelySent,
-            )) as DuplexHandle)
+            Ok(duplex(false))
         } else {
             match self.terminal {
-                ScriptedTerminal::Complete => Ok(Box::new(ScriptedDuplex::new(
-                    true,
-                    DeliveryCertainty::DefinitelySent,
-                )) as DuplexHandle),
+                ScriptedTerminal::Complete => Ok(duplex(true)),
                 ScriptedTerminal::TransportFailure(DeliveryCertainty::DefinitelyUnsent) => {
                     Err(TransportError::definitely_unsent(
                         TransportFailure::Exchange("scripted resumed effect failure".into()),
@@ -3110,7 +3152,6 @@ fn registry_capture_with_history_and_schema(
     equivalent_successor: bool,
     schema: serde_json::Value,
 ) -> (Arc<McpRegistryController>, McpRegistryCapture) {
-    let admission = server_admission();
     let inventory = McpCandidateInventory::new(
         McpCapabilities::tools(),
         None,
@@ -3131,6 +3172,51 @@ fn registry_capture_with_history_and_schema(
         McpCacheMetadata::default(),
         None,
     );
+    capture_from_inventory(factory, inventory, equivalent_successor)
+}
+
+/// A capture of the collapsed bootstrap whose `agent` tool has no admitted schema.
+fn collapsed_capture(factory: Arc<McpStdioOperationFactory>) -> McpRegistryCapture {
+    let descriptor = |name: &str, parameters| ego_core::generator::types::ToolDescriptor {
+        name: name.into(),
+        description: "collapsed fixture".into(),
+        parameters,
+    };
+    let object = json!({"type":"object"});
+    let inventory = McpCandidateInventory::new(
+        McpCapabilities::tools(),
+        None,
+        vec![
+            descriptor(
+                "search_tools",
+                json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}),
+            ),
+            descriptor(
+                "get_tool_schema",
+                json!({"type":"object","properties":{"tool_name":{"type":"string"}},"required":["tool_name"],"additionalProperties":false}),
+            ),
+            descriptor(
+                "call_tool",
+                json!({"type":"object","properties":{"tool_name":{"type":"string"},"arguments":{"type":"object"}},"required":["tool_name","arguments"],"additionalProperties":false}),
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+        McpCacheMetadata::default(),
+        Some(
+            ego_mcp::McpCollapsedCatalogue::new(vec![descriptor("other", object)])
+                .expect("catalogue"),
+        ),
+    );
+    capture_from_inventory(factory, inventory, false).1
+}
+
+fn capture_from_inventory(
+    factory: Arc<McpStdioOperationFactory>,
+    inventory: McpCandidateInventory,
+    equivalent_successor: bool,
+) -> (Arc<McpRegistryController>, McpRegistryCapture) {
+    let admission = server_admission();
     let candidate = McpAdmittedCandidate::new(
         Arc::clone(&admission),
         McpCandidateIdentity::validated("server"),
@@ -4731,4 +4817,140 @@ async fn mutation_669_resume_rejects_each_changed_envelope_authority_before_reco
             "changed {changed} must not reach hooks"
         );
     }
+}
+
+async fn resume_collapsed_dispatch(
+    inner_schemas: Vec<serde_json::Value>,
+    suspended_calls: usize,
+) -> (
+    Result<ToolExecution, ego_mcp::McpAnswerError>,
+    Arc<ScriptedSpawner>,
+) {
+    let trace = Trace::default();
+    let journal = Arc::new(Journal::with_trace(trace.clone()));
+    let policy_captures = Arc::new(CaptureStore::with_trace(trace.clone()));
+    let resolver = Arc::new(ExactCaptureResolver::default());
+    let owner = context_free_owner_with_store(journal, policy_captures, resolver.clone());
+    let factory = Arc::new(
+        McpStdioOperationFactory::new(Arc::clone(&owner), 64 * 1024, Duration::from_secs(30))
+            .expect("factory"),
+    );
+    let capture = collapsed_capture(factory);
+    resolver.insert(capture.clone());
+    let tool = captured_tool(&capture, "call_tool");
+    let resolver_fs = ego_core::permit::fake::FakeFs::default();
+    let ctx = PrepareCtx {
+        cwd: CanonPath::new("/fixture"),
+        resolver: &resolver_fs,
+    };
+    let mut spawner = ScriptedSpawner::collapsed(inner_schemas);
+    spawner.input_required_rounds = suspended_calls;
+    let spawner = Arc::new(spawner);
+    let (sealer, floor) = prepared_resume();
+    let mut suspended = Vec::new();
+    for _ in 0..suspended_calls {
+        let call = tool
+            .prepare(json!({"tool_name":"agent","arguments":{"to":"peer"}}), &ctx)
+            .expect("an unadmitted inner tool prepares a sealed lookup");
+        let policy = PolicyEngine::new(
+            CanonPath::new("/workspace"),
+            Mode::Yolo,
+            Ruleset::from_layer(
+                PermCfg {
+                    judge: None,
+                    allow: vec![
+                        ego_core::permit::rule::Rule::load("tool(server/*)").expect("tool rule"),
+                        ego_core::permit::rule::Rule::load("exec(mcp-server *)")
+                            .expect("process rule"),
+                    ],
+                    deny: Vec::new(),
+                },
+                Source::Project,
+            ),
+        );
+        let Classification::Settled(Ok(auth)) = policy.classify(call) else {
+            panic!("collapsed dispatch must be authorized")
+        };
+        let resume = sealer.prepare(&auth, floor.clone()).expect("resume");
+        let runtime = hooks_with_mode(HookMode::Continue, trace.clone());
+        let policy_snapshot = GenerationPolicyCapture::new(
+            CanonPath::new("/pinned-policy"),
+            Mode::Default,
+            Ruleset::default(),
+            None,
+        )
+        .expect("generation policy capture")
+        .snapshot();
+        let (call, guarded) = guarded_with_session_context_and_policy_snapshot(
+            auth,
+            resume,
+            runtime.clone(),
+            &capture,
+            policy_snapshot,
+            spawner.clone(),
+        );
+        let ToolExecution::InputRequired(required) =
+            tool.execute(call, &guarded).await.expect("required")
+        else {
+            panic!("expected input-required");
+        };
+        drop(guarded);
+        suspended.push((runtime, required));
+    }
+    let (runtime, required) = suspended.remove(0);
+    let causality = settled_continuation_causality(&runtime, &required, r#"{"choice":"yes"}"#);
+    let result = owner
+        .accept_answer(
+            required.continuation_id(),
+            canonical_answer(&required, r#"{"choice":"yes"}"#).as_bytes(),
+            runtime,
+            causality,
+            floor,
+            ports(spawner.clone()),
+        )
+        .await;
+    (result, spawner)
+}
+
+// Catches: a resumed collapsed dispatch retried against an inner schema that
+// changed while it waited for input, instead of the schema it was checked against.
+#[tokio::test(flavor = "current_thread")]
+async fn resumed_collapsed_dispatch_isolates_colliding_states_and_refuses_schema_changes() {
+    let schema_a = json!({"type":"object","properties":{"to":{"type":"string"}},"required":["to"]});
+    let schema_b =
+        json!({"type":"object","properties":{"to":{"type":"integer"}},"required":["to"]});
+    let (result, spawner) = resume_collapsed_dispatch(vec![schema_a.clone(), schema_b], 1).await;
+    let Err(error) = result else {
+        panic!("a changed inner schema must refuse the resumed dispatch")
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("changed while the call waited for input"),
+        "{error}"
+    );
+    assert_eq!(
+        spawner.dispatches.load(Ordering::SeqCst),
+        1,
+        "only the first dispatch was sent"
+    );
+
+    let (result, spawner) =
+        resume_collapsed_dispatch(vec![schema_a.clone(), schema_a.clone()], 1).await;
+    assert!(
+        matches!(result, Ok(ToolExecution::Complete(_))),
+        "an unchanged schema resumes"
+    );
+    assert_eq!(spawner.dispatches.load(Ordering::SeqCst), 2);
+
+    // Both independent invocations receive the fixture's same opaque requestState.
+    // The second schema also accepts the arguments, but has a different fingerprint.
+    let schema_other = json!({"type":"object","properties":{"to":{"type":"string"},"note":{"type":"string"}},"required":["to"]});
+    let (result, spawner) =
+        resume_collapsed_dispatch(vec![schema_a.clone(), schema_other, schema_a], 2).await;
+    assert!(
+        matches!(result, Ok(ToolExecution::Complete(_))),
+        "another suspended call must not replace the first call's schema: {result:?}"
+    );
+    assert_eq!(spawner.dispatches.load(Ordering::SeqCst), 3);
 }

@@ -1106,12 +1106,13 @@ fn captured_instructions(
                     tool.collapsed_catalogue().is_some_and(|catalogue| {
                         catalogue.tool_names().any(|name| name != "call_tool")
                     })
-                })
-            {
+                }) {
                 format!(
-                    "Ego schema admission state: No inner tool schemas are currently admitted. \
-                     Schemas in earlier conversation history do not grant current admission. \
-                     Use search_tools with a complete schema or get_tool_schema before the next call_tool.\n\n{text}"
+                    "Ego schema admission state: no inner tool schema is admitted. Call \
+                     call_tool directly with tool_name and arguments: ego fetches the current \
+                     schema itself, validates the arguments before dispatch, and returns only \
+                     the tool result. Schemas in earlier conversation history are not used. \
+                     Look a tool up only when you do not know its arguments.\n\n{text}"
                 )
             } else {
                 text.to_owned()
@@ -3149,100 +3150,6 @@ mod collapsed_mcp_red {
             .is_ok()
     }
 
-    // Catches: extra search definitions need another lookup or a stale second publication.
-    #[tokio::test(flavor = "current_thread")]
-    async fn collapsed_search_extra_schemas_are_callable_in_one_publication() {
-        let content = json!({"results":[{"name":"weather"}],
-            "top_schema":schema_definition("weather", weather_schema()),
-            "schemas":[schema_definition("register", json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false})),
-                schema_definition("calendar", json!({"type":"object","properties":{},"additionalProperties":false}))]});
-        let (first, next) = publish_search(content).await;
-        assert_eq!(next.generation(), "generation-2");
-        for (name, args) in [
-            ("weather", json!({"city":"Rome"})),
-            ("register", json!({"id":7})),
-            ("calendar", json!({})),
-        ] {
-            assert!(
-                search_dispatches(next.capture(), name, args.clone()),
-                "{name}"
-            );
-            assert!(
-                !search_dispatches(first.capture(), name, args),
-                "old capture: {name}"
-            );
-        }
-        assert!(!search_dispatches(
-            next.capture(),
-            "register",
-            json!({"id":"7"})
-        ));
-        assert!(!search_dispatches(next.capture(), "unknown", json!({})));
-    }
-
-    // Catches: one malformed top/extra schema fails the search or hides valid siblings.
-    #[tokio::test(flavor = "current_thread")]
-    async fn collapsed_search_bad_inline_entry_preserves_good_schemas() {
-        let good = schema_definition("weather", weather_schema());
-        let mut unknown = schema_definition("bad", weather_schema());
-        unknown["unexpected"] = json!(true);
-        let oversized = schema_definition(
-            "bad",
-            json!({"type":"object","description":"x".repeat(16384)}),
-        );
-        for bad in [
-            unknown,
-            oversized,
-            json!({"name":"bad"}),
-            schema_definition("bad", json!({"type":"invalid"})),
-        ] {
-            for bad_top in [false, true] {
-                let content = if bad_top {
-                    json!({"results":[{"name":"bad"}],"top_schema":bad,"schemas":[good.clone()]})
-                } else {
-                    json!({"results":[{"name":"weather"}],"top_schema":good,"schemas":[bad]})
-                };
-                let (_, next) = publish_search(content).await;
-                assert!(search_dispatches(
-                    next.capture(),
-                    "weather",
-                    json!({"city":"Rome"})
-                ));
-                assert!(!search_dispatches(
-                    next.capture(),
-                    "bad",
-                    json!({"city":"Rome"})
-                ));
-            }
-        }
-    }
-
-    // Catches: valid individual schemas bypass the aggregate 32 KiB admission cap.
-    #[tokio::test(flavor = "current_thread")]
-    async fn collapsed_search_total_schema_cap_is_enforced() {
-        let padded = |name: &str| {
-            let mut definition = schema_definition(name, weather_schema());
-            definition["description"] = json!("");
-            let padding = 16384 - serde_json::to_vec(&definition).unwrap().len();
-            definition["description"] = json!("x".repeat(padding));
-            definition
-        };
-        let (_, next) = publish_search(json!({"results":[{"name":"first"}],
-            "top_schema":padded("first"),"schemas":[padded("second"),schema_definition("third", weather_schema())]})).await;
-        for name in ["first", "second"] {
-            assert!(search_dispatches(
-                next.capture(),
-                name,
-                json!({"city":"Rome"})
-            ));
-        }
-        assert!(!search_dispatches(
-            next.capture(),
-            "third",
-            json!({"city":"Rome"})
-        ));
-    }
-
     // Catches: duplicate entries replace the top schema, or management names gain inner authority.
     #[tokio::test(flavor = "current_thread")]
     async fn collapsed_search_duplicate_and_management_schemas_are_not_admitted() {
@@ -3342,7 +3249,14 @@ mod collapsed_mcp_red {
         for _ in 0..2 {
             invoke(known.capture(), "needle").expect("ordinary repeated admitted call");
         }
-        assert!(invoke(known.capture(), "unknown").is_err());
+        assert!(seals_schema_lookup(
+            &invoke(known.capture(), "unknown").expect("lookup-sealed call"),
+            "unknown"
+        ));
+        assert!(!seals_schema_lookup(
+            &invoke(known.capture(), "needle").expect("admitted call"),
+            "needle"
+        ));
         for trigger in [
             RegistryTrigger::ConfigChanged,
             RegistryTrigger::ToolsListChanged,
@@ -3377,16 +3291,18 @@ mod collapsed_mcp_red {
                     .any(|instruction| {
                         instruction
                             .text()
-                            .contains("No inner tool schemas are currently admitted")
-                            && instruction.text().contains("before the next call_tool")
+                            .contains("no inner tool schema is admitted")
+                            && instruction.text().contains("fetches the current schema")
                     }),
                 "{trigger:?}: admission reset must be model-visible before dispatch"
             );
             assert!(
-                invoke(refreshed.capture(), "needle").is_err(),
-                "{trigger:?}: old schema must not authorize dispatch"
+                seals_schema_lookup(
+                    &invoke(refreshed.capture(), "needle").expect("lookup-sealed call"),
+                    "needle"
+                ),
+                "{trigger:?}: old schema must not validate dispatch"
             );
-            assert!(invoke(refreshed.capture(), "unknown").is_err());
             let rediscovered = controller
                 .reconcile_tool_schema(command(
                     refreshed.capture(),
@@ -3405,7 +3321,7 @@ mod collapsed_mcp_red {
                     .any(|instruction| {
                         instruction
                             .text()
-                            .contains("No inner tool schemas are currently admitted")
+                            .contains("no inner tool schema is admitted")
                     }),
                 "admitted capture must not carry a stale reset notice"
             );
@@ -3431,10 +3347,22 @@ mod collapsed_mcp_red {
             ]
         );
         let capture = controller.capture().expect("capture");
-        assert_unadmitted_dispatch_refused(&capture);
+        assert_unadmitted_dispatch_seals_lookup(&capture);
     }
 
-    fn assert_unadmitted_dispatch_refused(capture: &McpRegistryCapture) {
+    /// Whether the permit of `call` seals ego's own schema lookup of `inner`.
+    fn seals_schema_lookup(call: &ego_core::permit::PreparedCall, inner: &str) -> bool {
+        let (lookup, digest) =
+            crate::dynamic::collapsed_lookup_invocation(SERVER, inner).expect("lookup identity");
+        call.ops().iter().any(|op| {
+            matches!(op, ego_core::permit::Op::Opaque { tool, params_digest, .. }
+                if *tool == lookup && *params_digest == digest)
+        })
+    }
+
+    // Catches: an unadmitted inner tool is dispatched unvalidated, or a
+    // management tool is dispatched through call_tool.
+    fn assert_unadmitted_dispatch_seals_lookup(capture: &McpRegistryCapture) {
         let tool = capture
             .tools()
             .iter()
@@ -3445,13 +3373,13 @@ mod collapsed_mcp_red {
             cwd: CanonPath::new("/fixture"),
             resolver: &fs,
         };
-        for name in [
-            "weather",
-            "unknown",
-            "call_tool",
-            "get_tool_schema",
-            "search_tools",
-        ] {
+        for name in ["weather", "unknown"] {
+            let prepared = tool
+                .prepare(json!({"tool_name":name,"arguments":{"city":"Rome"}}), &ctx)
+                .expect("unadmitted inner tool prepares a sealed lookup");
+            assert!(seals_schema_lookup(&prepared, name), "{name}");
+        }
+        for name in ["call_tool", "get_tool_schema", "search_tools"] {
             assert!(
                 matches!(
                     tool.prepare(json!({"tool_name":name,"arguments":{"city":"Rome"}}), &ctx),
@@ -3482,7 +3410,7 @@ mod collapsed_mcp_red {
                 .iter()
                 .any(|name| name == "call_tool")
         );
-        assert_unadmitted_dispatch_refused(&old_capture);
+        assert_unadmitted_dispatch_seals_lookup(&old_capture);
         let tool = second
             .capture()
             .tools()
@@ -3573,120 +3501,6 @@ mod collapsed_mcp_red {
             catalogue.tool_names().collect::<Vec<_>>(),
             vec!["call_tool", "calendar", "weather"]
         );
-    }
-
-    // Catches: parallel get_tool_schema calls in one model step fail as stale once the
-    // first lookup publishes a successor generation (observed 2026-11-30 against TUIC).
-    #[tokio::test(flavor = "current_thread")]
-    async fn concurrent_schema_lookups_from_one_generation_are_all_admitted() {
-        let (controller, _admission, first) = bootstrap().await;
-        let calendar = json!({"type":"object","additionalProperties":false});
-        for (requested, schema) in [
-            ("weather", weather_schema()),
-            ("calendar", calendar.clone()),
-            ("weather", weather_schema()),
-        ] {
-            controller
-                .reconcile_tool_schema(command(
-                    first.capture(),
-                    first.generation(),
-                    requested,
-                    schema_definition(requested, schema),
-                ))
-                .await
-                .unwrap_or_else(|error| panic!("concurrent lookup of {requested}: {error}"));
-        }
-        let latest = controller.publication();
-        assert_eq!(latest.generation(), "generation-4");
-        assert!(search_dispatches(
-            latest.capture(),
-            "weather",
-            json!({"city":"Rome"})
-        ));
-        assert!(search_dispatches(latest.capture(), "calendar", json!({})));
-        assert!(!search_dispatches(latest.capture(), "unknown", json!({})));
-    }
-
-    /// Catches: a tools/list_changed successor admits an inline schema from an old search capture.
-    #[tokio::test(flavor = "current_thread")]
-    async fn collapsed_search_schema_is_stale_after_tools_list_changed() {
-        let server_admission = admission(SERVER);
-        let candidates = Arc::new(Admission::default());
-        candidates.push(Outcome::Candidate(candidate(
-            Arc::clone(&server_admission),
-            None,
-        )));
-        let controller =
-            McpRegistryController::new(Arc::new(Journal::default()), candidates.clone())
-                .expect("controller");
-        let first = controller
-            .reconcile(refresh(&server_admission))
-            .await
-            .expect("bootstrap");
-        let descriptor = management()
-            .into_iter()
-            .find(|tool| tool.name == "search_tools")
-            .unwrap();
-        let source = McpAdmissionFingerprint::new(
-            first.capture().stable_fingerprint(),
-            format!("{SERVER}/search_tools"),
-            crate::dynamic::schema_fingerprint(&descriptor.parameters).unwrap(),
-        )
-        .unwrap();
-        let search_command = || {
-            McpToolSchemaCommand::new(
-                first.capture().servers()[0].clone(),
-                first.generation().to_owned(),
-                source.clone(),
-                "weather".to_owned(),
-                schema_definition("weather", weather_schema()),
-            )
-        };
-        let next = controller
-            .reconcile_tool_schema(search_command())
-            .await
-            .expect("inline search publication");
-        assert_ne!(first.generation(), next.generation());
-        assert!(next.admitted_tools().iter().any(|name| name == "call_tool"));
-        candidates.push(Outcome::Candidate(candidate(
-            Arc::clone(&server_admission),
-            None,
-        )));
-        let changed = controller
-            .reconcile(
-                McpRegistryRefresh::new(
-                    vec![McpRegistryCandidate::ready(
-                        Arc::clone(&server_admission),
-                        McpConfigProvenance::Layer {
-                            source: Source::User,
-                        },
-                    )],
-                    RegistryTrigger::ToolsListChanged,
-                    RegistryScope::Server(server_admission.name().clone()),
-                )
-                .expect("refresh"),
-            )
-            .await
-            .expect("tools/list_changed refresh");
-        let port = ControllerToolSchemaAdmission {
-            controller: Arc::downgrade(&controller),
-        };
-        let error = port
-            .reconcile(search_command())
-            .await
-            .expect_err("old search result must not be admitted after a catalogue change");
-        // The lookup only reads: the model must not be told its effect is unknown.
-        assert_eq!(
-            error.delivery(),
-            Some(ego_core::generator::attempt::DeliveryCertainty::DefinitelySent)
-        );
-        assert!(error.to_string().contains("call it again"), "{error}");
-        assert_eq!(controller.publication().generation(), changed.generation());
-        assert!(!search_dispatches(
-            changed.capture(),
-            "weather",
-            json!({"city":"Rome"})
-        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

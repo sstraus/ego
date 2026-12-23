@@ -4420,6 +4420,54 @@ fn linux_backend_workspace_rights_and_exact_argv_are_fail_closed() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_landlock_workspace_opens_runtime_devices_without_granting_dev_directory() {
+    // Catches missing read/write runtime devices and an accidental /dev directory grant.
+    let workspace = tempfile::tempdir().expect("workspace");
+    let scratch = tempfile::tempdir().expect("private scratch");
+    let runtime = ["/usr", "/bin", "/lib", "/lib64"]
+        .into_iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut helper = Command::new(std::env::current_exe().expect("test executable"));
+    helper
+        .args([
+            "--ignored",
+            "--exact",
+            "__ego_internal_landlock_exec_v1",
+            "--nocapture",
+            "--",
+            "workspace",
+        ])
+        .arg(workspace.path())
+        .arg(scratch.path())
+        .arg(runtime.len().to_string())
+        .args(runtime)
+        .args(["0", "0", "/bin/sh", "-c"])
+        .arg(
+            "set -eu; exec 3<>/dev/null; printf null >&3; \
+             for device in /dev/zero /dev/urandom; do \
+               if [ -e \"$device\" ]; then exec 3<>\"$device\"; fi; \
+             done; \
+             if (exec 3<>/dev/full) 2>/dev/null; then exit 91; fi; \
+             printf 'runtime devices available; other devices denied\\n'",
+        );
+    let output = helper.output().expect("Landlock helper executes the shell");
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).as_ref()
+        ),
+        (Some(0), ""),
+    );
+    // libtest emits its own header before the helper replaces itself with sh.
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .ends_with("runtime devices available; other devices denied\n")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_landlock_workspace_requires_refer_truncate_and_known_rights() {
     // Refer is exercised by hard-link creation and Truncate by both the
     // OpenOptions path and overwrite.  The complete paired matrix is the

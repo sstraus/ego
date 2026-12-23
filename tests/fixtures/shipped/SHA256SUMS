@@ -1,3 +1,5 @@
 858cc766eb9a4bc11f4d9c6cddf2ef7ec0180e98df7185d9a40ea4c65eeae4c8  0.5.0/assistant-delta.jsonl
 a1370b008f1cbf0abe63241832d8ebd3b96c72f77069a80e058bae1afc56dc64  0.5.0/continuations.jsonl
 cdd0ccce69fc47338429e7ed40d7f8fffa5573914e318072b10b3cf0083c4fbe  0.5.0/suspended-session.jsonl
+22d5b70ce1465388097884999bcb321e118253725770ed42222060efd9d61a6b  0.5.2/wire-golden.jsonl
+1c78b0a85b4390857c4300f042f02a2aaf3c390fe3bae6af4d59b54e91d97a2a  0.5.2/compaction-seeded.jsonl

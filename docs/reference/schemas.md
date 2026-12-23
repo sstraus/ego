@@ -4,7 +4,7 @@ Two machine-readable outputs carry their own version number:
 
 | Output | Produced by | Current version | Version field |
 | --- | --- | --- | --- |
-| Public event stream | `ego run --output jsonl`, `ego resume --output jsonl`; embedded in [local transcripts](transcript.md) | 21 | `v` on the `session_started` event |
+| Public event stream | `ego run --output jsonl`, `ego resume --output jsonl`; embedded in [local transcripts](transcript.md) | 22 | `v` on the `session_started` event |
 | Usage report | `ego usage --json` | 6 | `v` at the top level |
 
 Each version describes a shape. Check the version before you interpret the
@@ -14,7 +14,7 @@ version numbers. The durable session files under `$EGO_HOME/sessions` are a
 private storage format, not this public stream; read sessions through
 `ego export` instead.
 
-## Public event stream (version 21)
+## Public event stream (version 22)
 
 JSONL output writes one JSON object per line, flushed as it happens. Every
 object has a `type` field in `snake_case`. Internal and secret-bearing events
@@ -30,6 +30,7 @@ are never published. Identifiers (`session`, `turn`, `item`) are UUID strings.
 | `generation_profile_selected` | `turn`, `item`, `profile` | The actual profile of an admitted generation. `item` is the parent task item for a foreground child, otherwise null |
 | `provider_retry` | `turn`, `attempt`, `limit`, `recovery_remaining_ms`, `delay_ms`, `kind`, `capacity`, `cause` | A transient provider failure will be retried after `delay_ms`. Live only, never replayed |
 | `provider_retrying` | `turn`, `attempt` | The announced wait ended and the next request is dispatching. Live only |
+| `login_expired` | `turn`, `login` | The provider refused to refresh a login. `login.provider` and optional `login.account` name it as `ego auth status` does. Live only |
 | `fallback_decision` | `turn`, `candidate`, `decision` | A fallback model was sanitized or skipped before any network effect |
 | `item_started` | `turn`, `item`, `kind`; optional `name`, `text` | An item began. `name` is the tool name for `kind: "tool"`; `text` carries tool arguments or a permission description |
 | `item_delta` | `turn`, `item`, `kind`, `text` | An incremental preview of an item's content |
@@ -50,7 +51,7 @@ are never published. Identifiers (`session`, `turn`, `item`) are UUID strings.
 
 `exit_reason` on `turn_completed` uses the turn vocabulary: `Completed`,
 `Paused`, `Budget`, `Usage`, `PermissionRequired`, `ContextOverflow`,
-`Provider`, `Guard`, `Internal`, or `{"Cancelled": "User" | "Timeout" | "Host"}`.
+`Provider`, `AuthExpired`, `Guard`, `Internal`, or `{"Cancelled": "User" | "Timeout" | "Host"}`.
 It explains one turn; the process exit code explains the whole run (see
 [exit codes](README.md#output-and-exit-codes)).
 
@@ -77,6 +78,7 @@ never zero.
 | 19 | `child_lifecycle` |
 | 20 | `session_compacted` |
 | 21 | Worklist suspension `reason` fields and host-only `restore` seeds carrying monotonic `started` IDs |
+| 22 | `login_expired` and the `AuthExpired` exit reason |
 
 ## Usage report (version 6)
 

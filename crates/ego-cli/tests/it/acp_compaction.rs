@@ -573,7 +573,7 @@ fn compact_through_first_prompt(host: &mut AcpHost, session: &str) -> String {
         .as_str()
         .expect("target session id")
         .to_owned();
-    assert_ne!(target, session);
+    assert_eq!(target, session);
     // The update names the client's session id, so a client that ignores it
     // still renders the continuation in the conversation it shows.
     let position = frames
@@ -782,12 +782,10 @@ fn assert_overflow_error(answer: &serde_json::Value) {
     );
 }
 
-// Catches: the contract for an explicit `_it.straus.ego/compact` drifting from
-// the code. The receipt names a successor that this connection has not opened:
-// a prompt to it is refused as an unopened session until the host attaches it
-// with `session/resume`, after which the successor answers from the checkpoint.
+// Catches: explicit compaction loses the existing registration and requires
+// reopening the same durable conversation before its next prompt.
 #[test]
-fn the_successor_of_an_explicit_compaction_accepts_a_prompt_only_after_the_host_opens_it() {
+fn explicit_compaction_accepts_the_next_prompt_without_reopening_the_session() {
     let places = Places::new();
     let (mut host, stub, session) = host_accepting(
         &places,
@@ -809,13 +807,10 @@ fn the_successor_of_an_explicit_compaction_accepts_a_prompt_only_after_the_host_
         .as_str()
         .unwrap_or_else(|| panic!("{compacted}"))
         .to_owned();
-    let (refused, _) = prompt(&mut host, &target, "Are you there?");
+    assert_eq!(target, session);
+    let unopened = "0193a7d0-0000-7000-8000-000000001222";
+    let (refused, _) = prompt(&mut host, unopened, "Are you there?");
     assert_eq!(refused["error"]["code"], -32002, "{refused}");
-    let resumed = host.request(
-        "session/resume",
-        serde_json::json!({"sessionId": target, "cwd": places.workspace_path(), "mcpServers": []}),
-    );
-    assert!(resumed.get("error").is_none(), "{resumed}");
     let (answer, frames) = prompt(&mut host, &target, "Are you there?");
     assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
     assert!(
@@ -827,70 +822,101 @@ fn the_successor_of_an_explicit_compaction_accepts_a_prompt_only_after_the_host_
     host.finish();
 }
 
-// Catches: the wire ID drives the successor but the next prompt continues the source run.
+// Catches: same-UUID compaction drops the ACP run attachment, so a new prompt
+// takes start instead of continue_run and fails with IdentityCollision.
 #[test]
-fn a_v2_prompt_after_explicit_compaction_uses_the_successor() {
+fn a_v2_prompt_after_manual_or_automatic_compaction_continues_the_existing_run() {
     use ego_core::event::domain::EventKind;
+    use ego_core::evidence::EvidenceRecord;
     use ego_core::store::session_store::{SessionEntry, SessionStore};
     use ego_tools::store::{JsonlStore, OsIo};
     use futures::TryStreamExt;
 
     const SEED: &str = "SOURCE-ONLY-1461";
     const FOLLOW: &str = "FOLLOW-UP-1461";
-    let places = Places::new();
-    let (mut host, stub) = start_host(
-        &places,
-        vec![
-            Reply::Sse(text("SEEDED")),
-            Reply::Sse(text(CHECKPOINT)),
-            Reply::Sse(text("FOLLOWED")),
-        ],
-    );
-    let wire = open_v2(&mut host, &places);
-    assert!(answered_text(&v2_prompt_to_idle(&mut host, &wire, SEED)).contains("SEEDED"));
-    let compacted = host.request(
-        "_it.straus.ego/compact",
-        serde_json::json!({"v": 1, "sessionId": wire,
-            "requestId": "0193a7d0-0000-7000-8000-000000001461"}),
-    );
-    assert_eq!(compacted["result"]["sessionId"], wire, "{compacted}");
-    assert_eq!(
-        compacted["result"]["publication"]["kind"], "published_durably",
-        "{compacted}"
-    );
-    let frames = v2_prompt_to_idle(&mut host, &wire, FOLLOW);
-    assert!(answered_text(&frames).contains("FOLLOWED"), "{frames:?}");
-    let requests = stub.generations();
-    assert_eq!(requests.len(), 3);
-    assert!(request_contains(&requests[2], FOLLOW));
-    assert!(request_contains(&requests[2], "CHECKPOINT-850-MARKER"));
-    host.finish();
+    for automatic in [false, true] {
+        let places = Places::new();
+        let mut replies = Vec::new();
+        if automatic {
+            replies.extend([measured_read(280_000), Reply::Sse(text(CHECKPOINT))]);
+        }
+        replies.push(Reply::Sse(text("SEEDED")));
+        if !automatic {
+            replies.push(Reply::Sse(text(CHECKPOINT)));
+        }
+        replies.push(Reply::Sse(text("FOLLOWED")));
+        let (mut host, stub) = start_host(&places, replies);
+        let wire = open_v2(&mut host, &places);
+        let first = v2_prompt_to_idle(&mut host, &wire, SEED);
+        assert!(answered_text(&first).contains("SEEDED"), "{first:?}");
+        if !automatic {
+            let compacted = host.request(
+                "_it.straus.ego/compact",
+                serde_json::json!({"v": 1, "sessionId": wire,
+                    "requestId": "0193a7d0-0000-7000-8000-000000001461"}),
+            );
+            assert_eq!(compacted["result"]["sessionId"], wire, "{compacted}");
+            assert_eq!(
+                compacted["result"]["publication"]["kind"], "published_durably",
+                "{compacted}"
+            );
+        }
+        let frames = v2_prompt_to_idle(&mut host, &wire, FOLLOW);
+        assert!(
+            answered_text(&frames).contains("FOLLOWED"),
+            "automatic={automatic}: {frames:?}"
+        );
+        let requests = stub.generations();
+        assert_eq!(requests.len(), if automatic { 4 } else { 3 });
+        let follow = requests.last().unwrap();
+        assert!(request_contains(follow, FOLLOW));
+        assert!(request_contains(follow, "CHECKPOINT-850-MARKER"));
+        host.finish();
 
-    let target = compacted["result"]["compactionId"].as_str().unwrap();
-    let store = JsonlStore::new(
-        places.home_path().join("sessions"),
-        places.workspace_path(),
-        Box::new(OsIo),
-    );
-    let has_follow_up = |session: &str| {
-        futures::executor::block_on(
+        let store = JsonlStore::new(
+            places.home_path().join("sessions"),
+            places.workspace_path(),
+            Box::new(OsIo),
+        );
+        let entries = futures::executor::block_on(
             store
-                .read(&session.parse().unwrap())
+                .read(&wire.parse().unwrap())
                 .unwrap()
                 .try_collect::<Vec<_>>(),
         )
-        .unwrap()
-        .into_iter()
-        .any(|entry| {
-            matches!(entry, SessionEntry::Event(event)
-                if matches!(&event.kind, EventKind::UserPrompt { text, .. } if text == FOLLOW))
-        })
-    };
-    assert!(
-        has_follow_up(target),
-        "follow-up missing from successor journal"
-    );
-    assert!(!has_follow_up(&wire), "follow-up written to source journal");
+        .unwrap();
+        let mut prompts = Vec::new();
+        let mut checkpoints = 0;
+        let mut contexts = std::collections::HashSet::new();
+        let mut generations = 0;
+        for entry in entries {
+            match entry {
+                SessionEntry::Event(event) => match event.kind {
+                    EventKind::UserPrompt { text, .. } => prompts.push(text),
+                    EventKind::ContextCompacted { .. } => checkpoints += 1,
+                    _ => {}
+                },
+                SessionEntry::Evidence(EvidenceRecord::RunContext(context)) => {
+                    assert_eq!(context.session().to_string(), wire);
+                    assert!(
+                        contexts.insert(context.invocation()),
+                        "duplicate durable run context"
+                    );
+                }
+                SessionEntry::Evidence(EvidenceRecord::GenerationAdmission(admission)) => {
+                    assert!(
+                        contexts.contains(&admission.invocation()),
+                        "generation lacks prior durable run context"
+                    );
+                    generations += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(prompts, [SEED, FOLLOW]);
+        assert_eq!(checkpoints, 1);
+        assert_eq!(generations, if automatic { 4 } else { 3 });
+    }
 }
 
 #[cfg(unix)]

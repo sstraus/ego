@@ -362,6 +362,7 @@ pub(crate) fn project_v1_with_root(
         | PublicEvent::FallbackDecision { .. }
         | PublicEvent::ProviderRetry { .. }
         | PublicEvent::ProviderRetrying { .. }
+        | PublicEvent::LoginExpired { .. }
         | PublicEvent::TurnCompleted { .. }
         | PublicEvent::UsageUpdated { .. }
         | PublicEvent::ContextWindowUpdated { .. }

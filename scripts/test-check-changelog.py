@@ -3,10 +3,18 @@
 
 python3 -B scripts/test-check-changelog.py
 """
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+# A caller's exported GIT_DIR or GIT_WORK_TREE (a release run from an archived snapshot,
+# a Git hook) would send every fixture command into the caller's repository.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                           check=True, capture_output=True, text=True).stdout.split():
+    os.environ.pop(name, None)
 
 CHECKER = Path(__file__).with_name("check-changelog.py")
 CARGO = '[workspace]\n\n[workspace.package]\nversion = "{}"\nedition = "2024"\n'
@@ -109,6 +117,28 @@ class ChangelogCheck(unittest.TestCase):
         result = self.check(self.changelog(release=release), "extract", "--version", "0.2.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "- Add `ego run`. (#100-aaaa)\n")
+
+
+    # Catches: the fixture commits and writes config into the caller's repository when
+    # the caller exports GIT_DIR and GIT_WORK_TREE (42 commits on ego master, 2026-12-17).
+    def test_fixture_leaves_the_callers_exported_repository_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=caller, check=True)
+            subprocess.run(["git", "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-q",
+                            "--allow-empty", "-m", "caller base"], cwd=caller, check=True)
+            config = (caller / ".git" / "config").read_bytes()
+            env = {**os.environ, "GIT_DIR": str(caller / ".git"), "GIT_WORK_TREE": str(caller)}
+            run = subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve()),
+                 "ChangelogCheck.test_complete_changelog_passes_with_history"],
+                cwd=caller, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            log = subprocess.run(["git", "log", "--all", "--format=%s"], cwd=caller,
+                                 check=True, capture_output=True, text=True).stdout
+            self.assertEqual(log, "caller base\n")
+            self.assertEqual((caller / ".git" / "config").read_bytes(), config)
 
 
 if __name__ == "__main__":

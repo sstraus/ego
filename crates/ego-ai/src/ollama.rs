@@ -224,6 +224,7 @@ pub async fn enumerate(
             continue;
         }
         models.push(ModelDiscoveryEntry {
+            display_name: None,
             slug: ModelSlug {
                 provider: row.id().to_owned(),
                 model: tag.name.clone(),

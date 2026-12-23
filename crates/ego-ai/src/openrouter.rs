@@ -38,6 +38,8 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Model {
     id: String,
+    #[serde(default)]
+    name: Option<String>,
     context_length: Option<u64>,
     top_provider: Option<TopProvider>,
     #[serde(default)]
@@ -135,6 +137,7 @@ async fn inventory(
                 Some(ThinkingLevel::Off)
             };
             Ok(ModelDiscoveryEntry {
+                display_name: model.name.filter(|name| !name.trim().is_empty()),
                 slug: ModelSlug {
                     provider: row.id().to_owned(),
                     model: model.id,
@@ -160,7 +163,7 @@ async fn inventory(
                     reasoning_state_dialect: replays
                         .then(|| OPENROUTER_REASONING_DIALECT.to_owned()),
                     cancel: CancelSemantics::Unsupported,
-                    cache: CacheRetention::None,
+                    cache: CacheRetention::Short,
                     transport: Transport::Sse,
                     image_input: ImageInputSupport::Unknown,
                 },

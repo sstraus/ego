@@ -86,17 +86,13 @@ pub(super) type HeadlessDriven = (
 /// Keep the lending segment body in its callers' async futures so their
 /// `Send` contracts do not depend on an opaque async callback's future type.
 macro_rules! drive_headless_segments {
-    ($active:expr, $input:expr, $turns:expr, $store:expr, $clock:expr,
-     $admission:expr, $sink:expr, $started:expr, $map_error:expr,
+    ($active:expr, $input:expr, $turns:expr,
+     $sink:expr, $map_error:expr,
      |$session:ident, $segment_input:ident, $segment_turns:ident| $segment:block $(,)?) => {{
         let active = $active;
         let mut input = $input;
         let turns = $turns;
-        let store = $store;
-        let clock = $clock;
-        let admission = $admission;
         let sink = $sink;
-        let started = $started;
         let map_error = $map_error;
         let mut turns_taken: u32 = 0;
         loop {
@@ -123,9 +119,9 @@ macro_rules! drive_headless_segments {
             };
             active.replace_state(state);
             let receipt = compaction.receipt;
-            if let Err(termination) = super::driver_runtime::activate_headless_successor(
-                active, &receipt, store, clock, admission,
-            ) {
+            if let Err(termination) =
+                super::driver_runtime::activate_headless_successor(active, &receipt)
+            {
                 sink.compaction_progress(
                     receipt.target,
                     ego_core::sink::CompactionProgress::Failed,
@@ -141,7 +137,6 @@ macro_rules! drive_headless_segments {
                 },
                 opening,
             );
-            sink.publish(&started(active.id()), opening);
             turns_taken = turns_taken.saturating_add(compaction.turns_taken);
             input = HeadlessInput::Checkpoint {
                 request: compaction.request,
@@ -590,14 +585,14 @@ pub(super) async fn drive_headless_turn(
         use ego_core::sink::CompactionProgress;
 
         let request = RequestId::from_uuid(uuid::Uuid::now_v7());
-        let target = RequestId::session_id(request);
+        let target = active.id();
         let compacting = async {
             sink.compaction_progress(target, CompactionProgress::Started);
             Box::pin(compact_source(
                 &mut loop_,
                 &hooks,
                 (target_system, target_tools),
-                (active.id(), session_store.as_ref(), clock),
+                (active.id(), session_store.as_ref()),
                 request,
                 diagnostics,
             ))
@@ -705,20 +700,19 @@ async fn compact_source<'session: 'turn, 'turn>(
     loop_: &mut TurnLoop<'session, 'turn>,
     hooks: &SessionHookComposition<'_>,
     target: (Option<SystemPrompt>, Vec<ToolDescriptor>),
-    source: (SessionId, &JsonlStore, &SystemClock),
+    source: (SessionId, &JsonlStore),
     request: RequestId,
     diagnostics: &dyn Diagnostics,
 ) -> Option<CompactionReceipt> {
     let (target_system, target_tools) = target;
-    let (source, store, clock) = source;
+    let (source, store) = source;
     let failed = |message: String| {
         diagnostics.note(&format!(
-            "compaction failed: {message}. The session is unchanged; retry with 'ego compact {source}'."
+            "compaction could not be completed: {message}. A checkpoint may already be committed; inspect 'ego export {source}' before retrying."
         ));
         None
     };
     let receipt = publish_compaction(
-        *clock,
         store,
         CompactionTransitionRequest {
             request_id: request,
@@ -729,7 +723,7 @@ async fn compact_source<'session: 'turn, 'turn>(
         Box::pin(prepare_with_pre_compact(
             hooks,
             request,
-            loop_.prepare_compaction(target_system, target_tools),
+            loop_.compact_in_place(request, target_system, target_tools),
         )),
     )
     .await;

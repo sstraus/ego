@@ -45,6 +45,10 @@ pub struct ControlSelect<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionControlState {
     pub model: ControlSelect<ModelRef>,
+    /// Display label per offered model id, as the catalogue publishes it.
+    /// Presentation only: ids and routing never read it, and a model with no
+    /// entry is shown by its id.
+    pub model_labels: std::collections::BTreeMap<String, String>,
     pub effort: ControlSelect<ThinkingLevel>,
     pub mode: ControlSelect<Mode>,
     /// Filesystem confinement, which is here for the same reason the other

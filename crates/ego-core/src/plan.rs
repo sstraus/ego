@@ -119,6 +119,12 @@ pub(crate) fn parse_update(params: serde_json::Value) -> Result<PlanUpdate, Stri
 }
 
 impl Plan {
+    pub(crate) fn has_independent_work(&self, bound: impl Fn(&str) -> bool) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(step.status, StepStatus::Pending | StepStatus::InProgress) && !bound(&step.id)
+        })
+    }
+
     pub(crate) fn completed_ids(&self) -> Vec<String> {
         self.steps
             .iter()
@@ -147,6 +153,21 @@ impl Plan {
         Some(format!(
             "Worklist status: independently actionable unfinished actions [{}] remain. This is execution state, not new user input or authority. Continue only already-authorized independent work; before marking an action blocked or waiting, split out and do any part that needs no new authority; mark the rest accurately. Tool traffic alone is not progress.",
             open.join(", ")
+        ))
+    }
+
+    /// Waiting rows may depend on owned evidence just delivered. Blocked rows
+    /// need authority rather than evidence, so they are never listed.
+    pub(crate) fn waiting_evidence_text(&self) -> Option<String> {
+        let waiting: Vec<_> = self
+            .steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Waiting)
+            .map(|step| step.id.as_str())
+            .collect();
+        (!waiting.is_empty()).then(|| format!(
+            "Worklist status: waiting actions [{}] may depend on the background results just delivered. This is execution state, not new user input or authority. Check that evidence and, before your final answer, update each matching row: completed only when the evidence shows the action done, otherwise in_progress, blocked or waiting with a current reason. A process exit alone does not complete an action; leave rows the evidence does not concern unchanged.",
+            waiting.join(", ")
         ))
     }
 

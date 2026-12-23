@@ -204,6 +204,22 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         Ok(delivered)
     }
 
+    /// The exit a failed resolution ends the turn with. An expired login is
+    /// first published live, so a host can name the account to renew.
+    pub(super) fn resolution_exit(
+        &self,
+        turn: TurnId,
+        error: &crate::generation_model_source::GenerationModelError,
+    ) -> Result<ExitReason, crate::turn::journal::SharedJournalError> {
+        if let Some(login) = &error.expired_login {
+            self.journal.publish(&PublicEvent::LoginExpired {
+                turn,
+                login: login.clone(),
+            })?;
+        }
+        Ok(error.exit_reason())
+    }
+
     pub(super) async fn admit_candidate_profile(
         &mut self,
         turn: TurnId,
@@ -222,12 +238,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 Ok(std::ops::ControlFlow::Continue(Some(profile)))
             }
             Controlled::Completed(Some(Err(error))) => {
-                let exit = match error.class {
-                    GenerationModelErrorClass::Usage => ExitReason::Usage,
-                    GenerationModelErrorClass::Provider => ExitReason::Provider,
-                    GenerationModelErrorClass::Internal => ExitReason::Internal,
-                };
-                walk.last_preflight_exit = exit;
+                walk.last_preflight_exit = self.resolution_exit(turn, &error)?;
                 match candidate {
                     Some(candidate) => {
                         self.journal.append(

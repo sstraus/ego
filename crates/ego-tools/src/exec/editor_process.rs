@@ -142,13 +142,13 @@ pub async fn run_editor_process(
 }
 
 #[cfg(unix)]
-struct ForegroundTerminal {
+pub(super) struct ForegroundTerminal {
     previous_group: Option<nix::unistd::Pid>,
 }
 
 #[cfg(unix)]
 impl ForegroundTerminal {
-    fn acquire(tree_id: Option<u32>) -> std::io::Result<Self> {
+    pub(super) fn acquire(tree_id: Option<u32>) -> std::io::Result<Self> {
         use std::io::IsTerminal as _;
 
         if !std::io::stdin().is_terminal() {
@@ -168,7 +168,7 @@ impl ForegroundTerminal {
         })
     }
 
-    fn restore(&mut self) -> std::io::Result<()> {
+    pub(super) fn restore(&mut self) -> std::io::Result<()> {
         let Some(previous_group) = self.previous_group else {
             return Ok(());
         };
@@ -205,15 +205,15 @@ fn set_foreground_group(group: nix::unistd::Pid) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-struct ForegroundTerminal;
+pub(super) struct ForegroundTerminal;
 
 #[cfg(not(unix))]
 impl ForegroundTerminal {
-    fn acquire(_tree_id: Option<u32>) -> std::io::Result<Self> {
+    pub(super) fn acquire(_tree_id: Option<u32>) -> std::io::Result<Self> {
         Ok(Self)
     }
 
-    fn restore(&mut self) -> std::io::Result<()> {
+    pub(super) fn restore(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }

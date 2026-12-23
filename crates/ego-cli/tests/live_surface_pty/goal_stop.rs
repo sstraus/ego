@@ -219,6 +219,80 @@ fn native_goal_stop_settles_during_main_and_continuation_without_ending_session(
     }
 }
 
+// Catches: an operator stop or achieve of a goal paused at its turn limit left
+// the host on `awaiting` until quit (TUIC kept it under Needs you), or the
+// transition admitted another model turn.
+#[test]
+fn operator_transition_of_paused_goal_returns_host_to_idle() {
+    for (command, expected) in [
+        ("/goal stop\r", "goal cancelled: settle the paused goal"),
+        ("/goal achieve\r", "goal achieved: settle the paused goal"),
+    ] {
+        let stub = Stub::start(Plan {
+            completions: vec![Reply::Sse(text("PAUSED-GOAL-MAIN-DONE"))],
+            ..Plan::default()
+        });
+        let ego = Ego::against(&stub)
+            .conversing()
+            .args([
+                "--model",
+                "ollama/qwen3",
+                "--sandbox",
+                "off",
+                "--trust-workspace",
+                "--goal-turns",
+                "0",
+                "--session-id",
+                support::FIXTURE_SESSION_ID,
+            ])
+            // Host activity frames need a real terminal type and a TUIC socket.
+            .env("TERM", "xterm-256color")
+            .env("TUIC_SOCKET", "/nonexistent/tuic.sock");
+        let (session, mut input, reader) = PtySession::start(&ego, 40, 120, Some((40, 120)));
+        let mut output = Vec::new();
+        until_prompt_from(&reader, &mut output, 0);
+        input.write_all(b"/goal settle the paused goal\r").unwrap();
+        input.flush().unwrap();
+        until(&reader, &mut output, b"PAUSED-GOAL-MAIN-DONE");
+        // ConPTY can deliver the reply and its idle frame in one read.
+        let paused = find(&output, "PAUSED-GOAL-MAIN-DONE".as_bytes());
+        until(&reader, &mut output, b"\x1b]7770;state=awaiting\x07");
+        // `/goal achieve` is refused during a reply; wait for the idle frame.
+        until_observed(
+            &reader,
+            &mut output,
+            paused,
+            PROGRESS_DEADLINE,
+            |bytes| {
+                bytes
+                    .windows(HIDE_CURSOR.len())
+                    .rposition(|window| window == HIDE_CURSOR)
+                    .map(|position| &bytes[position..])
+                    .is_some_and(|frame| {
+                        !normalized(frame).contains("Esc to interrupt")
+                            && ready_prompt_count_at(frame, (40, 120)) > 0
+                    })
+            },
+            || format!("{command:?}: paused goal requires a completed idle frame"),
+        );
+        let start = output.len();
+        input.write_all(command.as_bytes()).unwrap();
+        input.flush().unwrap();
+        until_normalized(&reader, &mut output, start, expected);
+        until_from(&reader, &mut output, start, b"\x1b]7770;state=idle\x07");
+        let settled = String::from_utf8_lossy(&output[start..]).into_owned();
+        let last_state = settled
+            .rfind("\x1b]7770;state=")
+            .map(|at| &settled[at..])
+            .and_then(|tail| tail.split('\x07').next());
+        assert_eq!(last_state, Some("\x1b]7770;state=idle"), "{command:?}");
+        assert_eq!(stub.generations().len(), 1, "{command:?} admitted a turn");
+        input.write_all(b"/quit\r").unwrap();
+        input.flush().unwrap();
+        assert!(session.quit(input).success());
+    }
+}
+
 // Catches: native goal stop is rejected behind an outstanding permission modal,
 // or stopping the goal implicitly answers/cancels the admitted tool request.
 #[test]

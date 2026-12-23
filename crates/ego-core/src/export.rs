@@ -406,6 +406,11 @@ pub enum ExportEvent {
         prompt_revision: u32,
     },
     PinsChanged,
+    ContextCompacted {
+        request_id: crate::run::RequestId,
+        source_seq: Seq,
+        prompt_revision: u32,
+    },
     Compacted,
     Forked {
         source: SessionId,
@@ -1295,6 +1300,22 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
                 1 + u64::from(latest_user_request.is_some()) + earlier_user_requests.len() as u64;
             ExportEvent::CompactionSeeded {
                 source: *source,
+                source_seq: *source_seq,
+                prompt_revision: *prompt_revision,
+            }
+        }
+        EventKind::ContextCompacted {
+            request_id,
+            source_seq,
+            prompt_revision,
+            latest_user_request,
+            earlier_user_requests,
+            ..
+        } => {
+            redactions.opaque_prose +=
+                1 + u64::from(latest_user_request.is_some()) + earlier_user_requests.len() as u64;
+            ExportEvent::ContextCompacted {
+                request_id: *request_id,
                 source_seq: *source_seq,
                 prompt_revision: *prompt_revision,
             }

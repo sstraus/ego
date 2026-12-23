@@ -37,13 +37,40 @@ fn shipped_fixtures_remain_frozen_and_resumable() {
         assert!(files.remove(name), "missing or duplicate fixture: {name}");
         let bytes = std::fs::read(root.join(name)).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
-        if name.ends_with("/continuations.jsonl") {
+        if name == "0.5.2/wire-golden.jsonl" {
+            decode_released_core_wire(&bytes);
+        } else if name.ends_with("/continuations.jsonl") {
             resume_continuation(name, &bytes);
         } else {
             resume_session(name, &bytes);
         }
     }
     assert!(files.is_empty(), "unregistered fixtures: {files:?}");
+}
+
+// The released core-codec golden contains DomainEvent payloads, not the
+// SessionEntry envelopes used by session journals. Keep both fixture kinds frozen.
+fn decode_released_core_wire(bytes: &[u8]) {
+    let lines = decode_log(bytes).unwrap();
+    let StoreLine::Header(header) = &lines[0] else {
+        panic!("header")
+    };
+    assert_eq!(header.v, 13);
+    let mut positions = Vec::new();
+    let mut prompts = Vec::new();
+    for line in &lines[1..] {
+        let StoreLine::Record(record) = line else {
+            panic!("record")
+        };
+        positions.push(record.seq.get());
+        let event: ego_core::event::domain::DomainEvent =
+            serde_json::from_str(record.payload.get()).unwrap();
+        if let ego_core::event::domain::EventKind::UserPrompt { text, .. } = event.kind {
+            prompts.push(text);
+        }
+    }
+    assert_eq!(positions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(prompts, ["list the files"]);
 }
 
 fn resume_session(name: &str, bytes: &[u8]) {
@@ -60,6 +87,34 @@ fn resume_session(name: &str, bytes: &[u8]) {
         .resume(&header.session)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
     assert!(!state.items.is_empty(), "{name}: no items recovered");
+    if name == "0.5.2/compaction-seeded.jsonl" {
+        assert_eq!(header.v, 13);
+        assert_eq!(state.last_seq.get(), 1);
+        assert_eq!(state.context_checkpoint_seq().map(|seq| seq.get()), Some(1));
+        let lineage = state.lineage.map(|lineage| match lineage {
+            ego_core::session::SessionLineage::Compaction {
+                source,
+                source_seq,
+                prompt_revision,
+            } => (source.to_string(), source_seq.get(), prompt_revision),
+            other => panic!("expected compaction lineage, got {other:?}"),
+        });
+        assert_eq!(
+            lineage,
+            Some(("00000000-0000-7000-8000-000000000051".to_owned(), 12, 4))
+        );
+        assert_eq!(
+            state
+                .items
+                .values()
+                .filter(|item| item.kind == ego_core::state::ItemKind::ContextCheckpoint)
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "# Objective\nResume the released session.\n# Binding constraints and preferences\nPreserve the durable read contract.\n# Completed work and evidence\nRelease 0.5.2 writer capture.\n# Work in progress\nContinue after the checkpoint.\n# Decisions and rationale\nFreeze bytes instead of regenerating them.\n# Blockers and uncertainty\nNone.\n# Ordered next steps\nResume on the next release.\n# Critical references\nCodec version 13."
+            ],
+        );
+    }
     if name.ends_with("/suspended-session.jsonl") {
         state
             .pending_question()

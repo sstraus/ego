@@ -102,7 +102,14 @@ use ego_core::event::id::Seq;
 /// v23 renews the conservative source guard after the runtime-only
 /// `DetachedExecMonitor` request gained a deadline. Persisted state and the
 /// reducer are unchanged; older caches are discarded and replayed as usual.
-pub const SNAPSHOT_VERSION: u32 = 23;
+///
+/// v26 combines same-owner checkpoint state with remembered goal waits,
+/// task-owned worklist rows and notice-only prompt reduction. Both standalone
+/// v24 and v25 caches are discarded and rebuilt from the journal.
+///
+/// v27 retains the `AuthExpired` exit reason in persisted turn state (story
+/// 1531). Earlier caches are discarded and rebuilt from the journal.
+pub const SNAPSHOT_VERSION: u32 = 27;
 
 /// Why a snapshot was not used, for the caller that wants to know whether
 /// a resume was bounded or a full replay.
@@ -218,10 +225,9 @@ mod tests {
         assert_eq!(
             (SNAPSHOT_VERSION, digest.as_str()),
             (
-                23,
-                // The added monitor deadline is runtime-only; the conservative
-                // type guard also covers this non-serialized request.
-                "79e6a8e7335a83607738d2d49414c7e2b946650c3a8ebf5a586e5020d341a857"
+                27,
+                // TurnState.exit_reason can retain AuthExpired (#1531-f243).
+                "df54000f448af6741e6bc03c67e202f153d8cc2581cb62c950d2ebb89efdc58b"
             ),
             "Review persisted state and reducer changes, bump SNAPSHOT_VERSION, and record the new contract"
         );

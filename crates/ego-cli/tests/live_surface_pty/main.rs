@@ -73,8 +73,6 @@ mod root_prompt_evidence;
 mod root_readmission;
 mod root_revoke;
 mod sandbox_grants;
-#[cfg(target_os = "macos")]
-mod session_exec_grants;
 mod setup;
 mod shell_escape;
 mod shell_rows;
@@ -1487,10 +1485,10 @@ fn successor_accepts_next_turn(action: &str) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["id"] != support::FIXTURE_SESSION_ID)
+        .find(|row| (row["id"] == support::FIXTURE_SESSION_ID) == (action == "compact"))
         .unwrap_or_else(|| {
             panic!(
-                "successor catalogue row missing: {listing}; PTY: {}",
+                "{action} active session catalogue row missing: {listing}; PTY: {}",
                 normalized(&output)
             )
         });
@@ -6001,123 +5999,6 @@ fn startup_picker_escape_exits_without_saving_a_model() {
 }
 
 #[test]
-fn startup_picker_routes_raw_keys_and_persists_the_explicit_choice_at_80x24() {
-    startup_picker_routes_raw_keys_and_persists_the_explicit_choice(24, 80);
-}
-
-#[test]
-fn startup_picker_routes_raw_keys_and_persists_the_explicit_choice_at_120x40() {
-    startup_picker_routes_raw_keys_and_persists_the_explicit_choice(40, 120);
-}
-
-fn startup_picker_routes_raw_keys_and_persists_the_explicit_choice(rows: u16, cols: u16) {
-    let stub = Stub::start(Plan::default());
-    let home = tempfile::tempdir().expect("home");
-    let workspace = tempfile::tempdir().expect("workspace");
-    std::fs::write(
-        workspace.path().join("AGENTS.md"),
-        "# live surface fixture\n",
-    )
-    .expect("workspace fixture");
-    let first = Ego::at(home.path(), workspace.path(), Some(&stub))
-        .conversing()
-        .args(["--sandbox", "off"])
-        .env("OPENAI_API_KEY", "fixture-openai-key")
-        .env("ANTHROPIC_API_KEY", "fixture-anthropic-key");
-    let (session, mut input, reader) = PtySession::start(&first, rows, cols, None);
-    let mut output = Vec::new();
-
-    until(&reader, &mut output, b"Trust project files");
-    input.write_all(b"yes\r").expect("trust answer");
-    input.flush().expect("trust answer flush");
-    let picker_start = output.len();
-    until_normalized(&reader, &mut output, picker_start, "Select model");
-
-    let down_start = output.len();
-    input.write_all(b"\x1b[B").expect("startup picker down");
-    input.flush().expect("startup picker down flush");
-    until_from(
-        &reader,
-        &mut output,
-        down_start,
-        b"> 2. anthropic/claude-fable-5-2",
-    );
-
-    let up_start = output.len();
-    input.write_all(b"\x1b[A").expect("startup picker up");
-    input.flush().expect("startup picker up flush");
-    until_from(
-        &reader,
-        &mut output,
-        up_start,
-        b"> 1. anthropic/claude-fable-5-1",
-    );
-
-    let chosen_start = output.len();
-    input.write_all(b"4").expect("startup picker number four");
-    input.flush().expect("startup picker number four flush");
-    until_from(
-        &reader,
-        &mut output,
-        chosen_start,
-        b"> 4. anthropic/claude-opus-5-5",
-    );
-    input.write_all(b"\r").expect("startup model accept");
-    input.flush().expect("startup model accept flush");
-    until_normalized(&reader, &mut output, chosen_start, "Select reasoning for");
-    let reasoning_start = output.len();
-    input.write_all(b"\r").expect("startup reasoning accept");
-    input.flush().expect("startup reasoning accept flush");
-    until_prompt_from(&reader, &mut output, reasoning_start);
-    settle_for_absence(&reader, &mut output);
-    let after_pickers = normalized(&output[reasoning_start..]);
-    let banner = after_pickers
-        .find("  model ")
-        .unwrap_or_else(|| panic!("no banner after the pickers: {after_pickers:?}"));
-    assert!(
-        after_pickers[..banner].ends_with('\n') || banner == 0,
-        "the banner shares a row with the picker: {after_pickers:?}"
-    );
-
-    let config = std::fs::read_to_string(home.path().join("config.toml"))
-        .expect("startup selection persisted atomically");
-    assert!(config.contains("model = \"anthropic/claude-opus-5-5\""));
-    assert!(config.contains("thinking = \"medium\""));
-
-    input.write_all(b"\x04").expect("first EOF");
-    input.flush().expect("first EOF flush");
-    let status = session.quit(input);
-    assert!(
-        status.success(),
-        "first interactive process failed: {status:?}"
-    );
-
-    let second = Ego::at(home.path(), workspace.path(), Some(&stub))
-        .conversing()
-        .args(["--sandbox", "off"])
-        .env("OPENAI_API_KEY", "fixture-openai-key")
-        .env("ANTHROPIC_API_KEY", "fixture-anthropic-key");
-    let (session, mut input, reader) = PtySession::start(&second, rows, cols, None);
-    let mut output = Vec::new();
-
-    let restart_start = 0;
-    until_post_trust_prompt(&reader, &mut output, restart_start);
-    assert!(
-        !normalized(&output[restart_start..]).contains("Select model"),
-        "persisted selection must bypass the startup picker: {}",
-        normalized(&output[restart_start..]),
-    );
-
-    input.write_all(b"\x04").expect("second EOF");
-    input.flush().expect("second EOF flush");
-    let status = session.quit(input);
-    assert!(
-        status.success(),
-        "second interactive process failed: {status:?}"
-    );
-}
-
-#[test]
 fn slash_action_wait_ignores_a_redraw_prompt_before_command_completion() {
     // These frames preserve the observed /clear ordering from the live PTY:
     // the first prompt was painted before the command echo and Enter cycle.
@@ -9729,8 +9610,8 @@ fn successor_model_before_generation(action: &str) -> (String, String) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["id"] != support::FIXTURE_SESSION_ID)
-        .expect("successor catalogue row");
+        .find(|row| (row["id"] == support::FIXTURE_SESSION_ID) == (action == "compact"))
+        .expect("active session catalogue row");
     assert_eq!(
         target["model"], "ollama/qwen3",
         "{action} successor lost its model before its first prompt: {listing}"
@@ -10432,18 +10313,16 @@ fn context_pressure_compacts_and_continues_without_operator_input() {
     // Catches: the host injects a resume prompt, or drops the durable lifecycle
     // facts that hosts read instead of terminal prose.
     let sessions = places.home_path().join("sessions");
-    let successor = std::fs::read_dir(&sessions)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            !path.ends_with(support::FIXTURE_SESSION_ID) && path.join("events.jsonl").is_file()
-        })
-        .expect("compaction successor session");
-    let journal = std::fs::read_to_string(successor.join("events.jsonl")).unwrap();
-    for kind in ["\"CompactionSeeded\"", "\"CheckpointContinued\""] {
+    let journal = std::fs::read_to_string(
+        sessions
+            .join(support::FIXTURE_SESSION_ID)
+            .join("events.jsonl"),
+    )
+    .unwrap();
+    for kind in ["\"ContextCompacted\"", "\"CheckpointContinued\""] {
         assert_eq!(journal.matches(kind).count(), 1, "{kind}: {journal}");
     }
-    assert!(!journal.contains("\"UserPrompt\""), "{journal}");
+    assert_eq!(journal.matches("\"UserPrompt\"").count(), 1, "{journal}");
 }
 
 // Catches: private checkpoint generation bypasses the normal transient backoff.

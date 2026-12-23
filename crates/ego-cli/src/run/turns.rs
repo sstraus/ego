@@ -389,7 +389,12 @@ pub(super) fn take_root_transition(
         .lock()
         .map_err(|_| "root transition slot poisoned")?
         .take();
-    if continuation.is_some() && approval.is_none() {
+    if continuation.is_none() {
+        // A grant deferred past turn settlement uses ordinary saved-root
+        // admission, not the originating action's one-shot backend exception.
+        return Ok(None);
+    }
+    if approval.is_none() {
         return Err("same-turn root continuation has no measured approval".into());
     }
     Ok(approval)
@@ -623,6 +628,12 @@ impl ego_core::turn::RootGrantPort for SeatRootGrants {
                 "Allow {access} access?\nPath: {shown_path}\nRequested by: {}\nApplies after safe session re-admission; existing access stays unchanged. Native execution authorization and exec_paths are unchanged.",
                 ego_core::permit::terminal_safe(&request.tool),
             );
+            if let Some(reason) = &request.reason {
+                prompt.push_str(&format!(
+                    "\nReason: {}",
+                    ego_core::permit::terminal_safe(&reason.to_string()),
+                ));
+            }
             if path.as_path().is_dir() {
                 prompt
                     .push_str("\nIncludes all files below this directory, including any credentials stored there.");
@@ -891,22 +902,13 @@ impl Turns<'_> {
     pub(super) async fn drive_user_shell<'session: 'turn, 'turn>(
         &self,
         loop_: &mut TurnLoop<'session, 'turn>,
-        command: String,
-        environment: ego_core::permit::EnvPolicy,
+        receipt: repl::ShellReceipt,
         cancel: &CancelToken,
         diagnostics: &dyn Diagnostics,
     ) -> (RunTermination, Value) {
-        let argv = if cfg!(windows) {
-            vec!["cmd.exe", "/C", command.as_str()]
-        } else {
-            vec!["/bin/sh", "-c", command.as_str()]
-        };
-        let tool: Arc<dyn ego_core::permit::Tool> = Arc::new(ego_core::permit::Typed(
-            ego_tools::tools::ExecTool::with_environment(environment),
-        ));
         match self
             .one_running(
-                Box::pin(loop_.run_user_shell(serde_json::json!({ "argv": argv }), tool)),
+                Box::pin(loop_.record_owner_shell(receipt.context(), receipt.ok())),
                 cancel,
             )
             .await
@@ -1539,6 +1541,7 @@ mod root_grant_ceiling_tests {
                     SessionId::new(),
                     ItemId::new(),
                     RootGrantRequest {
+                        reason: None,
                         continuation: None,
                         tool: "write".into(),
                         operation: ego_core::permit::OpName::Write,
@@ -1612,6 +1615,7 @@ mod root_grant_ceiling_tests {
                 SessionId::new(),
                 ItemId::new(),
                 RootGrantRequest {
+                    reason: None,
                     continuation: None,
                     tool: "write".into(),
                     operation: ego_core::permit::OpName::Write,
@@ -1655,6 +1659,7 @@ mod root_grant_ceiling_tests {
                 SessionId::new(),
                 ItemId::new(),
                 RootGrantRequest {
+                    reason: None,
                     continuation: Some(TurnId::new()),
                     tool: "read".into(),
                     operation: ego_core::permit::OpName::Read,
@@ -1723,6 +1728,7 @@ mod root_grant_ceiling_tests {
             store_root: tree.path().join("store"),
         };
         let request = || RootGrantRequest {
+            reason: None,
             continuation: None,
             tool: "write".into(),
             operation: ego_core::permit::OpName::Write,
@@ -1870,6 +1876,7 @@ mod root_grant_ceiling_tests {
                     SessionId::new(),
                     ItemId::new(),
                     RootGrantRequest {
+                        reason: None,
                         continuation: None,
                         tool: "write".into(),
                         operation: ego_core::permit::OpName::Write,
@@ -1969,6 +1976,7 @@ mod root_grant_ceiling_tests {
                 SessionId::new(),
                 ItemId::new(),
                 RootGrantRequest {
+                    reason: None,
                     continuation: None,
                     tool: "read".into(),
                     operation: ego_core::permit::OpName::Read,
@@ -2055,6 +2063,7 @@ mod root_transition_tests {
         };
         let proposed = root_choice_config(current, configured_b.clone());
         let request = RootGrantRequest {
+            reason: None,
             continuation: Some(TurnId::new()),
             tool: "read".into(),
             operation: ego_core::permit::OpName::Read,
@@ -2119,6 +2128,7 @@ mod root_transition_tests {
             config(target.clone(), RootAccess::ReadWrite),
         );
         let request = RootGrantRequest {
+            reason: None,
             continuation: Some(TurnId::new()),
             tool: "write".into(),
             operation: ego_core::permit::OpName::Write,
@@ -2164,6 +2174,7 @@ mod root_transition_tests {
             consent: None,
         });
         let request = RootGrantRequest {
+            reason: None,
             continuation: Some(TurnId::new()),
             tool: "write".into(),
             operation: ego_core::permit::OpName::Write,
@@ -2179,11 +2190,62 @@ mod root_transition_tests {
         );
     }
 
+    // Catches: a root granted with background work pending exits with code 3
+    // when the turn ends or is cancelled before same-turn re-admission.
+    #[test]
+    fn settled_turn_discards_measured_root_receipt_without_excusing_new_admission() {
+        let request = RootGrantRequest {
+            reason: None,
+            continuation: Some(TurnId::new()),
+            tool: "write".into(),
+            operation: ego_core::permit::OpName::Write,
+            path: CanonPath::new("/outside/exact"),
+            access: RootAccess::ReadWrite,
+        };
+        let root = ProfileRoot::new(request.path.clone(), request.access);
+        let base = RunConfinement::new(
+            Confinement::Workspace,
+            false,
+            CanonPath::new(crate::ai_test_support::native("/workspace")),
+        )
+        .unwrap();
+        let observed = |policy: &RunConfinement, backend, digit: &str| {
+            ExecObservation::new(
+                BackendIdentity::new(backend, "1"),
+                Confinement::Workspace.required_caps(),
+                PolicyDigest::try_from(digit.repeat(64)).unwrap(),
+            )
+            .with_policy(ExecutionPolicy::capture(policy, Vec::new()))
+        };
+        let previous = observed(&base, "bwrap", "1");
+        let proposed = observed(&base.with_roots(vec![root]), "landlock", "2");
+        let slot: RootTransitionSlot = Arc::new(Mutex::new(Some(
+            RootTransitionApproval::approved(
+                SessionId::new(),
+                ItemId::new(),
+                &request,
+                previous,
+                proposed,
+            )
+            .unwrap(),
+        )));
+        assert!(take_root_transition(&slot, None).unwrap().is_none());
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "deferred receipt must be consumed"
+        );
+        assert!(
+            take_root_transition(&slot, request.continuation).is_err(),
+            "the discarded exception cannot authorize a later same-turn resume"
+        );
+    }
+
     // Catches: reusing the root answer on a second re-admission. This calls
     // the same native handoff boundary the driver uses, not Option directly.
     #[test]
     fn root_transition_handoff_consumes_approval_once_and_refuses_missing_receipt() {
         let request = RootGrantRequest {
+            reason: None,
             continuation: Some(TurnId::new()),
             tool: "read".into(),
             operation: ego_core::permit::OpName::Read,

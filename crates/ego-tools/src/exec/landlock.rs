@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
+use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -48,7 +49,7 @@ const HELPER_ENVELOPE: [&str; 5] = ["--ignored", "--exact", HELPER_TOKEN, "--noc
 
 const HELPER_FAILURE: u8 = 125;
 const MAX_RUNTIME_ROOTS: usize = 128;
-const BACKEND_REVISION: &str = "landlock-safe-reexec-v6-dev-roots";
+const BACKEND_REVISION: &str = "landlock-safe-reexec-v7-runtime-devices";
 
 /// One immutable Linux confinement mechanism prepared for an effective run.
 /// Its capability value is only an upper bound; common production probes must
@@ -224,6 +225,38 @@ impl LandlockBackend {
             args_before_target: arguments,
         }
     }
+}
+
+// Fixed writable runtime grants are individual character devices, never /dev.
+const RUNTIME_DEVICES: [&str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/tty"];
+
+fn add_runtime_device_rules(mut ruleset: RulesetCreated) -> Result<RulesetCreated, HelperError> {
+    for device in RUNTIME_DEVICES {
+        let path = Path::new(device);
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(HelperError::Root {
+                    path: path.to_path_buf(),
+                    reason: error.to_string(),
+                });
+            }
+        };
+        if !metadata.file_type().is_char_device() {
+            return Err(HelperError::Root {
+                path: path.to_path_buf(),
+                reason: "runtime device is not a character device".into(),
+            });
+        }
+        let rule = PathBeneath::new(
+            PathFd::new(path)?,
+            make_bitflags!(AccessFs::{ReadFile | WriteFile}),
+        )
+        .set_compatibility(CompatLevel::HardRequirement);
+        ruleset = ruleset.add_rule(rule)?;
+    }
+    Ok(ruleset)
 }
 
 /// Fixed Linux roots needed by installed executables and the dynamic loader.
@@ -465,6 +498,8 @@ fn install_ruleset(
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(optional)?
         .create()?;
+
+    ruleset = add_runtime_device_rules(ruleset)?;
 
     let mut readable_roots = runtime_roots.iter().cloned().collect::<BTreeSet<_>>();
     readable_roots.insert(workspace.to_path_buf());

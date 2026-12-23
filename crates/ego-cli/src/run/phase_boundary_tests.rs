@@ -373,6 +373,7 @@ impl SessionControls for OperatorControls {
         }
         let chosen = self.case == "chosen";
         Ok(SessionControlState {
+            model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(ModelRef("anthropic/fixture-vision".to_owned())),
                 chosen: chosen.then(|| ModelRef("anthropic/fixture-vision".to_owned())),
@@ -1317,8 +1318,18 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
                 Reply::Sse(tool_call("track", "worklist", &serde_json::json!({
                     "operation": "replace", "id": null, "status": null, "reason": null,
                     "steps": [{"id": "check", "text": "Check result",
-                    "status": if case == "blocked" { "blocked" } else { "pending" },
-                    "reason": (case == "blocked").then_some("Approve access")}]
+                    // A pending direct action must run, not park the goal.
+                    // The waiting and stopped cases genuinely depend on this process.
+                    "status": match case {
+                        "blocked" => "blocked",
+                        "exhausted" => "pending",
+                        _ => "waiting",
+                    },
+                    "reason": match case {
+                        "blocked" => Some("Approve access"),
+                        "exhausted" => None,
+                        _ => Some("Native command is in flight"),
+                    }}]
                 }).to_string())),
             ];
             if case == "blocked" {
@@ -1452,6 +1463,7 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
         arguments.mode = Some(ego_core::config::Mode::Yolo);
         arguments.goal_turns = (case == "exhausted").then_some(0);
         arguments.goal = Some("verify the native process receipt".into());
+        let notes = crate::diagnostics::RecordedNotes::default();
         let ended = execute(
             arguments,
             |_| &NullSink,
@@ -1467,7 +1479,7 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
                 }),
                 elicitor: None,
                 status: None,
-                diagnostics: &Stderr,
+                diagnostics: &notes,
                 text_output: None,
                 evidence: Arc::new(EvidenceAdmissionService::new()),
             },
@@ -1475,6 +1487,21 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
         .await
         .unwrap();
         assert_eq!(ended.termination.exit_code(), 0);
+        // A denied evidence wake has no public turn event to explain the pause.
+        let notes = notes.0.lock().unwrap();
+        let queued: Vec<_> = notes
+            .iter()
+            .map(String::as_str)
+            .filter(|note| note.starts_with("Background results queued"))
+            .collect();
+        let expected = if case == "exhausted" {
+            vec![
+                "Background results queued. Goal turn limit reached. Send a prompt to review them.",
+            ]
+        } else {
+            vec![]
+        };
+        assert_eq!(queued, expected, "{case}: {notes:?}");
         assert_eq!(
             ended.state.goal.unwrap().state,
             match case.as_str() {
@@ -1483,6 +1510,16 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
                 "stopped" => ego_core::goal::GoalState::Cancelled,
                 _ => ego_core::goal::GoalState::Active,
             }
+        );
+        assert_eq!(
+            ended
+                .state
+                .items
+                .values()
+                .filter(|item| item.kind == ego_core::state::ItemKind::GoalContinuation)
+                .count(),
+            usize::from(case == "waiting"),
+            "{case}: only the owned receipt may admit a continuation"
         );
         assert_eq!(ended.state.detached_execs.len(), 1);
         assert!(ended.state.detached_execs.values().all(Option::is_some));
@@ -1498,8 +1535,10 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
                 ended.state.plan.steps.first().map(|step| step.status),
                 Some(if case == "blocked" {
                     ego_core::plan::StepStatus::Blocked
-                } else {
+                } else if case == "exhausted" {
                     ego_core::plan::StepStatus::Pending
+                } else {
+                    ego_core::plan::StepStatus::Waiting
                 }),
                 "{case}: a stopped goal must not advance the worklist"
             );
@@ -1917,12 +1956,8 @@ impl InteractiveSeat for PressureNativeSeat {
         if Path::new("release-native").exists() {
             return repl::Line::Ended;
         }
-        assert_eq!(
-            session_ids().len(),
-            2,
-            "compaction waited for the running command instead of creating the successor: {:?}",
-            self.notes.lock().unwrap()
-        );
+        let ids = session_ids();
+        assert_eq!(ids.len(), 1, "compaction must retain the session owner");
         assert!(
             native_alive(),
             "compaction ended the running command instead of handing it over"
@@ -2087,7 +2122,13 @@ fn compaction_hands_running_native_work_to_the_successor() {
             ended.termination
         );
         let sessions = seat.sessions.lock().unwrap();
-        assert_eq!(sessions.len(), 2, "{case}: one source and one successor");
+        // The seat records both the initial directory and the post-checkpoint activation.
+        assert_eq!(sessions.len(), 2, "{case}: source and reactivation");
+        assert_eq!(
+            sessions[1], sessions[0],
+            "{case}: one durable session owner"
+        );
+        assert_eq!(session_ids(), vec![sessions[0]], "{case}: durable owner");
         let kinds = |session: SessionId| -> Vec<serde_json::Value> {
             std::fs::read_to_string(
                 PathBuf::from(std::env::var_os("EGO_HOME").unwrap())
@@ -2111,14 +2152,22 @@ fn compaction_hands_running_native_work_to_the_successor() {
                 .collect()
         };
         let source = kinds(sessions[0]);
-        let successor = kinds(sessions[1]);
         let started = named(&source, "DetachedExecStarted");
         assert_eq!(started.len(), 1, "the real command was not registered once");
-        assert!(named(&source, "DetachedExecSettled").is_empty());
-        let carried = named(&successor, "DetachedExecStarted");
-        assert_eq!(carried.len(), 1, "the successor did not adopt the command");
-        assert_eq!(carried[0]["id"], started[0]["id"]);
-        let settled = named(&successor, "DetachedExecSettled");
+        assert_eq!(named(&source, "ContextCompacted").len(), 1);
+        let checkpoint = source
+            .iter()
+            .position(|event| event["kind"] == "ContextCompacted")
+            .unwrap();
+        let settlement = source
+            .iter()
+            .position(|event| event["kind"] == "DetachedExecSettled")
+            .unwrap();
+        assert!(
+            checkpoint < settlement,
+            "the live command must settle after compaction"
+        );
+        let settled = named(&source, "DetachedExecSettled");
         assert_eq!(settled.len(), 1, "completion was lost or delivered twice");
         assert_eq!(settled[0]["snapshot"]["id"], started[0]["id"]);
         assert!(settled[0].to_string().contains("NATIVE-1144-OUTPUT"));

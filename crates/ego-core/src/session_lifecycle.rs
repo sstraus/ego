@@ -1070,7 +1070,8 @@ where
         }
         let mut admissions = std::collections::HashMap::new();
         let mut errors = std::collections::HashSet::new();
-        for entry in entries {
+        let mut checkpoint_overflow = None;
+        for (index, entry) in entries.iter().enumerate() {
             if let SessionEntry::RunTransaction(transaction) = entry {
                 match transaction.command() {
                     RunCommand::CommandAdmitted {
@@ -1138,6 +1139,37 @@ where
                     }));
                 }
                 semantic = event.env.seq;
+                // Compaction completes its own turn before publishing the checkpoint.
+                // Only the last turn at the source cutoff can be the recovered one.
+                if mode == FrameMode::All {
+                    match event.kind {
+                        EventKind::ContextCompacted { source_seq, .. } => {
+                            checkpoint_overflow = entries[..index].iter().rev().find_map(|entry| {
+                                let SessionEntry::Event(event) = entry else {
+                                    return None;
+                                };
+                                let EventKind::TurnCompleted { exit_reason, .. } = event.kind
+                                else {
+                                    return None;
+                                };
+                                (event.env.seq <= source_seq)
+                                    .then_some((event.env.turn, exit_reason))
+                            });
+                        }
+                        EventKind::TurnCompleted { .. } => {
+                            if let Some((turn, ExitReason::ContextOverflow)) =
+                                checkpoint_overflow.take()
+                                && state
+                                    .turns
+                                    .get(&event.env.turn)
+                                    .is_some_and(|turn| turn.checkpoint_continued)
+                            {
+                                remove_overflow_error(&mut frames.frames, turn);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 state.apply(event);
                 if let EventKind::Error { message, .. } = &event.kind {
                     errors.insert(message.clone());
@@ -1260,11 +1292,15 @@ fn suppress_recovered_overflow(frames: &mut Vec<ReplayFrame>) {
     else {
         return;
     };
+    remove_overflow_error(frames, *turn);
+}
+
+fn remove_overflow_error(frames: &mut Vec<ReplayFrame>, turn: TurnId) {
     if let Some(position) = frames.iter().rposition(|frame| {
         matches!(
             &frame.event,
             PublicEvent::Error { turn: error_turn, kind: ErrorKind::ContextOverflow, .. }
-                if error_turn == turn
+                if *error_turn == turn
         )
     }) {
         frames.remove(position);

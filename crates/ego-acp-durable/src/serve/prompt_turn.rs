@@ -241,7 +241,7 @@ where
                 }
                 // v1 answers a failed turn with the same `data.kind` a v2
                 // turn ends with, and some kinds only the exit reason names.
-                let exit: Arc<Mutex<Option<ExitReason>>> = Arc::default();
+                let exit: Arc<Mutex<crate::project::TurnExit>> = Arc::default();
                 if !responder.is_v2() {
                     bindings.sink_factory = Arc::new(ExitSinkFactory {
                         inner: Arc::clone(&bindings.sink_factory),
@@ -569,14 +569,13 @@ where
                                         diagnostic.map(|diagnostic| diagnostic.to_string()),
                                     ))
                                 } else {
-                                    let exit = *exit.lock().expect("v1 exit reason lock poisoned");
-                                    responder.respond_with_error(custom(
-                                        TURN_FAILED,
-                                        crate::project::failure_kind(snapshot.settlement(), exit)
-                                            .unwrap_or("internal"),
-                                        message,
-                                        diagnostic,
-                                    ))
+                                    let exit = exit.lock().expect("v1 exit reason lock poisoned").clone();
+                                    let kind = crate::project::failure_kind(snapshot.settlement(), exit.reason)
+                                        .unwrap_or("internal");
+                                    responder.respond_with_error(
+                                        agent_client_protocol::Error::new(TURN_FAILED, message)
+                                            .data(crate::project::failure_data(kind, &exit, diagnostic)),
+                                    )
                                 }
                             }
                         }
@@ -590,7 +589,7 @@ where
 /// Records the last turn's exit reason for a v1 prompt's failure kind.
 struct ExitSinkFactory {
     inner: Arc<dyn EventSinkFactory>,
-    exit: Arc<Mutex<Option<ExitReason>>>,
+    exit: Arc<Mutex<crate::project::TurnExit>>,
 }
 
 impl EventSinkFactory for ExitSinkFactory {
@@ -612,7 +611,7 @@ impl EventSinkFactory for ExitSinkFactory {
 
 struct ExitSink {
     inner: Arc<dyn EventSink>,
-    exit: Arc<Mutex<Option<ExitReason>>>,
+    exit: Arc<Mutex<crate::project::TurnExit>>,
 }
 
 impl EventSink for ExitSink {
@@ -629,9 +628,10 @@ impl EventSink for ExitSink {
         event: &ego_core::public::PublicEvent,
         state: &ego_core::state::SessionState,
     ) {
-        if let ego_core::public::PublicEvent::TurnCompleted { exit_reason, .. } = event {
-            *self.exit.lock().expect("v1 exit reason lock poisoned") = Some(*exit_reason);
-        }
+        self.exit
+            .lock()
+            .expect("v1 exit reason lock poisoned")
+            .observe(event);
         self.inner.publish(event, state);
     }
 

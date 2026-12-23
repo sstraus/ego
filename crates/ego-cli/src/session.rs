@@ -216,6 +216,12 @@ pub(crate) fn start_cold_storage(
             if let Err(error) = store.prune_expired_sessions(retain, now, true) {
                 tracing::warn!(%error, "session retention pass failed");
             }
+            if let Err(error) = store.maintain_resume_order() {
+                tracing::debug!(%error, "resume order refresh failed");
+            }
+            if let Err(error) = store.history().catch_up() {
+                tracing::debug!(%error, "search catch-up deferred");
+            }
             let Some(cold_after) = cold_after else {
                 return;
             };

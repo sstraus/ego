@@ -1,5 +1,6 @@
 use super::*;
 
+mod codex_cache_affinity;
 mod default_native_search;
 use crate::render::caps::{Depth, OscProfile};
 use ego_core::event::domain::{DomainEvent, Envelope};
@@ -1949,6 +1950,7 @@ fn a_chosen_model_moves_the_name_the_generation_is_built_from() {
     let mut effective = ego_core::config::resolve(&[], Trust::Trusted, None).expect("empty config");
     let mut slug = "started-with".to_owned();
     let state = SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("started-with".to_owned())),
             chosen: Some(ModelRef("picked".to_owned())),
@@ -1991,6 +1993,7 @@ fn an_unchosen_control_leaves_what_configuration_resolved_alone() {
     effective.model = Some(ego_core::config::ModelRef("configured".to_owned()));
     let mut slug = "configured".to_owned();
     let state = SessionControlState {
+        model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("configured".to_owned())),
             chosen: None,
@@ -5478,5 +5481,132 @@ fn owned_child_and_exec_must_both_settle_before_idle() {
         announce
             .signal(&done, &SessionState::default())
             .contains("state=idle")
+    );
+}
+
+// Catches: a goal paused at its continuation budget painted as a host error
+// (`error=` holds TUIC red until the next busy frame), a live owned exec hidden
+// behind the stop, settlement falling back to plain idle, or a real refusal
+// during the pause losing its error.
+#[test]
+fn stopped_goal_reports_owned_work_busy_then_operator_wait() {
+    use ego_core::event::domain::ExitReason;
+    use ego_core::event::id::{DetachedExecId, EventId, GoalId, Producer};
+    use ego_core::goal::{GoalOwner, GoalTransition};
+    use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot};
+
+    let out = Stdout::new(CancelToken::new());
+    let announce = Announce::new(&out, capabilities(OscProfile::Tuic), false);
+    let turn = TurnId::new();
+    let goal = GoalId::new();
+    let exec = DetachedExecId::new();
+    let mut seq = Seq::ZERO;
+    let mut parent = None;
+    let mut event = |kind| {
+        let id = EventId::new();
+        let event = DomainEvent {
+            env: Envelope {
+                seq: seq.next(),
+                id,
+                turn,
+                item: None,
+                parent,
+                ts: Timestamp::EPOCH,
+                producer: Producer::Main,
+            },
+            kind,
+        };
+        parent = Some(id);
+        event
+    };
+    let mut state = SessionState::replay([
+        event(EventKind::GoalSet {
+            id: goal,
+            objective: "Verify the completed build".into(),
+            owner: GoalOwner::Automated,
+            ceilings: Default::default(),
+            derived_from: None,
+        }),
+        event(EventKind::DetachedExecStarted { id: exec }),
+    ]);
+    let stopped = event(EventKind::GoalCheckStopped {
+        id: goal,
+        reason: "goal continuation budget exhausted (20)".into(),
+    });
+    state.apply(&stopped);
+    let stop = ego_core::public::project_public(&stopped).unwrap();
+    let end_turn = |turn: TurnId, state: &SessionState, ok: bool, exit_reason: ExitReason| {
+        announce.signal(
+            &PublicEvent::TurnCompleted {
+                turn,
+                ok,
+                exit_reason,
+            },
+            state,
+        )
+    };
+    let end = |state: &SessionState, ok: bool, exit_reason: ExitReason| {
+        end_turn(TurnId::new(), state, ok, exit_reason)
+    };
+    let mut observed = vec![
+        ("stop with live exec", announce.signal(&stop, &state)),
+        (
+            "operator turn with live exec",
+            end(&state, true, ExitReason::Completed),
+        ),
+    ];
+    state.apply(&event(EventKind::DetachedExecSettled {
+        snapshot: DetachedExecSnapshot {
+            id: exec,
+            outcome: Some(DetachedExecOutcome::Exited {
+                code: 0,
+                result: ego_core::permit::ToolResult::builtin(""),
+            }),
+            stdout_tail: vec![],
+            stderr_tail: vec![],
+            stdout_omitted: 0,
+            stderr_omitted: 0,
+        },
+    }));
+    observed.push(("stop after settlement", announce.signal(&stop, &state)));
+    observed.push((
+        "operator turn after settlement",
+        end(&state, true, ExitReason::Completed),
+    ));
+    let refused = TurnId::new();
+    announce.signal(
+        &PublicEvent::Error {
+            turn: refused,
+            item: None,
+            message: "model refused".into(),
+            kind: ego_core::generator::types::ErrorKind::Invalid,
+        },
+        &state,
+    );
+    observed.push((
+        "refused turn while paused",
+        end_turn(refused, &state, false, ExitReason::Usage),
+    ));
+    state.apply(&event(EventKind::GoalTransitioned {
+        id: goal,
+        transition: GoalTransition::Cancelled {
+            cancelled_by: GoalOwner::Operator,
+        },
+    }));
+    observed.push(("cancelled", end(&state, true, ExitReason::Completed)));
+    let observed: Vec<_> = observed
+        .into_iter()
+        .map(|(case, bytes)| format!("{case}: {bytes:?}"))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            r#"stop with live exec: "\u{1b}]7770;state=busy\u{7}""#,
+            r#"operator turn with live exec: "\u{1b}]7770;state=busy\u{7}""#,
+            r#"stop after settlement: "\u{1b}]7770;state=awaiting\u{7}""#,
+            r#"operator turn after settlement: "\u{1b}]7770;state=awaiting\u{7}""#,
+            r#"refused turn while paused: "\u{1b}]7770;error=model refused\u{7}\u{1b}]7770;state=error\u{7}""#,
+            r#"cancelled: "\u{1b}]7770;state=idle\u{7}""#,
+        ]
     );
 }

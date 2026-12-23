@@ -238,6 +238,47 @@ impl McpCollapsedCatalogue {
     }
 }
 
+/// The arguments of ego's own schema lookup for a collapsed inner tool.
+pub(crate) fn collapsed_lookup_arguments(inner: &str) -> serde_json::Map<String, Value> {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("tool_name".to_owned(), Value::from(inner));
+    arguments
+}
+
+/// The opaque identity that seals ego's own lookup of `inner` into the permit
+/// of a collapsed dispatch. Explicit rules on the lookup tool still apply.
+pub(crate) fn collapsed_lookup_invocation(
+    server: &str,
+    inner: &str,
+) -> Result<(ForeignToolId, InvocationDigest), McpError> {
+    let lookup =
+        ForeignToolId::new(server, GET_TOOL_SCHEMA).map_err(|error| invalid(error.to_string()))?;
+    let digest = digest_json(&Value::Object(collapsed_lookup_arguments(inner)))?;
+    Ok((lookup, digest))
+}
+
+impl McpCollapsedCatalogue {
+    /// Check `arguments` against the admitted schema of `inner`.
+    pub(crate) fn validate_arguments(
+        &self,
+        inner: &str,
+        arguments: &Value,
+    ) -> Result<(), McpError> {
+        let schema = self
+            .inner
+            .get(inner)
+            .ok_or_else(|| invalid(format!("collapsed inner tool `{inner}` has no schema")))?;
+        validate(&schema.validator, arguments, inner)
+    }
+
+    /// The fingerprint of the admitted input schema of `inner`.
+    pub(crate) fn schema_fingerprint(&self, inner: &str) -> Option<&str> {
+        self.inner
+            .get(inner)
+            .map(|schema| schema.fingerprint.as_ref())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CollapsedSchemaResponse {
@@ -539,14 +580,21 @@ impl McpCapturedTool {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let inner = collapsed.inner.get(name).ok_or_else(|| {
-                ToolError::InvalidParams(format!(
-                    "collapsed inner tool `{name}` has no admitted schema; call \
-                     {GET_TOOL_SCHEMA} with tool_name `{name}` (or {SEARCH_TOOLS}) first, then \
-                     retry {CALL_TOOL}"
-                ))
-            })?;
-            validate(&inner.validator, &arguments, name).map_err(tool_params)?;
+            if COLLAPSED_MANAGEMENT_TOOLS.contains(&name) {
+                return Err(ToolError::InvalidParams(format!(
+                    "{CALL_TOOL} cannot dispatch the management tool `{name}`. Retrying \
+                     unchanged cannot help. Call `{name}` directly, or pass the name of a \
+                     server tool as tool_name."
+                )));
+            }
+            match collapsed.inner.get(name) {
+                Some(inner) => validate(&inner.validator, &arguments, name).map_err(tool_params)?,
+                // No admitted schema: the permit also seals ego's own lookup
+                // of the current definition, and the transport validates the
+                // arguments against it before the dispatch is sent.
+                None => invocations
+                    .push(collapsed_lookup_invocation(&self.server, name).map_err(tool_params)?),
+            }
             let inner_id = ForeignToolId::new(&self.server, name)
                 .map_err(|error| ToolError::InvalidParams(error.to_string()))?;
             invocations.push((inner_id, digest_json(&arguments).map_err(tool_params)?));
@@ -567,6 +615,10 @@ impl McpCapturedTool {
 impl Tool for McpCapturedTool {
     fn descriptor(&self) -> ToolDescriptor {
         self.descriptor.clone()
+    }
+
+    fn mcp_server(&self) -> Option<&str> {
+        Some(&self.server)
     }
 
     fn prepare(&self, params: Value, _ctx: &PrepareCtx<'_>) -> Result<PreparedCall, ToolError> {

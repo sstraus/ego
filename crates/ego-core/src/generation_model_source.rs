@@ -123,11 +123,24 @@ pub enum GenerationModelErrorClass {
     Internal,
 }
 
+/// A provider login that must be renewed, named as `ego auth status` names
+/// it: the provider id and its account number. Never a connection id, a
+/// label, a token or a credential path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpiredLogin {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
+}
+
 /// A typed failure to establish current generation authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationModelError {
     pub class: GenerationModelErrorClass,
     pub message: String,
+    /// Set only when the credential refresh was refused and only a new
+    /// login can continue. The class stays [`GenerationModelErrorClass::Usage`].
+    pub expired_login: Option<ExpiredLogin>,
 }
 
 impl GenerationModelError {
@@ -135,6 +148,28 @@ impl GenerationModelError {
         Self {
             class,
             message: message.into(),
+            expired_login: None,
+        }
+    }
+
+    /// A refused credential refresh: only a new login can continue.
+    pub fn auth_expired(login: ExpiredLogin, message: impl Into<String>) -> Self {
+        Self {
+            expired_login: Some(login),
+            ..Self::new(GenerationModelErrorClass::Usage, message)
+        }
+    }
+
+    /// How a turn ends when this resolution failure stops it.
+    pub fn exit_reason(&self) -> crate::event::domain::ExitReason {
+        use crate::event::domain::ExitReason;
+        if self.expired_login.is_some() {
+            return ExitReason::AuthExpired;
+        }
+        match self.class {
+            GenerationModelErrorClass::Usage => ExitReason::Usage,
+            GenerationModelErrorClass::Provider => ExitReason::Provider,
+            GenerationModelErrorClass::Internal => ExitReason::Internal,
         }
     }
 }

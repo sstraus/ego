@@ -117,6 +117,7 @@ fn static_and_full_resolution_admit_only_the_exact_published_audio_contract() {
         let catalogue = Catalogue::new([row]).with_hosted(
             &key,
             HostedModel {
+                display_name: None,
                 capabilities: caps(),
                 authority: SuppliedAuthority::System,
                 metering: tabulated(),
@@ -150,6 +151,7 @@ fn audio_model_static_preflight_uses_chat_completions() {
     let catalogue = Catalogue::new([ProviderRow::openai()]).with_hosted(
         "openai/gpt-audio-1.5",
         HostedModel {
+            display_name: None,
             capabilities: caps(),
             authority: SuppliedAuthority::System,
             metering: tabulated(),

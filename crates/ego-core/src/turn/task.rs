@@ -598,6 +598,7 @@ impl<'s: 't, 't> TaskExecution<'s, 't> {
                     ExitReason::PermissionRequired => "permission required",
                     ExitReason::ContextOverflow => "context window exhausted",
                     ExitReason::Provider => "provider failure",
+                    ExitReason::AuthExpired => "provider login expired",
                     ExitReason::Guard => "generation guard stopped the child",
                     ExitReason::Internal => "internal failure",
                 };

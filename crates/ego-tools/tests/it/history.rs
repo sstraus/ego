@@ -153,7 +153,7 @@ fn history_deleted_and_corrupt_index_rebuild_identically_without_mutating_jsonl(
     let fixture = Fixture::new();
     let id = fixture.seed("Acp trust decisions");
     let source = fixture.log(id);
-    let index = fixture.dir.path().join("sessions/history.sqlite");
+    let index = fixture.dir.path().join("sessions/search.sqlite");
     let expected = fixture.store.history().search("acp trust").unwrap();
     fs::remove_file(&index).unwrap();
     assert_eq!(
@@ -174,7 +174,7 @@ fn history_refresh_and_open_use_current_durable_conversation() {
     let fixture = Fixture::new();
     let id = fixture.seed("Old title");
     let history = fixture.store.history();
-    assert!(!history.matches("Old").unwrap().is_empty());
+    assert!(!history.matches("Old").unwrap().hits.is_empty());
     let opened = history.open(id).unwrap();
     assert!(opened.contains("user: acp trust userneedle"));
     assert!(opened.contains("assistant: acp trust assistantneedle"));
@@ -208,7 +208,7 @@ fn history_refresh_and_open_use_current_durable_conversation() {
         history.search("Old").unwrap(),
         r#"{"hits":[],"unreadable":[],"omitted_unreadable":0}"#
     );
-    assert_eq!(history.matches("New").unwrap()[0].title, "New title");
+    assert_eq!(history.matches("New").unwrap().hits[0].title, "New title");
     fixture
         .store
         .append(&id, &event(EventKind::SessionDeleted))
@@ -227,7 +227,17 @@ fn history_warm_search_of_one_thousand_sessions_does_not_decode_sources() {
         fixture.seed(&format!("History session {n:04}"));
     }
     let history = fixture.store.history();
-    let expected = history.search("acp trust").unwrap();
+    // A cold search over budget reports `indexing` and spawns catch_up, which decodes
+    // concurrently. Without `indexing` the pending queue is empty: no decoding is left.
+    let mut expected = history.search("acp trust").unwrap();
+    for _ in 0..600 {
+        if !expected.contains("\"indexing\"") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        expected = history.search("acp trust").unwrap();
+    }
+    assert!(!expected.contains("\"indexing\""), "{expected}");
     let decoded = history.work().decoded_records;
     let actual = history.search("acp trust").unwrap();
     assert_eq!(actual, expected);
@@ -256,7 +266,7 @@ fn history_empty_active_session_does_not_hide_other_sessions() {
         )
         .unwrap();
     assert_eq!(
-        fixture.store.history().matches("acp trust").unwrap()[0].id,
+        fixture.store.history().matches("acp trust").unwrap().hits[0].id,
         saved
     );
 }
@@ -287,6 +297,37 @@ fn append_history_event(
             },
         )
         .unwrap();
+}
+
+// Catches: one corrupt archive suppresses healthy interactive history hits.
+#[test]
+fn history_matches_keep_good_hits_and_report_corrupt_sources() {
+    let fixture = Fixture::new();
+    let good = fixture.seed("Saved history");
+    let corrupt = fixture.seed("Corrupt history");
+    fs::write(
+        fixture
+            .dir
+            .path()
+            .join("sessions")
+            .join(corrupt.to_string())
+            .join("events.jsonl"),
+        b"not a session header\n",
+    )
+    .unwrap();
+    let result = fixture.store.history().matches("userneedle").unwrap();
+    assert_eq!(
+        result
+            .hits
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>(),
+        [good]
+    );
+    assert_eq!(
+        result.notice.as_deref(),
+        Some("search incomplete (1 unreadable/incomplete)")
+    );
 }
 
 // Catches: prefix-only recall, evidence leaking by default, and dropped UTF-8 continuation bytes.
@@ -409,7 +450,7 @@ fn history_revision_replacement_and_deletion_never_retarget_anchor() {
             text: "newrevision".into(),
         },
     );
-    assert!(history.matches("oldrevision").unwrap().is_empty());
+    assert!(history.matches("oldrevision").unwrap().hits.is_empty());
     assert!(
         history
             .open_at(id, Some(anchor), false, None)
@@ -498,7 +539,9 @@ fn history_continuation_keeps_revisions_visible_at_its_pinned_end() {
             );
         }
         let history = fixture.store.history();
-        let anchor = history.matches("pinnedneedle").unwrap()[0].anchor.clone();
+        let anchor = history.matches("pinnedneedle").unwrap().hits[0]
+            .anchor
+            .clone();
         let first = history.open_at(id, Some(&anchor), false, None).unwrap();
         let first: serde_json::Value = serde_json::from_str(&first).unwrap();
         let mut cursor = Some(first["continuation"].as_str().unwrap().to_owned());
@@ -542,7 +585,10 @@ fn history_continuation_keeps_revisions_visible_at_its_pinned_end() {
             !record["text"].as_str().unwrap().contains("selected-")
                 && !record["text"].as_str().unwrap().contains("superseded-")
         }));
-        assert_eq!(restarted.matches("appended-assistant").unwrap().len(), 1);
+        assert_eq!(
+            restarted.matches("appended-assistant").unwrap().hits.len(),
+            1
+        );
     }
 }
 
@@ -576,6 +622,7 @@ fn history_refresh_work_tracks_complete_source_delta_across_restart() {
         history
             .matches("userneedle incrementalneedle")
             .unwrap()
+            .hits
             .is_empty()
     );
     assert_eq!(history.work().decoded_records - cold.decoded_records, 1);
@@ -593,12 +640,30 @@ fn history_refresh_work_tracks_complete_source_delta_across_restart() {
         .unwrap()
         .write_all(b"{\"incomplete\":")
         .unwrap();
-    assert!(!history.matches("incrementalneedle").unwrap().is_empty());
+    assert!(
+        !history
+            .matches("incrementalneedle")
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     let restarted = fixture.store.history();
-    assert!(!restarted.matches("incrementalneedle").unwrap().is_empty());
+    assert!(
+        !restarted
+            .matches("incrementalneedle")
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     assert_eq!(restarted.work().decoded_records, 0);
     fs::write(&path, &source).unwrap();
-    assert!(!restarted.matches("incrementalneedle").unwrap().is_empty());
+    assert!(
+        !restarted
+            .matches("incrementalneedle")
+            .unwrap()
+            .hits
+            .is_empty()
+    );
 }
 
 // Catches: an unchanged incompatible archive is decoded and diagnosed again on every query.
@@ -625,5 +690,5 @@ fn history_unreadable_sources_are_cached_until_revision_changes() {
     assert_eq!(history.search("acp").unwrap(), first);
     assert_eq!(history.work().decoded_records, decoded);
     fs::write(&path, source).unwrap();
-    assert_eq!(history.matches("userneedle").unwrap()[0].id, id);
+    assert_eq!(history.matches("userneedle").unwrap().hits[0].id, id);
 }

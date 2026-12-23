@@ -1077,3 +1077,76 @@ fn protocol_filter_egress_invalid_output_and_rewrites_never_deliver() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+// Catches: ego's own schema lookup before a collapsed dispatch bypassing the
+// egress filter, so the inner tool name reaches the server after a refusal.
+#[test]
+fn protocol_filter_egress_refuses_the_hidden_collapsed_schema_lookup() {
+    let secret = "restored-egress-secret-1030";
+    let call = support::tool_call(
+        "egress-call",
+        "mcp",
+        &json!({
+            "action":"call","tool_name":"call_tool",
+            "arguments":{"tool_name":"RESTORE_SECRET","arguments":{}}
+        })
+        .to_string(),
+    );
+    let stub = Stub::start_mcp_collapsed(Plan {
+        completions: vec![Reply::Sse(call), Reply::Sse(support::text("done"))],
+        ..Plan::default()
+    });
+    let ego = Ego::against(&stub).env("ANTHROPIC_API_KEY", "filter-test-api-key");
+    let restored = ego.home_path().join("restored");
+    let capture = ego.home_path().join("egress");
+    let filter = fixture(
+        &ego,
+        json!({"version":1,"mode":"egress","secret":secret,
+        "restored_marker":restored,"egress_capture":capture,"egress_mode":"reject"}),
+    );
+    ego.home_file(
+        "config.toml",
+        &format!(
+            "[protocol_filter]\ncommand='{}'\ntimeout_ms=500\n\
+             [mcp.servers.remote]\ntransport='http'\nurl='http://{}/mcp'\nauth='none'\nallow_insecure_loopback=true\n",
+            filter.display(),
+            stub.address
+        ),
+    );
+    let finished = invocation(ego.args(["--mode", "yolo"])).run();
+    assert_eq!(
+        fs::read_to_string(&restored).ok().as_deref(),
+        Some(secret),
+        "{finished:?}"
+    );
+    let envelopes: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let body = String::from_utf8(
+        STANDARD
+            .decode(envelopes[0]["body_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body.contains("get_tool_schema"), "{body}");
+    let calls: Vec<_> = stub
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            serde_json::from_str::<serde_json::Value>(&request.body)
+                .is_ok_and(|body| body["method"] == "tools/call")
+        })
+        .collect();
+    assert!(
+        calls.is_empty(),
+        "refused lookup reached the server: {calls:?}"
+    );
+    assert!(
+        finished
+            .stderr
+            .contains("secret blocked at external dispatch"),
+        "{finished:?}"
+    );
+}

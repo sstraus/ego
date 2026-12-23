@@ -134,6 +134,14 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             let driven = self.refuse_drive(turn, reason, ExitReason::Usage)?;
             return self.finish_turn(turn, driven).await;
         }
+        // An instruction receipt is recoverable authority. Resolve parent routes
+        // before writing it; forked skills resolve in their own admitted host.
+        if spec.fork().is_none()
+            && let Err(error) = self.validate_skill_model(&next_scope).await
+        {
+            let driven = self.refuse_drive(turn, error.to_string(), ExitReason::Usage)?;
+            return self.finish_turn(turn, driven).await;
+        }
         let template = spec.command_template().map(str::to_owned);
         let (invocation, admitted) = if let Some(template) = template {
             let rendered = match self
@@ -317,6 +325,27 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         )
         .await
         .map(Some)
+    }
+
+    async fn validate_skill_model(
+        &self,
+        scope: &crate::skill::ActiveSkillScope,
+    ) -> Result<(), crate::skill::SkillError> {
+        let Some(model) = scope.model() else {
+            return Ok(());
+        };
+        self.source
+            .resolve(GenerationModelRequest::new(self.generation_role).with_skill_scope(
+                Some(ModelRef(model.to_owned())),
+                scope.thinking(),
+            ))
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                crate::skill::SkillError::new(format!(
+                    "skill model `{model}` is unavailable: {error}; select a compatible account and model explicitly, or use `inherit`"
+                ))
+            })
     }
 
     async fn activate_skill_invocation(
@@ -643,6 +672,14 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     Ok(spec) => {
                         if let Some(reason) = self.review_skill_spec(turn, spec).await? {
                             return Ok(answered(false, reason));
+                        }
+                        // Recovery restores every instruction receipt, including
+                        // one written just before a crash. Refuse routes before
+                        // committing that authority, not during activation.
+                        if spec.fork().is_none()
+                            && let Err(error) = self.validate_skill_model(&next_scope).await
+                        {
+                            return Ok(answered(false, error.to_string()));
                         }
                     }
                     Err(error) => return Ok(answered(false, error.to_string())),

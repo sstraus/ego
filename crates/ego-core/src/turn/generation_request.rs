@@ -408,10 +408,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         let mut messages: Vec<Message> = history.into();
         let stable_messages = messages.len();
         let state = self.state();
+        let checkpoint = state.context_checkpoint_seq();
         let mut prior: Vec<_> = state
             .items
             .values()
             .filter(|item| item.kind == crate::state::ItemKind::HostContext)
+            .filter(|item| checkpoint.is_none_or(|seq| item.seq > seq))
             .collect();
         prior.sort_by_key(|item| item.seq);
 
@@ -518,14 +520,16 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
 
     pub(super) fn durable_skill_messages(&self) -> Result<Vec<Message>, StoreError> {
         let receipts = self.journal.inspect(|state| {
+            let checkpoint = state.context_checkpoint_seq();
             state
                 .skill_events()
                 .iter()
                 .filter_map(|event| match event {
                     crate::state::SkillEvent::Instruction(receipt)
-                        if !self
-                            .active_skill_invocations
-                            .contains_key(&receipt.invocation) =>
+                        if checkpoint.is_none_or(|seq| receipt.seq > seq)
+                            && !self
+                                .active_skill_invocations
+                                .contains_key(&receipt.invocation) =>
                     {
                         Some(receipt.as_ref().clone())
                     }
@@ -573,7 +577,10 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             });
         }
         let ancestor = match &self.ancestor {
-            Some(replayed) if !replayed.conversation().messages().is_empty() => {
+            Some(replayed)
+                if state.context_checkpoint_seq().is_none()
+                    && !replayed.conversation().messages().is_empty() =>
+            {
                 Some(replayed.conversation_with_constraints(&state.constraints)?)
             }
             // Compaction lineage has no fork prefix. In particular, do not

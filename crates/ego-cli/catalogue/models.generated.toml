@@ -5,8 +5,14 @@
 # repository = sst/models.dev
 # revision = cca439751cc0559abd8b39bf8a266d41f49e03f2
 # read = 2026-11-19
+# overlay revision = 684c6c62f511b68b4af3f65ce3f0d37503f84a64
+# overlay read = 2026-12-12
+# overlay = every row's display name and the rows listed in the snapshot's overlay.rows
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-1
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-1
+[model."anthropic/claude-fable-5-1"]
+display_name = "Claude Fable 5.1"
+
 [model."anthropic/claude-fable-5-1".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -28,7 +34,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-2
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-2
+[model."anthropic/claude-fable-5-2"]
+display_name = "Claude Fable 5.2"
+
 [model."anthropic/claude-fable-5-2".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -50,7 +59,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-haiku-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-haiku-5-5
+[model."anthropic/claude-haiku-5-5"]
+display_name = "Claude Haiku 5.5"
+
 [model."anthropic/claude-haiku-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -71,7 +83,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-opus-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-opus-5-5
+[model."anthropic/claude-opus-5-5"]
+display_name = "Claude Opus 5.5"
+
 [model."anthropic/claude-opus-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -93,7 +108,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-sonnet-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-sonnet-5-5
+[model."anthropic/claude-sonnet-5-5"]
+display_name = "Claude Sonnet 5.5"
+
 [model."anthropic/claude-sonnet-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -115,7 +133,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-1
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-1
+[model."bedrock/anthropic.claude-fable-5-1"]
+display_name = "Claude Fable 5.1"
+
 [model."bedrock/anthropic.claude-fable-5-1".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -137,7 +158,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-2
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-2
+[model."bedrock/anthropic.claude-fable-5-2"]
+display_name = "Claude Fable 5.2"
+
 [model."bedrock/anthropic.claude-fable-5-2".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -159,7 +183,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-haiku-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-haiku-5-5
+[model."bedrock/anthropic.claude-haiku-5-5"]
+display_name = "Claude Haiku 5.5"
+
 [model."bedrock/anthropic.claude-haiku-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -180,7 +207,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-opus-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-opus-5-5
+[model."bedrock/anthropic.claude-opus-5-5"]
+display_name = "Claude Opus 5.5"
+
 [model."bedrock/anthropic.claude-opus-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -202,7 +232,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-sonnet-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-sonnet-5-5
+[model."bedrock/anthropic.claude-sonnet-5-5"]
+display_name = "Claude Sonnet 5.5"
+
 [model."bedrock/anthropic.claude-sonnet-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -224,7 +257,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: deepseek/deepseek-flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: deepseek/deepseek-flash
+[model."deepseek/deepseek-flash"]
+display_name = "DeepSeek V4.1 Flash 1017"
+
 [model."deepseek/deepseek-flash".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -238,7 +274,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: deepseek/deepseek-v4-pro
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: deepseek/deepseek-v4-pro
+[model."deepseek/deepseek-v4-pro"]
+display_name = "DeepSeek V4 Pro"
+
 [model."deepseek/deepseek-v4-pro".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -252,7 +291,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-3.1-pro-preview
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-3.1-pro-preview
+[model."gemini/gemini-3.1-pro-preview"]
+display_name = "Gemini 3.1 Pro Preview"
+
 [model."gemini/gemini-3.1-pro-preview".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -265,7 +307,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-3.5-flash-lite
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-3.5-flash-lite
+[model."gemini/gemini-3.5-flash-lite"]
+display_name = "Gemini 3.5 Flash Lite"
+
 [model."gemini/gemini-3.5-flash-lite".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -278,7 +323,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-3.8-flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-3.8-flash
+[model."gemini/gemini-3.8-flash"]
+display_name = "Gemini 3.8 Flash"
+
 [model."gemini/gemini-3.8-flash".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -292,7 +340,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-4-argon
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-argon
+[model."gemini/gemini-4-argon"]
+display_name = "Gemini 4 Argon"
+
 [model."gemini/gemini-4-argon".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -305,7 +356,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-4-carbon
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-carbon
+[model."gemini/gemini-4-carbon"]
+display_name = "Gemini 4 Carbon"
+
 [model."gemini/gemini-4-carbon".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -318,7 +372,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: google/gemini-4-hydrogen
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-hydrogen
+[model."gemini/gemini-4-hydrogen"]
+display_name = "Gemini 4 Hydrogen"
+
 [model."gemini/gemini-4-hydrogen".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -331,7 +388,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/claude-fable-5.1
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-fable-5.1
+[model."github-copilot/claude-fable-5.1"]
+display_name = "Claude Fable 5.1"
+
 [model."github-copilot/claude-fable-5.1".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -343,7 +403,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/claude-fable-5.2
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-fable-5.2
+[model."github-copilot/claude-fable-5.2"]
+display_name = "Claude Fable 5.2"
+
 [model."github-copilot/claude-fable-5.2".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -355,7 +418,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/claude-haiku-5.5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-haiku-5.5
+[model."github-copilot/claude-haiku-5.5"]
+display_name = "Claude Haiku 5.5"
+
 [model."github-copilot/claude-haiku-5.5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -367,7 +433,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/claude-opus-5.5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-opus-5.5
+[model."github-copilot/claude-opus-5.5"]
+display_name = "Claude Opus 5.5"
+
 [model."github-copilot/claude-opus-5.5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -379,7 +448,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/claude-sonnet-5.5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-sonnet-5.5
+[model."github-copilot/claude-sonnet-5.5"]
+display_name = "Claude Sonnet 5.5"
+
 [model."github-copilot/claude-sonnet-5.5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -391,7 +463,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gemini-3.8-flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gemini-3.8-flash
+[model."github-copilot/gemini-3.8-flash"]
+display_name = "Gemini 3.8 Flash"
+
 [model."github-copilot/gemini-3.8-flash".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -403,7 +478,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gemini-4-argon
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gemini-4-argon
+[model."github-copilot/gemini-4-argon"]
+display_name = "Gemini 4 Argon"
+
 [model."github-copilot/gemini-4-argon".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -415,7 +493,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gemini-4-carbon
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gemini-4-carbon
+[model."github-copilot/gemini-4-carbon"]
+display_name = "Gemini 4 Carbon"
+
 [model."github-copilot/gemini-4-carbon".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -427,7 +508,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gemini-4-hydrogen
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gemini-4-hydrogen
+[model."github-copilot/gemini-4-hydrogen"]
+display_name = "Gemini 4 Hydrogen"
+
 [model."github-copilot/gemini-4-hydrogen".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -439,7 +523,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gemini-4-neon
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gemini-4-neon
+[model."github-copilot/gemini-4-neon"]
+display_name = "Gemini 4 Neon"
+
 [model."github-copilot/gemini-4-neon".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -451,7 +538,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6-astra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6-astra
+[model."github-copilot/gpt-6-astra"]
+display_name = "GPT-6 Astra"
+
 [model."github-copilot/gpt-6-astra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -463,7 +553,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6-luna
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6-luna
+[model."github-copilot/gpt-6-luna"]
+display_name = "GPT-6 Luna"
+
 [model."github-copilot/gpt-6-luna".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -475,7 +568,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6-sol
+[model."github-copilot/gpt-6-sol"]
+display_name = "GPT-6 Sol"
+
 [model."github-copilot/gpt-6-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -487,7 +583,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6.1-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6.1-sol
+[model."github-copilot/gpt-6.1-sol"]
+display_name = "GPT-6.1 Sol"
+
 [model."github-copilot/gpt-6.1-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -499,7 +598,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6.1-terra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6.1-terra
+[model."github-copilot/gpt-6.1-terra"]
+display_name = "GPT-6.1 Terra"
+
 [model."github-copilot/gpt-6.1-terra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -511,7 +613,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6.2-astra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6.2-astra
+[model."github-copilot/gpt-6.2-astra"]
+display_name = "GPT-6.2 Astra"
+
 [model."github-copilot/gpt-6.2-astra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -523,7 +628,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/gpt-6.2-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/gpt-6.2-sol
+[model."github-copilot/gpt-6.2-sol"]
+display_name = "GPT-6.2 Sol"
+
 [model."github-copilot/gpt-6.2-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -535,7 +643,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/grok-4.7
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/grok-4.7
+[model."github-copilot/grok-4.7"]
+display_name = "Grok 4.7"
+
 [model."github-copilot/grok-4.7".capabilities]
 schema_version = 6
 max_context_tokens = 500000
@@ -547,7 +658,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/kimi-k3
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/kimi-k3
+[model."github-copilot/kimi-k3"]
+display_name = "Kimi K3"
+
 [model."github-copilot/kimi-k3".capabilities]
 schema_version = 6
 max_context_tokens = 1048576
@@ -559,7 +673,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/mai-code-1.1-flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/mai-code-1.1-flash
+[model."github-copilot/mai-code-1.1-flash"]
+display_name = "MAI-Code-1.1-Flash"
+
 [model."github-copilot/mai-code-1.1-flash".capabilities]
 schema_version = 6
 max_context_tokens = 256000
@@ -571,7 +688,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/mai-code-2
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/mai-code-2
+[model."github-copilot/mai-code-2"]
+display_name = "MAI Code 2"
+
 [model."github-copilot/mai-code-2".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -583,7 +703,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: github-copilot/mai-code-2-flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/mai-code-2-flash
+[model."github-copilot/mai-code-2-flash"]
+display_name = "MAI Code 2 Flash"
+
 [model."github-copilot/mai-code-2-flash".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -595,7 +718,10 @@ cancel = "cooperative"
 cache = "none"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: minimax-coding-plan/MiniMax-M3.1-Flash
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: minimax-coding-plan/MiniMax-M3.1-Flash
+[model."minimax-oauth/MiniMax-M3.1-Flash"]
+display_name = "MiniMax-M3.1-Flash"
+
 [model."minimax-oauth/MiniMax-M3.1-Flash".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -604,10 +730,13 @@ supports_parallel_tool_calls = false
 reasoning_carryover = "unsupported"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "sse"
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-astra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-astra
+[model."openai/gpt-6-astra"]
+display_name = "GPT-6 Astra"
+
 [model."openai/gpt-6-astra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -625,7 +754,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-luna
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-luna
+[model."openai/gpt-6-luna"]
+display_name = "GPT-6 Luna"
+
 [model."openai/gpt-6-luna".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -644,7 +776,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-sol
+[model."openai/gpt-6-sol"]
+display_name = "GPT-6 Sol"
+
 [model."openai/gpt-6-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -663,7 +798,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.1-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-sol
+[model."openai/gpt-6.1-sol"]
+display_name = "GPT-6.1 Sol"
+
 [model."openai/gpt-6.1-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -682,7 +820,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.1-terra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-terra
+[model."openai/gpt-6.1-terra"]
+display_name = "GPT-6.1 Terra"
+
 [model."openai/gpt-6.1-terra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -700,7 +841,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.2-astra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-astra
+[model."openai/gpt-6.2-astra"]
+display_name = "GPT-6.2 Astra"
+
 [model."openai/gpt-6.2-astra".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -718,7 +862,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.2-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-sol
+[model."openai/gpt-6.2-sol"]
+display_name = "GPT-6.2 Sol"
+
 [model."openai/gpt-6.2-sol".capabilities]
 schema_version = 6
 max_context_tokens = 1050000
@@ -736,7 +883,31 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-astra
+# models.dev 684c6c62 read 2026-12-12 (row added after the pinned revision): openai/gpt-6.3-astra
+[model."openai/gpt-6.3-astra"]
+display_name = "GPT-6.3 Astra"
+
+[model."openai/gpt-6.3-astra".capabilities]
+schema_version = 6
+max_context_tokens = 1050000
+max_output_tokens = 128000
+supports_parallel_tool_calls = true
+reasoning_carryover = "unsupported"
+reasoning_state_dialect = "openai-responses"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+cancel = "cooperative"
+cache = "short"
+transport = "sse"
+
+[model."openai/gpt-6.3-astra".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp", "gif"]
+max_images = 100
+
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-astra
+[model."openai-codex/gpt-6-astra"]
+display_name = "GPT-6 Astra"
+
 [model."openai-codex/gpt-6-astra".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -746,7 +917,7 @@ reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6-astra".capabilities.image_input]
@@ -754,7 +925,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-luna
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-luna
+[model."openai-codex/gpt-6-luna"]
+display_name = "GPT-6 Luna"
+
 [model."openai-codex/gpt-6-luna".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -764,7 +938,7 @@ reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6-luna".capabilities.image_input]
@@ -772,7 +946,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-sol
+[model."openai-codex/gpt-6-sol"]
+display_name = "GPT-6 Sol"
+
 [model."openai-codex/gpt-6-sol".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -783,7 +960,7 @@ reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "medium"
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6-sol".capabilities.image_input]
@@ -791,7 +968,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.1-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-sol
+[model."openai-codex/gpt-6.1-sol"]
+display_name = "GPT-6.1 Sol"
+
 [model."openai-codex/gpt-6.1-sol".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -802,7 +982,7 @@ reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "low"
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6.1-sol".capabilities.image_input]
@@ -810,7 +990,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.1-terra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-terra
+[model."openai-codex/gpt-6.1-terra"]
+display_name = "GPT-6.1 Terra"
+
 [model."openai-codex/gpt-6.1-terra".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -821,7 +1004,7 @@ reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "low"
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6.1-terra".capabilities.image_input]
@@ -829,7 +1012,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.2-astra
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-astra
+[model."openai-codex/gpt-6.2-astra"]
+display_name = "GPT-6.2 Astra"
+
 [model."openai-codex/gpt-6.2-astra".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -839,7 +1025,7 @@ reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6.2-astra".capabilities.image_input]
@@ -847,7 +1033,10 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: openai/gpt-6.2-sol
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-sol
+[model."openai-codex/gpt-6.2-sol"]
+display_name = "GPT-6.2 Sol"
+
 [model."openai-codex/gpt-6.2-sol".capabilities]
 schema_version = 6
 max_context_tokens = 272000
@@ -857,7 +1046,7 @@ reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "openai-codex-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "web_socket"
 
 [model."openai-codex/gpt-6.2-sol".capabilities.image_input]
@@ -865,7 +1054,31 @@ kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-1
+# models.dev 684c6c62 read 2026-12-12 (row added after the pinned revision): openai/gpt-6.3-astra
+[model."openai-codex/gpt-6.3-astra"]
+display_name = "GPT-6.3 Astra"
+
+[model."openai-codex/gpt-6.3-astra".capabilities]
+schema_version = 6
+max_context_tokens = 272000
+max_output_tokens = 128000
+supports_parallel_tool_calls = false
+reasoning_carryover = "same_provider_only"
+reasoning_state_dialect = "openai-codex-responses"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+cancel = "cooperative"
+cache = "short"
+transport = "web_socket"
+
+[model."openai-codex/gpt-6.3-astra".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp", "gif"]
+max_images = 100
+
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-1
+[model."vertex/claude-fable-5-1"]
+display_name = "Claude Fable 5.1"
+
 [model."vertex/claude-fable-5-1".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -887,7 +1100,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-fable-5-2
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-2
+[model."vertex/claude-fable-5-2"]
+display_name = "Claude Fable 5.2"
+
 [model."vertex/claude-fable-5-2".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -909,7 +1125,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-haiku-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-haiku-5-5
+[model."vertex/claude-haiku-5-5"]
+display_name = "Claude Haiku 5.5"
+
 [model."vertex/claude-haiku-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -930,7 +1149,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-opus-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-opus-5-5
+[model."vertex/claude-opus-5-5"]
+display_name = "Claude Opus 5.5"
+
 [model."vertex/claude-opus-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -952,7 +1174,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: anthropic/claude-sonnet-5-5
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-sonnet-5-5
+[model."vertex/claude-sonnet-5-5"]
+display_name = "Claude Sonnet 5.5"
+
 [model."vertex/claude-sonnet-5-5".capabilities]
 schema_version = 6
 max_context_tokens = 1000000
@@ -974,7 +1199,10 @@ max_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
-# models.dev cca43975 read 2026-11-19: xai/grok-4.7
+# models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: xai/grok-4.7
+[model."xai-oauth/grok-4.7"]
+display_name = "Grok 4.7"
+
 [model."xai-oauth/grok-4.7".capabilities]
 schema_version = 6
 max_context_tokens = 500000
@@ -984,10 +1212,13 @@ reasoning_carryover = "same_provider_only"
 reasoning_state_dialect = "xai-responses"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh"] }
 cancel = "cooperative"
-cache = "none"
+cache = "short"
 transport = "sse"
 
 # https://developers.openai.com/api/docs/models/chat-latest read 2026-10-15: openai/chat-latest
+[model."openai/chat-latest"]
+display_name = "Chat Latest"
+
 [model."openai/chat-latest".capabilities]
 schema_version = 6
 max_context_tokens = 400000

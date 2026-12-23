@@ -54,20 +54,21 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 if check == GoalCheck::Wait {
                     return Ok(None);
                 }
-                let tokens_reached = matches!(check, GoalCheck::CheckTokens { .. })
-                    && tokens_reached(self.config.token_ceiling, &self.budget_usage()?);
-                if let Some(reason) = check.stop_reason(tokens_reached) {
-                    if goal.check_stop.as_ref() != Some(&reason) {
-                        self.journal.append_goal_event(
-                            turn,
-                            None,
-                            goal.id,
-                            EventKind::GoalCheckStopped {
-                                id: goal.id,
-                                reason,
-                            },
-                        )?;
-                    }
+                if let Some(reason) = goal.released_wait.clone()
+                    && should_restore_wait(&state, turn)
+                    && self.journal.append_goal_event(
+                        turn,
+                        None,
+                        goal.id,
+                        EventKind::GoalTransitioned {
+                            id: goal.id,
+                            transition: crate::goal::GoalTransition::Waiting { reason },
+                        },
+                    )?
+                {
+                    return Ok(None);
+                }
+                if self.record_goal_stop(turn, goal, check)? {
                     return Ok(None);
                 }
                 return Ok(Some(TurnContinuation::Goal {
@@ -89,6 +90,31 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             .or_else(|| owned_evidence.then_some(TurnContinuation::OwnedEvidence)))
     }
 
+    pub(super) fn record_goal_stop(
+        &self,
+        turn: TurnId,
+        goal: &crate::goal::GoalRecord,
+        check: GoalCheck,
+    ) -> Result<bool, StoreError> {
+        let tokens_reached = matches!(check, GoalCheck::CheckTokens { .. })
+            && tokens_reached(self.config.token_ceiling, &self.budget_usage()?);
+        let Some(reason) = check.stop_reason(tokens_reached) else {
+            return Ok(false);
+        };
+        if goal.check_stop.as_ref() != Some(&reason) {
+            self.journal.append_goal_event(
+                turn,
+                None,
+                goal.id,
+                EventKind::GoalCheckStopped {
+                    id: goal.id,
+                    reason,
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn run_model_goal(
         &mut self,
         turn: TurnId,
@@ -97,6 +123,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         let result = self.journal.model_goal(
             turn,
             request,
+            self.goal_continuation_budget,
             &self.goal_ceilings,
             self.tools.evidence_store(),
         )?;
@@ -115,4 +142,22 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             }),
         })
     }
+}
+
+/// Input admits its own turn, not an idle continuation of a dependency wait.
+/// Actual evidence clears the remembered wait; independent work is checked by
+/// append_goal_event before the wait can be restored.
+fn should_restore_wait(state: &crate::state::SessionState, turn: TurnId) -> bool {
+    use crate::state::ItemKind;
+    let mut continuation = false;
+    let mut tool_call = false;
+    for item in state.items.values().filter(|item| item.turn == turn) {
+        match item.kind {
+            ItemKind::ToolCall => tool_call = true,
+            ItemKind::GoalContinuation => continuation = true,
+            ItemKind::UserPrompt => return true,
+            _ => {}
+        }
+    }
+    continuation && !tool_call
 }

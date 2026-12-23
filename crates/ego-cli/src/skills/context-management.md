@@ -1,7 +1,7 @@
 # Manage context at a safe boundary
 
 Use the context tool only when it is present in your tool catalogue. A host
-without a durable successor owner does not offer it.
+without a durable compacted conversation owner does not offer it.
 
 Prefer compact after a finished sub-task, high measured context usage, or a
 large topic change that still needs prior decisions and evidence. It asks the

@@ -194,11 +194,11 @@ account; this does not transfer private history from an unbound session.
 
 ### Account status and quota
 
-`ego auth status --json` prints which credentials are present, without secrets,
-labels or expiry:
+`ego auth status --json` prints credential presence, stable account numbers and
+local quota reasons, without secrets, labels or expiry timestamps:
 
 ```json
-{"v":1,"credentials":[{"provider":"anthropic","connection":"account_a","present":true},{"connection":"orphan_a","present":true}]}
+{"v":1,"credentials":[{"provider":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired"},{"provider":"openai-codex","connection":"account_b","present":true,"account":2,"quota_reason":null},{"connection":"orphan_a","present":true,"account":null,"quota_reason":"no_quota_source"}]}
 ```
 
 Every record identifies a named `connection`. For configured accounts, `provider`
@@ -210,6 +210,30 @@ Presence means only that the local source exists: a nonblank declared environmen
 variable for an environment-backed key account, a saved API key for a stored-key
 account, or a stored entry for an OAuth account. It does not check validity,
 expiry or entitlement and contacts no provider.
+
+`account` is the provider-local number shown by the human status command, not
+the row index. It stays the same when names or filters change. Status assigns
+missing numbers through the existing account configuration. Orphan records have
+`account: null` because they have no configured provider identity.
+
+`quota_reason` describes a known local reason that subscription quota cannot be
+read. The values, in precedence order, are:
+
+- `api_key`: the account uses an API key, not subscription OAuth quota. This
+  includes declared environment sources, even when the key is absent.
+- `no_quota_source`: the provider has no supported subscription quota endpoint,
+  the OAuth credential is scope-bound, or the orphan has no provider metadata.
+  This takes priority over expiry: renewing an unsupported account does not
+  make subscription quota available.
+- `credential_expired`: the stored OAuth access token for a supported quota
+  source has expired. Status does not refresh it, even when a refresh token is
+  present.
+
+A `null` reason means no local exclusion is known. It does not prove that quota
+is available or that authentication will succeed. Check `present` separately
+for a missing or wrong-kind credential. These fields use only local state; they
+add no network request or credential store. The existing `v`, `provider`,
+`connection` and `present` fields retain their meaning.
 
 `ego auth usage [PROVIDER] [--json]` reads the remaining subscription quota of
 stored OAuth credentials from the provider's usage endpoint, without generating
@@ -527,6 +551,30 @@ exact-loopback `openai-compatible` instance may omit the reference. Select
 `chat-max-tokens` only for a deployment that accepts its bounded nonreasoning
 contract. A loopback proxy can forward to a paid provider, so declare unmetered
 use only when the deployment actually has no per-use charge.
+
+### Live verification boundary (2026-12-11)
+
+The named local deployment receipts prove LM Studio, vLLM, llama.cpp and the
+local LiteLLM proxy only. They are not interchangeable with hosted gateways or
+native vendor APIs. The remaining scope uses OpenRouter with an exact model,
+`provider.order` and `allow_fallbacks=false`; a successful routed receipt must
+record the served provider, authentication, request, stream and usage/metering.
+It does not prove a native vendor dialect or subscription route.
+
+| Row | Live verification status | Reason / boundary |
+| --- | --- | --- |
+| LM Studio, vLLM, llama.cpp | Verified on distinct named local deployments | Exact models, auth where available, streams and local metering in the deployment receipts |
+| LiteLLM | Verified on a named local proxy deployment | Does not establish another operator's proxy or hosted gateway |
+| Perplexity Responses native API | **Not verified live** | No native account available for this verification; no call made; external function tools remain unverified |
+| Hugging Face Inference | **Not verified live** | No native account available for this verification; no call made |
+| Vercel AI Gateway | **Not verified live** | No native gateway account available for this verification; no call made |
+| Cloudflare AI Gateway | **Not verified live** | No native gateway account available for this verification; no call made |
+| Mistral, Together AI, Fireworks, MiniMax, Alibaba/Qwen through OpenRouter | Verified live through OpenRouter (2026-12-20) | One exact model per upstream, pinned with `provider.order` and `allow_fallbacks=false`; served provider, stream, usage and metered cost recorded. Routed evidence only, not the native vendor API |
+| DeepSeek, Groq, Cerebras, Z.ai/GLM, Moonshot/Kimi through OpenRouter | **Not verified live** | The pinned request was refused with HTTP 404 by the key owner's OpenRouter allowed-providers setting; no generation |
+
+The maintainer keeps the deployment receipts, the remaining-row scope and the
+pinned OpenRouter receipts with the project records. No routed or unverified
+row is promoted to native API support.
 
 ### Provider-specific exclusions
 

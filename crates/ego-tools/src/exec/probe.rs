@@ -1117,15 +1117,21 @@ async fn measure(
 
 const FIXTURE_OWNER: &str = ".ego-probe-owner";
 fn fixture_marker(path: &Path) -> Option<String> {
+    // A PID is meaningful only in its namespace. Do not treat an owner in
+    // another Linux PID namespace as absent when it shares this workspace.
+    #[cfg(target_os = "linux")]
+    let namespace = std::os::unix::fs::MetadataExt::ino(&fs::metadata("/proc/self/ns/pid").ok()?);
+    #[cfg(target_os = "macos")]
+    let namespace = 0;
     Some(format!(
-        "ego-exec-probe-owner-v1\n{}\n",
+        "ego-exec-probe-owner-v2\n{namespace}\n{}\n",
         path.file_name()?.to_str()?
     ))
 }
 
-/// A released kernel lock proves the fixture has no active owner, without
-/// guessing from a PID that may have been reused. Unmarked legacy directories
-/// remain untouched: their prefix alone does not establish ownership.
+/// A released lock or an absent recorded owner proves the fixture is stale.
+/// Forked children can retain the lock until exec, even after the owner dies.
+/// Unmarked legacy directories remain untouched: their prefix alone is not proof.
 fn sweep_stale_fixtures(workspace: &CanonPath) -> std::io::Result<()> {
     let entries = match fs::read_dir(workspace.as_path()) {
         Ok(entries) => entries,
@@ -1156,31 +1162,50 @@ fn sweep_stale_fixtures(workspace: &CanonPath) -> std::io::Result<()> {
         };
         let owner_path = path.join(FIXTURE_OWNER);
         // Do not follow marker symlinks or block opening an unrelated FIFO.
-        let Ok(file) = fs::OpenOptions::new()
+        let Ok(mut file) = fs::OpenOptions::new()
             .read(true)
             .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
             .open(&owner_path)
         else {
             continue;
         };
-        let Ok(mut owner) = Flock::lock(file, FlockArg::LockExclusiveNonblock) else {
-            continue;
-        };
-        let Ok(metadata) = owner.metadata() else {
+        let Ok(metadata) = file.metadata() else {
             continue;
         };
         if !metadata.is_file() {
             continue;
         }
-        let mut marker = Vec::new();
-        if (&mut *owner)
-            .take((expected_marker.len() + 1) as u64)
-            .read_to_end(&mut marker)
+        let mut marker = String::new();
+        // A positive i32 PID has at most ten digits, followed by a newline.
+        // Read one extra byte so oversized or appended records are rejected.
+        if (&mut file)
+            .take((expected_marker.len() + 12) as u64)
+            .read_to_string(&mut marker)
             .is_err()
-            || marker != expected_marker.as_bytes()
         {
             continue;
         }
+        let Some(pid) = marker
+            .strip_prefix(&expected_marker)
+            .and_then(|pid| pid.strip_suffix('\n'))
+            .and_then(|pid| pid.parse::<i32>().ok())
+            .filter(|pid| *pid > 0 && marker == format!("{expected_marker}{pid}\n"))
+        else {
+            continue;
+        };
+        let _owner = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(owner) => Some(owner),
+            Err(_) => {
+                // Only ESRCH proves absence. EPERM and reused PIDs preserve
+                // the fixture until its lock is released or its owner is absent.
+                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                    != Err(nix::errno::Errno::ESRCH)
+                {
+                    continue;
+                }
+                None
+            }
+        };
         match fs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1206,7 +1231,7 @@ fn publish_owner(directory: &Path) -> Option<Flock<fs::File>> {
         .ok()?;
     let mut owner = Flock::lock(file, FlockArg::LockExclusiveNonblock).ok()?;
     owner
-        .write_all(fixture_marker(directory)?.as_bytes())
+        .write_all(format!("{}{}\n", fixture_marker(directory)?, std::process::id()).as_bytes())
         .ok()?;
     fs::rename(&pending, directory.join(FIXTURE_OWNER)).ok()?;
     Some(owner)

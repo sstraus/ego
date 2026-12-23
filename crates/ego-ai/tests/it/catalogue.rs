@@ -201,6 +201,7 @@ fn a_supplied_hosted_model_resolves_to_exactly_what_was_supplied() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: tabulated(),
@@ -237,6 +238,7 @@ fn a_hosted_row_with_capabilities_and_no_rates_resolves() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: tabulated(),
@@ -267,6 +269,7 @@ fn a_hosted_model_is_not_quietly_free() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: tabulated(),
@@ -696,6 +699,7 @@ fn a_subscription_hosted_row_resolves_to_the_subscription_that_was_supplied() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: subscription("acme/pro-plan/2026-08"),
@@ -722,6 +726,7 @@ fn a_built_in_subscription_row_cannot_be_repriced_as_currency() {
     let catalogue = Catalogue::new([ProviderRow::xai_oauth_default()]).with_hosted(
         "xai-oauth/grok-code-fast-1",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: tabulated(),
@@ -790,6 +795,7 @@ fn a_provider_reported_row_still_carries_the_table_that_bounds_it() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: metering.clone(),
@@ -815,6 +821,7 @@ fn a_provider_reported_row_with_no_rates_is_not_an_error() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: ego_ai::catalogue::provider_reported(&decoder),
@@ -857,6 +864,7 @@ fn a_hosted_slug_resolves_from_the_table_and_asks_nothing() {
     let catalogue = Catalogue::new([hosted_row()]).with_hosted(
         "anthropic/claude-opus-5",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: tabulated(),
@@ -966,6 +974,7 @@ fn a_row_called_ollama_that_names_the_supplied_resolver_asks_nothing() {
     let catalogue = Catalogue::new([supplied_locally]).with_hosted(
         "ollama/gemma4:e4b-mlx",
         HostedModel {
+            display_name: None,
             authority: SuppliedAuthority::System,
             capabilities: hosted_caps(),
             metering: unmetered(),

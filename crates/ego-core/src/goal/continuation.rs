@@ -43,6 +43,24 @@ fn configured_allowance(goal: &GoalRecord, configured: Option<u32>) -> u32 {
     }
 }
 
+/// A parked goal promises that dependency evidence can resume automatic work.
+/// Check the same effective allowance used by continuation admission, before idle
+/// has necessarily persisted the configured limit.
+pub(crate) fn wait_refusal(
+    goal: &GoalRecord,
+    configured: Option<u32>,
+) -> Option<super::GoalRefusal> {
+    let used = goal.continuation_turns;
+    let allowed = configured_allowance(goal, configured);
+    if goal.check_stop.is_some() {
+        Some(super::GoalRefusal::AutomaticContinuationStopped { used, allowed })
+    } else if used >= allowed {
+        Some(super::GoalRefusal::AutomaticContinuationExhausted { used, allowed })
+    } else {
+        None
+    }
+}
+
 pub(crate) fn automatic_work_stopped(
     paused: bool,
     goal: Option<&GoalRecord>,
@@ -107,6 +125,7 @@ mod tests {
             continuation_budget: Some(3),
             check_stop: None,
             waiting_on: waiting.then(|| "child result".into()),
+            released_wait: None,
             blocker_reason: None,
             blocker_observations: 0,
             achieved_by: None,

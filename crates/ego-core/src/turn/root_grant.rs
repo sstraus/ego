@@ -13,6 +13,9 @@ pub struct RootGrantRequest {
     pub operation: OpName,
     pub path: CanonPath,
     pub access: RootAccess,
+    /// The read-only root refusal, naming the governing root and its provenance.
+    /// `None` for every other question.
+    pub reason: Option<crate::permit::PolicyDenied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +180,7 @@ mod tests {
 
     fn request() -> RootGrantRequest {
         RootGrantRequest {
+            reason: None,
             continuation: Some(TurnId::new()),
             tool: "read".into(),
             operation: OpName::Read,

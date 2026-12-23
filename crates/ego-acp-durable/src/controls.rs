@@ -42,7 +42,10 @@ pub fn options(state: &SessionControlState) -> Vec<v1::SessionConfigOption> {
             v1::SessionConfigOptionCategory::Model,
             &state.model,
             true,
-            |model: &ModelRef| (model.0.clone(), model.0.clone()),
+            |model: &ModelRef| {
+                let label = state.model_labels.get(&model.0).unwrap_or(&model.0);
+                (model.0.clone(), label.clone())
+            },
         ),
         select(
             EFFORT,

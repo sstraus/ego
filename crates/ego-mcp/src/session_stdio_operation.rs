@@ -34,6 +34,7 @@ async fn invoke(
     }
     let request = operation_request(
         &envelope,
+        call.ops(),
         io.tool_call_correlation_id(),
         io.tool_call_item_id(),
     )?;
@@ -70,7 +71,8 @@ async fn invoke(
     let client = lease.client.as_mut().expect("authorized client");
     client.set_identity_retry(Arc::clone(&factory.identity_retry));
     let cancellation = client.cancellation();
-    let mut request = Box::pin(request.invoke(client, None));
+    let continuations = hook_scope.is_none().then(|| factory.continuations.as_ref());
+    let mut request = Box::pin(request.invoke(client, None, continuations));
     let outcome = loop {
         if io.is_cancelled()
             || session.is_closed()
@@ -101,11 +103,15 @@ async fn invoke(
             Ok((outcome, envelope))
         }
         Err(error)
-            if error.failure() == McpFailure::Authority
-                && error.delivery() == Some(DeliveryCertainty::DefinitelyUnsent) =>
+            if matches!(
+                error.failure(),
+                McpFailure::Authority | McpFailure::InvalidValue
+            ) && error.delivery() == Some(DeliveryCertainty::DefinitelyUnsent) =>
         {
-            // A consumer-side retry refusal sent no bytes. Keep the healthy
-            // registered channel; tearing it down would discard identity state.
+            // A consumer-side retry refusal sent no bytes, and a refused
+            // collapsed dispatch followed a completed schema lookup. Keep the
+            // healthy registered channel; tearing it down would discard
+            // identity state.
             lease.complete();
             Err(error)
         }

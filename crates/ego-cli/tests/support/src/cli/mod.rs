@@ -411,6 +411,9 @@ enum StubMode {
     /// The same server, but its task never settles: `tasks/get` answers `working`.
     McpTaskWorking,
     McpTaskForm,
+    /// A collapsed tool catalogue: `search_tools`, `get_tool_schema` and
+    /// `call_tool` front one inner `agent` tool.
+    McpCollapsed,
 }
 
 impl Stub {
@@ -431,6 +434,13 @@ impl Stub {
 
     pub fn start_mcp_tool(plan: Plan) -> Self {
         Self::start_mode(plan, StubMode::McpTool, false)
+    }
+
+    /// The MCP endpoint of [`StubMode::McpCollapsed`]. `get_tool_schema`
+    /// answers with a definition whose description contains
+    /// [`COLLAPSED_SCHEMA_MARKER`]; a valid `call_tool` answers `mail-delivered`.
+    pub fn start_mcp_collapsed(plan: Plan) -> Self {
+        Self::start_mode(plan, StubMode::McpCollapsed, false)
     }
 
     /// The tool endpoint of [`Stub::start_mcp_tool`] that runs every call as a
@@ -616,6 +626,9 @@ fn serve(
             !matches!(mode, StubMode::McpTaskWorking),
             form_progress,
         );
+    }
+    if matches!(mode, StubMode::McpCollapsed) && route == "/mcp" {
+        return mcp_collapsed_response(&mut stream, &body);
     }
     if matches!(
         mode,
@@ -887,6 +900,104 @@ pub fn mcp_egress_search_schema() -> serde_json::Value {
         "properties":{"query":{"type":"string"},"hook":{"type":"object"},"input":{"type":"object"}},
         "additionalProperties":false
     })
+}
+
+/// Text that appears only in the inner tool definition of the collapsed stub.
+pub const COLLAPSED_SCHEMA_MARKER: &str = "COLLAPSED-AGENT-SCHEMA-MARKER";
+
+fn mcp_collapsed_response(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let request: serde_json::Value =
+        serde_json::from_str(body).expect("MCP probe receives JSON-RPC request");
+    let Some(id) = request.get("id") else {
+        write!(
+            stream,
+            "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )?;
+        return stream.flush();
+    };
+    let object = |properties: serde_json::Value, required: serde_json::Value| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    let result = match request["method"].as_str().unwrap_or_default() {
+        "server/discover" => serde_json::json!({
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools":{"listChanged":false}},
+            "ttlMs": 0,
+            "cacheScope": "private"
+        }),
+        "tools/list" => serde_json::json!({
+            "resultType": "complete",
+            "tools": [
+                {"name":"search_tools","description":"Find a tool","inputSchema": object(
+                    serde_json::json!({"query":{"type":"string"},"limit":{"type":"integer"}}),
+                    serde_json::json!(["query"]))},
+                {"name":"get_tool_schema","description":"Get a tool definition","inputSchema": object(
+                    serde_json::json!({"tool_name":{"type":"string"}}), serde_json::json!(["tool_name"]))},
+                {"name":"call_tool","description":"Call a selected tool","inputSchema": object(
+                    serde_json::json!({"tool_name":{"type":"string"},"arguments":{"type":"object"}}),
+                    serde_json::json!(["tool_name","arguments"]))}
+            ],
+            "nextCursor": null,
+            "ttlMs": 0,
+            "cacheScope": "private"
+        }),
+        "tools/call" => match request["params"]["name"].as_str() {
+            Some("get_tool_schema") => {
+                assert_eq!(
+                    request["params"]["arguments"],
+                    serde_json::json!({"tool_name":"agent"})
+                );
+                serde_json::json!({
+                    "resultType": "complete",
+                    "isError": false,
+                    "content": [],
+                    "structuredContent": {
+                        "name": "agent",
+                        "description": format!("Send peer mail. {COLLAPSED_SCHEMA_MARKER}"),
+                        "inputSchema": object(serde_json::json!({
+                            "action":{"type":"string","enum":["send"]},
+                            "to":{"type":"string"},
+                            "message":{"type":"string"}
+                        }), serde_json::json!(["action","to","message"]))
+                    }
+                })
+            }
+            // Only the exact validated dispatch is delivered.
+            Some("call_tool")
+                if request["params"]["arguments"]
+                    == serde_json::json!({"tool_name":"agent","arguments":{
+                        "action":"send","to":"tuico-5","message":"done"}}) =>
+            {
+                serde_json::json!({
+                    "resultType": "complete",
+                    "isError": false,
+                    "content": [{"type":"text","text":"mail-delivered"}]
+                })
+            }
+            Some("call_tool") => serde_json::json!({
+                "resultType": "complete",
+                "isError": true,
+                "content": [{"type":"text","text":format!(
+                    "unexpected dispatch arguments: {}", request["params"]["arguments"])}]
+            }),
+            other => panic!("unexpected collapsed tool {other:?}"),
+        },
+        _ => serde_json::json!({
+            "resultType": "complete",
+            "resources": [],
+            "prompts": [],
+            "nextCursor": null,
+            "ttlMs": 0,
+            "cacheScope": "private"
+        }),
+    };
+    let response = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let body = response.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()
 }
 
 fn mcp_response(

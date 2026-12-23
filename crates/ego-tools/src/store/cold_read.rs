@@ -68,6 +68,28 @@ pub(crate) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     Ok(None)
 }
 
+/// Stream the plain file or its compressed sibling without decoding its tail.
+pub(crate) fn stream(path: &Path) -> io::Result<Option<Box<dyn Read>>> {
+    match fs::File::open(path) {
+        Ok(file) => return Ok(Some(Box::new(file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if is_compressible(path) {
+        match fs::File::open(packed_path(path)) {
+            Ok(file) => return Ok(Some(Box::new(zstd::stream::read::Decoder::new(file)?))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // A restore may publish the plain file between the two lookups.
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(Box::new(file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Readable and seekable, whichever form the file has.
 pub(crate) trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}

@@ -125,21 +125,30 @@ fn busy_compact_names_automatic_compaction_in_a_real_pty() {
         String::from_utf8_lossy(bytes)
             .split("\x1b]7770;agent-event=")
             .skip(1)
-            .map(|part| {
+            .filter_map(|part| part.split_once("\x1b\\").map(|(frame, _)| frame))
+            .map(|frame| {
                 serde_json::from_slice::<serde_json::Value>(
                     &base64::engine::general_purpose::STANDARD
-                        .decode(part.split("\x1b\\").next().unwrap())
+                        .decode(frame)
                         .unwrap(),
                 )
                 .unwrap()
             })
             .collect::<Vec<_>>()
     };
-    assert!(
-        frames(&output)
-            .iter()
-            .any(|frame| frame["event"] == "compaction_start"),
-        "producer never announced the in-flight compaction"
+    // Status rows and native metadata are delivered independently. Observe a
+    // complete OSC frame instead of treating the row repaint as a barrier.
+    until_observed(
+        &reader,
+        &mut output,
+        start,
+        PROGRESS_DEADLINE,
+        |bytes| {
+            frames(bytes)
+                .iter()
+                .any(|frame| frame["event"] == "compaction_start")
+        },
+        || "producer never announced the in-flight compaction".to_owned(),
     );
     assert!(
         !frames(&output)
@@ -185,7 +194,8 @@ fn busy_compact_names_automatic_compaction_in_a_real_pty() {
         "compaction activity leaked into the idle successor: {}",
         terminal.screen().contents()
     );
-    input.write_all(b"/quit\r").unwrap();
+    // The refused /compact remains editable in the same session. Clear it before quitting.
+    input.write_all(b"\x15/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
     assert!(

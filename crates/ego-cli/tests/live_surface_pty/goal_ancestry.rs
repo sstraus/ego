@@ -114,20 +114,11 @@ fn goal_continuations_compact_without_cross_session_parent() {
             .run();
         assert_eq!(listed.code, Some(0), "{}", listed.stderr);
         let listing = listed.report();
-        let successors: Vec<_> = listing["sessions"]
-            .as_array()
-            .expect("saved sessions")
-            .iter()
-            .filter(|row| row["id"] != support::FIXTURE_SESSION_ID)
-            .collect();
-        assert_eq!(successors.len(), 1, "expected one successor: {listing}");
-        let successor = successors[0];
-        assert_eq!(successor["lineage"]["kind"], "compaction", "{listing}");
-        assert_eq!(
-            successor["lineage"]["source"],
-            support::FIXTURE_SESSION_ID,
-            "{listing}"
-        );
+        let sessions = listing["sessions"].as_array().expect("saved sessions");
+        assert_eq!(sessions.len(), 1, "expected one durable owner: {listing}");
+        let successor = &sessions[0];
+        assert_eq!(successor["id"], support::FIXTURE_SESSION_ID, "{listing}");
+        assert!(successor["lineage"].is_null(), "{listing}");
         let target = successor["id"]
             .as_str()
             .expect("compaction successor ID")
@@ -150,12 +141,8 @@ fn goal_continuations_compact_without_cross_session_parent() {
             }
             serde_json::from_value::<ego_core::event::id::EventId>(event["env"]["id"].clone())
                 .expect("valid semantic event ID");
-            if event["kind"]["kind"] == "CompactionSeeded" {
-                assert_eq!(
-                    event["kind"]["source"],
-                    support::FIXTURE_SESSION_ID,
-                    "wrong compaction source: {event}"
-                );
+            if event["kind"]["kind"] == "ContextCompacted" {
+                assert!(event["kind"]["source_seq"].is_u64(), "{event}");
                 seeds += 1;
             }
             let parent = &event["env"]["parent"];

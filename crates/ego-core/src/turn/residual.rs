@@ -69,6 +69,7 @@ impl ResidualServer<'_, '_> {
                             }
                         };
                         let root_request = RootGrantRequest {
+                            reason: None,
                             continuation: None,
                             tool: "exec".into(),
                             operation: op,

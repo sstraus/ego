@@ -157,6 +157,7 @@ fn api_key_profiles_resolve_explicit_facts_and_dispatch_exact_guarded_routes() {
             let catalogue = catalogue.with_hosted(
                 &slug.to_string(),
                 HostedModel {
+                    display_name: None,
                     authority: SuppliedAuthority::System,
                     capabilities: caps.clone(),
                     metering: tabulated(),

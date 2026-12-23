@@ -27,8 +27,8 @@ pub(crate) const QUEUED_CONTINUATION_RECEIPT: &str = "Queued message continues t
 pub(crate) use seat::effective_statusline_template;
 pub(crate) use seat::{BackgroundActivity, BackgroundTaskSurface, Confirmation};
 pub use seat::{
-    DraftStash, EditPhase, IdleWrap, Seat, StatusSetup, SurfaceEditMode, SurfaceOutput,
-    SurfacePhase,
+    DraftStash, EditPhase, IdleWrap, Seat, ShellReceipt, StatusSetup, SurfaceEditMode,
+    SurfaceOutput, SurfacePhase,
 };
 pub(crate) use seat::{
     render_action_help, render_action_help_details, render_key_hints, render_startup_key_hints,
@@ -81,6 +81,8 @@ pub enum HostCommand {
     Config(String),
     /// A shell command submitted by the native editor, never by model text.
     Shell(String),
+    /// A receipt from execution already completed by the native terminal owner.
+    ShellCompleted(ShellReceipt),
     Setup(String),
     Tasks(String),
     /// A question answered beside the running turn; never part of the history.

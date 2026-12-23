@@ -19,7 +19,6 @@
 
 use super::*;
 use agent_client_protocol_schema::v2;
-use ego_core::event::domain::ExitReason;
 use ego_core::permit::{HumanApprover, PermissionDecision, PermissionRequest};
 use ego_core::public::{ItemKind, PublicEvent};
 use tokio::sync::watch;
@@ -198,7 +197,7 @@ impl V2Ack {
 pub(crate) struct V2Reply {
     ack: Arc<V2Ack>,
     connection: ConnectionTo<Client>,
-    exit: Arc<Mutex<Option<ExitReason>>>,
+    exit: Arc<Mutex<crate::project::TurnExit>>,
     /// The command an unkeyed prompt names: fresh, so it never replays.
     fresh: String,
     ticket: super::sessions::QueuedV2Prompt,
@@ -373,7 +372,11 @@ impl V2Reply {
         message: &str,
     ) -> Result<(), Error> {
         self.ack.inserted(fallback)?;
-        let exit = *self.exit.lock().expect("v2 exit reason lock poisoned");
+        let exit = self
+            .exit
+            .lock()
+            .expect("v2 exit reason lock poisoned")
+            .clone();
         self.turns().live(self.session(), V2Live::end_turn);
         if matches!(snapshot.settlement(), Some(RunSettlement::Paused)) {
             send_update(
@@ -403,7 +406,7 @@ pub(crate) fn bind_v2(
     connection: &ConnectionTo<Client>,
     session: &v1::SessionId,
     turns: &V2Turns,
-    exit: &Arc<Mutex<Option<ExitReason>>>,
+    exit: &Arc<Mutex<crate::project::TurnExit>>,
     root: &RunRoot,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
     ack: Option<Arc<V2Ack>>,
@@ -511,7 +514,7 @@ struct V2SinkFactory {
     connection: ConnectionTo<Client>,
     session: v1::SessionId,
     turns: V2Turns,
-    exit: Arc<Mutex<Option<ExitReason>>>,
+    exit: Arc<Mutex<crate::project::TurnExit>>,
     ack: Option<Arc<V2Ack>>,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
     lifecycle: Option<Arc<dyn LifecycleOperations>>,
@@ -548,7 +551,7 @@ struct V2Sink {
     connection: ConnectionTo<Client>,
     session: v1::SessionId,
     turns: V2Turns,
-    exit: Arc<Mutex<Option<ExitReason>>>,
+    exit: Arc<Mutex<crate::project::TurnExit>>,
     ack: Option<Arc<V2Ack>>,
     caps: ModelCapabilities,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
@@ -622,10 +625,11 @@ impl EventSink for V2Sink {
                     tracing::warn!(%error, "a v2 prompt's messageId could not be delivered");
                 }
             }
-            PublicEvent::TurnCompleted { exit_reason, .. } => {
-                *self.exit.lock().expect("v2 exit reason lock poisoned") = Some(*exit_reason);
-            }
-            _ => {}
+            _ => self
+                .exit
+                .lock()
+                .expect("v2 exit reason lock poisoned")
+                .observe(event),
         }
         let images = self.prompt_images(event, state);
         let projected = self.turns.live(&self.session, |live| {

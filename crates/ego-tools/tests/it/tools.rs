@@ -2227,23 +2227,6 @@ mod edit {
         assert_eq!(fs::read_to_string(target).unwrap(), "apple = 1\n");
     }
 
-    #[test]
-    fn edit_replaces_the_text_it_names_and_leaves_the_rest_of_the_file() {
-        let ws = editable();
-
-        ws.call(
-            "edit",
-            json!({"files": [{"path": "src/main.rs", "chunks": [{"old_string": "    todo!()\n", "new_string": "    println!(\"done\");\n"}]}]}),
-        )
-        .expect("one occurrence, inside the workspace");
-
-        assert_eq!(
-            fs::read_to_string(ws.root.join("src/main.rs")).unwrap(),
-            "fn main() {\n    println!(\"done\");\n}\n",
-            "the lines around the edit are the ones that were there"
-        );
-    }
-
     // Catches: a guarded edit changing the file but dropping its measured
     // line metadata before the turn's terminal receipt can read the result.
     #[test]

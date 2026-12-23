@@ -1110,6 +1110,7 @@ fn catalogue_entry(
 ) -> ModelCatalogueEntry {
     ModelCatalogueEntry {
         purpose: None,
+        display_name: fact.display_name.clone(),
         slug: fact.slug.clone(),
         capabilities: fact.capabilities.clone(),
         metering: fact.metering,
@@ -1804,6 +1805,7 @@ mod agent_catalogue_tests {
         ]);
         let snapshot = ModelCatalogueSnapshot::from_entries_and_sources(
             vec![ModelCatalogueEntry {
+                display_name: None,
                 purpose: None,
                 slug: ModelSlug::parse("openai/admitted-fixture").unwrap(),
                 capabilities: ego_core::generator::capabilities::ModelCapabilities {
