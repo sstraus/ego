@@ -789,8 +789,8 @@ impl fmt::Display for PolicyDenied {
                 }
                 Ok(())
             }
-            PolicyDenied::Refused { tool, op, path, .. } => {
-                write!(f, "{tool} may not {op} {path}: permission was refused")
+            PolicyDenied::Refused { op, path, .. } => {
+                write!(f, "Permission to {op} {path} was refused.")
             }
             PolicyDenied::DeniedSubject {
                 tool,
@@ -812,9 +812,31 @@ impl fmt::Display for PolicyDenied {
                 f,
                 "{tool} may not {op} {subject}: {mode} mode forbids every operation that changes anything"
             ),
-            PolicyDenied::RefusedSubject {
-                tool, op, subject, ..
-            } => write!(f, "{tool} may not {op} {subject}: permission was refused"),
+            PolicyDenied::RefusedSubject { op, subject, .. } => {
+                f.write_str("Permission to ")?;
+                match subject {
+                    Subject::Path(path) => write!(f, "{op} {path}")?,
+                    Subject::Process(spec) => write!(f, "run {}", spec.display_command())?,
+                    Subject::Network(target) => {
+                        let action = if *op == OpName::SecretEgress {
+                            "send secrets to"
+                        } else {
+                            "connect to"
+                        };
+                        write!(f, "{action} {target}")?;
+                    }
+                    Subject::Foreign { tool, .. } => write!(f, "use {tool}")?,
+                    Subject::Evidence(_) => write!(f, "read {subject}")?,
+                    Subject::SessionProcess { id, action } => {
+                        let action = match action {
+                            SessionProcessAction::Inspect => "inspect",
+                            SessionProcessAction::Cancel => "cancel",
+                        };
+                        write!(f, "{action} session process {id}")?;
+                    }
+                }
+                f.write_str(" was refused.")
+            }
             PolicyDenied::EvidenceMustStandAlone { tool } => write!(
                 f,
                 "{tool} may not combine session evidence with another operation"
@@ -1392,6 +1414,7 @@ pub struct PolicyEngine {
     /// with no profile roots, which keeps the single-boundary behaviour.
     roots: Vec<ProfileRoot>,
     root_ceilings: super::RootCeilings,
+    write_scope: Option<super::WriteScope>,
     read_perimeter: super::ReadPerimeter,
     mode: Mode,
     /// Both lists intact, matched per call. `resolve` no longer subtracts one
@@ -1435,6 +1458,7 @@ impl PolicyEngine {
             workspace,
             roots: Vec::new(),
             root_ceilings: super::RootCeilings::default(),
+            write_scope: None,
             read_perimeter: super::ReadPerimeter::default(),
             mode,
             allow: permissions.allow,
@@ -1466,6 +1490,11 @@ impl PolicyEngine {
     }
 
     /// Pin the canonical administrator bounds, independently of approval mode.
+    pub fn with_write_scope(mut self, scope: Option<super::WriteScope>) -> Self {
+        self.write_scope = scope;
+        self
+    }
+
     pub fn with_root_ceilings(self, root_ceilings: super::RootCeilings) -> Self {
         Self {
             root_ceilings,
@@ -1639,7 +1668,12 @@ impl PolicyEngine {
             if self.mode == Mode::Plan {
                 return Some("mode floor");
             }
-            if !self.root_ceilings.allows_write(path, &self.workspace) {
+            if !self.root_ceilings.allows_write(path, &self.workspace)
+                || self
+                    .write_scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.allows(path))
+            {
                 return Some("root ceiling");
             }
             if self.read_perimeter.read_only() {
@@ -2251,7 +2285,11 @@ impl PolicyEngine {
             && !matches!(op, Op::Spawn { .. })
         {
             if matches!(op, Op::Write { .. })
-                && !self.root_ceilings.allows_write(path, &self.workspace)
+                && (!self.root_ceilings.allows_write(path, &self.workspace)
+                    || self
+                        .write_scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.allows(path)))
             {
                 return Err(Box::new(PolicyDenied::HardFloor {
                     class: "root ceiling",
@@ -2689,6 +2727,134 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // Catches: human refusals expose internal operation tags/digests or omit a verb.
+    #[test]
+    fn human_refusals_are_plain_sentences_and_keep_invocation_digests_diagnostic() {
+        let path = CanonPath::new(std::path::PathBuf::from("/workspace/file"));
+        for (op, expected) in [
+            (
+                OpName::Read,
+                "Permission to read /workspace/file was refused.",
+            ),
+            (
+                OpName::List,
+                "Permission to list /workspace/file was refused.",
+            ),
+            (
+                OpName::Search,
+                "Permission to search /workspace/file was refused.",
+            ),
+            (
+                OpName::Write,
+                "Permission to write /workspace/file was refused.",
+            ),
+        ] {
+            let denial = PolicyDenied::Refused {
+                tool: "file".into(),
+                op,
+                path: path.clone(),
+                by: Authority::Party,
+            };
+            assert_eq!(denial.to_string(), expected);
+        }
+        let digest = InvocationDigest::from_bytes(b"invocation");
+        let foreign = PolicyDenied::RefusedSubject {
+            tool: "call_tool".into(),
+            op: OpName::Opaque,
+            subject: Subject::Foreign {
+                tool: ForeignToolId::new("tuicommander", "call_tool").unwrap(),
+                params_digest: digest.clone(),
+            },
+            by: Authority::Party,
+        };
+        assert_eq!(
+            foreign.to_string(),
+            "Permission to use tuicommander/call_tool was refused."
+        );
+        assert!(format!("{foreign:?}").contains(digest.as_str()));
+        let reference = "0000000000000000000000000000000000000000000000000000000000000000:8"
+            .parse()
+            .unwrap();
+        let process = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        for (op, subject, expected) in [
+            (
+                OpName::Read,
+                Subject::Path(path),
+                "Permission to read /workspace/file was refused.",
+            ),
+            (
+                OpName::Spawn,
+                Subject::Process(
+                    SpawnSpec::new(
+                        vec!["echo".into(), "hello".into()],
+                        None,
+                        None,
+                        super::super::EnvPolicy::Inherited,
+                    )
+                    .unwrap(),
+                ),
+                "Permission to run echo hello was refused.",
+            ),
+            (
+                OpName::Spawn,
+                Subject::Process(
+                    SpawnSpec::new(
+                        vec![
+                            "echo".into(),
+                            "hello world".into(),
+                            "it's".into(),
+                            "".into(),
+                        ],
+                        None,
+                        None,
+                        super::super::EnvPolicy::Inherited,
+                    )
+                    .unwrap(),
+                ),
+                "Permission to run echo 'hello world' 'it'\\''s' '' was refused.",
+            ),
+            (
+                OpName::Connect,
+                Subject::Network(NetworkTarget::new("example.test", 443).unwrap()),
+                "Permission to connect to example.test:443 was refused.",
+            ),
+            (
+                OpName::SecretEgress,
+                Subject::Network(NetworkTarget::new("example.test", 443).unwrap()),
+                "Permission to send secrets to example.test:443 was refused.",
+            ),
+            (
+                OpName::ReadEvidence,
+                Subject::Evidence(EvidenceRead::new(reference, 4).unwrap()),
+                "Permission to read evidence 0000000000000000000000000000000000000000000000000000000000000000:8 at byte 4 was refused.",
+            ),
+            (
+                OpName::SessionProcess,
+                Subject::SessionProcess {
+                    id: process,
+                    action: SessionProcessAction::Inspect,
+                },
+                "Permission to inspect session process 00000000-0000-4000-8000-000000000001 was refused.",
+            ),
+            (
+                OpName::SessionProcess,
+                Subject::SessionProcess {
+                    id: process,
+                    action: SessionProcessAction::Cancel,
+                },
+                "Permission to cancel session process 00000000-0000-4000-8000-000000000001 was refused.",
+            ),
+        ] {
+            let denial = PolicyDenied::RefusedSubject {
+                tool: "tool".into(),
+                op,
+                subject,
+                by: Authority::Party,
+            };
+            assert_eq!(denial.to_string(), expected);
+        }
+    }
 
     // Catches: a broad allow, yolo mode, or a judge grant silently answers
     // protected maintenance before the owner receives its exact question.

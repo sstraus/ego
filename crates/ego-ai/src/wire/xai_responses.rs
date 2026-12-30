@@ -262,10 +262,12 @@ fn input_items(req: &GenRequest) -> Result<Vec<Value>, Inexpressible> {
                 ContentBlock::Audio { .. } => return Err(Inexpressible::AudioNotSupported),
                 ContentBlock::Image { .. } => return Err(Inexpressible::ImageRoleNotSupported),
                 ContentBlock::Text { text } => match message.role {
-                    Role::System | Role::User => items.push(serde_json::json!({
-                        "role": match message.role { Role::System => "system", _ => "user" },
-                        "content": text,
-                    })),
+                    Role::System | Role::HostInstruction | Role::User => {
+                        items.push(serde_json::json!({
+                            "role": match message.role { Role::System => "system", _ => "user" },
+                            "content": text,
+                        }))
+                    }
                     Role::Assistant => items.push(serde_json::json!({
                         "type": "message",
                         "role": "assistant",
@@ -327,10 +329,9 @@ pub fn request_body(req: &GenRequest) -> Result<Vec<u8>, Inexpressible> {
         },
         max_output_tokens: req.max_output_tokens,
         // The documented field bounds the agentic rounds of one response, not
-        // individual searches; a round can run several searches. It gets
-        // what the turn has left, and ego's turn count, fed by the reported
-        // `web_search_calls`, stops offering search once the budget is spent.
-        max_turns: req.web_search.map(|search| search.remaining().get()),
+        // individual searches; a round can run several searches. The bound
+        // stays constant across requests.
+        max_turns: req.web_search.map(|search| search.max_requests.get()),
     };
     Ok(serde_json::to_vec(&wire).expect("WireRequest serialises"))
 }
@@ -346,5 +347,5 @@ pub fn decode(
     response: Result<HttpResponse, HttpError>,
     cost: Option<Arc<dyn ProviderCost>>,
 ) -> BoxStream<'static, AiEvent> {
-    super::responses::decode(response, cost, super::responses::Dialect::Xai, None)
+    super::responses::decode(response, cost, super::responses::Dialect::Xai)
 }

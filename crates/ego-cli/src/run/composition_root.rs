@@ -144,6 +144,14 @@ fn apply_preparation_selections(
     if let Some(budget) = selections.budget() {
         args.budget = Some(run_budget_spec(budget)?);
     }
+    args.write_scope = ego_tools::exec::intersect_write_scopes(
+        args.directory
+            .as_deref()
+            .unwrap_or(std::path::Path::new(".")),
+        args.write_scope.as_deref(),
+        selections.write_scope(),
+    )
+    .map_err(|message| RunTermination::UsageError { message })?;
     apply_preparation_prompt(args, selections);
     Ok(())
 }
@@ -207,6 +215,7 @@ impl CliPrepared {
         let usage = |error: UsageError| RunTermination::UsageError {
             message: error.to_string(),
         };
+        args.directory = Some(request.root.as_path().to_path_buf());
         apply_preparation_selections(&mut args, &request.selections)?;
         ego_core::config::validate_prompt_options(args.bare, args.instructions.is_some())
             .map_err(|message| usage(UsageError(message.to_owned())))?;
@@ -340,10 +349,32 @@ impl CliPrepared {
         let child_root = RunRoot::new(self.root.clone())
             .map_err(|error| RunExecutorError::new(error.to_string()))?;
         let clock = SystemClock;
-        let opened = Opened(Box::new(
-            session::open_run(self.store.as_ref(), &self.session_id, &clock, self.child)
+        let retained_processes = bindings
+            .session_tasks()
+            .and_then(|tasks| tasks.processes.lock().expect("session processes").clone());
+        let mut session_writer = retained_processes
+            .as_ref()
+            .map(RunEffectPorts::session_writer)
+            .transpose()
+            .map_err(|error| RunExecutorError::new(error.to_string()))?
+            .flatten();
+        let mut native = match &session_writer {
+            Some(owner) => self
+                .store
+                .open_retained(owner, &self.session_id)
                 .map_err(|error| RunExecutorError::new(error.to_string()))?,
-        ));
+            None => session::open_run(self.store.as_ref(), &self.session_id, &clock, self.child)
+                .map_err(|error| RunExecutorError::new(error.to_string()))?,
+        };
+        if bindings.session_tasks().is_some() && session_writer.is_none() {
+            session_writer = Some(
+                native
+                    .writer
+                    .retain(Arc::clone(&self.store), EVIDENCE_CAP)
+                    .map_err(|error| RunExecutorError::new(error.to_string()))?,
+            );
+        }
+        let opened = Opened(Box::new(native));
         let repair_note = opened.repair_note();
         let opening = opened.state();
         if let Some(pending) = opening.pending_question() {
@@ -547,7 +578,7 @@ impl CliPrepared {
                 sandbox: self.confinement.level(),
                 offline: self.confinement.offline(),
                 host: bindings.host(),
-                background_completion_wakes: false,
+                background_completion_wakes: bindings.session_tasks().is_some(),
                 config_notes,
             }),
             token_ceiling: self.effective.ceilings.tokens,
@@ -579,9 +610,54 @@ impl CliPrepared {
         // Only the first segment takes host steering. The driver closes
         // admission before summarizing rather than acknowledging undeliverable input.
         let mut control = bindings.take_interactive_control();
+        // Reuse the interactive driver's owner: only the process lifetime is
+        // session-scoped, while each segment retains its own effect policy.
+        let session_processes = if let Some(tasks) = bindings.session_tasks() {
+            let _admission = tasks.admission.lock().await;
+            if tasks.is_closed() {
+                return Ok(RunSettlement::Interrupted {
+                    diagnostic: Some("session background owner is closed".to_owned()),
+                });
+            }
+            let existing = tasks.processes.lock().expect("session processes").clone();
+            match existing {
+                Some(owner) => Some(owner),
+                None => {
+                    let session_cancel = CancelToken::new();
+                    let (owner, _, _) = effect_scope(
+                        &self.confinement,
+                        active.evidence(),
+                        &session_cancel,
+                        None,
+                        bindings.residual_desk(),
+                        bindings.sandbox_grants(),
+                    )
+                    .await
+                    .map_err(run_executor_error)?;
+                    let weak = Arc::downgrade(&tasks);
+                    owner.set_background_waker(Arc::new(move || {
+                        if let Some(tasks) = weak.upgrade() {
+                            tasks.notify();
+                        }
+                    }));
+                    let owner = owner.with_session_writer(Arc::clone(
+                        session_writer.as_ref().expect("persistent session writer"),
+                    ));
+                    let owner = owner.process_handle();
+                    *tasks.processes.lock().expect("session processes") = Some(Arc::clone(&owner));
+                    Some(owner)
+                }
+            }
+        } else {
+            None
+        };
         let driven = drive_headless_segments!(
             &mut active,
-            HeadlessInput::Prompt(prompt),
+            if bindings.is_owned_wake() {
+                HeadlessInput::OwnedWake
+            } else {
+                HeadlessInput::Prompt(prompt)
+            },
             &turns,
             sink.as_ref(),
             |termination| run_settlement(termination, self.child),
@@ -600,10 +676,24 @@ impl CliPrepared {
                         Err(settled) => return Err(settled),
                     },
                 };
+                let ports = if let Some(owner) = &session_processes {
+                    Arc::new(ports.with_session_process_handle(owner).map_err(|error| {
+                        Err(RunExecutorError::new(format!(
+                            "session process binding failed: {error}"
+                        )))
+                    })?)
+                } else {
+                    ports
+                };
                 // The compaction successor journals the source's session roots.
                 let automatic_compaction =
                     compaction_host.then_some(self.effective.compaction.threshold);
                 let opening = active.state().clone();
+                let launch_prompts = self
+                    .child_executor
+                    .launch_prompts
+                    .as_deref()
+                    .filter(|_| !self.child && active.id() == self.session_id);
                 drive_headless_turn(
                     HeadlessSession {
                         active,
@@ -615,6 +705,7 @@ impl CliPrepared {
                         control: control.take(),
                     },
                     HeadlessGeneration {
+                        launch_prompts,
                         source: Arc::clone(&source),
                         model_ceiling: bindings.model_selection_ceiling().cloned(),
                         model_catalogue: bindings.model_catalogue(),
@@ -636,6 +727,7 @@ impl CliPrepared {
                         judge_available,
                     },
                     HeadlessChild {
+                        session_tasks: bindings.session_tasks(),
                         worker: self.child,
                         parent_run: run_id,
                         root: child_root.clone(),

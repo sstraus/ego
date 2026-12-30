@@ -14,12 +14,15 @@ pub struct ExecutionPolicy {
     exec_paths: Vec<CanonPath>,
     runtime_roots: Vec<CanonPath>,
     adaptive: Option<AdaptivePerimeter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_scope: Option<super::WriteScope>,
 }
 
 impl ExecutionPolicy {
     pub fn capture(policy: &RunConfinement, runtime_roots: Vec<CanonPath>) -> Self {
         let confined = policy.level() != Confinement::Off;
         Self {
+            write_scope: policy.write_scope().cloned(),
             level: policy.level(),
             offline: policy.offline(),
             workspace: policy.workspace().clone(),
@@ -69,9 +72,21 @@ impl ExecutionPolicy {
         self.not_more_permissive_than(&previous)
     }
 
+    pub(super) fn retains_write_scope(current: Option<&Self>, old: &Self) -> bool {
+        old.write_scope.as_ref().is_none_or(|old| {
+            current
+                .and_then(|policy| policy.write_scope.as_ref())
+                .is_some_and(|new| {
+                    new.root().is_or_under(old.root())
+                        && new.write_roots().all(|root| old.allows(root))
+                })
+        })
+    }
+
     /// Conservative proof: an unrecognized change requires the human seat.
     pub fn not_more_permissive_than(&self, old: &Self) -> bool {
-        self.level.within(old.level)
+        Self::retains_write_scope(Some(self), old)
+            && self.level.within(old.level)
             && (!old.offline || self.offline)
             && self.workspace == old.workspace
             && (old.level == Confinement::Off
@@ -105,6 +120,12 @@ impl ExecutionPolicy {
 
     pub fn changes_from(&self, old: &Self) -> Vec<String> {
         let mut changes = Vec::new();
+        if self.write_scope != old.write_scope {
+            changes.push(format!(
+                "write scope {:?} -> {:?}",
+                old.write_scope, self.write_scope
+            ));
+        }
         if self.level != old.level {
             changes.push(format!("confinement {} -> {}", old.level, self.level));
         }

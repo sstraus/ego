@@ -55,6 +55,7 @@ xxhash-rust = { version = "0.8.18", features = ["xxh64"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt", "time"] }
 ego-test-support.workspace = true
 ego-core = { workspace = true, features = ["test-support"] }
 ego-ai.workspace = true

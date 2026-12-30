@@ -180,6 +180,75 @@ fn neutral_fork_keeps_visible_text_and_excludes_source_reasoning_in_descendants(
     );
 }
 
+// Catches: a provider switch rebuilds the system prompt from current instructions while an
+// inherited refresh record repeats them, or replaces them with an older text.
+#[test]
+fn neutral_fork_drops_source_instruction_refreshes_and_keeps_its_own() {
+    let refresh = |at: u64, text: &str| {
+        SessionEntry::Event(event(
+            at,
+            Some(ItemId::new()),
+            EventKind::HostContextAppended {
+                instruction: false,
+                text: format!(
+                    "Current context data. Refreshed session instructions (replace the earlier session instructions):\nInstructions re-read by the host:\n{text}"
+                ),
+            },
+        ))
+    };
+    let root = SessionId::new();
+    let fork = SessionId::new();
+    let descendant = SessionId::new();
+    let mut source = FixtureSource::default();
+    source.entries.insert(
+        root,
+        Ok(Some(vec![
+            prompt(1, ItemId::new(), "source question"),
+            SessionEntry::Event(event(
+                2,
+                Some(ItemId::new()),
+                EventKind::AssistantMessage {
+                    text: "portable answer".into(),
+                },
+            )),
+            refresh(3, "source instructions"),
+        ])),
+    );
+    source.entries.insert(
+        fork,
+        Ok(Some(vec![
+            prompt(1, ItemId::new(), "follow-up"),
+            refresh(2, "fork instructions"),
+        ])),
+    );
+    for (session, parent, at, neutral) in [(fork, root, 3, true), (descendant, fork, 2, false)] {
+        source.lineages.insert(
+            session,
+            Ok(Some(SessionLineage::Fork {
+                source: parent,
+                at_seq: seq(at),
+                neutral,
+            })),
+        );
+    }
+    let blobs = FixtureBlobs::default();
+    let replay = ReplayContext::new(&source, &blobs)
+        .replay(&descendant)
+        .unwrap();
+    assert_eq!(
+        replay.conversation().messages(),
+        [
+            Message::text(Role::User, "source question"),
+            Message::text(Role::Assistant, "portable answer"),
+            Message::text(Role::User, "follow-up"),
+            Message::text(
+                Role::User,
+                "Current context data. Refreshed session instructions (replace the earlier session instructions):\nInstructions re-read by the host:\nfork instructions",
+            ),
+        ]
+    );
+}
+
 #[test]
 fn session_lineage_is_internally_tagged_with_only_the_ratified_variants() {
     let source = common::id::<SessionId>("00000000-0000-0000-0000-000000000065");

@@ -34,6 +34,9 @@ where
                     return responder.respond_with_error(Error::method_not_found());
                 };
                 let wire = v1::SessionId::new(request.session_id.0.clone());
+                // Keep the native owner through fallible attachment preparation.
+                let background_tasks = backend.sessions.tasks(&wire).unwrap_or_default();
+                let previous_mcp = backend.sessions.mcp(&wire);
                 let (prepared, replay, reservation) = match backend
                     .prepare_resume_v2(request, lifecycle.as_ref(), &cx)
                     .await
@@ -71,11 +74,13 @@ where
                     &wire,
                     &backend.v2_turns,
                     &exit,
+                    &Arc::default(),
                     root,
                     backend.bindings_builder.rate_limits(),
                     None,
                     Some(Arc::clone(lifecycle)),
                 );
+                let bindings = bindings.with_session_tasks(Arc::clone(&background_tasks));
                 let recovered = match recover_current_run(backend.controller.as_ref(), id, bindings)
                     .await
                 {
@@ -151,6 +156,12 @@ where
                 ) else {
                     return responder.respond_with_error(attachment_busy(&wire, true));
                 };
+                if let Some(mcp) = previous_mcp {
+                    mcp.close().await;
+                }
+                backend
+                    .sessions
+                    .install_tasks(&wire, generation, Arc::clone(&background_tasks));
                 if id != named {
                     backend.sessions.bind_durable(&wire, generation, id);
                 }
@@ -172,6 +183,10 @@ where
                             .unwrap_or_default();
                     responder.respond(v2::ResumeSessionResponse::new().config_options(options))
                 });
+                backend.start_background_work(&wire, &cx)?;
+                // A resumed journal can contain work not yet in the live registry.
+                // Fresh sessions wait for real completion callbacks instead.
+                background_tasks.notify();
                 if let Some((execution, subscription, completion)) = pending {
                     let controller = Arc::clone(&backend.controller);
                     backend.spawner.spawn(Box::pin(async move {

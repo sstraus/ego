@@ -2,9 +2,6 @@ use super::*;
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     pub(super) fn begin_turn(&mut self, turn: TurnId) -> Result<(), StoreError> {
-        if !self.state().turns.contains_key(&turn) {
-            self.web_searches.record(turn, 0);
-        }
         self.mark_turn_error_start();
         if let Some(objective) = self.initial_goal.take()
             && self

@@ -5,6 +5,12 @@
 //! one freshly prepared capability at a time and keeps the run's absolute
 //! deadline across every admitted redirect.
 
+pub(crate) mod diagnostics;
+
+use ego_core::generator::exchange::{
+    ExchangeError, ExchangeErrorClass, ExchangeFailure, ExchangePhase, ExchangeRequest,
+    ExchangeTransport, TransportDiagnostic,
+};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -245,9 +251,13 @@ impl AdmittedHttpProfile {
             let host = request.url.host_str().unwrap_or_default().to_owned();
             match call.execute(prepared).await {
                 Err(error) => {
-                    return Err(
-                        HttpError::transport(error, Some(&host), None).promote(prior_effect)
-                    );
+                    return Err(HttpError::transport(error, Some(&host), None)
+                        .with_exchange(
+                            ExchangeTransport::Http,
+                            ExchangePhase::Send,
+                            diagnostics::request(request.body.as_deref().unwrap_or_default()),
+                        )
+                        .promote(prior_effect));
                 }
                 Ok(OneHopResponse::Response {
                     status,
@@ -255,9 +265,22 @@ impl AdmittedHttpProfile {
                     body,
                     ..
                 }) => {
+                    // Keep the existing bytes, but parse them only if receiving fails.
+                    let request_body = request.body.take().unwrap_or_default();
                     let body = body.map(move |chunk| {
                         chunk.map(bytes::Bytes::from).map_err(|error| {
-                            HttpError::transport(error, Some(&host), Some(status)).promote(true)
+                            let mut failure =
+                                HttpError::transport(error, Some(&host), Some(status))
+                                    .with_exchange(
+                                        ExchangeTransport::Http,
+                                        ExchangePhase::Receive,
+                                        diagnostics::request(&request_body),
+                                    )
+                                    .promote(true);
+                            if let Some(diagnostic) = &mut failure.diagnostic {
+                                diagnostic.transport.error.http_status = Some(status);
+                            }
+                            failure
                         })
                     });
                     return Ok(HttpResponse {
@@ -477,6 +500,13 @@ pub struct HttpError {
     delivery: DeliveryCertainty,
     host: Option<String>,
     connect_source: Option<String>,
+    diagnostic: Option<Box<HttpExchangeDiagnostic>>,
+}
+
+#[derive(Debug)]
+struct HttpExchangeDiagnostic {
+    transport: TransportDiagnostic,
+    request: Option<ExchangeRequest>,
 }
 
 impl HttpError {
@@ -493,6 +523,7 @@ impl HttpError {
             delivery,
             host: Some(host),
             connect_source: None,
+            diagnostic: None,
         }
     }
 
@@ -502,6 +533,7 @@ impl HttpError {
             delivery: DeliveryCertainty::PossiblySent,
             host: None,
             connect_source: None,
+            diagnostic: None,
         }
     }
 
@@ -514,6 +546,7 @@ impl HttpError {
             delivery,
             host: None,
             connect_source: None,
+            diagnostic: None,
         }
     }
 
@@ -531,6 +564,10 @@ impl HttpError {
         host: Option<&str>,
         status: Option<u16>,
     ) -> Self {
+        let mut diagnostic = error.diagnostic();
+        if let Some(diagnostic) = &mut diagnostic {
+            diagnostic.error.http_status = diagnostic.error.http_status.or(status);
+        }
         let failure = match error.failure() {
             TransportFailure::AuthoritySpent
             | TransportFailure::AuthorityMismatch
@@ -565,11 +602,55 @@ impl HttpError {
             failure,
             delivery: error.delivery(),
             host: host.map(str::to_owned),
+            diagnostic: diagnostic.map(|transport| {
+                Box::new(HttpExchangeDiagnostic {
+                    transport,
+                    request: None,
+                })
+            }),
             connect_source: match error.failure() {
                 TransportFailure::Connect(source) => Some(source.clone()),
                 _ => None,
             },
         }
+    }
+
+    pub(crate) fn with_exchange(
+        mut self,
+        transport: ExchangeTransport,
+        phase: ExchangePhase,
+        request: ExchangeRequest,
+    ) -> Self {
+        let diagnostic = self.diagnostic.get_or_insert_with(|| {
+            let (phase, class) = match self.failure {
+                HttpFailure::Connect | HttpFailure::Resolution => {
+                    (ExchangePhase::Connect, ExchangeErrorClass::Io)
+                }
+                HttpFailure::IdleTimeout
+                | HttpFailure::TimedOut
+                | HttpFailure::CodexGenerationStall => (phase, ExchangeErrorClass::Timeout),
+                HttpFailure::Cancelled => (phase, ExchangeErrorClass::Cancelled),
+                _ => (phase, ExchangeErrorClass::Other),
+            };
+            Box::new(HttpExchangeDiagnostic {
+                transport: TransportDiagnostic {
+                    transport,
+                    phase,
+                    error: ExchangeError::new(class),
+                },
+                request: None,
+            })
+        });
+        diagnostic.request = Some(request);
+        self
+    }
+
+    pub(crate) fn exchange_failure(&self) -> Option<ExchangeFailure> {
+        let diagnostic = self.diagnostic.as_ref()?;
+        Some(ExchangeFailure {
+            transport: diagnostic.transport,
+            request: diagnostic.request?,
+        })
     }
 
     fn promote(mut self, prior_effect: bool) -> Self {
@@ -684,6 +765,9 @@ pub trait Http: Send + Sync {
 
 /// Provider admission is checked for every message, not only at the handshake.
 pub trait HttpWebSocket: Send {
+    fn close_code(&self) -> Option<u16> {
+        None
+    }
     fn send(&mut self, call: PreparedHttpCall) -> BoxFuture<'_, Result<(), TransportError>>;
     fn receive(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>>;
 }

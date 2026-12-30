@@ -5,6 +5,9 @@
 
 use zeroize::Zeroizing;
 
+/// A host-supplied Codex access token. Its owner, not ego, controls renewal.
+pub const OPENAI_CODEX_ACCESS_TOKEN_ENV: &str = "OPENAI_CODEX_ACCESS_TOKEN";
+
 /// The authority target a credential is allowed to serve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CredentialTarget {

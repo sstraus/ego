@@ -356,6 +356,15 @@ impl SpawnSpec {
         &self.argv
     }
 
+    /// Show argv as one terminal-safe command, preserving argument boundaries.
+    pub fn display_command(&self) -> String {
+        self.argv()
+            .iter()
+            .map(|argument| super::shell_word(&argument.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub fn cwd(&self) -> Option<&CanonPath> {
         self.cwd.as_ref()
     }
@@ -770,6 +779,12 @@ impl ExecObservation {
         self
     }
 
+    pub fn retains_write_scope(&self, old: &Self) -> bool {
+        old.policy.as_ref().is_none_or(|previous| {
+            super::ExecutionPolicy::retains_write_scope(self.policy.as_deref(), previous)
+        })
+    }
+
     pub fn same_measurement(&self, other: &Self) -> bool {
         self.backend == other.backend
             && self.capabilities == other.capabilities
@@ -1002,6 +1017,7 @@ pub struct RunConfinement {
     exec_paths: Vec<CanonPath>,
     roots: Vec<super::ProfileRoot>,
     adaptive: Option<super::AdaptivePerimeter>,
+    write_scope: Option<super::WriteScope>,
     admission_warnings: Vec<String>,
     requirements: ExecRequirements,
 }
@@ -1028,9 +1044,32 @@ impl RunConfinement {
             exec_paths: Vec::new(),
             roots: Vec::new(),
             adaptive: None,
+            write_scope: None,
             admission_warnings: Vec::new(),
             requirements: ExecRequirements::new(required),
         })
+    }
+
+    #[must_use]
+    pub fn with_write_scope(mut self, scope: super::WriteScope) -> Self {
+        self.write_scope = Some(scope);
+        self
+    }
+
+    pub fn write_scope(&self) -> Option<&super::WriteScope> {
+        self.write_scope.as_ref()
+    }
+
+    pub fn write_workspace(&self) -> &CanonPath {
+        self.write_scope
+            .as_ref()
+            .map_or(&self.workspace, |scope| scope.root())
+    }
+
+    pub fn allows_source_write(&self, path: &CanonPath) -> bool {
+        self.write_scope
+            .as_ref()
+            .is_none_or(|scope| scope.allows(path))
     }
 
     /// Extra roots a confined child may read and execute from, never write.
@@ -1121,7 +1160,7 @@ impl fmt::Display for RunConfinementError {
 impl std::error::Error for RunConfinementError {}
 
 /// Host process execution behind the permit-checking facade.
-pub trait ProcessExecutor: Send + Sync {
+pub trait ProcessExecutor: Send + Sync + std::any::Any {
     /// Effective confinement of this effect scope; unknown refuses channel reuse.
     fn confinement(&self) -> Option<Confinement> {
         None
@@ -1201,6 +1240,20 @@ pub trait ProcessExecutor: Send + Sync {
         Err(ProcessError::Invariant(
             "process executor has no background lifecycle".to_owned(),
         ))
+    }
+
+    /// Stop and reap every process retained by this session owner.
+    fn shutdown_background(&self) {}
+
+    /// Borrow this session owner's native writer without acquiring another lease.
+    fn session_writer_lease(
+        &self,
+        _id: &crate::event::id::SessionId,
+    ) -> Result<
+        Option<crate::store::session_store::SessionWriterLease<'_>>,
+        crate::store::session_store::StoreError,
+    > {
+        Ok(None)
     }
 
     /// Subscribe the model to new complete output lines of one running

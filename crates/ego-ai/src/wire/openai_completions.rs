@@ -238,7 +238,7 @@ pub(crate) struct CommonRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
-    /// Always sent, including `"none"`.
+    /// Sent for explicit levels, including `"none"`; omitted for provider-default reasoning.
     ///
     /// Omitting it when the caller said [`ThinkingLevel::Off`] would silently
     /// select the schema's documented default of `medium`: the model would
@@ -400,19 +400,12 @@ struct WireFunction<'a> {
 
 /// `ThinkingLevel` to `reasoning_effort`.
 ///
-/// One-to-one, because the schema's enum is `none | minimal | low | medium |
-/// high | xhigh | max` and `ThinkingLevel` is that list with `Off` spelled
-/// differently. Nothing is approximated here, so nothing has to be documented
-/// as approximate.
-fn reasoning_effort(level: ThinkingLevel) -> &'static str {
+/// Selectable levels map exactly; provider-default reasoning leaves the field unset.
+fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
-        ThinkingLevel::Off => "none",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
+        ThinkingLevel::ProviderDefault => None,
+        ThinkingLevel::Off => Some("none"),
+        level => Some(level.as_str()),
     }
 }
 
@@ -440,6 +433,8 @@ fn wire_messages<'a>(messages: &'a [Message], replay: Option<&str>) -> Vec<WireM
     let mut wire = Vec::with_capacity(messages.len());
     for message in messages {
         let role = match message.role {
+            // Compatible servers may only accept a leading system message.
+            Role::HostInstruction => "user",
             Role::System => "system",
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -786,7 +781,9 @@ fn common_projection<'a>(req: &'a GenRequest, messages: Vec<WireMessage<'a>>) ->
         stream_options: Some(StreamOptions {
             include_usage: true,
         }),
-        reasoning_effort: (req.model != "gpt-audio-1.5").then(|| reasoning_effort(req.thinking)),
+        reasoning_effort: (req.model != "gpt-audio-1.5")
+            .then(|| reasoning_effort(req.thinking))
+            .flatten(),
         tools,
         parallel_tool_calls,
     }
@@ -1124,6 +1121,16 @@ impl ReasoningReplay {
 const INTERRUPTED: [&str; 2] = ["insufficient_system_resource", "aborted"];
 
 impl super::StreamSink for StreamDecoder {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        for (index, call) in &self.calls {
+            visit(
+                &index.to_string(),
+                call.name.as_deref().unwrap_or_default(),
+                &call.args,
+            );
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         StreamDecoder::push(self, chunk)
     }

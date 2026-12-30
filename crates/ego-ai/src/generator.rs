@@ -73,7 +73,8 @@ impl StaticRequestProfile {
         &self,
         request: &GenRequest,
     ) -> Result<(), RequestExpressibilityError> {
-        let target = wire::RequestTarget::new(&self.base, &[]);
+        let target = wire::RequestTarget::new(&self.base, &[])
+            .with_thinking_block_binding(self.capabilities.supports_thinking_block_binding);
         self.wire
             .build_request(&target, &ToolNames::new(request).encode(request))
             .map(drop)
@@ -87,6 +88,7 @@ impl StaticRequestProfile {
 /// authorities cannot expose a plausible protocol before resolution.
 pub struct WireGenerator {
     connection_id: Option<String>,
+    supports_thinking_block_binding: bool,
     cache_ttl_seconds: Option<std::num::NonZeroU64>,
     row: ProviderRow,
     service_tier: crate::service_tier::ServiceTier,
@@ -134,6 +136,7 @@ impl WireGenerator {
         };
         WireGenerator {
             connection_id: None,
+            supports_thinking_block_binding: false,
             cache_ttl_seconds: None,
             row,
             service_tier: crate::service_tier::ServiceTier::Standard,
@@ -145,6 +148,12 @@ impl WireGenerator {
             protocol_filter: None,
             generation_role: ego_core::event::domain::GenerationRole::Main,
         }
+    }
+
+    /// Bind model capabilities resolved for this generation.
+    pub fn with_capabilities(mut self, capabilities: &ModelCapabilities) -> Self {
+        self.supports_thinking_block_binding = capabilities.supports_thinking_block_binding;
+        self
     }
 
     /// Bind private continuation and cache evidence to a stable local identity.
@@ -231,6 +240,7 @@ impl WireGenerator {
             if let ego_core::generator::types::ContentBlock::Reasoning { state }
             | ego_core::generator::types::ContentBlock::ProviderContent { state, .. } = block
                 && state.connection != self.connection_id
+                && !wire::responses_search::is_plain_message(state)
             {
                 return Err(wire::RequestRefused::new(
                     "private provider history belongs to another or unbound connection; start a new session for this connection",
@@ -264,7 +274,8 @@ impl WireGenerator {
             );
         }
         let base = self.credential.base_override().unwrap_or(self.row.base());
-        let target = wire::RequestTarget::new(base, &headers);
+        let target = wire::RequestTarget::new(base, &headers)
+            .with_thinking_block_binding(self.supports_thinking_block_binding);
         let names = ToolNames::new(req);
         let encoded = names.encode(req);
         let mut request = self.wire.build_request(&target, &encoded)?;
@@ -347,6 +358,12 @@ fn trace_request_tool_names(request: &crate::http::HttpRequest) {
 }
 
 impl Generator for WireGenerator {
+    fn allows_side_questions(&self) -> bool {
+        // The Codex Responses mapping has no proven independent branch lane.
+        // Refuse rather than evict the main parent or replay its full context.
+        !self.wire.websocket()
+    }
+
     fn tool_catalogue_precedes_cached_history(&self) -> bool {
         self.wire.tool_catalogue_precedes_cached_history()
     }
@@ -513,7 +530,6 @@ impl Generator for WireGenerator {
         let provider = self.row.id().to_owned();
         let limit_model = format!("{}/{}", provider, req.model);
         let decode_provider = provider.clone();
-        let hosted_search = req.web_search;
         let (filter_events, local_events) = futures::channel::mpsc::unbounded();
         let inner = stream::once(async move {
             let mut request = request;
@@ -554,6 +570,9 @@ impl Generator for WireGenerator {
             {
                 let _ = publish_prefix.set(prefix);
             }
+            // Retain bytes for an error status; a successful exchange needs no
+            // diagnostic JSON parse at this boundary.
+            let diagnostic_body = request.body.clone();
             let response = if websocket {
                 crate::codex_session::execute(
                     session,
@@ -565,6 +584,7 @@ impl Generator for WireGenerator {
                         provider: provider.clone(),
                         credential: quota_credential.clone(),
                     },
+                    filter_events.clone(),
                 )
                 .await
             } else {
@@ -576,16 +596,28 @@ impl Generator for WireGenerator {
             if let Ok((response, _)) = &response {
                 quota_http.observe_rate_limits(&provider, &quota_credential, &response.headers);
             }
-            Ok::<_, crate::protocol_filter::FilterFailure>(match (response, response_filter) {
-                (Ok((response, transport)), Some(filter)) => filter
-                    .wrap(response)
-                    .await
-                    .map(|response| (response, transport)),
-                (response, _) => response,
-            })
+            let metrics = response
+                .as_ref()
+                .ok()
+                .filter(|(response, _)| response.status != 200)
+                .map(|_| {
+                    crate::http::diagnostics::request(
+                        diagnostic_body.as_deref().unwrap_or_default(),
+                    )
+                });
+            Ok::<_, crate::protocol_filter::FilterFailure>((
+                match (response, response_filter) {
+                    (Ok((response, transport)), Some(filter)) => filter
+                        .wrap(response)
+                        .await
+                        .map(|response| (response, transport)),
+                    (response, _) => response,
+                },
+                metrics,
+            ))
         })
         .flat_map(move |result| {
-            let response = match result {
+            let (response, metrics) = match result {
                 Ok(response) => response,
                 Err(failure) => {
                     use ego_core::generator::port::AiEvent;
@@ -605,6 +637,28 @@ impl Generator for WireGenerator {
             let transport = response.as_ref().ok().map(|(_, transport)| {
                 ego_core::generator::port::AiEvent::CacheTransportObserved(*transport)
             });
+            let mut exchange = response
+                .as_ref()
+                .ok()
+                .filter(|(response, _)| response.status != 200)
+                .zip(metrics)
+                .map(|((response, transport), metrics)| {
+                    use ego_core::generator::exchange::*;
+                    let mut error = ExchangeError::new(ExchangeErrorClass::Http);
+                    error.http_status = Some(response.status);
+                    ego_core::generator::port::AiEvent::ExchangeFailed(ExchangeFailure {
+                        transport: TransportDiagnostic {
+                            transport: if *transport == ego_core::usage::CacheTransport::HttpFull {
+                                ExchangeTransport::Http
+                            } else {
+                                ExchangeTransport::WebSocket
+                            },
+                            phase: ExchangePhase::Receive,
+                            error,
+                        },
+                        request: metrics,
+                    })
+                });
             let response = response.map(|(response, _)| response);
             let limits = response
                 .as_ref()
@@ -621,13 +675,24 @@ impl Generator for WireGenerator {
                 });
             stream::iter(transport)
                 .chain(stream::iter(observation))
-                .chain(wire.decode_generation(response, cost.clone(), hosted_search))
+                .chain(wire.decode(response, cost.clone()))
+                .flat_map(move |event| {
+                    let diagnostic = matches!(
+                        event,
+                        ego_core::generator::port::AiEvent::DeliveryObserved(_)
+                    )
+                    .then(|| exchange.take())
+                    .flatten();
+                    stream::iter(std::iter::once(event).chain(diagnostic))
+                })
                 .boxed()
         })
         .map(move |mut event| {
             use ego_core::generator::port::AiEvent;
             match &mut event {
-                AiEvent::ReasoningState(state) | AiEvent::ProviderContent { state, .. } => {
+                AiEvent::ReasoningState(state)
+                | AiEvent::ProviderContent { state, .. }
+                | AiEvent::ProviderMessage { state } => {
                     state.connection = connection_id.clone();
                 }
                 _ => {}

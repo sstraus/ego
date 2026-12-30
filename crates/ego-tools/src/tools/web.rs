@@ -380,7 +380,7 @@ impl TypedTool for HostedWebSearch {
         ego_core::tool_catalogue::WEB_SEARCH.name
     }
     fn description(&self) -> &str {
-        "Search the web using the active provider hosted tool. Uses the model provider credential and authority, with pricing determined by the selected provider route, and returns cited sources. The per-turn search limit is stated in the runtime facts. No Exa fallback."
+        "Search the web using the active provider hosted tool. Uses the model provider credential and authority, with pricing determined by the selected provider route, and returns cited sources. The provider-native request budget is stated in the runtime facts. No Exa fallback."
     }
     fn prepare_typed(
         &self,

@@ -88,10 +88,13 @@ const OBSERVATION_WINDOW: Duration = Duration::from_secs(15);
 
 fn wait_for(path: &Path) {
     let deadline = Instant::now() + OBSERVATION_WINDOW;
-    while !path.exists() && Instant::now() < deadline {
+    while recorded_pid(path).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(path.exists(), "secret-child fixture did not write {path:?}");
+    assert!(
+        recorded_pid(path).is_some(),
+        "secret-child fixture did not write a process ID to {path:?}"
+    );
 }
 
 fn recorded_pid(path: &Path) -> Option<i32> {

@@ -122,11 +122,16 @@ pub struct SessionProfiles {
     pub ceiling_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_options: Option<crate::config::SessionPromptOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<std::path::PathBuf>,
 }
 
 impl SessionProfiles {
     pub fn is_empty(&self) -> bool {
-        self.profile.is_none() && self.ceiling_profile.is_none() && self.prompt_options.is_none()
+        self.profile.is_none()
+            && self.ceiling_profile.is_none()
+            && self.prompt_options.is_none()
+            && self.write_scope.is_none()
     }
 }
 

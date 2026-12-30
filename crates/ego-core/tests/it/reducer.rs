@@ -1218,6 +1218,112 @@ mod reducer {
         );
     }
 
+    // Catches: message interruption replays as an operator stop, or a later
+    // operator stop is hidden by the earlier message-interruption signal.
+    #[test]
+    fn message_steer_and_later_stop_replay_distinct_wake_authority() {
+        use ego_core::event::domain::CancelCause;
+        use ego_core::event::id::DetachedExecId;
+        use ego_core::turn::CancelToken;
+
+        let old_stop: ExitReason = serde_json::from_str(r#"{"Cancelled":"User"}"#).unwrap();
+        assert_eq!(old_stop, ExitReason::Cancelled(CancelCause::User));
+        for (causes, expected, stopped) in [
+            (vec![CancelCause::Steer], CancelCause::Steer, false),
+            (
+                vec![CancelCause::Steer, CancelCause::User],
+                CancelCause::User,
+                true,
+            ),
+            (
+                vec![CancelCause::User, CancelCause::Steer],
+                CancelCause::User,
+                true,
+            ),
+        ] {
+            let cancel = CancelToken::new();
+            for cause in causes {
+                cancel.cancel(cause);
+            }
+            assert_eq!(cancel.cause(), Some(expected));
+            assert_eq!(futures::executor::block_on(cancel.cancelled()), expected);
+            let exit = ExitReason::Cancelled(expected);
+            let serialized = serde_json::to_string(&exit).unwrap();
+            assert_eq!(
+                serialized,
+                if stopped {
+                    r#"{"Cancelled":"User"}"#
+                } else {
+                    r#"{"Cancelled":"Steer"}"#
+                }
+            );
+            let restored = serde_json::from_str(&serialized).unwrap();
+            let id = DetachedExecId::new();
+            let task = ego_core::event::id::SubagentInvocationId::new();
+            let turn = TurnId::new();
+            let mut seq = Seq::default();
+            let state = SessionState::replay([
+                ev(
+                    seq.next(),
+                    turn,
+                    None,
+                    None,
+                    EventKind::DetachedExecStarted { id },
+                ),
+                ev(
+                    seq.next(),
+                    turn,
+                    None,
+                    None,
+                    EventKind::BackgroundTaskRequested {
+                        invocation: task,
+                        authority: ego_core::subagent::BackgroundTaskAuthority {
+                            parent_run: ego_core::run::RunId::new(
+                                SessionId::new(),
+                                uuid::Uuid::now_v7(),
+                            ),
+                            tools: Default::default(),
+                            mode: ego_core::config::Mode::Default,
+                            model_explicit: false,
+                            model: None,
+                            effort: None,
+                            policy: ego_core::turn::GenerationPolicyDigest::try_from(
+                                "a".repeat(64),
+                            )
+                            .unwrap(),
+                        },
+                    },
+                ),
+                ev(
+                    seq.next(),
+                    turn,
+                    None,
+                    None,
+                    EventKind::TurnCompleted {
+                        ok: false,
+                        exit_reason: restored,
+                    },
+                ),
+            ]);
+            assert_eq!(
+                state.stopped_background_tasks,
+                if stopped {
+                    [task].into()
+                } else {
+                    Default::default()
+                }
+            );
+            assert_eq!(
+                state.stopped_background_execs,
+                if stopped {
+                    [id].into()
+                } else {
+                    Default::default()
+                }
+            );
+        }
+    }
+
     // Catches (1070-56ed): a user stop in turn N revokes the automatic wake of
     // background work that an earlier, already completed turn started.
     #[test]

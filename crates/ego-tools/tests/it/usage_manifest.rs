@@ -39,6 +39,7 @@ fn capabilities() -> ModelCapabilities {
         max_output_tokens: Some(1_024),
         max_tools: Some(32),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,

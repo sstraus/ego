@@ -1725,7 +1725,7 @@ fn vim_composer_preserves_unicode_ime_paste_and_explicit_newlines() {
         );
         assert_eq!(
             mode.parse_event(keyboard_event(KeyCode::Enter, KeyModifiers::CONTROL)),
-            ReedlineEvent::Edit(vec![EditCommand::InsertNewline])
+            ReedlineEvent::ExecuteHostCommand(BUSY_STEER_COMMAND.to_string())
         );
         for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
             assert_eq!(

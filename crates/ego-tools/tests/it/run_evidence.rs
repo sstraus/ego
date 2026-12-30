@@ -75,6 +75,7 @@ fn capabilities() -> ModelCapabilities {
         max_output_tokens: Some(1024),
         max_tools: Some(32),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -1068,4 +1069,320 @@ fn history_search_skips_and_reports_unsupported_capabilities_session() {
         assert_eq!(result["omitted_unreadable"], 0);
     }
     assert_eq!(std::fs::read(&log).unwrap(), original);
+}
+
+struct ManifestWriteBytes(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ego_tools::store::StoreIo for ManifestWriteBytes {
+    crate::store_io::forward_store_io!(self => OsIo;
+        append_line, fsync, read, exists, replace_atomic_publication,
+        replace_atomic_private, truncate, remove_file, list_dirs, file_revision
+    );
+
+    fn replace_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        OsIo.replace_atomic(path, bytes)?;
+        if path.ends_with("manifest.json") {
+            self.0
+                .fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+// Catches a new generation rewriting all historical evidence or CI provenance
+// disappearing during bounding.
+#[test]
+fn manifest_small_admission_has_bounded_bytes_and_history_rebuilds() {
+    use ego_core::session_lifecycle::LeasedLifecycleAppend as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let root = tempdir().unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let store = JsonlStore::new(
+        root.path(),
+        "/workspace",
+        Box::new(ManifestWriteBytes(written.clone())),
+    );
+    let session = SessionId::new();
+    let ci = RunInvocationId::new();
+    let original = RunInvocationId::new();
+    let opened = store.open_writer(&session, lease()).unwrap();
+    let service = EvidenceAdmissionService::new();
+    service
+        .admit_run_context(
+            &opened.writer,
+            RunContextEvidence::new(
+                session,
+                ci,
+                RunId::new(session, ci.uuid()),
+                ConfigProvenance::resolved(Some(ActiveProfileProvenance {
+                    name: "ci".into(),
+                    selected_by: Source::Flags,
+                    definitions: OriginSet::just(Source::Flags),
+                })),
+            ),
+        )
+        .unwrap();
+    service
+        .admit_run_context(&opened.writer, context(session, original))
+        .unwrap();
+    for _ in 0..128 {
+        service
+            .admit_generation(
+                &opened.writer,
+                generation(session, original, AttemptRef::first(GenerationId::new())),
+            )
+            .unwrap();
+    }
+    let mut latest = original;
+    for _ in 0..64 {
+        latest = RunInvocationId::new();
+        service
+            .admit_run_context(&opened.writer, context(session, latest))
+            .unwrap();
+    }
+    service
+        .admit_generation(
+            &opened.writer,
+            generation(session, latest, AttemptRef::first(GenerationId::new())),
+        )
+        .unwrap();
+    let before = written.load(Ordering::SeqCst);
+    service
+        .admit_generation(
+            &opened.writer,
+            generation(session, original, AttemptRef::first(GenerationId::new())),
+        )
+        .unwrap();
+    let added = written.load(Ordering::SeqCst) - before;
+    assert!(
+        added < 16 * 1024,
+        "small admission wrote {added} manifest bytes"
+    );
+    let path = root.path().join(session.to_string()).join("manifest.json");
+    let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        cache["evidence"]["generations"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        cache["evidence"]["run_contexts"].as_array().unwrap().len(),
+        2
+    );
+    let cached: ManifestEvidence = serde_json::from_value(cache["evidence"].clone()).unwrap();
+    assert_eq!(cached.generations()[0].invocation(), original);
+    assert_eq!(cached.run_contexts().last().unwrap().invocation(), latest);
+    let mut title = generation_started(AttemptRef::first(GenerationId::new()));
+    title.kind = EventKind::SessionTitleChanged {
+        title: Some("private title".into()),
+    };
+    opened
+        .writer
+        .compare_and_append_lifecycle(Seq::ZERO, title)
+        .unwrap();
+    let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(cache["title"].is_null());
+    assert!(cache["summary"].is_null());
+    drop(opened);
+    let history = ManifestEvidence::rebuild(&store, &session).unwrap();
+    assert_eq!(history.generations().len(), 130);
+    assert_eq!(history.run_contexts().len(), 66);
+    // An old binary may restore a complete-history manifest. The new reader
+    // must accept it, preserve the authoritative history, and bound it again.
+    let mut legacy = cache;
+    legacy["evidence"] = serde_json::to_value(&history).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let restarted = JsonlStore::new(root.path(), "/workspace", Box::new(OsIo));
+    let reopened = restarted.open_writer(&session, lease()).unwrap();
+    assert_eq!(
+        ManifestEvidence::rebuild(&restarted, &session).unwrap(),
+        history
+    );
+    let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        cache["evidence"]["generations"].as_array().unwrap().len(),
+        1
+    );
+    assert!(std::fs::metadata(&path).unwrap().len() < 16 * 1024);
+    drop(reopened);
+}
+
+#[test]
+fn manifest_keeps_main_model_after_non_main_boundaries_for_root_and_fork() {
+    use ego_core::permit::{BackendIdentity, ExecCaps, ExecObservation, PolicyDigest};
+    use ego_core::session::{TargetPublication, TargetSeed, TargetStore as _};
+    use ego_core::session_lifecycle::LeasedLifecycleAppend as _;
+    let root = tempdir().unwrap();
+    let store = JsonlStore::new(root.path(), "/workspace", Box::new(OsIo));
+    let service = EvidenceAdmissionService::new();
+    let parent = SessionId::new();
+    let invocation = RunInvocationId::new();
+    let parent_writer = store.open_writer(&parent, lease()).unwrap();
+    service
+        .admit_run_context(&parent_writer.writer, context(parent, invocation))
+        .unwrap();
+    service
+        .admit_generation(
+            &parent_writer.writer,
+            crate::usage_manifest::admission(
+                parent,
+                invocation,
+                GenerationRole::Main,
+                "parent/model",
+            ),
+        )
+        .unwrap();
+    let mut event = generation_started(AttemptRef::first(GenerationId::new()));
+    event.kind = EventKind::SessionTitleChanged {
+        title: Some("parent".into()),
+    };
+    parent_writer
+        .writer
+        .compare_and_append_lifecycle(Seq::ZERO, event)
+        .unwrap();
+    drop(parent_writer);
+    let mut models = Vec::new();
+    let mut latest_roles = Vec::new();
+    for fork in [false, true] {
+        let session = SessionId::new();
+        let invocation = RunInvocationId::new();
+        let opened = store.open_writer(&session, lease()).unwrap();
+        let mut next = 1;
+        if fork {
+            assert!(matches!(
+                opened.writer.publish_target(&TargetSeed::fork(
+                    parent,
+                    seq(1),
+                    Timestamp::from_millis(6_606_601)
+                )),
+                TargetPublication::PublishedDurably { .. }
+            ));
+            next += 1;
+        }
+        service
+            .admit_run_context(&opened.writer, context(session, invocation))
+            .unwrap();
+        service
+            .admit_generation(
+                &opened.writer,
+                crate::usage_manifest::admission(
+                    session,
+                    invocation,
+                    GenerationRole::Main,
+                    "child/model",
+                ),
+            )
+            .unwrap();
+        for role in [GenerationRole::Compaction, GenerationRole::Judge] {
+            service
+                .admit_generation(
+                    &opened.writer,
+                    crate::usage_manifest::admission(session, invocation, role, "helper/model"),
+                )
+                .unwrap();
+            let mut event = generation_started(AttemptRef::first(GenerationId::new()));
+            event.env.seq = seq(next);
+            event.kind = if role == GenerationRole::Compaction {
+                EventKind::ContextCompacted {
+                    request_id: ego_core::run::RequestId::from_uuid(invocation.uuid()),
+                    source_seq: seq(next - 1),
+                    prompt_revision: 1,
+                    checkpoint: "retained context".into(),
+                    latest_user_request: None,
+                    earlier_user_requests: Vec::new(),
+                    cooldown: None,
+                }
+            } else {
+                let digest: PolicyDigest =
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .try_into()
+                        .unwrap();
+                EventKind::ExecutionObserved {
+                    observation: ExecObservation::new(
+                        BackendIdentity::new("native", "fixture"),
+                        ExecCaps::empty(),
+                        digest,
+                    ),
+                    probe_evidence: None,
+                }
+            };
+            opened.writer.append(&session, &event).unwrap();
+            next += 1;
+            models.push(
+                store
+                    .list()
+                    .unwrap()
+                    .into_iter()
+                    .find(|meta| meta.id == session)
+                    .unwrap()
+                    .model,
+            );
+            let cache: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join(session.to_string()).join("manifest.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let evidence: ManifestEvidence =
+                serde_json::from_value(cache["evidence"].clone()).unwrap();
+            latest_roles.push(evidence.generations().last().unwrap().role());
+        }
+    }
+    assert_eq!(models, vec![Some("child/model".into()); 4]);
+    assert_eq!(
+        latest_roles,
+        vec![
+            GenerationRole::Compaction,
+            GenerationRole::Judge,
+            GenerationRole::Compaction,
+            GenerationRole::Judge
+        ]
+    );
+}
+
+#[test]
+fn full_history_manifest_normalization_does_not_report_damage() {
+    use ego_core::session_lifecycle::LeasedLifecycleAppend as _;
+    let root = tempdir().unwrap();
+    let store = JsonlStore::new(root.path(), "/workspace", Box::new(OsIo));
+    let session = SessionId::new();
+    let invocation = RunInvocationId::new();
+    let service = EvidenceAdmissionService::new();
+    let opened = store.open_writer(&session, lease()).unwrap();
+    service
+        .admit_run_context(&opened.writer, context(session, invocation))
+        .unwrap();
+    for _ in 0..3 {
+        service
+            .admit_generation(
+                &opened.writer,
+                generation(session, invocation, AttemptRef::first(GenerationId::new())),
+            )
+            .unwrap();
+    }
+    let mut event = generation_started(AttemptRef::first(GenerationId::new()));
+    event.kind = EventKind::SessionTitleChanged {
+        title: Some("retained title".into()),
+    };
+    opened
+        .writer
+        .compare_and_append_lifecycle(Seq::ZERO, event)
+        .unwrap();
+    drop(opened);
+    let path = root.path().join(session.to_string()).join("manifest.json");
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache["evidence"] =
+        serde_json::to_value(ManifestEvidence::rebuild(&store, &session).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let reopened = store.open_writer(&session, lease()).unwrap();
+    assert!(
+        !reopened.repair.manifest_rebuilt,
+        "before: {}\nafter: {}",
+        cache,
+        std::fs::read_to_string(&path).unwrap()
+    );
+    let meta = store.list().unwrap();
+    assert_eq!(meta[0].title.as_deref(), Some("retained title"));
 }

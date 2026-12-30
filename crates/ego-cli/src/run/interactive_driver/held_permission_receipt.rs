@@ -167,14 +167,19 @@ async fn permission_decision_reaches_run_with_a_held_printer_row() {
     }
     assert!(held.exists(), "the live bounded(1) printer was not filled");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !decision.exists() && Instant::now() < deadline {
+    let progressed_before_release = loop {
+        let receipt = std::fs::read_to_string(&decision).ok();
+        if receipt.as_deref().map(str::trim_end) == Some("decision-received")
+            || Instant::now() >= deadline
+        {
+            break receipt;
+        }
         thread::sleep(Duration::from_millis(10));
-    }
-    let progressed_before_release = std::fs::read_to_string(&decision).ok();
+    };
     assert!(!screen.screen().contents().contains("HELD-355-ROW"));
     // Release even on RED and reap this child's threads before the assertion.
     ego.file("printer-release", "release\n");
-    if progressed_before_release.is_none() {
+    if progressed_before_release.as_deref().map(str::trim_end) != Some("decision-received") {
         child.kill().unwrap();
     } else {
         wait("HELD-355-DONE", &mut output, &mut screen);

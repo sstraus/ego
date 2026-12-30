@@ -397,7 +397,7 @@ current Responses decoder for post-response cost telemetry.
 The accepted decision in
 the engineering decision “conversation fork cache prefix” defines a durable
 system-only prompt snapshot per epoch, inherited by resume and fork. Compaction
-or explicit refresh opens a new epoch; tool/MCP admission stays current on each
+opens a new epoch; tool/MCP admission stays current on each
 generation. Volatile host data belongs before current user text and is never
 persisted. Provider cache hits require usage evidence.
 

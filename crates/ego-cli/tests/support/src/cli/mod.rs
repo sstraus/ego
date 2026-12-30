@@ -783,8 +783,9 @@ fn serve(
                     .expect("the received user prompt contains the test marker");
                 Reply::Sse(text(reflected))
             } else if let Reply::AcknowledgeGoal { operation, detail } = reply {
+                // Goal records append; the last one names the current goal.
                 let goal_id = body
-                    .split_once("Goal ID: ")
+                    .rsplit_once("Goal ID: ")
                     .expect("active goal block")
                     .1
                     .split(|c: char| !c.is_ascii_hexdigit() && c != '-')

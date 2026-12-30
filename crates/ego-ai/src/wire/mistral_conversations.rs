@@ -183,7 +183,8 @@ struct WireRequest<'a> {
 struct CompletionArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u64>,
-    reasoning_effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -244,15 +245,11 @@ struct TextChunk<'a> {
 
 /// The API-wide `ReasoningEffort` enum. Which levels one model accepts is a
 /// catalogue fact; this mapping does not clamp.
-fn reasoning_effort(level: ThinkingLevel) -> &'static str {
+fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
-        ThinkingLevel::Off => "none",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
+        ThinkingLevel::ProviderDefault => None,
+        ThinkingLevel::Off => Some("none"),
+        level => Some(level.as_str()),
     }
 }
 
@@ -581,6 +578,12 @@ pub struct StreamDecoder {
 }
 
 impl super::StreamSink for StreamDecoder {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        for (index, call) in self.calls.iter().enumerate() {
+            visit(&index.to_string(), &call.name, &call.args);
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         StreamDecoder::push(self, chunk)
     }
@@ -750,7 +753,8 @@ impl StreamDecoder {
 
     /// One completed `message.output` entry becomes one provider-content
     /// item. It is visible when it showed text, so it replaces that text in
-    /// history; a thinking-only entry rides the reasoning item instead.
+    /// history; a thinking-only entry rides the reasoning item instead. An
+    /// entry of text alone is a plain message.
     fn close_message(&mut self, out: &mut Vec<AiEvent>) {
         let Some(message) = self.message.take() else {
             return;
@@ -758,17 +762,19 @@ impl StreamDecoder {
         if message.parts.is_empty() {
             return;
         }
-        let visible = message
-            .parts
-            .iter()
-            .any(|part| matches!(part, Part::Text(text) if !text.is_empty()));
-        out.push(AiEvent::ProviderContent {
-            state: ReasoningState {
-                connection: None,
-                dialect: DIALECT.to_owned(),
-                blob: entry_blob(&message.parts),
-            },
-            visible,
+        let is_text = |part: &Part| matches!(part, Part::Text(text) if !text.is_empty());
+        let state = ReasoningState {
+            connection: None,
+            dialect: DIALECT.to_owned(),
+            blob: entry_blob(&message.parts),
+        };
+        out.push(if message.parts.iter().all(is_text) {
+            AiEvent::ProviderMessage { state }
+        } else {
+            AiEvent::ProviderContent {
+                state,
+                visible: message.parts.iter().any(is_text),
+            }
         });
     }
 

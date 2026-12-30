@@ -657,6 +657,7 @@ mod tests {
             max_output_tokens: Some(128),
             max_tools: None,
             supports_parallel_tool_calls: false,
+            supports_thinking_block_binding: false,
             reasoning_carryover: ReasoningCarryover::Unsupported,
             reasoning_efforts: ReasoningEffortSupport::Any,
             reasoning_state_dialect: None,

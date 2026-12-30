@@ -54,6 +54,10 @@
         "version": 1,
         "pause": "_it.straus.ego/pause",
         "resume": "_it.straus.ego/resume"
+      },
+      "it.straus.ego/writeScope": {
+        "version": 1,
+        "acknowledgement": "session/new"
       }
     }
   }

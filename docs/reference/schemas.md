@@ -4,7 +4,7 @@ Two machine-readable outputs carry their own version number:
 
 | Output | Produced by | Current version | Version field |
 | --- | --- | --- | --- |
-| Public event stream | `ego run --output jsonl`, `ego resume --output jsonl`; embedded in [local transcripts](transcript.md) | 22 | `v` on the `session_started` event |
+| Public event stream | `ego run --output jsonl`, `ego resume --output jsonl`; embedded in [local transcripts](transcript.md) | 23 | `v` on the `session_started` event |
 | Usage report | `ego usage --json` | 6 | `v` at the top level |
 
 Each version describes a shape. Check the version before you interpret the
@@ -14,7 +14,7 @@ version numbers. The durable session files under `$EGO_HOME/sessions` are a
 private storage format, not this public stream; read sessions through
 `ego export` instead.
 
-## Public event stream (version 22)
+## Public event stream (version 23)
 
 JSONL output writes one JSON object per line, flushed as it happens. Every
 object has a `type` field in `snake_case`. Internal and secret-bearing events
@@ -42,6 +42,7 @@ are never published. Identifiers (`session`, `turn`, `item`) are UUID strings.
 | `child_progress` | `turn`, `item`, `activity`, `output_tokens` | Transient activity of a child task, keyed by its parent task item. `output_tokens` is the child's cumulative output |
 | `child_lifecycle` | `turn`, `item`, `child`, `phase`; `outcome` when settled | A child task started or settled. `child.kind` is `durable` or `foreground`; `phase` is `started` or `settled`; `outcome` is `completed`, `failed`, `interrupted` or `cancelled`. Carries no task text |
 | `session_compacted` | `source`, `source_seq`, `target` | A headless run compacted `source` and continues in `target`, whose own `session_started` follows |
+| `reasoning_dropped` | `turn`, `count`, `reason` | The provider reported removing reasoning blocks. Count and a bounded reason set remain in live JSONL and opt-in diagnostic logs (`EGO_LOG`, `EGO_LOG_FILE`); no terminal or ACP conversation notice. Not journaled or replayed |
 | `filter_notice` | `turn`, `text` | A transient diagnostic from a [protocol filter](../integrations/protocol-filter.md) |
 | `error` | `turn`, optional `item`, `message`, `kind` | An error. `kind` is always present and is one of `transient`, `idle_timeout`, `context_overflow`, `invalid`, `policy_rejected`, `local_limit`, `refused` or `unclassified` |
 | `turn_completed` | `turn`, `ok`, `exit_reason` | A turn ended. The last `turn_completed` in the stream is the terminal event |
@@ -79,6 +80,7 @@ never zero.
 | 20 | `session_compacted` |
 | 21 | Worklist suspension `reason` fields and host-only `restore` seeds carrying monotonic `started` IDs |
 | 22 | `login_expired` and the `AuthExpired` exit reason |
+| 23 | Live `reasoning_dropped` notices |
 
 ## Usage report (version 6)
 

@@ -34,6 +34,7 @@ fn capabilities(default_reasoning_effort: Option<ThinkingLevel>) -> ModelCapabil
         max_output_tokens: Some(16_000),
         max_tools: Some(128),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,

@@ -45,6 +45,123 @@ CONTEXT = [
                r"|'(?P<single>[^']*)'"
                r"|(?P<bare>[^\s\"'`,;}&]+))", re.I),
 ]
+# Candidate-first scanning. `re` tries a rule at every position, about 10 ms
+# per MiB and rule. A literal search finds the few positions where a rule can
+# start, then the unchanged rule matches there: spans stay exact. A rule edited
+# above needs its start literals edited here.
+SCAN_MIN = 512
+RUN_LIMIT = 4096
+SECRET_STARTS = ("-----BEGIN ", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+                 "glpat-", "gloas-", "gldt-", "glrt-", "glrtr-", "glcbt-", "npm_", "pypi-",
+                 "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "sk_live_", "sk_test_",
+                 "rk_live_", "rk_test_", "AIza", "AKIA", "ASIA", "eyJ")
+FIELD_STARTS = ("passw", "pwd", "secret", "token", "key", "_auth")
+ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789"
+EMAIL_LOCAL = frozenset(ALNUM + ALNUM.upper() + ".!#$%&'*+/=?^_`{|}~-")
+SCHEME = frozenset(ALNUM + ALNUM.upper() + "+.-")
+FIELD_WORD = frozenset(ALNUM + "_")
+FIELD_CHARS = FIELD_WORD | {"-"}
+
+
+def fold(text):
+    """Lower-case ASCII letters as `re.I` compares them, at unchanged offsets."""
+    folded = text.replace("\u0130", "i").lower().replace("\u017f", "s").replace("\u0131", "i")
+    return folded if len(folded) == len(text) else None
+
+
+def occurrences(text, literal):
+    index = text.find(literal)
+    while index >= 0:
+        yield index
+        index = text.find(literal, index + 1)
+
+
+def run_start(text, end, allowed):
+    start = end
+    while start and text[start - 1] in allowed:
+        start -= 1
+    return start
+
+
+def secret_starts(text):
+    starts = set()
+    for literal in SECRET_STARTS:
+        starts.update(occurrences(text, literal))
+    # An email starts anywhere in the local-part run before its "@".
+    for at in occurrences(text, "@"):
+        start = run_start(text, at, EMAIL_LOCAL)
+        if at - start > RUN_LIMIT:
+            return None
+        starts.update(range(start, at))
+    return starts
+
+
+def url_starts(text):
+    starts = set()
+    for index in occurrences(text, "://"):
+        start = run_start(text, index, SCHEME)
+        if index - start > RUN_LIMIT:
+            return None
+        starts.update(range(start, index))
+    return starts
+
+
+def authorization_starts(text):
+    folded = fold(text)
+    if folded is None:
+        return None
+    starts = set()
+    for index in occurrences(folded, "authorization"):
+        starts.add(index)
+        if index >= 6 and folded.startswith("proxy-", index - 6):
+            starts.add(index - 6)
+    return starts
+
+
+def assignment_starts(text):
+    folded = fold(text)
+    if folded is None:
+        return None
+    starts = set()
+    for literal in FIELD_STARTS:
+        for index in occurrences(folded, literal):
+            start = run_start(folded, index, FIELD_CHARS)
+            if index - start > RUN_LIMIT:
+                return None
+            # The rule needs a non-word character before its first character.
+            starts.update(p for p in range(start, index + 1)
+                          if p == 0 or folded[p - 1] not in FIELD_WORD)
+    return starts
+
+
+STARTS = {SECRET: secret_starts, CONTEXT[0]: url_starts,
+          CONTEXT[1]: authorization_starts, CONTEXT[3]: assignment_starts}
+
+
+def scan(rule, text):
+    """Yield exactly the matches of `rule.finditer(text)`."""
+    find = STARTS.get(rule) if len(text) >= SCAN_MIN else None
+    starts = find(text) if find is not None else None
+    if starts is None:
+        yield from rule.finditer(text)
+        return
+    pos = 0
+    for start in sorted(starts):
+        if start >= pos:
+            match = rule.match(text, start)
+            if match:
+                yield match
+                pos = match.end()
+
+
+def substitute(rule, replacement, text):
+    """`rule.sub(replacement, text)` for a callable replacement."""
+    out = []
+    pos = 0
+    for match in scan(rule, text):
+        out += (text[pos:match.start()], replacement(match))
+        pos = match.end()
+    return "".join(out) + text[pos:] if out else text
 
 
 def new_token():
@@ -135,10 +252,10 @@ def request(frame):
                 start, end = match.span(group)
                 return (match.string[match.start():start] + save(match.group(group))
                         + match.string[end:match.end()])
-            text = rule.sub(replace, text)
+            text = substitute(rule, replace, text)
         # A URL's masked userinfo can resemble an email. Never wrap a token in
         # another token: that would require recursive, order-dependent restore.
-        text = SECRET.sub(lambda m: m.group() if "__EGO_DLP_" in m.group()
+        text = substitute(SECRET, lambda m: m.group() if "__EGO_DLP_" in m.group()
                           else save(m.group()), text)
         return replay(text)
 
@@ -160,10 +277,10 @@ def egress(frame):
     # turn a tool argument into a different, potentially unsafe action. This
     # process never saw the provider mapping, so it checks by rule only.
     def check(text):
-        if SECRET.search(text):
+        if next(scan(SECRET, text), None) is not None:
             raise ValueError("secret in external payload")
         for rule in CONTEXT:
-            for match in rule.finditer(text):
+            for match in scan(rule, text):
                 field(match.group(context_secret_group(match)))
         return text
 

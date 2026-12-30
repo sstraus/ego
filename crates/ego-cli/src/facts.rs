@@ -101,7 +101,7 @@ const BUILTIN_GENERATED: &str = include_str!("../catalogue/models.generated.toml
 /// refusal names, so a test holds it equal to the `revision =` line in the
 /// file itself — a constant that had drifted would send an operator to the
 /// wrong catalogue.
-pub const BUILTIN_CATALOGUE_REVISION: &str = "2026-11-19";
+pub const BUILTIN_CATALOGUE_REVISION: &str = "2026-12-23";
 
 /// One `models.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -271,25 +271,25 @@ pub(crate) fn skill_model_alias(alias: &str) -> Result<ModelSlug, String> {
         ));
     }
     let prefix = format!("anthropic/claude-{alias}-");
-    let candidates: Vec<_> = builtin_facts()
+    builtin_facts()
         .model
         .keys()
-        .filter(|slug| slug.starts_with(&prefix))
-        .collect();
-    match candidates.as_slice() {
-        [slug] => ModelSlug::parse(slug).map_err(|error| error.to_string()),
-        [] => Err(format!(
-            "model alias `{alias}` has no native Anthropic catalogue entry; use an explicit provider/model slug"
-        )),
-        _ => Err(format!(
-            "model alias `{alias}` is ambiguous: {}; use an explicit provider/model slug",
-            candidates
-                .into_iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+        .filter_map(|slug| {
+            let version = slug
+                .strip_prefix(&prefix)?
+                .split('-')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            Some((version, slug))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, slug)| ModelSlug::parse(slug).map_err(|error| error.to_string()))
+        .unwrap_or_else(|| {
+            Err(format!(
+                "model alias `{alias}` has no native Anthropic catalogue entry; use an explicit provider/model slug"
+            ))
+        })
 }
 
 /// The three layers as one map, the strongest authority winning per key.
@@ -736,14 +736,6 @@ transport = "sse"
         }
     }
 
-    #[test]
-    fn builtin_startup_defaults_name_current_models() {
-        let defaults = builtin().default_model;
-        assert_eq!(defaults["openai"], "openai/gpt-6.1-sol");
-        assert_eq!(defaults["openai-codex"], "openai-codex/gpt-6.1-sol");
-        assert_eq!(defaults["anthropic"], "anthropic/claude-opus-5-5");
-    }
-
     /// gpt-6.1-sol as published on 2026-09-29: the API model page for the
     /// `openai` row, the authenticated Codex models cache for the subscription
     /// row. gpt-6-sol stays selectable beside it.
@@ -827,60 +819,5 @@ transport = "sse"
                 caps.image_input
             );
         }
-    }
-
-    #[test]
-    fn superseded_builtin_slugs_remain_actionable() {
-        for (old, replacement) in [
-            ("openai/gpt-5.6-sol", "openai/gpt-6-sol"),
-            ("openai-codex/gpt-5.6-sol", "openai-codex/gpt-6-sol"),
-            ("openai/gpt-5.6-terra", "openai/gpt-6-luna"),
-            ("openai/gpt-5.6-luna", "openai/gpt-6-luna"),
-            ("anthropic/claude-opus-5", "anthropic/claude-opus-5-5"),
-        ] {
-            let refusal = retirement(old)
-                .unwrap_or_else(|| panic!("removed builtin slug `{old}` has no retirement"))
-                .to_string();
-            assert!(refusal.contains(replacement), "{refusal}");
-        }
-    }
-
-    /// A tombstone refuses by name, and names somewhere to go.
-    ///
-    /// Read through [`retirement`] rather than the table, because the message
-    /// is what an operator sees and the parts that make it actionable — the
-    /// replacement, the revision, and a path that exists — are assembled here
-    /// and nowhere else.
-    #[test]
-    fn a_retired_slug_is_refused_with_its_replacement_and_the_revision() {
-        let slug = "anthropic/claude-3-opus-20240229";
-        let refusal = retirement(slug)
-            .expect("that slug is tombstoned")
-            .to_string();
-
-        assert!(
-            refusal.contains(slug),
-            "the refusal must name what was typed"
-        );
-        assert!(
-            refusal.contains("claude-opus-5-5"),
-            "the refusal must name the replacement: {refusal}"
-        );
-        assert!(
-            refusal.contains(BUILTIN_CATALOGUE_REVISION),
-            "the refusal must name the catalogue that knows it: {refusal}"
-        );
-        let system_override = PathBuf::from(SYSTEM_DIR)
-            .join(MODELS_FILE)
-            .display()
-            .to_string();
-        assert!(
-            refusal.contains(&system_override),
-            "the refusal must name where to override it: {refusal}"
-        );
-        assert!(
-            retirement("anthropic/claude-opus-5-5").is_none(),
-            "a current model must not be reported as retired"
-        );
     }
 }

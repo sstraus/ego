@@ -802,7 +802,7 @@ v1-only entries (`steer`, `childActivity`, `compacted`) never appear on v2.
 | --- | --- | --- |
 | `_it.straus.ego/retry` | the same method and result (`accepted`, `not-waiting`, `rejected`) | namespaced |
 | `_meta["it.straus.ego/providerRetry"]` on `session_info_update` | the same key and value on the v2 `session_info_update`, whose `_meta` is a patch by top-level key; `null` clears the wait. Schema 1.22.0 has no retry state or retry field | namespaced |
-| `_it.straus.ego/compact` | the same request; the answer is `{v, sessionId, compactionId, sourceSeq, publication}` with the client's session id, and a standard `compaction_update` (`completed`, or `failed` with the diagnostic when nothing was published) precedes it. The session id keeps driving the successor | namespaced method, standard update |
+| `_it.straus.ego/compact` | the same request; the answer is `{v, sessionId, compactionId, sourceSeq, publication}` with the client's session id, and standard `compaction_update` notifications pair `in_progress` with `completed`, `failed`, or `cancelled` under the same request-derived `compactionId` before the answer. The session id keeps driving the successor | namespaced method, standard update |
 | automatic compaction, `_meta["it.straus.ego/compacted"]` | standard `compaction_update` in the same session id | standard |
 | `_it.straus.ego/pause`, `_it.straus.ego/resume` | the same requests and idempotent results, with `sessionId` the client's id; each success is followed by `session_info_update` with `_meta["it.straus.ego/hold"]: {state}`. A pause that waits for a turn answers `pending`; the turn ends with `hold {state: paused}` and `state_update idle` with stop reason `_it.straus.ego/paused` | namespaced |
 | `1011` on a prompt to a held session | the same refusal of `session/prompt`, before insertion (see below) | namespaced error |
@@ -815,6 +815,15 @@ v1-only entries (`steer`, `childActivity`, `compacted`) never appear on v2.
 | child activity, `_meta["it.straus.ego/childActivity"]` | standard `subagent_update` and `state_update.background` | standard |
 | `_meta["it.straus.ego/readOnlyDirectory"]` | standard `additionalDirectories` session roots | standard |
 | `_it.straus.ego/steer` | a standard `session/prompt` during work, inserted at the next safe boundary | standard |
+
+A requested v2 compaction announces `in_progress` immediately before invoking the
+compaction service. Every announced start has one terminal update, including an
+unnecessary/no-publication result or a service error. Typed cancellation is
+`cancelled`; other errors are `failed` with the diagnostic. Errors still receive
+the existing JSON-RPC error response. Invalid or unavailable requests rejected
+before service invocation do not announce a start. Progress uses notifications,
+not model-conversation entries, and does not change the prompt-cache prefix.
+Frozen v1 retains its existing completion-only behavior (story 1595-724d).
 
 On provider context overflow, ego attempts to compact and continue the same v2 turn.
 For automatic recovery, `compaction_update` starts at `in_progress` and ends at
@@ -851,6 +860,7 @@ which only the `session_info_update` of a resume reports.
 | `it.straus.ego/noticeId` | E → C, `_meta` of a standard `notice` | Stable ID for deduplicating hook and cost notices. |
 | `it.straus.ego/stepId`, `it.straus.ego/status`, `it.straus.ego/reason` | E → C, `_meta` of a `plan_update` entry (plan id `worklist`) | On every entry: the worklist step id and ego's step status. A `blocked` or `waiting` step shows as standard `pending`, so its real status and optional reason are only here. An empty worklist is `plan_removed`. |
 | `it.straus.ego/parentToolCallId`, `it.straus.ego/durable` | E → C, `_meta` of a `subagent_update` | The tool call that started the child, and whether the child is a durable session. |
+| `it.straus.ego/mcpTool` | E → C, `_meta` of the tool call in a `session/request_permission` subject, only for an MCP call | `{server, tool}`: the MCP server and the tool that the call names, as separate values. The arguments are in `rawInput` of the `tool_call_update` with the same `toolCallId`. For a collapsed `call_tool` dispatch, `tool` is `call_tool` and the inner tool name is in `rawInput`. Read this key, not the title. |
 | `_it.straus.ego/paused` | E → C, `stopReason` of `state_update idle` | The turn stopped at a pause boundary. |
 | `1020` with `data.kind` | E → C, `error` of `state_update idle` with `stopReason: error` | A turn that failed after insertion; see [Turn failure code `1020`](#turn-failure-code-1020). |
 

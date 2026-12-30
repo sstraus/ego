@@ -208,7 +208,6 @@ impl BackgroundActivity {
             }
             change(&mut locked.background_children.rows);
         }
-        // Never hold the status lock while requesting a paint.
         repaint_status(&status);
     }
 

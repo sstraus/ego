@@ -65,6 +65,8 @@ pub struct Journal<'a> {
     /// Process-owned task futures, never reconstructed from recorded open calls.
     worklist_executions: std::collections::BTreeMap<ItemId, String>,
     interrupted_tasks: Vec<ItemId>,
+    /// Last live notice, shared across turns but never restored from storage.
+    last_reasoning_drop_notice: Option<(usize, String)>,
 }
 
 /// Turns the user opened by invoking a skill or command directly. Such a turn
@@ -181,19 +183,6 @@ impl<'s> SharedJournal<'s> {
         self.lock().expect("journal clock").clock
     }
 
-    pub(crate) fn entries(
-        &self,
-    ) -> Result<
-        futures::stream::BoxStream<
-            'static,
-            Result<crate::store::session_store::SessionEntry, StoreError>,
-        >,
-        SharedJournalError,
-    > {
-        let journal = self.lock()?;
-        Ok(journal.store.read(&journal.session)?)
-    }
-
     pub fn session_id(&self) -> Result<SessionId, SharedJournalError> {
         Ok(self.lock()?.session)
     }
@@ -203,7 +192,15 @@ impl<'s> SharedJournal<'s> {
     }
 
     pub fn publish(&self, event: &PublicEvent) -> Result<(), SharedJournalError> {
-        self.lock()?.publish(event);
+        let mut journal = self.lock()?;
+        if let PublicEvent::ReasoningDropped { count, reason, .. } = event {
+            let notice = (*count, reason.clone());
+            if journal.last_reasoning_drop_notice.as_ref() == Some(&notice) {
+                return Ok(());
+            }
+            journal.last_reasoning_drop_notice = Some(notice);
+        }
+        journal.publish(event);
         Ok(())
     }
 
@@ -1147,6 +1144,7 @@ impl<'a> Journal<'a> {
             seq: state.last_seq,
             state,
             uncertain_append: None,
+            last_reasoning_drop_notice: None,
         }
     }
 

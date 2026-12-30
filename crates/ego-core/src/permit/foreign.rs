@@ -1116,6 +1116,9 @@ impl fmt::Debug for OneHopResponse {
 
 /// A run-owned, admitted message transport. Every send consumes fresh authority.
 pub trait WebSocketSession: Send {
+    fn close_code(&self) -> Option<u16> {
+        None
+    }
     fn send(
         &mut self,
         connect: PreparedConnect,
@@ -1285,6 +1288,7 @@ impl GuardedHttp {
 pub struct TransportError {
     failure: TransportFailure,
     delivery: DeliveryCertainty,
+    diagnostic: Option<crate::generator::exchange::TransportDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,6 +1341,7 @@ impl TransportError {
         Self {
             failure,
             delivery: DeliveryCertainty::DefinitelyUnsent,
+            diagnostic: None,
         }
     }
 
@@ -1344,7 +1349,20 @@ impl TransportError {
         Self {
             failure,
             delivery: DeliveryCertainty::PossiblySent,
+            diagnostic: None,
         }
+    }
+
+    pub fn with_diagnostic(
+        mut self,
+        diagnostic: crate::generator::exchange::TransportDiagnostic,
+    ) -> Self {
+        self.diagnostic = Some(diagnostic);
+        self
+    }
+
+    pub fn diagnostic(&self) -> Option<crate::generator::exchange::TransportDiagnostic> {
+        self.diagnostic
     }
 
     pub fn failure(&self) -> &TransportFailure {

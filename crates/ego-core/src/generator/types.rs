@@ -555,7 +555,8 @@ crate::control_vocabulary::control_vocabulary! {
     /// needs to be able to say "no thinking" as well as an effort level, and the
     /// plan asks for one `ThinkingLevel` type, so this merges the two rather than
     /// introducing a second type the acceptance criteria doesn't ask for.
-    /// The ordering is the effort ordering, not an accident of declaration: it is
+    /// `ProviderDefault` is internal: it leaves provider controls unset and is not selectable.
+    /// The ordering of selectable variants is the effort ordering, not an accident of declaration: it is
     /// derived, and the variants are written from least to most so that deriving
     /// it says something true.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -567,6 +568,7 @@ crate::control_vocabulary::control_vocabulary! {
         High => "high",
         XHigh => "xhigh",
         Max => "max",
+        ; internal ProviderDefault => "provider_default"
     }
 }
 
@@ -653,7 +655,7 @@ pub enum ErrorKind {
 
 /// Who authored a `Message`.
 ///
-/// Three roles, not four: a tool *result* is a [`ContentBlock`] inside the
+/// A tool *result* is a [`ContentBlock`] inside the
 /// turn that carries it, not an author. The providers disagree about which
 /// role that is — chat-completions gives a result its own `role: "tool"`
 /// message, anthropic-messages puts it in a `user` message — so a `Tool` role
@@ -664,6 +666,10 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A host-authored instruction update at its chronological position.
+    /// Dialects with an in-history authority role use it; others retain the
+    /// user-item encoding rather than changing the immutable system prefix.
+    HostInstruction,
 }
 
 /// One piece of a message's content.
@@ -1012,47 +1018,20 @@ pub struct ReasoningState {
     pub dialect: String,
 }
 
-/// Provider-side searches authorized for one turn, and how many the turn's
-/// usage reports already counted. Each adapter maps the pair onto its own
-/// limit: a turn-scoped limit (Anthropic `max_uses`) takes `max_requests`,
-/// a per-response request field (OpenAI, xAI) takes
-/// [`HostedSearch::remaining`].
+/// Provider-native hosted search, with a constant budget on each request.
+/// Each adapter maps the budget onto its supported native scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedSearch {
-    /// Searches the whole turn may use; [`HostedSearch::TURN_LIMIT`].
+    /// Provider-native request budget; not an Ego-enforced turn total.
     pub max_requests: std::num::NonZeroU32,
-    /// Searches earlier generations of this turn reported in
-    /// `Usage::web_search_requests`. Always below `max_requests`: an
-    /// exhausted turn is offered no hosted search at all.
-    #[serde(default)]
-    pub used_in_turn: u32,
     /// Permit live external access on routes that support cached search.
     /// Other routes retain their own native search contract.
     pub allow_live_access: bool,
 }
 
 impl HostedSearch {
-    /// The single source of the per-turn search budget. A child agent's
-    /// whole run is its own turn with its own count.
-    pub const TURN_LIMIT: std::num::NonZeroU32 = std::num::NonZeroU32::new(5).expect("nonzero");
-
-    /// The hosted search one generation of a turn may offer, or `None` once
-    /// the turn's reported searches reached [`Self::TURN_LIMIT`].
-    pub fn for_turn(used_in_turn: u64, allow_live_access: bool) -> Option<Self> {
-        let used = u32::try_from(used_in_turn).ok()?;
-        (used < Self::TURN_LIMIT.get()).then_some(Self {
-            max_requests: Self::TURN_LIMIT,
-            used_in_turn: used,
-            allow_live_access,
-        })
-    }
-
-    /// Searches this turn has left, for routes whose limit counts one
-    /// response rather than the turn.
-    pub fn remaining(&self) -> std::num::NonZeroU32 {
-        std::num::NonZeroU32::new(self.max_requests.get().saturating_sub(self.used_in_turn))
-            .unwrap_or(std::num::NonZeroU32::MIN)
-    }
+    /// The budget sent unchanged on every request that offers hosted search.
+    pub const REQUEST_LIMIT: std::num::NonZeroU32 = std::num::NonZeroU32::new(5).expect("nonzero");
 }
 
 /// A request to generate the next assistant turn.

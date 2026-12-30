@@ -99,3 +99,23 @@ catalogue! {
 pub fn by_name(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|tool| tool.name == name)
 }
+
+/// Tools the harness answers itself, beside [`BUILTINS`]. The MCP entry points
+/// (`mcp`, `mcp_batch`, `mcp_skill`) are absent: they follow their servers.
+const HARNESS: &[&str] = &[
+    "context",
+    "goal",
+    "history.open",
+    "history.search",
+    "model_catalogue",
+    "skill",
+    "worklist",
+    crate::build_recipe::TOOL_NAME,
+    crate::code_intel::TOOL_NAME,
+    crate::memory::TOOL_NAME,
+];
+
+/// Whether ego itself provides the tool, so no MCP server can restore it.
+pub(crate) fn is_own(name: &str) -> bool {
+    by_name(name).is_some() || HARNESS.contains(&name)
+}

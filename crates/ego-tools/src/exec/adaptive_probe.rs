@@ -82,7 +82,7 @@ pub(super) async fn measure(
     };
     let inside = match tempfile::Builder::new()
         .prefix(".ego-adaptive-probe-")
-        .tempdir_in(policy.workspace().as_path())
+        .tempdir_in(policy.write_workspace().as_path())
     {
         Ok(dir) => dir,
         Err(error) => {

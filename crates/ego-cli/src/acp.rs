@@ -1441,25 +1441,26 @@ pub async fn serve(args: &AcpArgs, evidence: Arc<EvidenceAdmissionService>) -> R
             outcome = &mut serving => outcome,
         }
     }; // Stop accepting frames before cancelling and settling owned turns.
-    if let Some(cause) = stopped {
-        let turns = std::mem::take(&mut *shutdown_turns.lock().expect("ACP shutdown bindings"));
-        for cancel in turns.values() {
-            cancel.cancel(cause);
+    // A client that closed the input, or a transport that failed, ends the turns too:
+    // each command has its own process group, so nothing else can stop it.
+    let cause = stopped.unwrap_or(CancelCause::Host);
+    let turns = std::mem::take(&mut *shutdown_turns.lock().expect("ACP shutdown bindings"));
+    for cancel in turns.values() {
+        cancel.cancel(cause);
+    }
+    // Close waits for durable settlement, then releases the writer attachment.
+    // Different sessions can settle concurrently; one slow cleanup must not
+    // postpone delivery of shutdown to the remaining sessions.
+    let closes = turns.keys().map(|id| {
+        let lifecycle = &shutdown_lifecycle;
+        async move {
+            let id = id.to_string().parse().expect("validated ACP session id");
+            lifecycle.close(id).await
         }
-        // Close waits for durable settlement, then releases the writer attachment.
-        // Different sessions can settle concurrently; one slow cleanup must not
-        // postpone delivery of shutdown to the remaining sessions.
-        let closes = turns.keys().map(|id| {
-            let lifecycle = &shutdown_lifecycle;
-            async move {
-                let id = id.to_string().parse().expect("validated ACP session id");
-                lifecycle.close(id).await
-            }
-        });
-        for result in futures::future::join_all(closes).await {
-            if let Err(error) = result {
-                tracing::warn!(%error, "ACP shutdown could not close a session");
-            }
+    });
+    for result in futures::future::join_all(closes).await {
+        if let Err(error) = result {
+            tracing::warn!(%error, "ACP shutdown could not close a session");
         }
     }
     mcp_cancel.cancel(CancelCause::Host);

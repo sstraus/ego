@@ -67,8 +67,8 @@ use ego_core::question::{
 use ego_core::run::{
     CancelReason, DeniedBy, IdSource, RecoveryEvidence, RequestId, RunAttachment, RunController,
     RunExecutionBindings, RunExecutor, RunExecutorError, RunHandle, RunId, RunPreparation,
-    RunPrepared, RunPrompt, RunRetention, RunRoot, RunSelections, RunSettlement, RunSnapshot,
-    RunTermination, Signal,
+    RunPrepared, RunPrompt, RunRetention, RunRoot, RunSelections, RunSettlement, RunTermination,
+    Signal,
 };
 use ego_core::session_lifecycle::{LeasedSharedJournal, SessionMetadata};
 use ego_core::sink::{EventSink, NullSink};
@@ -76,7 +76,7 @@ use ego_core::skill::{
     AdmittedSkillOperation, SkillError, SkillInvocation, SkillInvocationOutcome,
     SkillInvocationPort,
 };
-use ego_core::state::{ItemKind, QuestionContinuation, SessionState};
+use ego_core::state::{QuestionContinuation, SessionState};
 use ego_core::store::blob::{BlobId, BlobRef, BlobStore};
 use ego_core::store::run_artifact::{
     ArtifactPublication, PublishedRunArtifact, RunArtifactId, RunArtifactStore,
@@ -84,8 +84,7 @@ use ego_core::store::run_artifact::{
 use ego_core::store::session_store::{SessionEntry, SessionStore};
 use ego_core::subagent::{
     ChildHost, ChildJournalError, ChildRequest, ChildRequestOrigin, ChildResultEvidence,
-    ChildResultReaderError, ChildRunService, ChildServiceError, ChildServicePorts, ChildWait,
-    RecoveryCut,
+    ChildResultReaderError, ChildRunService, ChildServicePorts, ChildWait, RecoveryCut,
 };
 use ego_core::turn::{
     AdmittedToolSource, AgentIdentity, CancelToken, GenerationPolicySource, GenerationRuntime,
@@ -213,7 +212,6 @@ pub fn diagnose(termination: &RunTermination, out: &Stdout) {
         RunTermination::UsageError { message }
         | RunTermination::Guard { message }
         | RunTermination::Provider { message }
-        | RunTermination::ProviderUncertain { message }
         | RunTermination::ContextOverflow { message } => message.clone(),
         RunTermination::Failed { message } => message.clone(),
         RunTermination::QuestionRequired { question } => format!(
@@ -256,7 +254,6 @@ pub fn diagnose(termination: &RunTermination, out: &Stdout) {
         RunTermination::UsageError { .. }
             | RunTermination::Guard { .. }
             | RunTermination::Provider { .. }
-            | RunTermination::ProviderUncertain { .. }
             | RunTermination::ContextOverflow { .. }
             | RunTermination::Failed { .. }
             | RunTermination::TaskFailed

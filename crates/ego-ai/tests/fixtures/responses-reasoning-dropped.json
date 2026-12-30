@@ -1,0 +1,25 @@
+{
+  "provenance": {
+    "kind": "VendorSchemaDerived",
+    "read": "2026-12-25",
+    "source": "https://developers.openai.com/api/reference/resources/responses/methods/create.md",
+    "scope": "Documentation-derived Responses input_transformations, not a live backend capture; replace with a recording when authorized credentials are available."
+  },
+  "response": {
+    "status": "completed",
+    "input_transformations": [
+      {
+        "id": "rs_redacted_1",
+        "type": "reasoning",
+        "action": "removed",
+        "reason": "prefix_mismatch"
+      },
+      {
+        "id": "rs_redacted_2",
+        "type": "reasoning",
+        "action": "removed",
+        "reason": "model_mismatch"
+      }
+    ]
+  }
+}

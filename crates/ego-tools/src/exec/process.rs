@@ -63,6 +63,7 @@ pub(crate) struct RunProcessContext {
     capabilities: ExecCaps,
     background: Arc<Mutex<BTreeMap<DetachedExecId, BackgroundEntry>>>,
     background_changed: Arc<Condvar>,
+    background_closed: std::sync::atomic::AtomicBool,
     background_waker: Arc<Mutex<Option<BackgroundWake>>>,
     foreground: Mutex<Option<DetachedExecId>>,
     /// The per-call cancellation of the untracked foreground exec running
@@ -146,6 +147,7 @@ impl RunProcessContext {
             capabilities,
             background: Arc::new(Mutex::new(BTreeMap::new())),
             background_changed: Arc::new(Condvar::new()),
+            background_closed: std::sync::atomic::AtomicBool::new(false),
             background_waker: Arc::new(Mutex::new(None)),
             foreground: Mutex::new(None),
             foreground_call: Mutex::new(None),
@@ -206,8 +208,9 @@ impl RunProcessContext {
         self: &Arc<Self>,
         id: DetachedExecId,
         spec: &SpawnSpec,
+        execution: &Arc<Self>,
     ) -> Result<(), ProcessError> {
-        self.start_tracked(id, spec, self, true, None)
+        self.start_tracked(id, spec, execution, true, None)
     }
 
     fn start_tracked(
@@ -229,6 +232,14 @@ impl RunProcessContext {
             let mut entries = self.background.lock().map_err(|_| {
                 ProcessError::Backend("background process registry lock poisoned".into())
             })?;
+            if self
+                .background_closed
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(ProcessError::Invariant(
+                    "session process owner is closed".into(),
+                ));
+            }
             if entries.contains_key(&id) {
                 return Err(ProcessError::Invariant(
                     "duplicate background process ID".into(),
@@ -541,6 +552,17 @@ impl RunProcessContext {
             entry.cancel.cancel(CancelCause::User);
         }
         Ok(())
+    }
+
+    pub(crate) fn close_background(&self) {
+        // Serialize revocation with insertion: a turn still unwinding after a
+        // disconnected host cannot insert a process behind shutdown's join.
+        if let Ok(_entries) = self.background.lock() {
+            self.background_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.cancel_all_background();
+        self.wait_background_shutdown();
     }
 
     pub(crate) fn cancel_all_background(&self) {
@@ -862,7 +884,14 @@ impl RunProcessContext {
                     .iter()
                     .any(|root| root.path() == path)
             })
-            .map(|path| SandboxGrant::new(path, access))
+            .map(|path| {
+                let access = if self.confinement.allows_source_write(&path) {
+                    access
+                } else {
+                    SandboxAccess::Read
+                };
+                SandboxGrant::new(path, access)
+            })
             .collect()
     }
 
@@ -879,6 +908,10 @@ impl RunProcessContext {
         let granted = granted
             .iter()
             .filter(|grant| denial::renderable(grant.path.as_path()))
+            .filter(|grant| {
+                grant.access != SandboxAccess::Write
+                    || self.confinement.allows_source_write(&grant.path)
+            })
             .cloned()
             .collect::<Vec<_>>();
         let granted = granted.as_slice();

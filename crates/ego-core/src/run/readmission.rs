@@ -115,6 +115,9 @@ pub async fn admit_execution_policy(
     journal: &mut crate::turn::Journal<'_>,
     notice: impl Fn(&str) -> Result<(), String>,
 ) -> Result<bool, RunError> {
+    if !observed.retains_write_scope(previous) {
+        return Err(RunError::ExecutionPolicyDenied { decided: false });
+    }
     let turn = TurnId::new();
     let automatic = observed.not_more_permissive_than_with_roots(previous, approved_roots);
     let message = format!(

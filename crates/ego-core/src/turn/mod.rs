@@ -12,7 +12,7 @@
 
 mod admission;
 mod batch;
-mod call_args;
+use crate::generator::call_args;
 mod catalogue;
 mod commands;
 mod compaction;
@@ -57,7 +57,6 @@ pub use root_grant::{RootGrantChoice, RootGrantPort, RootGrantRequest, RootTrans
 pub use side_question::{SideAnswer, SideQuestionFailure, SideQuestionPort};
 pub use skill_review::SkillReviewCache;
 mod task;
-mod web_search_budget;
 #[cfg(test)]
 mod worklist_tests;
 pub use task::{
@@ -392,6 +391,7 @@ const NOT_CANCELLED: u8 = 0;
 const BY_USER: u8 = 1;
 const BY_TIMEOUT: u8 = 2;
 const BY_HOST: u8 = 3;
+const BY_STEER: u8 = 4;
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -400,7 +400,8 @@ impl CancelToken {
 
     /// Ask the turn to stop at its next check, saying who is asking.
     ///
-    /// **The first cause wins.** A `SIGINT` followed a moment later by a
+    /// The first cause wins, except an operator stop supersedes a message steer.
+    /// A `SIGINT` followed a moment later by a
     /// deadline is a run the user stopped, and reporting the timeout because
     /// it stored last would be the wrong account of what happened.
     pub fn cancel(&self, cause: CancelCause) {
@@ -408,11 +409,15 @@ impl CancelToken {
             CancelCause::User => BY_USER,
             CancelCause::Timeout => BY_TIMEOUT,
             CancelCause::Host => BY_HOST,
+            CancelCause::Steer => BY_STEER,
         };
         if self
             .0
             .cause
-            .compare_exchange(NOT_CANCELLED, code, Ordering::SeqCst, Ordering::SeqCst)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current == NOT_CANCELLED || (current == BY_STEER && cause == CancelCause::User))
+                    .then_some(code)
+            })
             .is_ok()
             && let Some(sender) = self.0.sender.lock().expect("cancel signal lock").take()
         {
@@ -422,7 +427,8 @@ impl CancelToken {
 
     /// Wait without polling for the existing run cancellation signal.
     pub async fn cancelled(&self) -> CancelCause {
-        self.0.cancelled.clone().await
+        let _ = self.0.cancelled.clone().await;
+        self.cause().unwrap_or(CancelCause::Host)
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -435,6 +441,7 @@ impl CancelToken {
             BY_USER => Some(CancelCause::User),
             BY_TIMEOUT => Some(CancelCause::Timeout),
             BY_HOST => Some(CancelCause::Host),
+            BY_STEER => Some(CancelCause::Steer),
             _ => None,
         }
     }
@@ -551,14 +558,6 @@ pub struct ProviderFailure {
     /// message when it sent one, otherwise a sentence chosen by the error
     /// class. Never a raw upstream body.
     pub cause: String,
-    /// Whether the effect of the failed attempt is known.
-    ///
-    /// Known when the attempt emitted no output, or when the provider itself
-    /// reported the failure: the turn ended, nothing more will arrive, and the
-    /// session may take the next prompt. Unknown only when output had already
-    /// arrived and the exchange was then lost, because nobody can say what the
-    /// provider did with the rest.
-    pub effect_known: bool,
 }
 
 /// A turn that could not be written down.
@@ -792,7 +791,7 @@ async fn apply_intent(
             let _ = reply.send(Ok(control.status()));
             Ok(false)
         }
-        ControlIntent::Interrupt { reply } => {
+        ControlIntent::Interrupt { cause, reply } => {
             let compact = journal
                 .inspect(|state| {
                     state.queued_host_command(crate::event::domain::QueuedHostCommand::Compact)
@@ -832,7 +831,7 @@ async fn apply_intent(
                     .inspect(SessionState::queue_status)
                     .map_err(StoreError::from)?,
             );
-            cancel.cancel(CancelCause::User);
+            cancel.cancel(cause);
             let _ = reply.send(Ok(control.status()));
             Ok(true)
         }
@@ -1135,6 +1134,7 @@ pub struct TurnLoop<'session, 'turn> {
     config: TurnConfig,
     loop_guard: loop_guard::LoopGuard,
     prompt_snapshot: crate::session::PromptSnapshot,
+    refresh_instructions: bool,
     lineage_root: SessionId,
     judge: Option<JudgeContext>,
     /// Offline evaluation only: the judge instructions under test.
@@ -1181,6 +1181,8 @@ pub struct TurnLoop<'session, 'turn> {
     generation_role: GenerationRole,
     automatic_compaction: bool,
     compaction_threshold: crate::compact::ContextPercent,
+    /// The host cannot serve a model-requested context change.
+    context_changes_refused: bool,
     context_clear: bool,
     context_interval: u32,
     active_skill_invocations:
@@ -1203,9 +1205,6 @@ pub struct TurnLoop<'session, 'turn> {
     fork_seed: Option<Arc<ForkSeed>>,
     /// A forked task child answers its directive in exactly one turn.
     single_turn: bool,
-    /// Hosted searches the current turn's usage reports counted. Owned by
-    /// this loop, so a child agent's loop keeps its own count.
-    web_searches: web_search_budget::WebSearchTally,
 }
 
 /// Everything a forked task child needs to send the parent's request prefix.
@@ -1341,6 +1340,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 role: PromptRole::Plain,
                 system: runtime.config.system.clone(),
                 skills: None,
+                tools: None,
+                role_text: None,
             });
         Self::supply_base_identity(&mut prompt_snapshot, runtime.config.identity.as_ref());
         Ok(Self {
@@ -1355,6 +1356,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             gate: runtime.gate,
             settlement_currency,
             config: runtime.config,
+            refresh_instructions: false,
             loop_guard: Default::default(),
             prompt_snapshot,
             lineage_root: session_id,
@@ -1394,6 +1396,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             generation_role: GenerationRole::Main,
             automatic_compaction: false,
             compaction_threshold: crate::compact::CompactionConfig::default().threshold,
+            context_changes_refused: false,
             context_clear: false,
             context_interval: 10,
             retry_pause: runtime.retry_pause,
@@ -1410,7 +1413,6 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             owned_work_wakes: false,
             fork_seed: None,
             single_turn: false,
-            web_searches: web_search_budget::WebSearchTally::default(),
         })
     }
 
@@ -1500,6 +1502,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     fn set_prompt_role(&mut self, role: PromptRole) {
         if self.prompt_snapshot.role != role {
             self.prompt_snapshot.role = role;
+            self.prompt_snapshot.role_text = None;
             self.prompt_snapshot.epoch = EventId::new();
         }
     }
@@ -1614,20 +1617,10 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         )
     }
 
-    /// Apply newly discovered instructions at the next admitted generation.
+    /// Append changed instructions at the next admitted generation without
+    /// replacing the prefix already sent to the provider.
     pub fn with_prompt_refresh(mut self) -> Self {
-        self.prompt_snapshot = PromptSnapshot {
-            epoch: EventId::new(),
-            base_identity: self
-                .config
-                .identity
-                .as_ref()
-                .map(AgentIdentity::stable_text),
-            role: self.prompt_snapshot.role,
-            system: self.config.system.clone(),
-            // A refresh starts a new prefix; it announces the live catalogue.
-            skills: None,
-        };
+        self.refresh_instructions = true;
         self
     }
 
@@ -1907,6 +1900,8 @@ struct Drained {
     error_message: Option<String>,
     /// Text retained for a private generation and never projected as an item.
     private_text: String,
+    /// Only the final visible item, retained for its interruption replacement.
+    message_text: String,
     /// Whether a private, tool-less generation nevertheless emitted a call.
     private_tool_use: bool,
     /// Whether this drain appended at least one charge for the attempt.

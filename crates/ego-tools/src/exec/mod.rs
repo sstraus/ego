@@ -37,7 +37,7 @@ mod user_config;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ego_core::event::id::DetachedExecId;
+use ego_core::event::id::{DetachedExecId, SessionId};
 use ego_core::permit::residual::ResidualWriteDesk;
 use ego_core::permit::{
     CanonPath, DuplexSpawner, ExecCaps, ExecObservation, OneHop, PolicyDigest, Resolver,
@@ -56,7 +56,7 @@ pub use adaptive::admit_confinement;
 pub use lookup::has_execute_permission;
 pub use lookup::{find_executable_on_path, is_executable, path_candidates, tuic_binary};
 pub use protocol_session::{ProtocolChild, start_protocol_session};
-pub use same_repository::same_repository_roots;
+pub use same_repository::{intersect_write_scopes, same_repository_roots, scoped_confinement};
 
 /// Captured native executable reach only; no backend admission or subprocess.
 /// A successful answer is not proof of command policy or dependency health.
@@ -399,6 +399,7 @@ fn commit_probe_transcript(
 pub struct GuardedExec {
     context: Arc<process::RunProcessContext>,
     session_owner: Option<Arc<GuardedExec>>,
+    session_writer: Option<Arc<crate::store::SessionOwner>>,
 }
 
 impl GuardedExec {
@@ -412,6 +413,7 @@ impl GuardedExec {
         Self {
             context,
             session_owner: None,
+            session_writer: None,
         }
     }
 }
@@ -492,7 +494,10 @@ impl ProcessExecutor for GuardedExec {
         id: DetachedExecId,
         spec: &'a SpawnSpec,
     ) -> BoxFuture<'a, Result<(), ProcessError>> {
-        Box::pin(async move { self.session_context().start_background(id, spec) })
+        Box::pin(async move {
+            self.session_context()
+                .start_background(id, spec, &self.context)
+        })
     }
 
     fn background_status(
@@ -500,6 +505,23 @@ impl ProcessExecutor for GuardedExec {
         id: DetachedExecId,
     ) -> Result<ego_core::permit::DetachedExecSnapshot, ProcessError> {
         self.session_context().background_status(id)
+    }
+
+    fn shutdown_background(&self) {
+        self.session_context().close_background();
+    }
+
+    fn session_writer_lease(
+        &self,
+        id: &SessionId,
+    ) -> Result<
+        Option<ego_core::store::session_store::SessionWriterLease<'_>>,
+        ego_core::store::session_store::StoreError,
+    > {
+        self.session_writer
+            .as_ref()
+            .map(|owner| owner.writer_lease(id))
+            .transpose()
     }
 
     fn cancel_background(&self, id: DetachedExecId) -> Result<(), ProcessError> {
@@ -710,14 +732,54 @@ impl RunEffectPorts {
     /// Keep detached effects with the session while foreground effects retain
     /// this turn's cancellation and transport bounds.
     pub fn with_session_processes(&self, session: &Self) -> Self {
+        self.with_process_owner(Arc::clone(&session.process))
+    }
+
+    fn with_process_owner(&self, owner: Arc<GuardedExec>) -> Self {
         Self {
             process: Arc::new(GuardedExec {
                 context: Arc::clone(&self.process.context),
-                session_owner: Some(Arc::clone(&session.process)),
+                session_writer: None,
+                session_owner: Some(owner),
             }),
             http: Arc::clone(&self.http),
             duplex: Arc::clone(&self.duplex),
         }
+    }
+
+    /// Keep the native writer and evidence owner with the session's processes.
+    pub fn with_session_writer(&self, writer: Arc<crate::store::SessionOwner>) -> Self {
+        Self {
+            process: Arc::new(GuardedExec {
+                context: Arc::clone(&self.process.context),
+                session_owner: None,
+                session_writer: Some(writer),
+            }),
+            http: Arc::clone(&self.http),
+            duplex: Arc::clone(&self.duplex),
+        }
+    }
+
+    pub fn session_writer(
+        process: &Arc<dyn ProcessExecutor>,
+    ) -> Result<Option<Arc<crate::store::SessionOwner>>, ProcessError> {
+        let owner: Arc<dyn std::any::Any + Send + Sync> = process.clone();
+        let owner = owner.downcast::<GuardedExec>().map_err(|_| {
+            ProcessError::Invariant("session process owner uses a different executor".into())
+        })?;
+        Ok(owner.session_writer.clone())
+    }
+
+    /// Rebind a headless turn to the same concrete owner retained by its host.
+    pub fn with_session_process_handle(
+        &self,
+        session: &Arc<dyn ProcessExecutor>,
+    ) -> Result<Self, ProcessError> {
+        let owner: Arc<dyn std::any::Any + Send + Sync> = session.clone();
+        let owner = owner.downcast::<GuardedExec>().map_err(|_| {
+            ProcessError::Invariant("session process owner uses a different executor".into())
+        })?;
+        Ok(self.with_process_owner(owner))
     }
 
     /// Wake the interactive host after a session-owned exec settles.
@@ -775,6 +837,11 @@ async fn select_backend(
     limits: ExecLimits,
     log: &ProbeLog,
 ) -> Result<(Arc<MeasuredBackend>, Vec<CanonPath>), ProcessError> {
+    if policy.write_scope().is_some() && policy.level() == ego_core::permit::Confinement::Off {
+        return Err(ProcessError::Backend(
+            "write scope cannot be enforced with sandbox off".into(),
+        ));
+    }
     if policy.level() == ego_core::permit::Confinement::Off && !policy.offline() {
         return null_backend();
     }
@@ -873,6 +940,11 @@ fn policy_digest_with_runtime_roots(
     )?;
     for root in runtime_roots {
         update_path_field(&mut hash, b"runtime_root", root.as_path().as_os_str())?;
+    }
+    if let Some(scope) = policy.write_scope() {
+        for root in scope.write_roots() {
+            update_path_field(&mut hash, b"write_scope.root", root.as_path().as_os_str())?;
+        }
     }
     // An off sandbox does not enforce perimeter roots. ACP measures before
     // profile/default roots are materialized; those inactive fields must not
@@ -1025,6 +1097,33 @@ mod tests {
     fn policy(workspace: &str) -> RunConfinement {
         RunConfinement::new(Confinement::Workspace, false, CanonPath::new(workspace))
             .expect("absolute workspace policy")
+    }
+
+    // N3: execution identity binds both the source ceiling and its Git exception.
+    #[test]
+    fn folder_write_scope_digest_binds_source_and_git_roots() {
+        use ego_core::permit::WriteScope;
+        let backend = IdentityBackend {
+            identity: BackendIdentity::new("scope-test", "1"),
+        };
+        let measured = |source: &str, git: Option<&str>| {
+            policy_digest(
+                &policy("/workspace").with_write_scope(WriteScope::new(
+                    CanonPath::new(source),
+                    git.map(CanonPath::new),
+                )),
+                &backend,
+            )
+            .unwrap()
+        };
+        let saved = measured("/workspace/source", Some("/metadata"));
+        let equality = [
+            saved == measured("/workspace/source", Some("/metadata")),
+            saved == measured("/workspace", Some("/metadata")),
+            saved == measured("/workspace/source", None),
+            saved == policy_digest(&policy("/workspace"), &backend).unwrap(),
+        ];
+        assert_eq!(equality, [true, false, false, false]);
     }
 
     // Catches: a saved unconfined run becomes unusable after perimeter fields are added.

@@ -577,7 +577,7 @@ async fn forked(args: &ForkArgs, out: &Stdout) -> Result<Ended, RunTermination> 
     let lifecycle = SessionLifecycle::new(store, Arc::new(NoLiveRuns), Arc::new(SystemClock));
     let created = match args.at {
         Some(message) => lifecycle.fork_at(source, message).await,
-        None => lifecycle.fork(source).await,
+        None => lifecycle.fork_settled_as(source, SessionId::new()).await,
     }
     .map_err(|error| RunTermination::Failed {
         message: format!("the fork failed: {error}"),

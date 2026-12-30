@@ -1031,7 +1031,7 @@ fn project_event(kind: &EventKind, redactions: &mut Redactions) -> ExportEvent {
             ExportEvent::ToolCallCompleted { ok: *ok }
         }
         EventKind::ToolCallMeasured { timing } => ExportEvent::ToolCallMeasured { timing: *timing },
-        EventKind::HostContextAppended { text: _ } => {
+        EventKind::HostContextAppended { .. } => {
             redactions.opaque_prose += 1;
             ExportEvent::HostContextAppended
         }

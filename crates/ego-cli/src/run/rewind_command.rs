@@ -88,6 +88,35 @@ async fn rewound(args: &RewindArgs, out: &Stdout) -> Result<Ended, RunTerminatio
     let order = crate::rewind::plan(&chain, &before, &after)
         .map_err(|refusal| failed(format!("nothing was rewound: {refusal}")))?;
 
+    use ego_core::permit::PathResolver as _;
+    let saved_scope = entries.iter().rev().find_map(|entry| match entry {
+        ego_core::store::session_store::SessionEntry::Event(event) => match &event.kind {
+            ego_core::event::domain::EventKind::SessionSelectionsSelected { selections } => {
+                selections.write_scope()
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    if let Some(scope) =
+        ego_tools::exec::intersect_write_scopes(&root, None, saved_scope).map_err(failed)?
+    {
+        for entry in chain
+            .iter()
+            .filter(|entry| order.contains(&entry.checkpoint))
+        {
+            let path = ego_tools::fs::OsFs
+                .canonicalize(&entry.path)
+                .map_err(|error| failed(error.to_string()))?;
+            if !path.as_path().starts_with(&scope) {
+                return Err(failed(format!(
+                    "nothing was rewound: {} is outside the session write scope",
+                    entry.path.display()
+                )));
+            }
+        }
+    }
+
     // Report every file changed outside ego before anything is restored.
     let mut changed = Vec::new();
     let mut completed = HashMap::new();

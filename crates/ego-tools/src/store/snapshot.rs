@@ -109,7 +109,38 @@ use ego_core::event::id::Seq;
 ///
 /// v27 retains the `AuthExpired` exit reason in persisted turn state (story
 /// 1531). Earlier caches are discarded and rebuilt from the journal.
-pub const SNAPSHOT_VERSION: u32 = 27;
+///
+/// v28 retains content-free failed-exchange diagnostics in attempt outcomes
+/// (story 1539-8097). Earlier caches are rebuilt from the unchanged journal.
+///
+/// v29 rebuilds turn synopses from all visible text items in the final answer
+/// span (story 1547-8828). The journal codec and serialized state fields are unchanged.
+///
+/// v30 retains per-dialect tool definitions and rendered role text in prompt
+/// epochs (story 1547-8828). Earlier caches are rebuilt from the unchanged journal.
+///
+/// v31 removes hosted-search settings from prompt epochs (story 1547-8828).
+/// Search settings follow live admission; earlier caches replay the unchanged journal.
+///
+/// v32 renews the conservative source guard for runtime-only session task
+/// bindings (story 1561-a347). Persisted state and the reducer are unchanged;
+/// earlier caches are rebuilt from the journal.
+/// v33 keeps hosted-search checkpoint pin ledgers stable (story 1547-8828).
+/// Earlier caches are rebuilt from the unchanged journal.
+///
+/// v34 distinguishes message interruption from an operator stop in turn outcomes
+/// (story 1567-8c4c); old journals retain their meaning.
+///
+/// v35 replays an interrupted reply with its marker instead of the provider's
+/// own item (story 1572-b3e0). Earlier caches are rebuilt from the unchanged journal.
+/// v36 retains the folder write ceiling in run selections (#1580-4bb9).
+/// Earlier caches are rebuilt from the unchanged journal.
+/// v37 retains trusted host instruction provenance (#1587-eff1).
+/// Earlier caches are rebuilt from the unchanged journal.
+/// v38 renews the conservative source guard for the runtime stream continuation
+/// receipt (#1594-63fb). Serialized state, reduction and journal codec are unchanged;
+/// earlier caches are discarded and rebuilt from the authoritative journal.
+pub const SNAPSHOT_VERSION: u32 = 38;
 
 /// Why a snapshot was not used, for the caller that wants to know whether
 /// a resume was bounded or a full replay.
@@ -151,6 +182,7 @@ mod tests {
         "event/skill.rs",
         "event/time.rs",
         "generator/attempt.rs",
+        "generator/exchange.rs",
         "generator/filter_state.rs",
         "generator/types.rs",
         "goal.rs",
@@ -225,9 +257,9 @@ mod tests {
         assert_eq!(
             (SNAPSHOT_VERSION, digest.as_str()),
             (
-                27,
-                // TurnState.exit_reason can retain AuthExpired (#1531-f243).
-                "df54000f448af6741e6bc03c67e202f153d8cc2581cb62c950d2ebb89efdc58b"
+                38,
+                // Runtime stream-continuation receipt; no state or reducer shape change (#1594-63fb).
+                "224be75a38cfe7476032833bf4d08ba808297fb71a1eb6df7fb1c97c0680a0b0"
             ),
             "Review persisted state and reducer changes, bump SNAPSHOT_VERSION, and record the new contract"
         );
