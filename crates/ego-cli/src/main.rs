@@ -51,11 +51,11 @@ pub(crate) fn main() -> std::process::ExitCode {
         .enable_all()
         .build()
         .expect("the process runtime can be created");
-    let (exit, acp_stopped) = runtime.block_on(ordinary_main());
-    if acp_stopped {
-        // ACP has already settled its turns and released their leases. Tokio's
-        // stdin reader cannot cancel a blocking OS read while the host keeps
-        // its pipe open, so do not wait indefinitely for that reader at exit.
+    let (exit, bounded_shutdown) = runtime.block_on(ordinary_main());
+    if bounded_shutdown {
+        // The invocation has settled and released its leases. Tokio's stdin
+        // reader cannot cancel a blocking OS read while the host keeps its
+        // pipe open, so do not wait indefinitely for that reader at exit.
         runtime.shutdown_timeout(std::time::Duration::from_millis(100));
     }
     exit
@@ -164,6 +164,7 @@ async fn ordinary_main() -> (std::process::ExitCode, bool) {
         _ => None,
     };
     let is_acp = matches!(&invocation, Ok(Invocation::Acp(_)));
+    let is_auth = matches!(&invocation, Ok(Invocation::Auth(_)));
     let needs_mcp_runtime = matches!(&invocation, Ok(Invocation::Mcp(_)));
     let mcp = if needs_mcp_runtime {
         Some(ego_cli::provider_http::McpProcessScope::online(cancel.clone()).await)
@@ -528,9 +529,10 @@ async fn ordinary_main() -> (std::process::ExitCode, bool) {
     };
 
     run::diagnose(&ended.termination, &out);
-    let acp_stopped = is_acp && matches!(ended.termination, RunTermination::Signalled(_));
+    let bounded_shutdown =
+        is_auth || (is_acp && matches!(ended.termination, RunTermination::Signalled(_)));
     (
         std::process::ExitCode::from(ended.termination.exit_code()),
-        acp_stopped,
+        bounded_shutdown,
     )
 }

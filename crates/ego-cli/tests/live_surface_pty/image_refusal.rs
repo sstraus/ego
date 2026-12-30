@@ -235,8 +235,7 @@ fn busy_image_capability_refusal_is_one_transcript_line_and_enter_stays_a_key() 
     input.write_all(b"\r").unwrap();
     input.flush().unwrap();
     until_normalized(&reader, &mut output, resumed, "AFTER-PASTE-ANSWER");
-    let quit_start = output.len();
-    until_prompt_from(&reader, &mut output, quit_start);
+    until_prompt_after_reply(&reader, &mut output, b"AFTER-PASTE-ANSWER");
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     let status = session.quit(input);

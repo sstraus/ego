@@ -164,7 +164,24 @@ fn promoted_denial_has_no_terminal_authority(pending: bool) {
     until_prompt_from(&reader, &mut output, promotion);
     let transcript = normalized(&output[promotion..]);
     let prefix = "background exec id: ";
-    let offset = transcript.find(prefix).expect("promoted handle") + prefix.len();
+    let offset = transcript.find(prefix).unwrap_or_else(|| {
+        use std::os::unix::fs::MetadataExt;
+        let identity = std::fs::metadata(&path)
+            .map(|metadata| (metadata.dev(), metadata.ino(), metadata.len()))
+            .map_err(|error| (error.raw_os_error(), error.to_string()));
+        panic!(
+            "promotion step=find handle; pending={pending}; expected_prefix={prefix:?}; \
+             expected_path={path:?}; path_identity_dev_ino_len={identity:?}; \
+             start={start}; promotion={promotion}; end={}; \
+             normalized_promotion_slice={transcript:?}; raw_promotion_slice={:?}; \
+             provider_requests_with_tool_results={:?}",
+            output.len(),
+            String::from_utf8_lossy(&output[promotion..])
+                .escape_debug()
+                .to_string(),
+            stub.generations(),
+        )
+    }) + prefix.len();
     let id = &transcript[offset..offset + 36];
     if !pending {
         std::fs::write(ego.workspace_path().join("release"), "release").unwrap();

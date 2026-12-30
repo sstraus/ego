@@ -74,6 +74,7 @@ where
     let mut visited = std::collections::HashSet::new();
     let mut selected = RunSelections::empty();
     let mut prompt_options = None;
+    let mut write_scope = None;
     loop {
         if !visited.insert(current) {
             return Err(Error::internal_error().data("cyclic session profile lineage"));
@@ -88,6 +89,12 @@ where
                 .map_err(|error| control_error(&error))?,
             Err(error) => return Err(Error::internal_error().data(error.to_string())),
         };
+        if write_scope.is_none() {
+            write_scope = selections
+                .write_scope()
+                .map(std::path::Path::to_path_buf)
+                .or(profiles.write_scope);
+        }
         if prompt_options.is_none() {
             prompt_options = selections
                 .prompt_options()
@@ -118,6 +125,9 @@ where
             | ego_core::session::SessionLineage::Compaction { source, .. } => source,
         };
     }
+    admission
+        .configure_write_scope(target, root, write_scope.as_deref())
+        .map_err(|error| control_error(&error))?;
     if let Some(options) = prompt_options {
         admission
             .configure_prompt(target, options)
@@ -244,6 +254,7 @@ pub(crate) fn session_profiles(meta: Option<&v1::Meta>) -> Result<Option<Session
             profile,
             ceiling_profile: ceiling,
             prompt_options: None,
+            write_scope: None,
         }),
     )
 }

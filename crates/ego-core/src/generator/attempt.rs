@@ -188,6 +188,8 @@ pub struct Outcome {
     usage: UsageReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_transport: Option<crate::usage::CacheTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exchange_failure: Option<super::exchange::ExchangeFailure>,
 }
 
 impl Outcome {
@@ -198,6 +200,7 @@ impl Outcome {
             delivery,
             usage,
             cache_transport: None,
+            exchange_failure: None,
         }
     }
 
@@ -210,6 +213,10 @@ impl Outcome {
 
     pub fn cache_transport(&self) -> Option<crate::usage::CacheTransport> {
         self.cache_transport
+    }
+
+    pub fn exchange_failure(&self) -> Option<super::exchange::ExchangeFailure> {
+        self.exchange_failure
     }
 
     /// Why the attempt stopped.
@@ -482,6 +489,7 @@ pub struct AttemptStream {
     provider_cost: Option<Money>,
     cache_transport: Option<crate::usage::CacheTransport>,
     cache_transport_seen: bool,
+    exchange_failure: Option<super::exchange::ExchangeFailure>,
     /// The *first* terminal stop reason seen. Exactly one outcome per
     /// attempt: a provider that emits two is not believed twice.
     terminal: Option<StopReason>,
@@ -501,6 +509,7 @@ impl AttemptStream {
             usage: UsageReport::Missing,
             provider_cost: None,
             cache_transport: None,
+            exchange_failure: None,
             cache_transport_seen: false,
             terminal: None,
         }
@@ -538,6 +547,7 @@ impl AttemptStream {
         match event {
             // The transport's own reading, folded monotonically.
             AiEvent::DeliveryObserved(certainty) => self.delivery.observe(*certainty),
+            AiEvent::ExchangeFailed(diagnostic) => self.exchange_failure = Some(*diagnostic),
             AiEvent::CacheTransportObserved(transport) => {
                 // Exactly one actual dispatch proof; duplicates cannot restore a rejected proof.
                 self.cache_transport = (!self.cache_transport_seen).then_some(*transport);
@@ -565,9 +575,11 @@ impl AttemptStream {
 
             AiEvent::ProviderLimits { .. }
             | AiEvent::ProviderContent { .. }
+            | AiEvent::ProviderMessage { .. }
             | AiEvent::WebSearch { .. }
             | AiEvent::Citation { .. }
             | AiEvent::TextDelta { .. }
+            | AiEvent::TextBlockEnd
             | AiEvent::ReasoningDelta { .. }
             | AiEvent::ReasoningState(_)
             | AiEvent::ToolCall { .. }
@@ -580,6 +592,7 @@ impl AttemptStream {
             AiEvent::Error { .. }
             | AiEvent::LocalFailure { .. }
             | AiEvent::FilterState(_)
+            | AiEvent::ReasoningDropped { .. }
             | AiEvent::FilterNotice { .. } => {}
             // Only a provider that answered emits one, so it is content below.
             AiEvent::ProviderFailure { .. } => {}
@@ -609,6 +622,8 @@ impl AttemptStream {
         if matches!(
             event,
             AiEvent::ProviderContent { .. }
+                | AiEvent::ProviderMessage { .. }
+                | AiEvent::ReasoningDropped { .. }
                 | AiEvent::WebSearch { .. }
                 | AiEvent::Citation { .. }
                 | AiEvent::TextDelta { .. }
@@ -633,6 +648,7 @@ impl AttemptStream {
             delivery: self.delivery,
             usage: self.usage,
             cache_transport: self.cache_transport,
+            exchange_failure: self.exchange_failure,
         }
     }
 

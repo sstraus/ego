@@ -1,9 +1,10 @@
 //! Codex continuation, pinned to Pi 4954d760504c11df9b2cbdc040346107b6a8153d,
 //! packages/ai/src/api/openai-codex-responses.ts:1426-1478.
 //! Retain only successful connection-local state; durable reasoning uses core history.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use ego_core::generator::attempt::DeliveryCertainty;
+use ego_core::generator::exchange::{ExchangePhase, ExchangeTransport};
 use ego_core::permit::{TransportError, TransportFailure};
 use ego_core::usage::CacheTransport;
 use futures::{
@@ -21,11 +22,15 @@ use crate::http::{
 };
 
 const GENERATION_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
+// Retire completed connections before the observed one-minute stale-socket failures.
+const CONNECTION_REUSE_IDLE_LIMIT: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 pub(crate) struct Session {
-    socket: Option<Box<dyn HttpWebSocket>>,
+    socket: Option<(Box<dyn HttpWebSocket>, Instant)>,
     continuation: Option<Continuation>,
+    // Provider-rejected sealed state stays in the transcript, not subsequent requests.
+    rejected_reasoning: BTreeSet<String>,
     session_id: Option<ego_core::event::id::SessionId>,
     /// Headers of the handshake that opened `socket`; the transport refuses any other.
     handshake: Vec<ego_core::permit::HttpHeader>,
@@ -43,6 +48,7 @@ impl Session {
         if session_id.is_none() || self.session_id != session_id {
             self.socket = None;
             self.continuation = None;
+            self.rejected_reasoning.clear();
         }
         self.session_id = session_id;
     }
@@ -58,6 +64,8 @@ struct Continuation {
     body: Value,
     baseline: Vec<Value>,
     response_id: String,
+    // One full request re-establishes the prefix; the next response decides again.
+    force_full: bool,
 }
 
 fn without_input(mut body: Value) -> Value {
@@ -71,7 +79,8 @@ fn without_input(mut body: Value) -> Value {
 impl Continuation {
     fn request(&self, body: &Value) -> Value {
         let mut next = body.clone();
-        if without_input(body.clone()) == without_input(self.body.clone())
+        if !self.force_full
+            && without_input(body.clone()) == without_input(self.body.clone())
             && let Some(input) = body["input"].as_array()
             && input.starts_with(&self.baseline)
         {
@@ -91,9 +100,9 @@ fn normalize_output(output: &[Value]) -> Option<Vec<Value>> {
                     items.push(json!({"type":"reasoning", "id":item["id"], "encrypted_content":item["encrypted_content"], "summary":item.get("summary").cloned().unwrap_or(json!([]))}));
                 }
             }
-            "message" => {
-                let text = item["content"].as_array()?.iter().filter_map(|block| block["text"].as_str()).collect::<String>();
-                if !text.is_empty() { items.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})); }
+            // The form the next request replays, so the baseline is its prefix.
+            "message" | "web_search_call" => {
+                items.extend(crate::wire::responses_search::output_item(item));
             }
             "function_call" => items.push(json!({"type":"function_call","call_id":item["call_id"],"name":item["name"],"arguments":item["arguments"]})),
             _ => return None,
@@ -103,13 +112,23 @@ fn normalize_output(output: &[Value]) -> Option<Vec<Value>> {
 }
 
 fn input_prefix_digests(body: &Value) -> Vec<String> {
+    input_prefix_digests_with_update(body, |prefix, bytes| prefix.update(bytes))
+}
+
+fn input_prefix_digests_with_update(
+    body: &Value,
+    mut update: impl FnMut(&mut Sha256, &[u8]),
+) -> Vec<String> {
     let mut prefix = Sha256::new();
     body["input"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|item| {
-            prefix.update(serde_json::to_vec(item).expect("Codex JSON serializes"));
+            update(
+                &mut prefix,
+                &serde_json::to_vec(item).expect("Codex JSON serializes"),
+            );
             ego_core::digest::lower_hex(&prefix.clone().finalize())
         })
         .collect()
@@ -170,11 +189,23 @@ pub(crate) async fn execute(
     mut request: HttpRequest,
     session_id: Option<ego_core::event::id::SessionId>,
     quota: Quota,
+    failure_events: futures::channel::mpsc::UnboundedSender<ego_core::generator::port::AiEvent>,
 ) -> Result<(HttpResponse, CacheTransport), HttpError> {
     let mut owner = session.lock_owned().await;
     owner.bind_session(session_id);
-    let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+    let mut body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or_default())
         .map_err(|_| invalid())?;
+    if let Some(input) = body["input"].as_array_mut() {
+        input.retain(|item| {
+            item["type"] != "reasoning"
+                || !item["id"]
+                    .as_str()
+                    .is_some_and(|id| owner.rejected_reasoning.contains(id))
+        });
+    }
+    if !owner.rejected_reasoning.is_empty() {
+        request.body = Some(serde_json::to_vec(&body).expect("Codex JSON serializes"));
+    }
     fingerprint(&request, &body, "websocket_attempt");
     let host = request.url.host_str().unwrap_or_default().to_owned();
     let fallback = HttpRequest {
@@ -196,9 +227,13 @@ pub(crate) async fn execute(
         owner.socket = None;
     }
     // Taking the connection makes cancellation/drop fail closed: no partial response can be reused.
-    let socket_reused = owner.socket.is_some();
-    let mut socket = match owner.socket.take() {
-        Some(socket) => socket,
+    let reusable = owner
+        .socket
+        .take()
+        .filter(|(_, completed_at)| completed_at.elapsed() < CONNECTION_REUSE_IDLE_LIMIT);
+    let socket_reused = reusable.is_some();
+    let mut socket = match reusable {
+        Some((socket, _)) => socket,
         None => {
             owner.continuation = None;
             owner.handshake = request.headers.clone();
@@ -221,7 +256,18 @@ pub(crate) async fn execute(
                         .await
                         .map(|response| (response, CacheTransport::HttpFull));
                 }
-                Err(error) => return Err(HttpError::transport(error, Some(&host), None)),
+                Err(error) => {
+                    return Err(
+                        HttpError::transport(error, Some(&host), None).with_exchange(
+                            ExchangeTransport::WebSocket,
+                            ExchangePhase::Handshake,
+                            crate::http::diagnostics::parsed_request(
+                                request.body.as_deref().unwrap_or_default().len(),
+                                Some(&body),
+                            ),
+                        ),
+                    );
+                }
             }
         }
     };
@@ -266,10 +312,17 @@ pub(crate) async fn execute(
         )
         .map_err(|_| invalid())?;
     fingerprint(&request, &outgoing, "websocket");
-    socket
-        .send(prepared)
-        .await
-        .map_err(|error| HttpError::transport(error, Some(&host), None))?;
+    let metrics = crate::http::diagnostics::parsed_request(
+        request.body.as_deref().unwrap_or_default().len(),
+        Some(&outgoing),
+    );
+    socket.send(prepared).await.map_err(|error| {
+        HttpError::transport(error, Some(&host), None).with_exchange(
+            ExchangeTransport::WebSocket,
+            ExchangePhase::Send,
+            metrics,
+        )
+    })?;
     // The send succeeded with this exact rewritten body on the selected socket.
     let transport = if outgoing.get("previous_response_id").is_some() {
         CacheTransport::WebSocketContinuation
@@ -285,12 +338,38 @@ pub(crate) async fn execute(
         host,
         move |event| http.observe_rate_limit_event(&quota.provider, &quota.credential, event),
         GENERATION_PROGRESS_TIMEOUT,
-    );
+        Some(Box::new(move |close_code| {
+            use ego_core::generator::exchange::{
+                ExchangeError, ExchangeErrorClass, ExchangeFailure, TransportDiagnostic,
+            };
+            let mut error = ExchangeError::new(ExchangeErrorClass::Closed);
+            error.close_code = close_code;
+            let _ = failure_events.unbounded_send(
+                ego_core::generator::port::AiEvent::ExchangeFailed(ExchangeFailure {
+                    transport: TransportDiagnostic {
+                        transport: ExchangeTransport::WebSocket,
+                        phase: ExchangePhase::Receive,
+                        error,
+                    },
+                    request: metrics,
+                }),
+            );
+        })),
+    )
+    .map(move |chunk| {
+        chunk.map_err(|error| {
+            error.with_exchange(
+                ExchangeTransport::WebSocket,
+                ExchangePhase::Receive,
+                metrics,
+            )
+        })
+    });
     Ok((
         HttpResponse {
             status: 200,
             headers: vec![],
-            body: chunks,
+            body: chunks.boxed(),
         },
         transport,
     ))
@@ -336,12 +415,31 @@ fn response_chunks(
     host: String,
     observe_quota: impl Fn(&Value) + Send + 'static,
     progress_timeout: Duration,
+    on_close: Option<Box<dyn FnOnce(Option<u16>) + Send>>,
 ) -> ByteStream {
     let progress = Box::pin(time::sleep(progress_timeout));
     stream::unfold(
-        Some((owner, socket, body, host, progress, observe_quota)),
+        Some((
+            owner,
+            socket,
+            body,
+            host,
+            progress,
+            observe_quota,
+            on_close,
+            Vec::new(),
+        )),
         move |state| async move {
-            let (mut owner, mut socket, body, host, mut progress, observe_quota) = state?;
+            let (
+                mut owner,
+                mut socket,
+                body,
+                host,
+                mut progress,
+                observe_quota,
+                on_close,
+                mut output,
+            ) = state?;
             // Poll progress first: even a constantly ready stream of metadata must not starve it.
             let received = match select(progress.as_mut(), socket.receive()).await {
                 Either::Left(_) => {
@@ -375,6 +473,9 @@ fn response_chunks(
                     if event["type"] == "codex.rate_limits" {
                         observe_quota(&event);
                     }
+                    if event["type"] == "response.output_item.done" {
+                        output.push(event["item"].clone());
+                    }
                     let mut sse = b"data: ".to_vec();
                     sse.extend_from_slice(&bytes);
                     sse.extend_from_slice(b"\n\n");
@@ -388,13 +489,51 @@ fn response_chunks(
                         )
                     );
                     if terminal {
+                        let mut force_full = false;
+                        if event["type"] == "response.completed"
+                            && let Some(items) =
+                                event["response"]["input_transformations"].as_array()
+                        {
+                            for item in items {
+                                if item["type"] == "reasoning"
+                                    && item["action"] == "removed"
+                                    && item["reason"] == "prefix_mismatch"
+                                {
+                                    force_full = true;
+                                    if let Some(id) = item["id"].as_str() {
+                                        owner.rejected_reasoning.insert(id.to_owned());
+                                    }
+                                }
+                            }
+                        }
                         if event["type"] == "response.completed"
                             && event["response"]["status"] == "completed"
                             && let Some(id) = event["response"]["id"].as_str()
-                            && let Some(output) = event["response"]["output"]
-                                .as_array()
-                                .and_then(|items| normalize_output(items))
+                            // ChatGPT sends `output: []` here; its items arrive only in the
+                            // `output_item.done` events. A baseline without them sends the
+                            // items again beside the response ID that already holds them.
+                            && let Some(output) = normalize_output(
+                                event["response"]["output"]
+                                    .as_array()
+                                    .filter(|items| !items.is_empty())
+                                    .unwrap_or(&output),
+                            )
                         {
+                            // Fresh annotated search output needs one explicit replay before
+                            // continuation. Old citations in the prefix do not disable it.
+                            // The provider's nested-field cause remains unknown (#1581-fcae).
+                            force_full |=
+                                output.iter().any(|item| item["type"] == "web_search_call")
+                                    && output.iter().any(|item| {
+                                        item["type"] == "message"
+                                            && item["content"].as_array().is_some_and(|parts| {
+                                                parts.iter().any(|part| {
+                                                    part["annotations"].as_array().is_some_and(
+                                                        |annotations| !annotations.is_empty(),
+                                                    )
+                                                })
+                                            })
+                                    });
                             let mut baseline =
                                 body["input"].as_array().cloned().unwrap_or_default();
                             baseline.extend(output);
@@ -402,18 +541,33 @@ fn response_chunks(
                                 body,
                                 baseline,
                                 response_id: id.into(),
+                                force_full,
                             });
-                            owner.socket = Some(socket);
+                            owner.socket = Some((socket, Instant::now()));
                         }
                         Some((Ok(bytes::Bytes::from(sse)), None))
                     } else {
                         Some((
                             Ok(bytes::Bytes::from(sse)),
-                            Some((owner, socket, body, host, progress, observe_quota)),
+                            Some((
+                                owner,
+                                socket,
+                                body,
+                                host,
+                                progress,
+                                observe_quota,
+                                on_close,
+                                output,
+                            )),
                         ))
                     }
                 }
-                Ok(None) => None,
+                Ok(None) => {
+                    if let Some(observe) = on_close {
+                        observe(socket.close_code());
+                    }
+                    None
+                }
                 Err(error) => Some((Err(HttpError::transport(error, Some(&host), None)), None)),
             }
         },
@@ -422,46 +576,45 @@ fn response_chunks(
 }
 
 #[cfg(test)]
+mod idle_tests;
+#[cfg(test)]
+mod reasoning_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn diagnostic_prefix_hashing_scales_with_input_bytes() {
-        let fixture = |count| {
-            let item = json!({"role":"tool","content":"x".repeat(1024)});
-            json!({"input":vec![item; count]})
-        };
-        let measure = |body: &Value| {
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    let digests = input_prefix_digests(body);
-                    std::hint::black_box(digests);
-                    started.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let small = fixture(32);
-        let large = fixture(256);
-        let digests = input_prefix_digests(&large);
-        let item = serde_json::to_vec(&large["input"][0]).unwrap();
-        assert_eq!(digests.len(), 256);
-        for count in [1, 17, 256] {
-            assert_eq!(
-                digests[count - 1],
-                ego_core::digest::sha256_hex(&item.repeat(count))
-            );
+        let fixture = |count| json!({"input":vec![json!({"role":"tool","content":"x"}); count]});
+        let mut measured = Vec::new();
+        for (count, expected_bytes) in [(32, 928), (256, 7424)] {
+            let body = fixture(count);
+            let mut hashed_bytes = 0;
+            let digests = input_prefix_digests_with_update(&body, |prefix, bytes| {
+                hashed_bytes += bytes.len();
+                prefix.update(bytes);
+            });
+            // Rehashing every accumulated prefix preserves these digests but
+            // feeds quadratic bytes into the hasher instead of one item each.
+            assert_eq!(digests, input_prefix_digests(&body));
+            assert_eq!(digests.len(), count);
+            for prefix in [1, 17, count] {
+                assert_eq!(
+                    digests[prefix - 1],
+                    ego_core::digest::sha256_hex(
+                        &br#"{"role":"tool","content":"x"}"#.repeat(prefix)
+                    )
+                );
+            }
+            assert_eq!(hashed_bytes, expected_bytes);
+            measured.push(hashed_bytes);
         }
-        let small = measure(&small);
-        let large = measure(&large);
-        eprintln!("input prefix hashing: 32 items {small:?}, 256 items {large:?}");
-        // Eight times the input must not approach the 62-fold prefix rehash cost.
-        assert!(large <= small * 20, "prefix hashing grows superlinearly");
+        assert_eq!(measured, vec![928, 7424]);
     }
 
     fn body() -> Value {
-        json!({"model":"codex", "prompt_cache_key":"lineage-a", "input":[{"role":"user","content":"read"}], "store":false})
+        json!({"model":"codex", "prompt_cache_key":"lineage-a", "input":[{"role":"user","content":"read"}], "store":false, "reasoning":{"effort":"none"}})
     }
     fn prior() -> Continuation {
         let body = body();
@@ -472,6 +625,7 @@ mod tests {
             body,
             baseline,
             response_id: "resp_1".into(),
+            force_full: false,
         }
     }
 
@@ -549,6 +703,7 @@ mod tests {
             "example.invalid".into(),
             |_| {},
             Duration::from_millis(25),
+            None,
         );
         let response = HttpResponse {
             status: 200,
@@ -641,6 +796,7 @@ mod tests {
             "example.invalid".into(),
             |_| {},
             Duration::from_millis(270),
+            None,
         );
         let response = HttpResponse {
             status: 200,
@@ -686,6 +842,7 @@ mod tests {
             "example.invalid".into(),
             |_| {},
             Duration::from_secs(2),
+            None,
         );
         let events: Vec<_> = OpenAiCodexResponses
             .decode(
@@ -763,6 +920,7 @@ mod tests {
         let mut session = Session {
             session_id: Some(parent),
             continuation: Some(prior()),
+            rejected_reasoning: BTreeSet::new(),
             socket: None,
             handshake: Vec::new(),
         };

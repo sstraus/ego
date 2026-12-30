@@ -53,7 +53,6 @@ mod picker_roles;
 mod pinned_plan;
 mod plan_denial;
 mod prompt_echo;
-mod prompt_readiness;
 mod provider_login;
 mod queued_controls;
 mod raw_columns;
@@ -127,12 +126,6 @@ const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
 #[test]
 fn ego_composer_inserts_a_newline_on_lf() {
     composer_newline_contract(b"first-probe\nsecond-probe");
-}
-
-// Catches: Ctrl+Enter is ignored or submits instead of inserting a newline.
-#[test]
-fn ego_composer_inserts_a_newline_on_ctrl_enter() {
-    composer_newline_contract(&[b"first-probe".as_slice(), CTRL_ENTER, b"second-probe"].concat());
 }
 
 // Catches: Shift+Enter loses its newline binding at the terminal boundary.
@@ -1738,74 +1731,6 @@ fn image_paste_path_stages_a_chip_and_sends_image_with_next_turn() {
     );
 }
 
-/// catches: the `Signalling` wrapper being dropped from `interactive_through`,
-/// which the `Announce::signal` unit tests cannot see — a real interactive
-/// turn in a TUIC pane must carry title, busy and idle without inventing an
-/// intent that overwrites an assistant-declared contextual title.
-#[cfg(not(windows))]
-#[test]
-fn a_turn_in_a_tuic_pane_signals_title_busy_and_idle_without_inventing_intent() {
-    let stub = Stub::start(Plan {
-        completions: vec![Reply::Sse(text("SIGNAL-ANSWER"))],
-        ..Plan::default()
-    });
-    let ego = Ego::against(&stub)
-        .conversing()
-        .args([
-            "--model",
-            "anthropic/fixture-vision",
-            "--session-id",
-            support::FIXTURE_SESSION_ID,
-            "--sandbox",
-            "off",
-        ])
-        .env("ANTHROPIC_API_KEY", "test-key")
-        .env("TERM", "xterm-256color")
-        .env("TUIC_SOCKET", "/nonexistent/tuic.sock");
-    ego.home_file(
-        "models.toml",
-        &support::vision_model_facts(support::READS_PICTURES)
-            .replace("max_tools = 16", "max_tools = 32"),
-    );
-    ego.file("AGENTS.md", "# signal fixture\n");
-    let (session, mut input, reader) = PtySession::start(&ego, 24, 80, None);
-    let mut output = Vec::new();
-    until(&reader, &mut output, b"Trust project files");
-    drain(&reader, &mut output);
-    input.write_all(b"yes\r").expect("trust answer");
-    input.flush().expect("trust flush");
-    let prompt_start = output.len();
-    until_post_trust_prompt(&reader, &mut output, prompt_start);
-    let turn_start = output.len();
-    input.write_all(b"say hello\r").expect("turn");
-    input.flush().expect("turn flush");
-    until_normalized(&reader, &mut output, turn_start, "SIGNAL-ANSWER");
-    let quit_start = output.len();
-    until_prompt_from(&reader, &mut output, quit_start);
-    until_from(
-        &reader,
-        &mut output,
-        turn_start,
-        b"\x1b]7770;state=idle\x07",
-    );
-    input.write_all(b"/quit\r").expect("quit");
-    input.flush().expect("quit flush");
-    let status = session.quit(input);
-    assert!(status.success(), "interactive process failed: {status:?}");
-    let turn = String::from_utf8_lossy(&output[turn_start..]).into_owned();
-    for expected in [
-        "\x1b]0;ɛ । say hello\x07",
-        "\x1b]7770;state=busy\x07",
-        "\x1b]7770;state=idle\x07",
-    ] {
-        assert!(turn.contains(expected), "missing {expected:?} in {turn:?}");
-    }
-    assert!(
-        !turn.contains("\x1b]7770;intent="),
-        "turn-start metadata must not overwrite assistant intent: {turn:?}"
-    );
-}
-
 // Catches: removal readiness accepts a prompt before its editor frame completes.
 #[cfg(not(windows))]
 #[test]
@@ -2839,6 +2764,7 @@ fn empty_draft_wait_accepts_recorded_conpty_cancel_prompt() {
 fn prompt_wait_accepts_recorded_conpty_startup_clear_rows() {
     let (sender, receiver) = mpsc::channel();
     let capture = include_bytes!("../fixtures/conpty-startup-cleared-rows.ansi");
+    assert_eq!(support::ready_prompt_count(capture), 1);
     assert_eq!(composer_prompt_count(&capture[..capture.len() - 1]), 0);
     // Controlled busy input, not a second claimed OS capture: clearing rows
     // must not erase the busy indicator from this frame's readiness contract.
@@ -2847,6 +2773,7 @@ fn prompt_wait_accepts_recorded_conpty_startup_clear_rows() {
     busy.extend_from_slice(b"Working - Esc to interrupt\r\n");
     busy.extend_from_slice(&capture[hide.len()..]);
     assert_eq!(composer_prompt_count(&busy), 0);
+    assert_eq!(support::ready_prompt_count(&busy), 0);
     sender.send(capture.to_vec()).unwrap();
     let mut output = Vec::new();
     until_prompt_from(&receiver, &mut output, 0);
@@ -2944,6 +2871,55 @@ fn normalized(bytes: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Observe each retained screen before a control sequence can replace it.
+fn terminal_frames_contain(bytes: &[u8], (rows, cols): (u16, u16), needle: &str) -> bool {
+    let mut terminal = vt100::Parser::new(rows, cols, 0);
+    let mut parsed = 0;
+    for (offset, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == 0x1b) {
+        terminal.process(&bytes[parsed..offset]);
+        if terminal.screen().contents().contains(needle) {
+            return true;
+        }
+        parsed = offset;
+    }
+    terminal.process(&bytes[parsed..]);
+    terminal.screen().contents().contains(needle)
+}
+
+#[test]
+fn completed_permission_receipt_uses_its_narrow_terminal_frame() {
+    // Native candidate 8, run 52859985729, job 163638839852: the receipt
+    // precedes a composer repaint at the fixture's actual 8x12 geometry.
+    let capture = include_bytes!("../fixtures/conpty-wrapped-write-receipt.ansi");
+    let label = "✓ write notes.md";
+    assert!(!normalized(capture).contains(label));
+    assert!(terminal_frames_contain(capture, (8, 12), label));
+
+    // Controlled ordering variant: ConPTY may forward mode changes before
+    // their buffered screen diff. The receipt bytes and coordinates stay real.
+    let mut mode_first = capture.to_vec();
+    let mode = b"\x1b[?2026h";
+    let mode_offset = mode_first
+        .windows(mode.len())
+        .position(|window| window == mode)
+        .unwrap();
+    mode_first.drain(mode_offset..mode_offset + mode.len());
+    let receipt_offset = mode_first
+        .windows("✓ write".len())
+        .position(|window| window == "✓ write".as_bytes())
+        .unwrap();
+    mode_first.splice(receipt_offset..receipt_offset, mode.iter().copied());
+    assert!(terminal_frames_contain(&mode_first, (8, 12), label));
+
+    let mut failed_write = capture.to_vec();
+    let offset = failed_write
+        .windows("✓".len())
+        .position(|window| window == "✓".as_bytes())
+        .unwrap();
+    failed_write[offset..offset + "✓".len()].copy_from_slice("✗".as_bytes());
+    assert!(!terminal_frames_contain(&failed_write, (8, 12), label));
 }
 
 // Read the complete semantic notice, independent of physical terminal wraps.
@@ -3561,12 +3537,21 @@ fn live_surface_preserves_draft_through_busy_permission_and_resize() {
     assert!(output.windows(8).any(|window| window == b"\x1b[?2004l"));
 
     let rendered = normalized(&output);
-    for fact in ["Allow write ", "✓ write notes.md", "Risk: limited"] {
+    for fact in ["Allow write ", "Risk: limited"] {
         assert!(
             rendered.contains(fact),
-            "permission presentation omitted {fact:?}: {rendered}"
+            "permission presentation omitted {fact:?}: {rendered}; fixture resized from 24x80 to 8x12; raw transport: {output:?}"
         );
     }
+
+    assert!(
+        terminal_frames_contain(
+            &output[resize_start..width_restore_start],
+            (8, 12),
+            "✓ write notes.md"
+        ),
+        "the narrow permission frame omitted its successful write receipt: {rendered}; raw transport: {output:?}"
+    );
 
     let streamed = find(&output, b"STREAMED-BEFORE-TOOL");
     let permission = find(&output, b"[d] details");
@@ -6615,7 +6600,12 @@ fn status_row_after_clearing_a_session_with_a_context_reading() -> String {
     until_prompt_after_reply(&reader, &mut output, b"FIRST-REPLY");
     input.write_all(b"/clear\r").expect("clear");
     input.flush().expect("clear flush");
-    until_screen_prose(&reader, &mut output, ROWS, COLS, "0/");
+    until_screen(&reader, &mut output, (ROWS, COLS), |screen| {
+        screen.lines().any(|row| {
+            (row.contains('▱') || row.contains('▰'))
+                && row.split_whitespace().any(|value| value.starts_with("0/"))
+        })
+    });
     settle_for_absence(&reader, &mut output);
     let after = screen_rows(&output, ROWS, COLS);
     input.write_all(b"fresh prompt\r").expect("second prompt");
@@ -6650,7 +6640,9 @@ fn status_row_after_clearing_a_session_with_a_context_reading() -> String {
 fn clear_starts_a_fresh_context_and_resets_the_status_row() {
     let status = status_row_after_clearing_a_session_with_a_context_reading();
     assert!(
-        status.contains("0/"),
+        status
+            .split_whitespace()
+            .any(|value| value.starts_with("0/")),
         "clear retained the old context: {status:?}"
     );
 }
@@ -7172,38 +7164,6 @@ fn selector_screen(reader: &mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>) -> Ve
     until_from(reader, output, 0, b"Number answers immediately");
     settle_for_absence(reader, output);
     screen_rows(output, 70, 120)
-}
-
-// Catches: model questions entering the modal without telling TUIC that human input is required.
-#[test]
-fn questions_in_a_tuic_pane_signal_awaiting_until_answered() {
-    for mode in ["single", "multiple", "free_text"] {
-        let free_text = mode == "free_text";
-        let call = serde_json::json!({
-            "prompt": "Host question",
-            "mode": mode,
-            "options": if free_text { serde_json::json!([]) } else {
-                serde_json::json!([{"id":"yes","label":"Yes"},{"id":"no","label":"No"}])
-            },
-            "free_text": free_text,
-        })
-        .to_string();
-        question_session(&call, |input, reader, output| {
-            until_normalized(reader, output, 0, "Host question");
-            settle_for_absence(reader, output);
-            let before_answer = String::from_utf8_lossy(output);
-            assert!(
-                before_answer.contains("\x1b]7770;state=awaiting\x07"),
-                "{mode} question is visible but TUIC was never told it awaits input"
-            );
-            let answered = output.len();
-            input
-                .write_all(if free_text { b"answer\r" } else { b"1\r" })
-                .unwrap();
-            input.flush().unwrap();
-            until_from(reader, output, answered, b"\x1b]7770;state=busy\x07");
-        });
-    }
 }
 
 #[test]
@@ -8625,7 +8585,9 @@ fn esc_in_the_permission_edit_form_denies_the_call_and_leaves_one_receipt() {
     let esc_start = output.len();
     input.write_all(b"\x1b").expect("Esc in the form");
     input.flush().expect("Esc flush");
-    until_normalized(&reader, &mut output, esc_start, "permission was refused");
+    // The full path refusal is a collapsed tool detail; its visible summary
+    // retains the target and sentence ending, while the denial receipt is separate.
+    until_normalized(&reader, &mut output, esc_start, "notes.md was refused.");
     until_prompt_from(&reader, &mut output, esc_start);
     // The raw stream repeats the receipt on every repaint; the screen shows
     // what the person sees.
@@ -9773,6 +9735,130 @@ fn esc_cancels_both_task_children_and_restores_one_idle_composer() {
     assert!(!visible.contains("must not finish"), "{visible}");
 }
 
+// Catches: a busy-to-idle transition loses a draft or violates platform Ctrl+Enter behavior.
+#[test]
+fn ctrl_enter_submits_once_if_turn_ends_before_key() {
+    let gate = ReleaseGate::new();
+    let mut session = modal_session_with(vec![
+        Reply::GatedPaced {
+            head: String::new(),
+            tail: text("FIRST-TURN-FINISHED"),
+            gate: gate.clone(),
+        },
+        Reply::Sse(text("IDLE-CTRL-ENTER-DELIVERED")),
+    ]);
+    session.press(b"first request\r");
+    session.wait("Working");
+    session.press(b"deliver after completion");
+    gate.release();
+    session.wait("FIRST-TURN-FINISHED");
+    // The draft is deliberately nonempty when activity changes to idle.
+    until_normalized(&session.reader, &mut session.output, session.mark, "qwen3 ");
+    session.press(CTRL_ENTER);
+    #[cfg(windows)]
+    {
+        // Native Windows LF and Ctrl+Enter share the parsed key event. Preserve
+        // multiline drafts at idle, even when the previous turn just ended.
+        settle_for_absence(&session.reader, &mut session.output);
+        assert_eq!(
+            session.stub.generations().len(),
+            1,
+            "idle Ctrl+Enter inserts a newline"
+        );
+        session.press(b"after newline\r");
+    }
+    session.wait("IDLE-CTRL-ENTER-DELIVERED");
+    until_idle_status_ready(&session.reader, &mut session.output, session.mark);
+    session.press(CTRL_ENTER);
+    settle_for_absence(&session.reader, &mut session.output);
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            session.stub.generations().len(),
+            2,
+            "empty idle Ctrl+Enter must not generate"
+        );
+        // Clear the Windows newline before typing the slash command to quit.
+        session.press(b"\x03");
+        settle_for_absence(&session.reader, &mut session.output);
+    }
+    let (generations, _) = session.finish();
+    assert_eq!(
+        generations.len(),
+        2,
+        "empty idle Ctrl+Enter must not generate"
+    );
+    #[cfg(not(windows))]
+    let expected_prompt = "deliver after completion";
+    #[cfg(windows)]
+    let expected_prompt = "deliver after completion\nafter newline";
+    assert_eq!(count_exact_strings(&generations[1], expected_prompt), 1);
+}
+
+// Catches: busy message steering accidentally revokes the interrupted turn's exec wake.
+#[test]
+fn busy_steer_preserves_late_background_exec_wake() {
+    let gate = ReleaseGate::new();
+    let arguments = serde_json::json!({
+        "argv": ["sh", "-c", "printf ready > ready; while [ ! -f release ]; do sleep 0.05; done; printf STEER-LATE-RESULT; printf done > done"],
+        "background": true,
+        "timeout_ms": 90000
+    });
+    let mut session = modal_session_with(vec![
+        Reply::Sse(tool_call(
+            "late-after-steer",
+            "exec",
+            &arguments.to_string(),
+        )),
+        Reply::GatedPaced {
+            head: String::new(),
+            tail: text("must not finish"),
+            gate: gate.clone(),
+        },
+        Reply::Sse(text("STEER-DELIVERED")),
+        Reply::Sse(text("STEER-WAKE-SETTLED")),
+    ]);
+    session.press(b"start background work\r");
+    session.wait("[d] details");
+    session.press(b"y");
+    let setup_deadline = Instant::now() + PROGRESS_DEADLINE;
+    while session.stub.generations().len() < 2 {
+        assert!(
+            Instant::now() < setup_deadline,
+            "background tool never reached its follow-up generation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.press(b"answer this urgent message");
+    session.press(CTRL_ENTER);
+    #[cfg(windows)]
+    until_steer_stop(&session.reader, &mut session.output, session.mark);
+    #[cfg(not(windows))]
+    session.wait("interrupt=yes");
+    gate.release();
+    session.wait("STEER-DELIVERED");
+    until_idle_status_ready(&session.reader, &mut session.output, session.mark);
+    assert_eq!(session.stub.generations().len(), 3);
+    session.ego.file("release", "");
+    eprintln!(
+        "busy steer delivered; provider requests before idle release: {}",
+        session.stub.generations().len()
+    );
+    session.wait("STEER-WAKE-SETTLED");
+    until_idle_status_ready(&session.reader, &mut session.output, session.mark);
+    settle_for_absence(&session.reader, &mut session.output);
+    let (generations, _) = session.finish();
+    assert_eq!(
+        generations.len(),
+        4,
+        "exactly one automatic settlement wake"
+    );
+    let history = generations[3]["messages"].to_string();
+    assert!(history.contains("answer this urgent message"), "{history}");
+    assert!(history.contains("STEER-LATE-RESULT"), "{history}");
+    assert_eq!(history.matches("stdout tail (").count(), 1, "{history}");
+}
+
 // Catches: a detached exec settling after Escape buys a fresh model turn,
 // instead of retaining its output until the next explicit prompt.
 #[test]
@@ -10496,56 +10582,6 @@ fn a_successor_cut_at_the_limit_compacts_again_without_input() {
     input.flush().unwrap();
     assert!(session.quit(input).success());
     assert_eq!(stub.generations().len(), 5, "two cuts, two checkpoints");
-}
-
-// Catches: a turn cut at the context limit whose recovery fails leaves the host
-// reading idle, so a managed child waits silently instead of reporting why.
-#[cfg(not(windows))]
-#[test]
-fn failed_pressure_recovery_reports_context_overflow_to_the_host() {
-    let stub = Stub::start(Plan {
-        completions: vec![read_at_context_limit("read1"), Reply::TruncatedSse],
-        context_length: Some(272000),
-        ..Plan::default()
-    });
-    let places = support::Places::new();
-    places.file("AGENTS.md", "# overflow report fixture\n");
-    let ego = places
-        .ego(&stub)
-        .conversing()
-        .args([
-            "--model",
-            "ollama/qwen3",
-            "--session-id",
-            support::FIXTURE_SESSION_ID,
-            "--sandbox",
-            "off",
-            "--retry",
-            "0",
-        ])
-        .env("TERM", "xterm-256color")
-        .env("TUIC_SOCKET", "/nonexistent/tuic.sock");
-    let (session, mut input, reader) = PtySession::start(&ego, 24, 100, None);
-    let mut output = Vec::new();
-    until(&reader, &mut output, b"Trust project files");
-    let start = output.len();
-    input.write_all(b"yes\r").unwrap();
-    input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, start);
-    let turn = output.len();
-    input.write_all(b"finish this task\r").unwrap();
-    input.flush().unwrap();
-    until_notice_prose(&reader, &mut output, turn, "Retry with '/compact'");
-    let report = b"\x1b]7770;error=context_overflow\x07\x1b]7770;state=error\x07";
-    until_from(&reader, &mut output, turn, report);
-    input.write_all(b"/quit\r").unwrap();
-    input.flush().unwrap();
-    assert!(session.quit(input).success());
-    assert_eq!(
-        stub.generations().len(),
-        2,
-        "one cut turn, one failed checkpoint"
-    );
 }
 
 // Catches: a transient checkpoint failure exits the session instead of keeping

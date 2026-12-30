@@ -42,6 +42,8 @@ struct ProfileBase {
     level: Confinement,
     offline: bool,
     workspace: PathBuf,
+    write_scope: Option<ego_core::permit::WriteScope>,
+    scope_exceptions: Vec<CanonPath>,
     private_scratch: PathBuf,
     runtime_roots: Vec<PathBuf>,
     exec_paths: Vec<PathBuf>,
@@ -96,7 +98,23 @@ impl SeatbeltBackend {
         let dev = super::dev_roots::capture(policy.level());
         exec_paths.extend(dev.exec.iter().cloned());
         let (lookup_metadata, lookup_targets) = lookup_metadata(derived_runtime_roots);
+        let scope_exceptions = std::iter::once(private_scratch.clone())
+            .chain(
+                pnpm.iter()
+                    .chain(dev.write.iter())
+                    .cloned()
+                    .map(CanonPath::new),
+            )
+            .chain(
+                adaptive
+                    .iter()
+                    .flat_map(|perimeter| perimeter.writable.iter().cloned()),
+            )
+            .collect::<Vec<_>>();
+        super::same_repository::validate_scope_exceptions(policy, &scope_exceptions)?;
         let base = ProfileBase {
+            write_scope: policy.write_scope().cloned(),
+            scope_exceptions,
             lookup_metadata,
             lookup_targets,
             user_config: if policy.level() == Confinement::Off {
@@ -224,6 +242,17 @@ impl SeatbeltBackend {
             maintenance,
         })
         .map_err(|error| ProcessError::Backend(error.to_string()))?;
+        if let Some(scope) = &base.write_scope {
+            profile.push_str("(deny file-write* (require-not (require-any\n");
+            for path in scope.write_roots().chain(base.scope_exceptions.iter()) {
+                profile.push_str(&format!(
+                    "  (subpath {})\n",
+                    profile::path_literal(path.as_path())
+                        .map_err(|error| ProcessError::Backend(error.to_string()))?
+                ));
+            }
+            profile.push_str(")))\n");
+        }
         if matches!(base.level, Confinement::Workspace | Confinement::Ro)
             && !base.lookup_metadata.is_empty()
         {

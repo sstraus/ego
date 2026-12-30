@@ -295,7 +295,7 @@ fn no_token_refusal_renders_the_endpoint_body_yet_all_keep_provider_and_status()
                     }
                 )
             },
-            "does not classify",
+            "unclassified refusal",
         ),
     ];
 
@@ -354,31 +354,18 @@ fn no_token_refusal_renders_the_endpoint_body_yet_all_keep_provider_and_status()
     }
 }
 
-/// The body is scrubbed from the error and *kept* in the log.
-///
-/// Criterion three of story 118: dropping the bytes from the rendered failure
-/// must not blind an operator debugging a real outage, so the whole answer goes
-/// to `tracing` — as a field of its own, so a structured subscriber can drop it
-/// without losing the classification beside it.
-///
-/// The subscriber is hand-written rather than pulled in from
-/// `tracing-subscriber`, which is not a dependency of this workspace. Note what
-/// that means and what this test therefore does *not* claim: no ego binary
-/// installs a subscriber today, so nothing consumes this event yet. What is
-/// proven here is that `ego-ai` emits it — the library half — which is the same
-/// contract `ego-acp`'s existing `tracing::warn!` sites rely on.
-///
-/// Catches: a refusal's body/status event is lost when an unsubscribed thread
-/// first registers the shared OAuth warning callsite.
+/// Refused authentication may echo credentials, so neither errors nor tracing
+/// may retain the response body. The event keeps only provider/status context.
+/// The cold-callsite setup also proves that an unsubscribed first emitter does
+/// not suppress a later subscriber's secret-free refusal event.
 #[test]
-fn the_endpoint_body_is_absent_from_the_error_and_present_in_the_log() {
+fn the_endpoint_body_is_absent_from_errors_and_logs() {
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
 
     #[derive(Default)]
     struct Captured {
-        bodies: Vec<String>,
-        statuses: Vec<String>,
+        fields: Vec<(String, String)>,
     }
 
     struct Recorder(Arc<Mutex<Captured>>);
@@ -386,11 +373,9 @@ fn the_endpoint_body_is_absent_from_the_error_and_present_in_the_log() {
     impl Visit for Recorder {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
             let mut captured = self.0.lock().expect("no writer panics");
-            match field.name() {
-                "body" => captured.bodies.push(format!("{value:?}")),
-                "status" => captured.statuses.push(format!("{value:?}")),
-                _ => {}
-            }
+            captured
+                .fields
+                .push((field.name().into(), format!("{value:?}")));
         }
     }
 
@@ -440,29 +425,18 @@ fn the_endpoint_body_is_absent_from_the_error_and_present_in_the_log() {
 
     assert!(leaks(&error.to_string()).is_none(), "{error}");
     assert!(leaks(&format!("{error:?}")).is_none(), "{error:?}");
-    let captured = captured.lock().expect("no writer panics");
-    assert!(
-        captured
-            .bodies
-            .iter()
-            .any(|body| body.contains("oauth-refresh-secret")),
-        "the endpoint's answer was dropped rather than logged: {:?}",
-        captured.bodies
-    );
-    assert!(
-        captured
-            .statuses
-            .iter()
-            .any(|status| status.contains("400")),
-        "the log does not carry the status beside the body: {:?}",
-        captured.statuses
-    );
+    let mut captured = captured.lock().expect("no writer panics");
+    captured.fields.sort();
     assert_eq!(
-        captured.bodies.len(),
-        1,
-        "only the local refusal is captured"
+        captured.fields,
+        [
+            ("message".into(), "a login request was refused".into()),
+            ("provider".into(), "\"anthropic\"".into()),
+            ("status".into(), "400".into()),
+        ],
+        "the complete refusal event must retain context without endpoint-controlled bytes"
     );
-    assert_eq!(captured.statuses, ["400"]);
+    assert!(leaks(&format!("{:?}", captured.fields)).is_none());
 }
 
 // Catches: parallel tests hide the cold-callsite loss by registering the OAuth
@@ -472,7 +446,7 @@ fn oauth_capture_survives_first_refusal_on_an_unsubscribed_thread() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "oauth::the_endpoint_body_is_absent_from_the_error_and_present_in_the_log",
+            "oauth::the_endpoint_body_is_absent_from_errors_and_logs",
             "--test-threads=1",
         ])
         .output()

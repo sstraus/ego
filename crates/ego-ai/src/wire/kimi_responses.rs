@@ -150,7 +150,9 @@ fn input_items(req: &GenRequest) -> Result<Vec<Value>, RequestRefused> {
             items.push(match block {
                 ContentBlock::Text { text } => match message.role {
                     // `developer` is the documented system-instruction role.
-                    Role::System => json!({"type":"message","role":"developer","content":text}),
+                    Role::System | Role::HostInstruction => {
+                        json!({"type":"message","role":"developer","content":text})
+                    }
                     Role::User => json!({"type":"message","role":"user","content":text}),
                     Role::Assistant => json!({
                         "type":"message","role":"assistant",
@@ -240,5 +242,5 @@ pub fn decode(
     response: Result<HttpResponse, HttpError>,
     cost: Option<Arc<dyn ProviderCost>>,
 ) -> BoxStream<'static, AiEvent> {
-    super::responses::decode(response, cost, super::responses::Dialect::Kimi, None)
+    super::responses::decode(response, cost, super::responses::Dialect::Kimi)
 }

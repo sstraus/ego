@@ -639,18 +639,22 @@ mod snapshot {
 
     #[test]
     fn version_seven_snapshot_is_a_cache_miss_after_the_codec_bump() {
-        let fx = session_with_events();
-        let (source_seq, prefix_state) = fx.replay_prefix(4);
-        let legacy = serde_json::json!({
-            "v": 7, "session": fx.id, "source_seq": source_seq, "state": prefix_state,
-        });
-        OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&legacy).unwrap())
-            .unwrap();
+        // Both the old codec-era cache and the immediately preceding shipped
+        // cache must rebuild from the authoritative journal, without data loss.
+        for found in [7, 37] {
+            let fx = session_with_events();
+            let (source_seq, prefix_state) = fx.replay_prefix(4);
+            let legacy = serde_json::json!({
+                "v": found, "session": fx.id, "source_seq": source_seq, "state": prefix_state,
+            });
+            OsIo.replace_atomic_private(&fx.snapshot_path(), &serde_json::to_vec(&legacy).unwrap())
+                .unwrap();
 
-        let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
+            let (resumed, rejection) = fx.store.resume(&fx.id).unwrap();
 
-        assert_eq!(rejection, Some(SnapshotRejection::Version { found: 7 }));
-        assert_eq!(resumed, fx.full_replay());
+            assert_eq!(rejection, Some(SnapshotRejection::Version { found }));
+            assert_eq!(resumed, fx.full_replay());
+        }
     }
 
     #[test]

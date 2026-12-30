@@ -376,19 +376,48 @@ pub(crate) fn render_startup_key_hints(registry: &ActionRegistry, width: usize) 
     format!("  {}", items.join(" · "))
 }
 
-fn resolve_model_query(status: &SharedStatus, query: &str) -> Result<HostCommand, String> {
+fn resolve_model_query(
+    editor: &mut Reedline,
+    phase: &SurfacePhase,
+    status: &SharedStatus,
+    ingress: &InteractiveIngress,
+    query: &str,
+) -> Result<Option<Line>, String> {
+    use crate::model_picker::PickerError;
     let picker = status
         .lock()
         .expect("surface status lock")
         .model_picker
         .clone()
         .ok_or_else(|| "model selection is unavailable".to_owned())?;
-    let request = picker
-        .lock()
-        .expect("model picker lock")
-        .resolve_fragment(query)
-        .map_err(|error| error.to_string())?;
-    Ok(HostCommand::ModelSwitch(request))
+    let accounts = crate::config::ego_home()
+        .and_then(|home| crate::auth::saved_key_accounts_at(&home).ok())
+        .unwrap_or_default();
+    let result = {
+        let mut picker = picker.lock().expect("model picker lock");
+        picker.set_live_accounts(accounts);
+        picker.resolve_fragment(query)
+    };
+    match result {
+        Ok(request) => Ok(Some(Line::HostCommand(HostCommand::ModelSwitch(request)))),
+        Err(
+            PickerError::AmbiguousMatch { .. }
+            | PickerError::AccountChoiceRequired
+            | PickerError::MissingReasoningDefault(_),
+        ) => {
+            let busy = phase.get() == EditPhase::Busy;
+            let (_, completed) = execute_action(editor, status, ingress, ActionId::Model, busy);
+            if !completed {
+                return Ok(None);
+            }
+            picker
+                .lock()
+                .expect("model picker lock")
+                .filter_models(query);
+            Ok(run_model_picker(editor, phase, status, picker, busy, None))
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Both submission paths enforce the same busy-command boundary.
@@ -477,18 +506,20 @@ fn submit_busy_line(
                 false,
             ));
         }
-        Dispatch::ModelQuery(query) => match resolve_model_query(status, &query) {
-            Ok(command) => {
-                editor.run_edit_commands(&[EditCommand::Clear]);
-                status.lock().expect("surface status lock").origin = InputOrigin::Typed;
-                return Some((Line::HostCommand(command), false));
+        Dispatch::ModelQuery(query) => {
+            match resolve_model_query(editor, phase, status, ingress, &query) {
+                Ok(result) => {
+                    editor.run_edit_commands(&[EditCommand::Clear]);
+                    status.lock().expect("surface status lock").origin = InputOrigin::Typed;
+                    return result.map(|line| (line, false));
+                }
+                Err(message) => {
+                    status.lock().expect("surface status lock").notice = Some(message);
+                    repaint_status(status);
+                    return None;
+                }
             }
-            Err(message) => {
-                status.lock().expect("surface status lock").notice = Some(message);
-                repaint_status(status);
-                return None;
-            }
-        },
+        }
         Dispatch::Action(action) => {
             let (handled, interrupted) =
                 execute_action_and_modal(editor, phase, status, ingress, action, true);
@@ -625,9 +656,8 @@ fn submit_busy_line(
             if !restore_latest_draft(editor, status, drafts) {
                 repaint_status(status);
             }
-            // A steer is the submission plus the Esc path: the same
-            // durable expedite, not a second delivery mechanism.
-            if steer && request_interrupt(editor, status, ingress) {
+            // The input is durably accepted before requesting message interruption.
+            if steer && request_steer(editor, status, ingress) {
                 return Some((Line::HostCommand(HostCommand::Interrupt), false));
             }
         }
@@ -817,7 +847,7 @@ pub(super) fn surface_line(
                 if matches!(&signal, Ok(reedline::Signal::HostCommand(command)) if command == BUSY_STEER_COMMAND)
                     && phase.get() == EditPhase::Busy
                     && queued
-                    && request_interrupt(editor, status, ingress)
+                    && request_steer(editor, status, ingress)
                 {
                     return (Line::HostCommand(HostCommand::Interrupt), false);
                 }
@@ -1070,13 +1100,16 @@ pub(super) fn surface_line(
                         failed,
                     );
                 }
-                Dispatch::ModelQuery(query) => match resolve_model_query(status, &query) {
-                    Ok(command) => return (Line::HostCommand(command), failed),
-                    Err(message) => {
-                        commit_to_transcript(status, &message);
-                        continue;
+                Dispatch::ModelQuery(query) => {
+                    match resolve_model_query(editor, phase, status, ingress, &query) {
+                        Ok(Some(line)) => return (line, failed),
+                        Ok(None) => continue,
+                        Err(message) => {
+                            commit_to_transcript(status, &message);
+                            continue;
+                        }
                     }
-                },
+                }
                 Dispatch::Hooks => {
                     return (Line::HostCommand(HostCommand::Hooks), failed);
                 }
@@ -1327,7 +1360,31 @@ pub(super) fn request_interrupt(
     status: &SharedStatus,
     ingress: &InteractiveIngress,
 ) -> bool {
-    match super::ingress_wait::wait(editor, status, ingress.interrupt()) {
+    request_interruption(editor, status, ingress, false)
+}
+
+pub(super) fn request_steer(
+    editor: &mut Reedline,
+    status: &SharedStatus,
+    ingress: &InteractiveIngress,
+) -> bool {
+    request_interruption(editor, status, ingress, true)
+}
+
+fn request_interruption(
+    editor: &mut Reedline,
+    status: &SharedStatus,
+    ingress: &InteractiveIngress,
+    steer: bool,
+) -> bool {
+    let interrupt = async {
+        if steer {
+            ingress.steer().await
+        } else {
+            ingress.interrupt().await
+        }
+    };
+    match super::ingress_wait::wait(editor, status, interrupt) {
         Ok(queue) => {
             let mut current = status.lock().expect("surface status lock");
             current.queue = queue;

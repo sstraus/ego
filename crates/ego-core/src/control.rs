@@ -44,6 +44,9 @@ pub struct ControlSelect<T> {
 /// The generation controls as they stand for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionControlState {
+    /// The resolved policy reason auto is unavailable, for host descriptions and refusals.
+    /// Display only: the offered mode values remain the selection authority.
+    pub auto_unavailable_reason: Option<String>,
     pub model: ControlSelect<ModelRef>,
     /// Display label per offered model id, as the catalogue publishes it.
     /// Presentation only: ids and routing never read it, and a model with no

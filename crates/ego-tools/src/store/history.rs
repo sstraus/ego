@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::JsonlStore;
+use tokio_util::sync::CancellationToken;
 
 const RECORDS: &str = "CREATE TABLE IF NOT EXISTS records(session TEXT, position INTEGER, anchor TEXT, event TEXT, turn TEXT, item TEXT, kind TEXT, text TEXT, start INTEGER, length INTEGER, current INTEGER, PRIMARY KEY(session,position));
                 CREATE INDEX IF NOT EXISTS record_anchor ON records(session,anchor);
@@ -30,6 +31,7 @@ pub struct HistoryError(String, HistoryFailure);
 enum HistoryFailure {
     InvalidSource,
     Transient,
+    Busy,
     CorruptDatabase,
 }
 impl fmt::Display for HistoryError {
@@ -50,6 +52,9 @@ impl From<rusqlite::Error> for HistoryError {
             error.to_string(),
             if corrupt {
                 HistoryFailure::CorruptDatabase
+            } else if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+            {
+                HistoryFailure::Busy
             } else {
                 HistoryFailure::Transient
             },
@@ -84,6 +89,10 @@ struct UnreadableSession {
 struct SearchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     indexing: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
+    #[serde(skip)]
+    maintenance: bool,
     hits: Vec<HistoryHit>,
     unreadable: Vec<UnreadableSession>,
     omitted_unreadable: usize,
@@ -149,16 +158,9 @@ impl HistoryIndex {
         }
     }
     pub fn matches(&self, query: &str) -> Result<HistoryMatches, HistoryError> {
-        let result = self.search_result(query)?;
-        if result.hits.is_empty()
-            && let Some(left) = result.indexing
-        {
-            return Err(invalid(format!(
-                "search index is catching up ({left} sessions remaining); retry after indexing"
-            )));
-        }
+        let result = self.search_result(query, &CancellationToken::new())?;
         let incomplete = result.unreadable.len() + result.incomplete.len();
-        let mut notices = Vec::new();
+        let mut notices: Vec<_> = result.notice.into_iter().collect();
         if incomplete > 0 {
             notices.push(format!(
                 "search incomplete ({incomplete} unreadable/incomplete)"
@@ -174,7 +176,11 @@ impl HistoryIndex {
             notice: (!notices.is_empty()).then(|| notices.join("; ")),
         })
     }
-    fn search_result(&self, query: &str) -> Result<SearchResult, HistoryError> {
+    fn search_result(
+        &self,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResult, HistoryError> {
         if query.len() > 4096 {
             return Err(invalid("history query exceeds 4096 bytes"));
         }
@@ -193,13 +199,20 @@ impl HistoryIndex {
             .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let result = self.with_index(|connection| {
+        let result = retry_search(cancel, || {
+            self.with_index(|connection, indexing| {
             let mut result = self.source_status(connection)?;
+            // The lock owner already maintains its queue. A read-only snapshot
+            // (or an exhausted retry) must not start another maintenance opener.
+            result.maintenance = !indexing && result.indexing.is_some();
+            if indexing {
+                result.indexing = Some(result.indexing.unwrap_or(1).max(1));
+            }
             // No global rank/sort: stop after the bounded candidate set in FTS order.
             let mut statement = connection.prepare(
                 "SELECT session, anchor, title, updated, snippet(episodes, 2, '', '', '…', 20)
                  FROM episodes WHERE episodes MATCH ?1 LIMIT 50")?;
-            let rows = statement.query_map([query], |row| Ok((
+            let rows = statement.query_map([&query], |row| Ok((
                 row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
             for row in rows {
                 let (id, mut anchor, title, updated, snippet) = row?;
@@ -229,8 +242,9 @@ impl HistoryIndex {
                 result.hits.push(HistoryHit { id: session, anchor, title, updated, snippet });
             }
             Ok(result)
+        })
         })?;
-        if result.indexing.is_some() {
+        if result.maintenance {
             let index = self.clone();
             if let Err(error) =
                 std::thread::Builder::new()
@@ -249,9 +263,17 @@ impl HistoryIndex {
     }
     /// Model-facing JSON always fits one KiB, including escaping and status.
     pub fn search(&self, query: &str) -> Result<String, HistoryError> {
-        let result = self.search_result(query)?;
+        self.search_cancellable(query, &CancellationToken::new())
+    }
+    fn search_cancellable(
+        &self,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, HistoryError> {
+        let result = self.search_result(query, cancel)?;
         let mut selected = SearchResult {
             indexing: result.indexing,
+            notice: result.notice,
             omitted_unreadable: result.unreadable.len(),
             ..Default::default()
         };
@@ -581,7 +603,7 @@ impl HistoryIndex {
         };
         let mut previous = i64::MAX;
         loop {
-            let left: i64 = self.with_index(|db| {
+            let left: i64 = self.with_index(|db, _| {
                 Ok(db.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?)
             })?;
             if left == 0 || left >= previous {
@@ -594,13 +616,23 @@ impl HistoryIndex {
 
     fn with_index<T>(
         &self,
-        action: impl FnOnce(&Connection) -> Result<T, HistoryError>,
+        action: impl FnOnce(&Connection, bool) -> Result<T, HistoryError>,
     ) -> Result<T, HistoryError> {
         let parent = self
             .path
             .parent()
             .ok_or_else(|| invalid("index has no directory"))?;
         fs::create_dir_all(parent)?;
+        // Unlike the maintenance writer lock, this shared guard never excludes
+        // indexing. Retention alone drains readers before erasing WAL frames.
+        let erasure = erasure_lock(&self.path)?;
+        let _read = match erasure.try_read() {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(initializing());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -611,27 +643,50 @@ impl HistoryIndex {
         let _guard = match lock.try_write() {
             Ok(guard) => guard,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !self.path.try_exists()? {
+                    return Err(initializing());
+                }
                 let reader = Connection::open_with_flags(
                     &self.path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )?;
                 reader.busy_timeout(std::time::Duration::from_millis(100))?;
                 let snapshot = reader.unchecked_transaction()?;
-                return action(&snapshot);
+                let ready: bool = snapshot.query_row(
+                    "SELECT count(*)=6 FROM sqlite_master WHERE type='table' AND name IN ('sources','pending','checked','owners','episodes','records')",
+                    [], |row| row.get(0),
+                )?;
+                if !ready {
+                    return Err(initializing());
+                }
+                return action(&snapshot, true);
             }
             Err(e) => return Err(e.into()),
         };
         let run = || {
+            let mut file = OpenOptions::new();
+            file.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                file.mode(0o600);
+            }
+            file.open(&self.path)?;
+            private_index_files(&self.path)?;
             let mut connection = Connection::open(&self.path)?;
-            connection.busy_timeout(std::time::Duration::from_secs(2))?;
+            connection.busy_timeout(std::time::Duration::from_millis(100))?;
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+            private_index_files(&self.path)?;
             connection.execute_batch("CREATE TABLE IF NOT EXISTS sources(session TEXT PRIMARY KEY, state TEXT NOT NULL, problem INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS problems ON sources(session) WHERE problem=1;
                 CREATE TABLE IF NOT EXISTS pending(session TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS checked(at INTEGER);
+                CREATE TABLE IF NOT EXISTS erasure_pending(keep INTEGER);
                 CREATE TABLE IF NOT EXISTS owners(session TEXT, episode INTEGER PRIMARY KEY);
                 CREATE INDEX IF NOT EXISTS by_owner ON owners(session);
                 CREATE VIRTUAL TABLE IF NOT EXISTS episodes USING fts5(session UNINDEXED, anchor UNINDEXED, text, title UNINDEXED, updated UNINDEXED);")?;
             connection.execute_batch(RECORDS)?;
+            finish_erasure(&connection)?;
             self.refresh(&mut connection)?;
             Ok::<_, HistoryError>(connection)
         };
@@ -639,12 +694,14 @@ impl HistoryIndex {
             Ok(connection) => connection,
             Err(error) if corrupt_message(&error) => {
                 // Only the derived file is disposable. Retry initialization once.
-                fs::remove_file(&self.path)?;
+                for path in index_files(&self.path) {
+                    super::cold_read::remove_if_present(&path)?;
+                }
                 run()?
             }
             Err(error) => return Err(error),
         };
-        action(&connection)
+        action(&connection, false)
     }
     fn unchanged_prefix(
         &self,
@@ -988,6 +1045,8 @@ pub(super) fn forget(root: &std::path::Path, ids: &[SessionId]) -> Result<(), Hi
     if !path.try_exists()? {
         return Ok(());
     }
+    let mut erasure = erasure_lock(&path)?;
+    let _erase = erasure.write()?;
     let mut lock = fd_lock::RwLock::new(
         OpenOptions::new()
             .create(true)
@@ -998,12 +1057,19 @@ pub(super) fn forget(root: &std::path::Path, ids: &[SessionId]) -> Result<(), Hi
     );
     let _guard = lock.write()?;
     let mut db = Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_millis(100))?;
     // Retention erases conversation bytes, not just searchable row identities.
     db.execute_batch(
-        "PRAGMA secure_delete=ON;
+        "CREATE TABLE IF NOT EXISTS erasure_pending(keep INTEGER);
+         PRAGMA secure_delete=ON;
          INSERT INTO episodes(episodes,rank) VALUES('secure-delete',1);",
     )?;
     let tx = db.transaction()?;
+    // Commit the obligation atomically with deletion, including on process exit.
+    tx.execute(
+        "INSERT INTO erasure_pending SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM erasure_pending)",
+        [],
+    )?;
     for id in ids {
         let key = id.to_string();
         clear_episodes(&tx, &key)?;
@@ -1012,6 +1078,107 @@ pub(super) fn forget(root: &std::path::Path, ids: &[SessionId]) -> Result<(), Hi
         tx.execute("DELETE FROM pending WHERE session=?1", [&key])?;
     }
     tx.commit()?;
+    if !finish_erasure(&db)? {
+        return Err(invalid(
+            "search retention could not truncate the WAL: a reader is still active",
+        ));
+    }
+    Ok(())
+}
+
+/// Only successful truncation can acknowledge the durable erasure obligation.
+/// A pinned external reader leaves it for every subsequent maintenance open.
+fn finish_erasure(db: &Connection) -> Result<bool, HistoryError> {
+    let pending: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM erasure_pending)", [], |row| {
+            row.get(0)
+        })?;
+    if !pending {
+        return Ok(true);
+    }
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Ok(false);
+    }
+    db.execute("DELETE FROM erasure_pending", [])?;
+    Ok(true)
+}
+
+/// Retry only index initialization and SQLite lock contention at the search boundary.
+fn retry_search(
+    cancel: &CancellationToken,
+    action: impl FnMut() -> Result<SearchResult, HistoryError>,
+) -> Result<SearchResult, HistoryError> {
+    let started = std::time::Instant::now();
+    retry_search_with_time(cancel, action, || started.elapsed(), std::thread::sleep)
+}
+
+fn retry_search_with_time(
+    cancel: &CancellationToken,
+    mut action: impl FnMut() -> Result<SearchResult, HistoryError>,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<SearchResult, HistoryError> {
+    let budget = std::time::Duration::from_secs(2);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(invalid("history search cancelled"));
+        }
+        match action() {
+            Err(error) if error.1 == HistoryFailure::Busy => {}
+            result => return result,
+        }
+        let Some(left) = budget.checked_sub(elapsed()) else {
+            return Ok(SearchResult {
+                indexing: Some(1),
+                notice: Some("indexing in progress, results may be incomplete".into()),
+                ..Default::default()
+            });
+        };
+        sleep(left.min(std::time::Duration::from_millis(20)));
+    }
+}
+
+fn erasure_lock(path: &std::path::Path) -> std::io::Result<fd_lock::RwLock<fs::File>> {
+    Ok(fd_lock::RwLock::new(
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("erasure.lock"))?,
+    ))
+}
+
+fn initializing() -> HistoryError {
+    HistoryError(
+        "indexing in progress, results may be incomplete".into(),
+        HistoryFailure::Busy,
+    )
+}
+
+fn index_files(path: &std::path::Path) -> [PathBuf; 3] {
+    let side = |suffix| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    [path.to_path_buf(), side("-wal"), side("-shm")]
+}
+
+fn private_index_files(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in index_files(path) {
+            match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -1124,8 +1291,12 @@ impl ego_core::history::SessionHistory for HistoryIndex {
     ) -> futures::future::BoxFuture<'_, Result<String, ego_core::history::HistoryReadError>> {
         let index = self.clone();
         Box::pin(async move {
+            let cancel = CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
             tokio::task::spawn_blocking(move || match request {
-                ego_core::history::HistoryRequest::Search { query } => index.search(&query),
+                ego_core::history::HistoryRequest::Search { query } => {
+                    index.search_cancellable(&query, &cancel)
+                }
                 ego_core::history::HistoryRequest::Open {
                     session,
                     anchor,
@@ -1142,5 +1313,79 @@ impl ego_core::history::SessionHistory for HistoryIndex {
             .map_err(|error| ego_core::history::HistoryReadError(error.to_string()))?
             .map_err(|error| ego_core::history::HistoryReadError(error.to_string()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches: returning the first SQLite Busy error, dropping retries early,
+    // or retrying past the existing two-second budget.
+    #[test]
+    fn retry_search_obeys_budget_without_wall_clock_assumptions() {
+        use std::time::Duration;
+        for exhausted in [false, true] {
+            let mut attempts = 0;
+            let mut sleeps = Vec::new();
+            let mut elapsed = [0, 1990, 2001].into_iter();
+            let result = retry_search_with_time(
+                &CancellationToken::new(),
+                || {
+                    attempts += 1;
+                    if !exhausted && attempts == 3 {
+                        Ok(SearchResult::default())
+                    } else {
+                        Err(initializing())
+                    }
+                },
+                || Duration::from_millis(elapsed.next().expect("retry exceeded the budget")),
+                |delay| sleeps.push(delay.as_millis()),
+            )
+            .unwrap();
+            assert_eq!((attempts, sleeps), (3, vec![20, 10]));
+            let expected = if exhausted {
+                serde_json::json!({
+                    "indexing": 1,
+                    "notice": "indexing in progress, results may be incomplete",
+                    "hits": [], "unreadable": [], "omitted_unreadable": 0
+                })
+            } else {
+                serde_json::json!({"hits": [], "unreadable": [], "omitted_unreadable": 0})
+            };
+            assert_eq!(serde_json::to_value(result).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn retry_cancellation_interrupts_sqlite_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonlStore::new(
+            dir.path().join("sessions"),
+            dir.path(),
+            Box::new(super::super::NonDurableOsIo),
+        ));
+        let history = store.history();
+        history.search("needle").unwrap();
+        let db = Connection::open(dir.path().join("sessions/search.sqlite")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            history
+                .search_cancellable("needle", &cancel)
+                .unwrap_err()
+                .to_string(),
+            "history search cancelled"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        worker.join().unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
     }
 }

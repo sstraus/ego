@@ -785,3 +785,276 @@ fn every_transcript_says_where_it_came_from() {
         }
     }
 }
+
+// N4 inputs: the recorded Messages summary and documented Responses removals.
+// Missing/null/empty/malformed arrays, unrelated transformations and allowed
+// mismatches must not be reported as drops; multiple removals make one notice.
+#[tokio::test]
+async fn reasoning_drop_notices_decode_reported_removals_only() {
+    use ego_ai::wire::{
+        WireFormat, anthropic_messages::AnthropicMessages,
+        openai_codex_responses::OpenAiCodexResponses, openai_responses::OpenAiResponses,
+        partner_messages,
+    };
+    use serde_json::{Value, json};
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/anthropic-prefix-binding.json")).unwrap();
+    let documented: Value =
+        serde_json::from_str(include_str!("../fixtures/responses-reasoning-dropped.json")).unwrap();
+    let entries = recorded["response_summary"]["arrays"][0]["entries"].clone();
+    let messages: [&dyn WireFormat; 3] = [
+        &AnthropicMessages,
+        &partner_messages::VERTEX,
+        &partner_messages::BEDROCK,
+    ];
+    let responses: [&dyn WireFormat; 2] = [&OpenAiResponses, &OpenAiCodexResponses];
+    for (wires, transformations, expected, message_shape) in [
+        (
+            messages.as_slice(),
+            entries,
+            vec![(1, "reason not reported")],
+            true,
+        ),
+        (
+            responses.as_slice(),
+            documented["response"]["input_transformations"].clone(),
+            vec![(2, "model_mismatch, prefix_mismatch")],
+            false,
+        ),
+    ] {
+        let unrelated = if message_shape {
+            json!([{"type":"thinking_mismatch_allowed","reason":"prefix_binding_mismatch"}, {"type":"unknown"}])
+        } else {
+            json!([{"type":"reasoning","action":"kept","reason":"prefix_mismatch"}, {"type":"message","action":"removed"}])
+        };
+        for (transformations, expected) in [
+            (transformations, expected),
+            (Value::Null, vec![]),
+            (json!([]), vec![]),
+            (json!("bad array"), vec![]),
+            (unrelated, vec![]),
+        ] {
+            for wire in wires {
+                let mut response = if message_shape {
+                    json!({})
+                } else {
+                    json!({"status":"completed"})
+                };
+                if !transformations.is_null() {
+                    response["input_transformations"] = transformations.clone();
+                }
+                let body = if message_shape {
+                    format!(
+                        "data: {}\n\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
+                        json!({"type":"message_start","message":response})
+                    )
+                } else {
+                    format!(
+                        "data: {}\n\n",
+                        json!({"type":"response.completed","response":response})
+                    )
+                };
+                let events: Vec<_> = wire
+                    .decode(
+                        Ok(HttpResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: Box::pin(futures::stream::iter(
+                                body.as_bytes()
+                                    .chunks(7)
+                                    .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                                    .collect::<Vec<_>>(),
+                            )),
+                        }),
+                        None,
+                    )
+                    .collect()
+                    .await;
+                let drops: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        AiEvent::ReasoningDropped { count, reason } => {
+                            Some((*count, reason.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(drops, expected, "{wire:?}: {events:?}");
+                assert_eq!(stops(&events), vec![StopReason::Stop], "{wire:?}");
+                if let Some((count, reason)) = drops.first() {
+                    let text = ego_core::public::reasoning_dropped_message(*count, reason);
+                    assert_eq!(
+                        text,
+                        if message_shape {
+                            "Provider dropped 1 reasoning block (reason not reported)."
+                        } else {
+                            "Provider dropped 2 reasoning blocks (model_mismatch, prefix_mismatch)."
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Catches: a drop after a model or account switch reported as an
+/// "unrecognized reason", although the provider documents both reasons.
+/// Reasons from the provider's thinking-block binding page, read 2026-12-25:
+/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation#input-transformations
+#[tokio::test]
+async fn a_messages_reasoning_drop_names_every_documented_reason() {
+    use ego_ai::wire::{WireFormat, anthropic_messages::AnthropicMessages};
+    for reason in [
+        "prefix_binding_mismatch",
+        "model_binding_mismatch",
+        "organization_binding_mismatch",
+    ] {
+        let start = serde_json::json!({"type": "message_start", "message": {
+            "input_transformations": [
+                {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": reason}
+            ]
+        }});
+        let events: Vec<_> = AnthropicMessages
+            .decode(
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: Box::pin(futures::stream::iter([Ok(bytes::Bytes::from(format!(
+                        "data: {start}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                    )))])),
+                }),
+                None,
+            )
+            .collect()
+            .await;
+        let drops: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AiEvent::ReasoningDropped { count, reason } => Some((*count, reason.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drops, vec![(1, reason)], "{events:?}");
+    }
+}
+
+// Catches: absent effort-selection data refuses a default request before the wire.
+#[test]
+fn openrouter_row_without_effort_data_accepts_default_request() {
+    use ego_ai::catalogue::{Catalogue, ModelSlug};
+    use ego_ai::wire::RequestTarget;
+    use ego_core::generator::types::{GenRequest, ThinkingLevel};
+    use futures::executor::block_on;
+
+    let catalogue = Catalogue::new([ProviderRow::openrouter_default()]);
+    let (http, _) = crate::support::server([(
+        200,
+        include_str!("../fixtures/openrouter/no-effort-selection.json"),
+    )]);
+    let source: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/openrouter/no-effort-selection.json"
+    ))
+    .unwrap();
+    for row in source["data"].as_array().unwrap() {
+        let id = row["id"].as_str().unwrap();
+        let resolved = block_on(catalogue.resolve(
+            &ModelSlug::parse(&format!("openrouter/{id}")).unwrap(),
+            &http,
+            &crate::support::credential(),
+        ))
+        .unwrap();
+        let selected = resolved
+            .capabilities
+            .resolve_reasoning_effort(None)
+            .unwrap();
+        assert_eq!(selected.as_str(), "provider_default");
+        assert!(
+            resolved
+                .capabilities
+                .resolve_reasoning_effort(Some(ThinkingLevel::High))
+                .is_err()
+        );
+        let req: GenRequest = serde_json::from_value(serde_json::json!({
+            "model":id,"messages":[{"role":"user","content":[{"type":"text","text":"say ok"}]}],
+            "tools":[],"thinking":selected,"max_output_tokens":64,"parallel_tool_calls":false
+        }))
+        .unwrap();
+        assert_eq!(resolved.capabilities.request_gaps(&req), vec![]);
+        let target = RequestTarget::new(resolved.row.base(), &[]);
+        let request = resolved.wire.build_request(&target, &req).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            (body.get("reasoning_effort"), body.get("reasoning")),
+            (None, None)
+        );
+    }
+}
+
+// Catches: omitted and null effort lists are conflated, or existing rows change policy.
+#[test]
+fn openrouter_effort_presence_preserves_listed_and_off_only_rows() {
+    use ego_ai::catalogue::{Catalogue, ModelSlug};
+    use ego_core::generator::capabilities::ReasoningEffortSupport;
+    use ego_core::generator::types::ThinkingLevel;
+    use futures::executor::block_on;
+
+    let source: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/openrouter/no-effort-selection.json"
+    ))
+    .unwrap();
+    for (reasoning, parameters, support, default) in [
+        (
+            serde_json::json!({"supported_efforts":null}),
+            serde_json::json!(["reasoning"]),
+            ReasoningEffortSupport::Any,
+            None,
+        ),
+        (
+            serde_json::json!({"supported_efforts":["low","high"],"default_effort":"high"}),
+            serde_json::json!(["reasoning"]),
+            ReasoningEffortSupport::Only([ThinkingLevel::Low, ThinkingLevel::High].into()),
+            Some(ThinkingLevel::High),
+        ),
+        (
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            ReasoningEffortSupport::Only([ThinkingLevel::Off].into()),
+            Some(ThinkingLevel::Off),
+        ),
+    ] {
+        let mut row = source["data"][0].clone();
+        row["reasoning"] = reasoning;
+        row["supported_parameters"] = parameters;
+        let id = row["id"].as_str().unwrap();
+        let document = serde_json::json!({"data":[row.clone()]}).to_string();
+        let body: &'static str = Box::leak(document.into_boxed_str());
+        let (http, _) = crate::support::server([(200, body)]);
+        let catalogue = Catalogue::new([ProviderRow::openrouter_default()]);
+        let resolved = block_on(catalogue.resolve(
+            &ModelSlug::parse(&format!("openrouter/{id}")).unwrap(),
+            &http,
+            &crate::support::credential(),
+        ))
+        .unwrap();
+        assert_eq!(resolved.capabilities.reasoning_efforts, support);
+        assert_eq!(
+            resolved.capabilities.resolve_reasoning_effort(None).ok(),
+            default
+        );
+        for effort in ThinkingLevel::ALL {
+            let expected = match &support {
+                ReasoningEffortSupport::Any => true,
+                ReasoningEffortSupport::Only(levels) => levels.contains(&effort),
+                ReasoningEffortSupport::Unknown => false,
+            };
+            assert_eq!(
+                resolved
+                    .capabilities
+                    .resolve_reasoning_effort(Some(effort))
+                    .is_ok(),
+                expected
+            );
+        }
+    }
+}

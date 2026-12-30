@@ -7,8 +7,8 @@
 use ego_core::config::rule_management::RememberPlan;
 use ego_core::permit::analysis::{RiskAssessment, RiskClass, RiskReason};
 use ego_core::permit::shell::{ReadOnlyRefusal, read_only_refusal as read_only_refusal_of};
+use ego_core::permit::terminal_safe as safe;
 use ego_core::permit::{Op, PermissionDecision, PermissionRequest, SessionProcessAction};
-use ego_core::permit::{shell_word, terminal_safe as safe};
 
 /// A command longer than this is cut in the compact prompt so it stays one
 /// row on a normal terminal; the details show it whole.
@@ -22,19 +22,32 @@ const RULE_CAP: usize = 60;
 pub(super) fn compact_prompt(request: &PermissionRequest, width: usize) -> String {
     let width = width.max(1);
     let mut rows = vec![String::new()];
-    let prefix = request
+    let mut prefix = request
         .child_name()
         .map_or_else(String::new, |name| format!("Child {}: ", safe(name)));
+    if !prefix.is_empty()
+        && request
+            .ops()
+            .iter()
+            .any(|op| matches!(op, Op::Spawn { .. }))
+        && crate::render::line::cells(&format!(
+            "{prefix}Allow {}?",
+            describe_operations(request.ops())
+        )) > width
+    {
+        rows.push(prefix.trim_end().to_owned());
+        prefix.clear();
+    }
     let mut operations = request
         .ops()
         .iter()
         .map(|op| {
             let description = describe_operation(op);
             let (verb, target) = description.split_once(' ').unwrap_or((&description, ""));
-            let room = width.saturating_sub(prefix.len() + verb.len() + 9);
+            let room = width.saturating_sub(crate::render::line::cells(&prefix) + verb.len() + 9);
             let target = if matches!(op, Op::Spawn { .. }) {
                 crate::render::line::Line::plain(target)
-                    .truncate_to(room)
+                    .truncate_with_ellipsis(room.max(1))
                     .text()
             } else {
                 keep_target(target, room)
@@ -382,14 +395,7 @@ fn describe_operation(op: &Op) -> String {
             format!("search {} for {}", safe(&root.to_string()), safe(query))
         }
         Op::Write { path, .. } => format!("write {}", safe(&path.to_string())),
-        Op::Spawn { spec } => format!(
-            "run {}",
-            spec.argv()
-                .iter()
-                .map(|argument| shell_word(&argument.to_string_lossy()))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
+        Op::Spawn { spec } => format!("run {}", spec.display_command()),
         Op::ReadEvidence { .. } => "read saved tool output".to_owned(),
         Op::SessionProcess { id, action } => {
             let verb = match action {
@@ -523,6 +529,7 @@ mod tests {
                             max_output_tokens: Some(128),
                             max_tools: Some(8),
                             supports_parallel_tool_calls: false,
+                            supports_thinking_block_binding: false,
                             reasoning_carryover: ReasoningCarryover::Unsupported,
                             reasoning_efforts: ReasoningEffortSupport::Any,
                             reasoning_state_dialect: None,
@@ -996,6 +1003,8 @@ mod tests {
     /// argument with a space or a quote must read back as one argument.
     #[test]
     fn shell_words_quote_what_a_shell_would_split() {
+        use ego_core::permit::shell_word;
+
         assert_eq!(shell_word("print"), "print");
         assert_eq!(shell_word("print(1); x"), "'print(1); x'");
         assert_eq!(shell_word("it's"), r"'it'\''s'");

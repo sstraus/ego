@@ -455,6 +455,22 @@ pub trait StoreIo: Send + Sync {
         ))
     }
 
+    /// Atomically publish one record after an already-validated prefix, while
+    /// the caller holds the session and event locks. The bytes and durability
+    /// phases are identical to replacing the complete prefix plus record.
+    /// Native adapters may clone the prefix; other adapters retain full replacement.
+    fn replace_atomic_append_publication(
+        &self,
+        path: &Path,
+        prefix: &[u8],
+        record: &[u8],
+    ) -> io::Result<AtomicReplacePublication> {
+        let mut image = Vec::with_capacity(prefix.len() + record.len());
+        image.extend_from_slice(prefix);
+        image.extend_from_slice(record);
+        self.replace_atomic_publication(path, &image)
+    }
+
     /// Shorten the file at `path` to `len` bytes, discarding everything
     /// past it. Used by tail repair to drop a torn final line
     /// (`plans/m0a-contracts.md` Step 6); a whole-file rewrite through
@@ -573,9 +589,19 @@ fn replace_atomic_publication_with_privacy(
         }
     }
 
-    if let Err(error) = fs::rename(&tmp_path, path) {
+    publish_scratch(path, &tmp_path, barrier, private)
+}
+
+/// The common rename and parent-sync boundary for full and cloned scratch images.
+fn publish_scratch(
+    path: &Path,
+    tmp_path: &Path,
+    barrier: Barrier,
+    private: bool,
+) -> io::Result<ReplacePublication> {
+    if let Err(error) = fs::rename(tmp_path, path) {
         if private {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
         }
         return Err(error);
     }
@@ -599,6 +625,55 @@ fn replace_atomic_publication_with_privacy(
         let _ = cold_read::remove_if_present(&cold_read::packed_path(path));
     }
     Ok(ReplacePublication::PublishedDurably)
+}
+
+fn replace_atomic_append_publication_with(
+    path: &Path,
+    prefix: &[u8],
+    record: &[u8],
+    barrier: Barrier,
+) -> io::Result<ReplacePublication> {
+    use io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let tmp = tmp_path_for(path);
+    // copy() clones on supporting filesystems only when the destination is absent.
+    // A scratch image is disposable while the caller owns the session/event locks.
+    let cloned = (|| -> io::Result<Option<fs::File>> {
+        cold_read::remove_if_present(&tmp)?;
+        // Ordinary events may still be inside their group-commit window. Make
+        // the validated prefix durable before cloning its filesystem extents.
+        barrier.apply(&open_for_sync(path)?)?;
+        fs::copy(path, &tmp)?;
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
+        if file.metadata()?.len() != prefix.len() as u64 {
+            return Ok(None);
+        }
+        let body = prefix.strip_suffix(b"\n").unwrap_or(prefix);
+        let tail_start = body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let expected = &prefix[tail_start..];
+        let mut tail = vec![0; expected.len()];
+        file.seek(SeekFrom::Start(tail_start as u64))?;
+        file.read_exact(&mut tail)?;
+        if tail != expected {
+            return Ok(None);
+        }
+        Ok(Some(file))
+    })();
+    let Ok(Some(mut file)) = cloned else {
+        // Missing/unsupported source or a changed clone must publish the exact
+        // validated image, never an unverified prefix from the filesystem.
+        let mut image = Vec::with_capacity(prefix.len() + record.len());
+        image.extend_from_slice(prefix);
+        image.extend_from_slice(record);
+        return replace_atomic_publication_with(path, &image, barrier);
+    };
+    file.write_all(record)?;
+    barrier.apply(&file)?;
+    drop(file);
+    publish_scratch(path, &tmp, barrier, false)
 }
 
 /// Preserve the original phase-erasing contract for every existing caller.
@@ -881,6 +956,22 @@ impl StoreIo for OsIo {
         bytes: &[u8],
     ) -> io::Result<AtomicReplacePublication> {
         match replace_atomic_publication_with(path, bytes, Barrier::Fsync)? {
+            ReplacePublication::PublishedDurably => Ok(AtomicReplacePublication::PublishedDurably),
+            ReplacePublication::PublishedDurabilityUncertain(error) => {
+                Ok(AtomicReplacePublication::PublishedDurabilityUncertain {
+                    diagnostic: error.to_string(),
+                })
+            }
+        }
+    }
+
+    fn replace_atomic_append_publication(
+        &self,
+        path: &Path,
+        prefix: &[u8],
+        record: &[u8],
+    ) -> io::Result<AtomicReplacePublication> {
+        match replace_atomic_append_publication_with(path, prefix, record, Barrier::Fsync)? {
             ReplacePublication::PublishedDurably => Ok(AtomicReplacePublication::PublishedDurably),
             ReplacePublication::PublishedDurabilityUncertain(error) => {
                 Ok(AtomicReplacePublication::PublishedDurabilityUncertain {

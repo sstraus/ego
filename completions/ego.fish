@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_ego_global_optspecs
-    string join \n input-format= worktree= f/file= var= attach= m/model= connection= account= offline proxy= proxy-ca= sandbox= thinking= read-only-dir= system= bare append-system= output-style= instructions= tools= no-tools no-hooks no-skill-safety-check allow= deny= profile= trust-workspace trust-development-programs session= session-id= ephemeral session-dir= C= output= artifact-dir= schema= schema-retries= retry= fallback= budget= max-output-tokens= goal= no-context-tool context-clear context-interval= goal-turns= max-turns= timeout= mcp= mcp-only allow-dir= mode= plan yolo c/set= q/quiet no-color plain vim memory no-session-compression no-checkpoints h/help V/version
+    string join \n input-format= worktree= f/file= var= attach= m/model= connection= account= offline proxy= proxy-ca= sandbox= thinking= read-only-dir= write-scope= system= bare append-system= output-style= instructions= tools= no-tools no-hooks no-skill-safety-check allow= deny= profile= trust-workspace trust-development-programs session= session-id= ephemeral session-dir= C= output= artifact-dir= schema= schema-retries= retry= fallback= budget= max-output-tokens= goal= no-context-tool context-clear context-interval= goal-turns= max-turns= timeout= mcp= mcp-only allow-dir= mode= plan yolo c/set= q/quiet no-color plain vim memory no-session-compression no-checkpoints h/help V/version
 end
 
 function __fish_ego_needs_command
@@ -37,6 +37,7 @@ complete -c ego -n "__fish_ego_needs_command" -l proxy-ca -d 'Additional PEM tru
 complete -c ego -n "__fish_ego_needs_command" -l sandbox -d 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_needs_command" -l thinking -d 'off|minimal|low|medium|high|xhigh|max' -r
 complete -c ego -n "__fish_ego_needs_command" -l read-only-dir -d 'Grant reads of one existing canonical absolute upload directory' -r -F
+complete -c ego -n "__fish_ego_needs_command" -l write-scope -d 'Limit source writes to DIR; requires an enforcing sandbox' -r -F
 complete -c ego -n "__fish_ego_needs_command" -l system -d 'Replace the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_needs_command" -l append-system -d 'Append to the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_needs_command" -l output-style -d 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md' -r
@@ -128,6 +129,7 @@ complete -c ego -n "__fish_ego_using_subcommand run" -l proxy-ca -d 'Additional 
 complete -c ego -n "__fish_ego_using_subcommand run" -l sandbox -d 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_using_subcommand run" -l thinking -d 'off|minimal|low|medium|high|xhigh|max' -r
 complete -c ego -n "__fish_ego_using_subcommand run" -l read-only-dir -d 'Grant reads of one existing canonical absolute upload directory' -r -F
+complete -c ego -n "__fish_ego_using_subcommand run" -l write-scope -d 'Limit source writes to DIR; requires an enforcing sandbox' -r -F
 complete -c ego -n "__fish_ego_using_subcommand run" -l system -d 'Replace the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand run" -l append-system -d 'Append to the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand run" -l output-style -d 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md' -r
@@ -197,6 +199,7 @@ complete -c ego -n "__fish_ego_using_subcommand resume" -l proxy-ca -d 'Addition
 complete -c ego -n "__fish_ego_using_subcommand resume" -l sandbox -d 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l thinking -d 'off|minimal|low|medium|high|xhigh|max' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l read-only-dir -d 'Grant reads of one existing canonical absolute upload directory' -r -F
+complete -c ego -n "__fish_ego_using_subcommand resume" -l write-scope -d 'Limit source writes to DIR; requires an enforcing sandbox' -r -F
 complete -c ego -n "__fish_ego_using_subcommand resume" -l system -d 'Replace the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l append-system -d 'Append to the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand resume" -l output-style -d 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md' -r
@@ -270,6 +273,7 @@ complete -c ego -n "__fish_ego_using_subcommand continue" -l proxy-ca -d 'Additi
 complete -c ego -n "__fish_ego_using_subcommand continue" -l sandbox -d 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l thinking -d 'off|minimal|low|medium|high|xhigh|max' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l read-only-dir -d 'Grant reads of one existing canonical absolute upload directory' -r -F
+complete -c ego -n "__fish_ego_using_subcommand continue" -l write-scope -d 'Limit source writes to DIR; requires an enforcing sandbox' -r -F
 complete -c ego -n "__fish_ego_using_subcommand continue" -l system -d 'Replace the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l append-system -d 'Append to the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand continue" -l output-style -d 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md' -r
@@ -332,7 +336,7 @@ complete -c ego -n "__fish_ego_using_subcommand fork" -s C -d 'Run as if started
 complete -c ego -n "__fish_ego_using_subcommand fork" -l output -d 'text|json|jsonl' -r -f -a "text\t''
 json\t''
 jsonl\t''"
-complete -c ego -n "__fish_ego_using_subcommand fork" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand fork" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c ego -n "__fish_ego_using_subcommand rewind" -l at -d 'A user or assistant message of the turn to return to' -r
 complete -c ego -n "__fish_ego_using_subcommand rewind" -l session-dir -d 'Override the store location' -r -F
 complete -c ego -n "__fish_ego_using_subcommand rewind" -s C -d 'Run as if started in DIR' -r -F
@@ -412,6 +416,7 @@ complete -c ego -n "__fish_ego_using_subcommand acp" -l session-dir -d 'Override
 complete -c ego -n "__fish_ego_using_subcommand acp" -s C -d 'Run as if started in DIR' -r -F
 complete -c ego -n "__fish_ego_using_subcommand acp" -l sandbox -d 'The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l read-only-dir -d 'Grant reads of one existing canonical absolute upload directory' -r -F
+complete -c ego -n "__fish_ego_using_subcommand acp" -l write-scope -d 'Limit source writes to DIR; requires an enforcing sandbox' -r -F
 complete -c ego -n "__fish_ego_using_subcommand acp" -l system -d 'Replace the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l append-system -d 'Append to the system prompt. `@file` reads it from a file' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l output-style -d 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md' -r
@@ -421,6 +426,7 @@ complete -c ego -n "__fish_ego_using_subcommand acp" -l allow -d 'Allow rule, e.
 complete -c ego -n "__fish_ego_using_subcommand acp" -l deny -d 'Deny rule, e.g. \'write(**)\'. Repeatable' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l profile -d 'Layer [profile.NAME] from config' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l env-allow -d 'Keep this environment variable under --exclusive-read-only. Repeatable' -r
+complete -c ego -n "__fish_ego_using_subcommand acp" -l allow-dir -d 'Allow this process\'s sessions to reach PATH (read-only by default; :rw for writes). Repeatable; not stored' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l listen -d 'Serve on a socket path or address instead of stdio' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l max-connections -d 'Maximum simultaneous listener connections (runtime default: 32)' -r
 complete -c ego -n "__fish_ego_using_subcommand acp" -l connection-lifetime -d 'Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h)' -r
@@ -437,14 +443,22 @@ complete -c ego -n "__fish_ego_using_subcommand a2a" -l sandbox -d 'The weakest 
 complete -c ego -n "__fish_ego_using_subcommand a2a" -l listen -d 'Where to serve: a socket path, or an address such as `127.0.0.1:8080`' -r
 complete -c ego -n "__fish_ego_using_subcommand a2a" -l allow-public-bind -d 'Serve on an address reachable from outside this machine'
 complete -c ego -n "__fish_ego_using_subcommand a2a" -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -l connection -d 'Internal identity override for maintenance' -r
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -l account -d 'Select an account by its stable number within the provider' -r
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -s h -l help -d 'Print help'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -f -a "usage" -d 'Read subscription quota without generating a model response'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -f -a "login" -d 'Authenticate and store a provider credential'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -f -a "logout" -d 'Remove a stored provider credential'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -f -a "remove" -d 'Delete a saved account and its local credential without reusing its number'
-complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from usage login logout remove status" -f -a "status" -d 'Show credential type and expiry, never token values'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -l connection -d 'Internal identity override for maintenance' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "providers" -d 'List built-in provider sign-in and import capabilities without account access'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "usage" -d 'Read subscription quota without generating a model response'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "login" -d 'Authenticate and store a provider credential'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "import" -d 'Import a key or static OAuth token from bounded piped stdin'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "rename" -d 'Change only the selected account\'s display label'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "token" -d 'Export the current credential for one explicitly selected account to a pipe'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "logout" -d 'Remove a stored provider credential'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "remove" -d 'Delete a saved account and its local credential without reusing its number'
+complete -c ego -n "__fish_ego_using_subcommand auth; and not __fish_seen_subcommand_from providers usage login import rename token logout remove status" -f -a "status" -d 'Show credential type and expiry, never token values'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from providers" -l connection -d 'Internal identity override for maintenance' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from providers" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from providers" -l json -d 'Emit the versioned supported-provider catalogue as JSON'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from providers" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from usage" -l connection -d 'Internal identity override for maintenance' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from usage" -l account -d 'Select an account by its stable number within the provider' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from usage" -l json -d 'Print quota and provider issues as JSON'
@@ -455,12 +469,31 @@ complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from login" -l account -d 'Select an account by its stable number within the provider' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from login" -l renew -d 'Renew a saved account instead of creating a new account'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from login" -l device -d 'Prefer device-code OAuth login when the provider offers it'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from login" -l json -d 'Emit authorization progress and results as JSON lines'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from login" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l kind -d 'Credential kind supplied through piped stdin' -r -f -a "api-key\t''
+oauth-token\t''"
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l name -d 'Display label for the imported account' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l expires-at -d 'Known OAuth-token expiry, in Unix seconds' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l connection -d 'Internal identity override for maintenance' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -l json -d 'Emit a secret-free credential import result'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from import" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from rename" -l name -d 'New display label for the selected account' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from rename" -l connection -d 'Internal identity override for maintenance' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from rename" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from rename" -l json -d 'Emit a secret-free account rename result'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from rename" -s h -l help -d 'Print help'
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from token" -l connection -d 'Internal identity override for maintenance' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from token" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from token" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from logout" -l connection -d 'Internal identity override for maintenance' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from logout" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from logout" -l json -d 'Emit a secret-free JSON result'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from logout" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from remove" -l connection -d 'Internal identity override for maintenance' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from remove" -l account -d 'Select an account by its stable number within the provider' -r
+complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from remove" -l json -d 'Emit a secret-free account deletion result'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from remove" -s h -l help -d 'Print help'
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from status" -l connection -d 'Internal identity override for maintenance' -r
 complete -c ego -n "__fish_ego_using_subcommand auth; and __fish_seen_subcommand_from status" -l account -d 'Select an account by its stable number within the provider' -r

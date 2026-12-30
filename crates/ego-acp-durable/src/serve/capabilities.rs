@@ -122,6 +122,7 @@ pub(crate) struct V2Ports {
     pub(crate) compaction: bool,
     pub(crate) lifecycle: bool,
     pub(crate) profiles: bool,
+    pub(crate) write_scope: bool,
     pub(crate) trust: bool,
     pub(crate) rate_limits: bool,
 }
@@ -159,6 +160,14 @@ pub(crate) fn extensions_v2(ports: V2Ports) -> ego_acp::ns::Meta {
     let mut inputs = vec!["mcpRetry"];
     if ports.profiles {
         inputs.extend(["profile", "ceilingProfile"]);
+    }
+    if ports.write_scope {
+        inputs.push("writeScope");
+        ns::set(
+            &mut ego,
+            "writeScope",
+            json!({"version": 1, "acknowledgement": "session/new"}),
+        );
     }
     if ports.trust {
         inputs.push("trust");

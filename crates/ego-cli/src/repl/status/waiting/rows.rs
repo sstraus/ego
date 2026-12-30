@@ -233,6 +233,17 @@ fn activity_or_status_row(status: &SurfaceStatus) -> String {
             status.width
         }
         .saturating_sub(1);
+        if let Some(quiet) = status.generation_progress.map(|at| at.elapsed())
+            && quiet.as_secs() >= 30
+            && status.modal_since.is_none()
+        {
+            let queued = status.queued_previews.iter().filter(|p| p.admitted).count();
+            let message = format!(
+                "No new output for {} · Esc to interrupt · {queued} queued",
+                crate::render::duration(quiet)
+            );
+            return format!("{}\n", picker_surface::truncate_cells(&message, width));
+        }
         let hint = "· Esc to interrupt";
         let line = crate::render::line::Line::plain(&activity);
         let hint_width = crate::render::line::cells(hint);

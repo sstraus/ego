@@ -139,6 +139,10 @@ pub type SessionConfinementFuture =
 /// backend and commits evidence. Observation lookup reads the immutable
 /// snapshot installed before this session's options were published.
 pub trait SessionConfinementAdmission: Send + Sync {
+    fn supports_write_scope(&self) -> bool {
+        false
+    }
+
     /// Validate launch read authority before lifecycle or process effects.
     fn admit_read_directory(
         &self,
@@ -166,6 +170,23 @@ pub trait SessionConfinementAdmission: Send + Sync {
             control: "additionalDirectories",
             why: "read-only launch directories are not supported".into(),
         })
+    }
+
+    /// Admit and acknowledge the effective immutable source-write ceiling.
+    fn configure_write_scope(
+        &self,
+        _session: SessionId,
+        _root: &RunRoot,
+        scope: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, ControlError> {
+        if scope.is_some() {
+            Err(ControlError::Refused {
+                control: "writeScope",
+                why: "folder write scopes are not supported".into(),
+            })
+        } else {
+            Ok(None)
+        }
     }
 
     /// Resolve optional host profiles before the session starts any effects.

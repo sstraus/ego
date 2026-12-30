@@ -645,7 +645,7 @@ same registries" — no redesign, so deferring costs nothing.
 
 ```
 ~/.ego/sessions/<id>/
-    manifest.json      # rebuildable cache: catalogue metadata + ManifestEvidence
+    manifest.json      # bounded rebuildable cache: catalogue + current evidence
     events.jsonl       # the log; first line is a versioned header record
     snapshot.json      # a replay checkpoint carrying its source sequence
     lease              # the writer lease: PID + heartbeat, advisory-locked
@@ -668,6 +668,12 @@ the store ships with an explicit durability protocol, not with optimism:
 - monotonic sequence numbers and per-record checksums (`StoreRecord`, §1);
 - defined **tail repair** for a half-written final line on crash;
 - atomic manifest replacement and a documented fsync policy;
+- lifecycle metadata appends retain whole-image atomic publication: sync the
+  source log, clone the validated prefix into a disposable scratch file, check its length and final record,
+  append the new record, sync the scratch, rename, then sync the directory.
+  Filesystems without cloning copy the prefix; a clone that does not match the
+  validated prefix falls back to full-image replacement. JSONL bytes and
+  publication uncertainty classes are unchanged;
 - the leased writer atomically publishes an owner-only **snapshot** every 500
   applied events. The cache binds its source sequence and reduced state to the
   exact log prefix with a checksum. A fresh writer verifies the repaired log
@@ -677,12 +683,15 @@ the store ships with an explicit durability protocol, not with optimism:
 - **content-addressed blobs** for large tool results and attachments, with
   reference counts and GC;
 - a **run manifest** per session (I6): a non-authoritative, atomically
-  rebuildable `ManifestEvidence` projection of ordered physical evidence; it
-  carries ego/codec versions, effective config/policy digests, provider
-  capability digest, loaded instruction/skill/hook/MCP descriptors, workspace
-  and target identity, and execution-backend capabilities. Unknown or
-  undecodable evidence in the valid log prefix fails rebuild closed — what
-  makes an export reproducible and a sanitized export provable;
+  rebuildable bounded projection of catalogue metadata and current evidence.
+  Its existing `evidence` arrays retain only the latest generation admission,
+  latest Main admission, latest run context, and one CI context when needed to
+  preserve prose redaction (at most two contexts and two admissions).
+  Existing full-history manifests remain readable. Complete ordered physical
+  evidence stays in `events.jsonl`; readers needing history rebuild it from the
+  log, not the manifest. Unknown or undecodable evidence in the valid log
+  prefix still fails that rebuild closed. Catalogue-only evidence admissions
+  that leave this projection unchanged do not republish it;
 - fault-injection tests at every crash point. **This suite is the gate**: if
   JSONL cannot pass it cleanly, the engine becomes SQLite behind the same
   `SessionStore` trait — decided by evidence, not taste.

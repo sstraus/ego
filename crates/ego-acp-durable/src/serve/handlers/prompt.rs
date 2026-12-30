@@ -1,6 +1,7 @@
 //! `session/prompt`, `session/cancel` and the steer and retry extensions.
 
 use super::*;
+use agent_client_protocol_schema::v2;
 
 impl<S, E, C, I> DurableBackend<S, E, C, I>
 where
@@ -9,6 +10,85 @@ where
     C: Clock + 'static,
     I: IdSource + 'static,
 {
+    pub(super) fn start_background_work(
+        &self,
+        session: &v1::SessionId,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let sessions = self.sessions.clone();
+        let session = session.clone();
+        let turns = self.v2_turns.clone();
+        let handler = Arc::clone(&self.prompt_handler);
+        let ids = Arc::clone(&self.ids);
+        let Some((tasks, wake)) = sessions.start_background_scheduler(&session) else {
+            return Ok(());
+        };
+        let connection = cx.clone();
+        cx.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = connection.incoming_closed() => {
+                        tasks.close().await.map_err(|error| Error::internal_error().data(error))?;
+                        return Ok(());
+                    }
+                    _ = wake.notified() => {}
+                }
+                if !sessions.owns_tasks(&session, &wake) || tasks.is_closed() {
+                    return Ok(());
+                }
+                // One coalesced ticket, at the FIFO tail: fresh completions
+                // cannot repeatedly overtake already accepted human input.
+                let ticket = match sessions.queue_v2_prompt(&session) {
+                    Ok(ticket) => ticket,
+                    Err(_) => continue,
+                };
+                let ready = tokio::select! {
+                    biased;
+                    _ = connection.incoming_closed() => false,
+                    ready = ticket.ready() => ready,
+                };
+                if !ready {
+                    tasks.notify();
+                    continue;
+                }
+                if !sessions.owns_tasks(&session, &wake) {
+                    continue;
+                }
+                let updates = {
+                    let processes = tasks.processes.lock().expect("session processes");
+                    processes
+                        .as_ref()
+                        .map(|processes| {
+                            turns.live(&session, |live| live.refresh_processes(processes.as_ref()))
+                        })
+                        .unwrap_or_default()
+                };
+                for update in updates {
+                    connection.send_notification(v2::UpdateSessionNotification::new(
+                        v2::SessionId::new(session.0.clone()),
+                        update,
+                    ))?;
+                }
+                let reply = v2_turn::V2Reply::background(
+                    session.clone(),
+                    turns.clone(),
+                    connection.clone(),
+                    ticket,
+                    format!("v2-background:{}", ids.next_uuid()),
+                );
+                handler(
+                    v1::PromptRequest::new(session.clone(), Vec::new()),
+                    PromptReply::V2(reply),
+                    connection.clone(),
+                )
+                .await?;
+                sessions.wait_idle(&session).await;
+            }
+        })?;
+        Ok(())
+    }
+
     pub(super) fn prompt_v1(
         &self,
         request: v1::PromptRequest,
@@ -40,7 +120,10 @@ where
         let turns = self.v2_turns.clone();
         let fresh = format!("v2-prompt:{}", self.ids.next_uuid());
         let audio = self.prompt_audio_advertised();
+        let background =
+            self.start_background_work(&v1::SessionId::new(request.session_id.0.clone()), &cx);
         Box::pin(async move {
+            background?;
             let session = v1::SessionId::new(request.session_id.0.clone());
             if request.prompt.is_empty() {
                 return responder.respond_with_error(Error::invalid_params().data(

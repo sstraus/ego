@@ -126,12 +126,14 @@ details when they matter. Reconcile repeated or superseded information. If an
 earlier context checkpoint is present, preserve every still-relevant fact from
 it. Return only the checkpoint."###;
 
+pub(crate) const INSTRUCTION_CONTEXT_HEADER: &str = "Current context data. Refreshed session instructions (replace the earlier session instructions):\n";
+
 /// The hosted-search budget line in the runtime facts, rendered only when
 /// hosted search is offered. On Anthropic the provider's fixed tool text
 /// replaces ego's description, so the budget lives here (1346-e43c).
 pub(crate) fn web_search_budget(limit: std::num::NonZeroU32) -> String {
     format!(
-        "web_search: at most {limit} per turn (a child agent's whole run is one turn). The provider may execute multiple searches before reporting usage; use web_fetch for known URLs (no count limit); split large research across children; never more than {limit} searches in parallel."
+        "web_search stays available throughout the turn. Where supported, each request sends the same provider-native budget of {limit}. Use web_fetch for known URLs (no count limit); never more than {limit} searches in parallel."
     )
 }
 

@@ -89,7 +89,7 @@ pub(super) fn config_options_v2(
 }
 
 /// A v1 config-option update in its v2 spelling, `_meta` included.
-pub(super) fn config_option_update_v2(
+pub(in crate::serve) fn config_option_update_v2(
     update: v1::ConfigOptionUpdate,
 ) -> agent_client_protocol_schema::v2::ConfigOptionUpdate {
     agent_client_protocol_schema::v2::ConfigOptionUpdate::new(config_options_v2(
@@ -250,7 +250,7 @@ where
         responder: Responder<serde_json::Value>,
         _cx: ConnectionTo<Client>,
     ) -> BackendFuture {
-        let compaction = self.compaction(request, false);
+        let compaction = self.compaction(request, false, None);
         Box::pin(async move {
             match compaction.await {
                 Ok(receipt) => match serde_json::to_value(AcpCompactResponse::from(receipt)) {

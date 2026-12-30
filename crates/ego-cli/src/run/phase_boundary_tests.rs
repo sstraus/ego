@@ -373,6 +373,7 @@ impl SessionControls for OperatorControls {
         }
         let chosen = self.case == "chosen";
         Ok(SessionControlState {
+            auto_unavailable_reason: None,
             model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(ModelRef("anthropic/fixture-vision".to_owned())),
@@ -1371,10 +1372,15 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
             let requests = stub.generations();
             assert_eq!(
                 requests.len(),
-                initial_calls + if case == "waiting" { 3 } else { 0 },
+                initial_calls
+                    + match case {
+                        "waiting" => 3,
+                        "blocked" => 1,
+                        _ => 0,
+                    },
                 "{case}: unexpected wake generation"
             );
-            if case == "waiting" {
+            if matches!(case, "waiting" | "blocked") {
                 assert!(
                     requests[initial_calls]
                         .to_string()
@@ -1488,7 +1494,7 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
         .unwrap();
         assert_eq!(ended.termination.exit_code(), 0);
         // A denied evidence wake has no public turn event to explain the pause.
-        let notes = notes.0.lock().unwrap();
+        let notes = notes.0.lock().unwrap().clone();
         let queued: Vec<_> = notes
             .iter()
             .map(String::as_str)
@@ -1502,6 +1508,30 @@ fn waiting_goal_ignores_pending_wakes_and_consumes_native_completion_once() {
             vec![]
         };
         assert_eq!(queued, expected, "{case}: {notes:?}");
+        if case == "blocked" {
+            let store = session::jsonl(
+                session::store_root(None).unwrap(),
+                std::env::current_dir().unwrap(),
+            );
+            let entries: Vec<_> = SessionStore::read(&store, &ended.session)
+                .unwrap()
+                .collect()
+                .await;
+            let goals: Vec<_> = entries
+                .into_iter()
+                .filter_map(|entry| match entry.unwrap() {
+                    SessionEntry::Event(DomainEvent {
+                        kind: EventKind::GoalSet { id, .. },
+                        ..
+                    }) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let goal = ended.state.goal.as_ref().unwrap();
+            assert_eq!(goals, vec![goal.id], "the wake must not replace the goal");
+            assert_eq!(goal.blocker_reason.as_deref(), Some("approve access"));
+            assert_eq!(goal.continuation_turns, 0);
+        }
         assert_eq!(
             ended.state.goal.unwrap().state,
             match case.as_str() {
@@ -2526,4 +2556,174 @@ fn pending_busy_usage_does_not_stop_the_active_turn() {
         racing.as_mut().poll(&mut cx),
         Poll::Ready(Ok("turn finished"))
     );
+}
+
+// Catches: a finished checkpoint prevents recovery of a later measured owned wake.
+#[test]
+#[cfg(unix)]
+fn measured_owned_overflow_recovers_after_finished_checkpoint() {
+    checkpoint_owned_overflow_case(
+        "measured_owned_overflow_recovers_after_finished_checkpoint",
+        false,
+    );
+}
+
+// Catches: separating successful completion from failure re-arms failed recovery on a wake.
+#[test]
+#[cfg(unix)]
+fn failed_compaction_still_holds_owned_overflow_without_retry() {
+    checkpoint_owned_overflow_case(
+        "failed_compaction_still_holds_owned_overflow_without_retry",
+        true,
+    );
+}
+
+#[cfg(unix)]
+fn checkpoint_owned_overflow_case(test: &str, failed: bool) {
+    const CHECKPOINT: &str = "# Objective\nConsume owned evidence.\n# Binding constraints and preferences\nNone.\n# Completed work and evidence\nCommand launched.\n# Work in progress\nWait for the owned receipt.\n# Decisions and rationale\nNone.\n# Blockers and uncertainty\nNone.\n# Ordered next steps\nRead the receipt and finish.\n# Critical references\nNone.";
+    if std::env::var_os(CHILD).is_none() {
+        let measured = |reply: String, used: u64| {
+            Reply::Sse(reply.replace(
+                "\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14",
+                &format!(
+                    "\"prompt_tokens\":{used},\"completion_tokens\":0,\"total_tokens\":{used}"
+                ),
+            ))
+        };
+        let launch = measured(
+            tool_call(
+                "launch-overflow-wake",
+                "exec",
+                &serde_json::json!({
+                    "argv":["/bin/sh", "-c", "printf '%s' $$ > native.pid; while [ ! -f release-native ]; do sleep 0.01; done; printf OVERFLOW-WAKE"],
+                    "background":true, "timeout_ms":15000,
+                }).to_string(),
+            ),
+            115_200,
+        );
+        let owned_overflow = measured(
+            tool_call(
+                "measure-owned-wake",
+                "read",
+                &serde_json::json!({"files":[{"path":"native.pid"}]}).to_string(),
+            ),
+            128_000,
+        );
+        let (case, completions) = if failed {
+            (
+                "pressure-native-failed-overflow",
+                vec![launch, Reply::Status(400), owned_overflow],
+            )
+        } else {
+            (
+                "pressure-native-overflow-after-checkpoint",
+                vec![
+                    launch,
+                    Reply::Sse(text(CHECKPOINT)),
+                    Reply::Sse(text("Checkpoint finished; awaiting the owned receipt.")),
+                    owned_overflow,
+                    Reply::Sse(text(CHECKPOINT)),
+                    Reply::Sse(text("RECOVERED-AFTER-OWNED-OVERFLOW")),
+                ],
+            )
+        };
+        let stub = child_case(
+            test,
+            case,
+            Plan {
+                completions,
+                ..Plan::default()
+            },
+        );
+        let requests = stub.generations();
+        // A failed summary leaves the full source intact: the owned wake
+        // overflows in preflight, before a third provider request is admitted.
+        assert_eq!(requests.len(), if failed { 2 } else { 6 });
+        if !failed {
+            assert!(requests[3].to_string().contains("OVERFLOW-WAKE"));
+        }
+        return;
+    }
+    runtime().block_on(async {
+        let (sender, wake) = crossbeam::channel::bounded(4);
+        let seat = Arc::new(PressureNativeSeat {
+            notes: Mutex::new(Vec::new()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            sessions: Mutex::new(Vec::new()),
+            availability: Mutex::new(repl::actions::Availability::Enabled),
+            wake,
+            sender,
+            case: std::env::var(CHILD).unwrap(),
+        });
+        let mut arguments = args("anthropic/fixture-vision");
+        arguments.mode = Some(ego_core::config::Mode::Yolo);
+        let ended = execute(
+            arguments,
+            |_| &NullSink,
+            CancelToken::new(),
+            None,
+            RunHost {
+                driver: Driver::Interactive(InteractiveDriver {
+                    seat: seat.clone(),
+                    between: &|| {},
+                    resume_after_root: None,
+                    root_transition: RootTransitionSlot::default(),
+                    seed_opening_prompt: true,
+                }),
+                elicitor: None,
+                status: None,
+                diagnostics: seat.as_ref(),
+                text_output: None,
+                evidence: Arc::new(EvidenceAdmissionService::new()),
+            },
+        )
+        .await
+        .unwrap();
+        let journal = std::fs::read_to_string(
+            PathBuf::from(std::env::var_os("EGO_HOME").unwrap())
+                .join("sessions")
+                .join(ended.session.to_string())
+                .join("events.jsonl"),
+        )
+        .unwrap();
+        let compacted = journal
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["payload"]["event"]["kind"]
+                    ["kind"]
+                    == "ContextCompacted"
+            })
+            .count();
+        if failed {
+            // Human EOF normalizes the outer result to Done; the durable
+            // turn outcome must still prove that the owned wake overflowed.
+            let last_turn = journal
+                .lines()
+                .rev()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["payload"]["event"]
+                        ["kind"]
+                        .clone()
+                })
+                .find(|event| event["kind"] == "TurnCompleted")
+                .unwrap();
+            assert_eq!(
+                (
+                    ended.state.turns.len(),
+                    last_turn["exit_reason"].clone(),
+                    journal.contains("OVERFLOW-WAKE"),
+                ),
+                (3, serde_json::json!("ContextOverflow"), true),
+                "source, failed-summary, and overflowed owned-result turns",
+            );
+        }
+        assert_eq!(
+            (
+                compacted,
+                journal.contains("RECOVERED-AFTER-OWNED-OVERFLOW")
+            ),
+            if failed { (0, false) } else { (2, true) },
+        );
+        assert!(!native_alive());
+    });
 }

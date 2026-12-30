@@ -96,6 +96,7 @@ fn caps() -> ModelCapabilities {
         max_output_tokens: Some(64_000),
         max_tools: Some(128),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -107,7 +108,7 @@ fn caps() -> ModelCapabilities {
     }
 }
 
-fn request() -> GenRequest {
+pub(super) fn request() -> GenRequest {
     GenRequest {
         web_search: None,
         cache: None,
@@ -174,7 +175,6 @@ fn hosted_search_capability_follows_the_resolved_wire_not_the_provider_label() {
     let mut req = request();
     req.web_search = Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(5).unwrap(),
-        used_in_turn: 0,
         allow_live_access: true,
     });
     let function_only = generator(http.clone());
@@ -252,6 +252,42 @@ fn named_connections_private_history_requires_the_original_connection() {
                 assert_eq!(http.calls(), 0);
             }
         }
+    }
+}
+
+// Catches: a ChatGPT conversation without reasoning is refused after an account
+// change because its messages keep `phase`, or a cited message loses its binding.
+#[test]
+fn a_message_with_only_text_and_phase_is_not_bound_to_its_connection() {
+    let plain = r#"{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"answer"}]}"#;
+    let cited = r#"{"type":"message","id":"msg_1","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"answer","annotations":[{"type":"url_citation","url":"https://example.com"}]}]}"#;
+    for (blob, accepted) in [(plain, true), (cited, false)] {
+        let mut req = request();
+        req.messages = Conversation::new(vec![
+            Message::text(Role::User, "previous question"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ProviderContent {
+                    state: ReasoningState {
+                        connection: Some("account-a".into()),
+                        dialect: "openai-codex-responses".into(),
+                        blob: blob.into(),
+                    },
+                    text: Some("answer".into()),
+                }],
+            },
+            Message::text(Role::User, "continue"),
+        ])
+        .unwrap();
+        let generator = WireGenerator::new(
+            row(),
+            &ego_ai::wire::openai_codex_responses::OpenAiCodexResponses,
+            StubHttp::responding(200, ""),
+            credential(&FakeCredentials::holding(KEY)),
+        )
+        .with_connection_id(Some("account-b".into()));
+        let result = generator.ensure_expressible(&req);
+        assert_eq!(result.is_ok(), accepted, "{blob}: {result:?}");
     }
 }
 
@@ -334,7 +370,7 @@ fn credential_with_base_override(row: &ProviderRow) -> ResolvedCredential {
 /// `GenerationAdmission`'s constructor is sealed in `ego_core::budget`, so this has to
 /// go through `BudgetGate::admit` — the same fact `tests/skeleton.rs` leans
 /// on, and the reason a generator cannot route around the gate.
-fn attempt_for(gate: &mut BudgetGate, req: &GenRequest) -> GenerationAttempt {
+pub(super) fn attempt_for(gate: &mut BudgetGate, req: &GenRequest) -> GenerationAttempt {
     let reservation = gate
         .admit(&metered(), Some(&quote()), req, &caps())
         .expect("a $10 budget admits an ordinary request");
@@ -1614,6 +1650,8 @@ async fn codex_fork_and_compaction_never_send_another_lineages_response_id() {
 // Scripted component faults exercise the public generator/transport boundary;
 // they make no claim about provider responses or live cache behavior.
 mod codex_recovery {
+    mod cited_history;
+
     use super::*;
     use ego_ai::http::HttpWebSocket;
     use ego_ai::wire::openai_codex_responses::OpenAiCodexResponses;
@@ -1628,6 +1666,9 @@ mod codex_recovery {
         Drop,
         TextThenDrop,
         RateLimitsThenComplete,
+        /// The recorded ChatGPT shape: items in `output_item.done`, `output` empty.
+        Items(Vec<Value>),
+        RejectedItems(Vec<Value>, String),
     }
     type SendScript = VecDeque<Result<Reply, TransportError>>;
     type OpenScript = Result<SendScript, TransportError>;
@@ -1663,28 +1704,53 @@ mod codex_recovery {
                                 TransportFailure::ResponseBody("scripted drop".into()),
                             ))
                         };
-                        self.replies =
-                            match reply {
-                                Reply::Complete => vec![Ok(Some(serde_json::to_vec(&json!({
+                        let rejected = match &reply {
+                            Reply::RejectedItems(_, id) => json!([{
+                                "id": id, "type": "reasoning", "action": "removed",
+                                "reason": "prefix_mismatch",
+                            }]),
+                            _ => json!([]),
+                        };
+                        self.replies = match reply {
+                            Reply::Complete => {
+                                vec![Ok(Some(serde_json::to_vec(&json!({
                         "type":"response.completed",
                         "response":{"id":"resp_old","status":"completed","output":[]}
-                    })).unwrap()))],
-                                Reply::RateLimitsThenComplete => vec![
+                    })).unwrap()))]
+                            }
+                            Reply::RateLimitsThenComplete => vec![
                                     Ok(Some(serde_json::to_vec(&rate_limits_event()).unwrap())),
                                     Ok(Some(serde_json::to_vec(&json!({
                         "type":"response.completed",
                         "response":{"id":"resp_old","status":"completed","output":[]}
                     })).unwrap())),
                                 ],
-                                Reply::Eof => vec![Ok(None)],
-                                Reply::Drop => vec![drop()],
-                                Reply::TextThenDrop => {
-                                    vec![Ok(Some(serde_json::to_vec(&json!({
-                        "type":"response.output_text.delta", "delta":"visible"
-                    })).unwrap())), drop()]
-                                }
+                            Reply::Items(items) | Reply::RejectedItems(items, _) => items
+                                .into_iter()
+                                .map(
+                                    |item| json!({"type":"response.output_item.done", "item":item}),
+                                )
+                                .chain([json!({
+                                    "type":"response.completed",
+                                    "response":{"id":"resp_old","status":"completed","output":[],"input_transformations":rejected}
+                                })])
+                                .map(|event| Ok(Some(serde_json::to_vec(&event).unwrap())))
+                                .collect(),
+                            Reply::Eof => vec![Ok(None)],
+                            Reply::Drop => vec![drop()],
+                            Reply::TextThenDrop => {
+                                vec![
+                                    Ok(Some(
+                                        serde_json::to_vec(&json!({
+                                            "type":"response.output_text.delta", "delta":"visible"
+                                        }))
+                                        .unwrap(),
+                                    )),
+                                    drop(),
+                                ]
                             }
-                            .into();
+                        }
+                        .into();
                     });
             Box::pin(async move { result })
         }
@@ -3618,4 +3684,154 @@ async fn protocol_filter_response_failure_journals_only_the_filter_error() {
             .any(|event| matches!(event, AiEvent::ProviderFailure { .. })),
         "{events:?}"
     );
+}
+
+// Contract: capable models explicitly drop prefix-mismatched thinking; other
+// models send neither the field nor its beta. The model name is not policy.
+#[tokio::test]
+async fn thinking_block_binding_follows_resolved_model_capabilities() {
+    use ego_ai::wire::anthropic_messages::AnthropicMessages;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/anthropic-prefix-binding.json")).unwrap();
+    let recorded_block = fixture["replayed_block"].to_string();
+    let catalogue: toml::Value = toml::from_str(include_str!(
+        "../../../ego-cli/catalogue/models.generated.toml"
+    ))
+    .unwrap();
+    for (provider, wire, dialect) in [
+        (
+            "anthropic",
+            &AnthropicMessages as &'static dyn WireFormat,
+            "anthropic-messages",
+        ),
+        (
+            "vertex",
+            &ego_ai::wire::partner_messages::VERTEX as &'static dyn WireFormat,
+            "vertex-messages",
+        ),
+        (
+            "bedrock",
+            &ego_ai::wire::partner_messages::BEDROCK as &'static dyn WireFormat,
+            "bedrock-messages",
+        ),
+    ] {
+        let documented = [
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+        ];
+        let rows = documented
+            .into_iter()
+            .filter(|model| {
+                provider != "bedrock"
+                    || !["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"].contains(model)
+            })
+            .flat_map(|model| {
+                [
+                    (model, provider != "bedrock", ThinkingLevel::Medium, true),
+                    (model, provider != "bedrock", ThinkingLevel::Off, true),
+                ]
+            });
+        for (model, capable, thinking, from_catalogue) in [
+            ("opaque-capable-model", true, ThinkingLevel::High, false),
+            ("claude-opus-5-6", false, ThinkingLevel::Medium, false),
+            ("opaque-older-model", false, ThinkingLevel::Off, false),
+            ("opaque-capable-model", true, ThinkingLevel::Off, false),
+        ]
+        .into_iter()
+        .chain(rows)
+        {
+            let http = StubHttp::responding(
+                200,
+                include_str!("../goldens/profile/anthropic/stream/text.sse"),
+            );
+            let mut capabilities = caps();
+            let request_model = if provider == "bedrock" && model.starts_with("claude-") {
+                format!("anthropic.{model}")
+            } else {
+                model.to_string()
+            };
+            if from_catalogue {
+                capabilities =
+                    catalogue["model"][format!("{provider}/{request_model}")]["capabilities"]
+                        .clone()
+                        .try_into()
+                        .unwrap();
+            } else {
+                capabilities.supports_thinking_block_binding = capable;
+            }
+            let mut profile =
+                ProviderRow::anthropic(Url::parse("https://api.example/v1/").unwrap());
+            profile
+                .extra_headers
+                .push(("anthropic-beta".into(), "oauth-2025-04-20".into()));
+            let generator = WireGenerator::new(
+                profile,
+                wire,
+                http.clone(),
+                credential(&FakeCredentials::holding(KEY)),
+            )
+            .with_capabilities(&capabilities);
+            let req = GenRequest {
+                model: request_model,
+                thinking,
+                messages: Conversation::new(vec![
+                    Message::text(Role::System, "Changed goal prefix"),
+                    Message::text(Role::User, "Earlier request"),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Reasoning {
+                            state: ReasoningState {
+                                dialect: dialect.into(),
+                                blob: recorded_block.clone(),
+                                connection: None,
+                            },
+                        }],
+                    },
+                    Message::text(Role::User, "Continue"),
+                ])
+                .unwrap(),
+                ..request()
+            };
+            generator
+                .ensure_expressible(&req)
+                .expect("expressible request");
+            let mut gate = BudgetGate::new(usd("10"));
+            let attempt = attempt_for(&mut gate, &req);
+            let _events: Vec<_> = generator.generate(req, attempt).collect().await;
+            let seen = http.seen.lock().expect("not poisoned");
+            let sent = seen.first().expect("one outgoing request");
+            let body: serde_json::Value =
+                serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+            let enabled = capable && thinking != ThinkingLevel::Off;
+            let expected = if enabled {
+                serde_json::json!({"prefix_mismatch_behavior": "drop_block"})
+            } else {
+                serde_json::Value::Null
+            };
+            assert_eq!(
+                body["thinking"]["block_binding"], expected,
+                "{model}, capable={capable}"
+            );
+            assert_eq!(body["messages"][1]["content"][0], fixture["replayed_block"]);
+            let betas: Vec<_> = sent
+                .headers
+                .iter()
+                .filter(|h| h.name() == "anthropic-beta")
+                .map(|h| std::str::from_utf8(h.value()).unwrap())
+                .collect();
+            assert_eq!(
+                betas,
+                if enabled {
+                    vec!["oauth-2025-04-20,thinking-binding-controls-2026-08-01"]
+                } else {
+                    vec!["oauth-2025-04-20"]
+                }
+            );
+        }
+    }
 }

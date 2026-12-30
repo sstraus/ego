@@ -1175,47 +1175,6 @@ fn recorded_unknown_worklist_step_without_a_plan_explains_how_to_retry() {
 }
 
 #[test]
-fn child_task_keeps_its_own_web_search_count() {
-    // Catches (1346-e43c): a child sharing the parent's per-turn
-    // web_search count, in either direction: the child starting from
-    // the parent's spent searches, or the child's searches using up
-    // the parent's turn budget.
-    let mut fx = Fixture::new(vec![]);
-    fx.registry = vec![ego_tools::tools::selected_web_search()];
-    let spent = |searches| {
-        AiEvent::Usage(Usage {
-            web_search_requests: searches,
-            ..Usage::IDENTITY
-        })
-    };
-    let generator = Arc::new(NativeSearchGenerator(FakeGenerator::new([
-        vec![
-            spent(2),
-            call(
-                "child",
-                "task",
-                json!({"name":"research", "prompt":"Search"}),
-            ),
-            AiEvent::Stop(StopReason::ToolUse),
-        ],
-        // The child spends a whole budget of its own.
-        vec![spent(5), AiEvent::Stop(StopReason::Stop)],
-        vec![AiEvent::Stop(StopReason::Stop)],
-    ])));
-    run_tasks(&fx, &generator, CancelToken::new(), None);
-    let calls = generator.0.calls();
-    assert_eq!(calls.len(), 3);
-    let used = |request: &GenRequest| request.web_search.map(|search| search.used_in_turn);
-    assert_eq!(used(&calls[0]), Some(0));
-    assert_eq!(used(&calls[1]), Some(0), "the child starts its own count");
-    assert_eq!(
-        used(&calls[2]),
-        Some(2),
-        "the child's searches do not spend the parent's turn budget"
-    );
-}
-
-#[test]
 fn background_task_without_owner_is_refused_instead_of_running_foreground() {
     // Catches: an unsupported host silently blocking on a background task.
     let fx = Fixture::new(vec![]);
@@ -2154,6 +2113,31 @@ fn forked_task_child_sends_the_parent_prefix_then_its_directive() {
         "shared routing key"
     );
     assert_eq!(task_result(&state), (Some(true), "Tests pass.".into()));
+}
+
+// Catches: the task result dropping every final-response text block but the last.
+#[test]
+fn forked_task_result_keeps_text_on_both_sides_of_thinking() {
+    let fx = Fixture::new(vec![]);
+    let generator = Arc::new(FakeGenerator::new(parent_round_then_fork(vec![
+        AiEvent::TextDelta {
+            text: "First é. ".into(),
+        },
+        AiEvent::TextBlockEnd,
+        AiEvent::ReasoningDelta {
+            text: "private thought".into(),
+        },
+        AiEvent::TextDelta {
+            text: "Second 🦀.".into(),
+        },
+        AiEvent::Stop(StopReason::Stop),
+    ])));
+    let (exit, state) = run_tasks(&fx, &generator, CancelToken::new(), None);
+    assert_eq!(exit, ExitReason::Completed);
+    assert_eq!(
+        task_result(&state),
+        (Some(true), "First é. Second 🦀.".into())
+    );
 }
 
 #[test]

@@ -14,6 +14,168 @@ conformance repairs, or that an earlier version section already lists. The relea
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+<!-- internal: #1605-7e3b replaces runner-sensitive timing checks with deterministic hash-byte and retry-budget checks, adds failure diagnostics, gives named-access PowerShell fixtures a 30-second budget, and checks narrow write receipts on terminal frames. Product timeouts and retry policy are unchanged. -->
+
+<!-- Release traceability: #1462-ca33, #1594-63fb, #1595-724d, #1596-5d47, #1597-1eb8, #1598-2edb, #1599-99b1, #1600-3489, #1601-56d0, #1602-9d6b, #1603-b519, #1604-e646, #1605-7e3b. -->
+
+### Added
+
+- Discover supported sign-in and import methods with `ego auth providers --json`, independently of saved accounts, credentials and execution policy. The versioned catalogue distinguishes lasting account offers from supported direct imports.
+- Let hosts drive existing browser authorization through JSON and pasted stdin, import keys/static OAuth tokens over bounded stdin, label, rename and delete stable accounts, expose explicit credential kind/provider route, opt into browser OAuth through typed private configuration, and export the correct Anthropic OAuth environment binding; document existing per-account model JSON.
+- Add host JSON-lines device login, pipe-only current credential export for an explicitly selected account, JSON account removal and expiry metadata; durably fence uncertain refreshes without exposing refresh tokens or authentication response bodies.
+
+### Changed
+
+- Remove the provider terms-of-service warning shown before Anthropic and Gemini OAuth login. Login availability settings and `/logout` are unchanged. (#1605-7e3b)
+- Explain all host account import and rename arguments in local help and regenerate the public reference and shell completions.
+- Expand the routed-provider support matrix with the ten exact models, five served providers and five account-policy refusal reasons from the existing OpenRouter receipts; identify the organization's allowed-providers setting without implying native API or subscription verification.
+
+### Fixed
+
+- Explain the Windows idle Ctrl+Enter exception in interactive help and guides.
+- Preserve multiline Windows prompts and pasted text by keeping idle Ctrl+Enter as a newline; Ctrl+Enter still steers busy work, but after a turn ends Windows users must press Enter to submit the retained draft. Other platforms keep idle Ctrl+Enter submission.
+- Share the Windows platform environment allowlist across protocol filters, exclusive sessions and permission fixtures while excluding unrelated variables and preserving command deadlines and grant assertions.
+- Compile runtime write-scope validation only on the platforms that enforce it, preserving Windows build compatibility. (#1604-e646)
+- Update HTML-to-text and Linux credential-store dependencies to patched releases and preserve cache-hit reporting across current toolchains. (#1604-e646)
+- Update the Linux credential-store dependency to the patched D-Bus client release, preserve policy digest parsing across current toolchains, and use native absolute paths in cross-platform permission checks.
+- Remove references to private evidence and maintainer-only paths from public documentation.
+- Publish the website only from main, avoiding duplicate tag deployments rejected by the branch-only deployment environment.
+- Exit host authentication promptly after cancellation or timeout even when the host retains an open stdin pipe.
+- Keep queued-input previews visible when terminal dimensions are unavailable or zero, and retain secret-free authentication diagnostics and generated CLI artifacts in host-authentication validation.
+- Publish the API key returned by existing OpenRouter browser authorization as a key account, including exact-account renewal.
+- Preserve definitely-unsent OAuth refresh delivery so offline/refused connections remain retryable, clear the refresh fence on received refusals, and leave credential-program retries to their owning helper.
+- Omit the externally managed Codex access token from inherited command environments while retaining ego's own authentication and other inherited variables.
+- Keep session manifests bounded to current evidence instead of rewriting every historical generation on each update; preserve the latest main model and complete journal history, and normalize existing full-history caches without reporting damage.
+- Avoid rewriting the full session transcript for lifecycle metadata changes on copy-on-write filesystems while preserving atomic publication, source-prefix durability, crash recovery and existing JSONL bytes.
+- Offer ACP auto mode with the same main-model judge fallback as the terminal; preserve explicit judge disablement and session mode ceilings, and explain the actual restriction when auto is unavailable.
+
+### Known limitations
+
+- On Windows, `/clear` sent immediately after an answer can be refused while the turn is still closing; repeat it when the turn ends.
+
+## [0.5.11] - 2026-12-29
+
+<!-- internal: #1593-0c96 is already listed in 0.5.10. -->
+
+### Added
+
+- Report requested ACP v2 compaction as it starts, with paired completion, failure or cancellation updates without changing model context (#1595-724d).
+
+### Fixed
+
+- Offer only models that the open ACP session can select, and refresh the offer when its first run binds an account; retain the full configured catalogue for new sessions (#1596-5d47).
+- Keep an ACP model selector valid when catalogue facts are unavailable by always offering its current model and accepting its reselection as an unchanged choice, including after reconnecting to a bound session (#1596-5d47).
+- Bound partial-output stream recovery to one continuation per model candidate, preserving cancellation, retry allowances and settled output instead of also replaying narration (#1594-63fb).
+- Omit abandoned native hosted calls during in-turn stream recovery and preserve the recovered history when selecting a fallback model (#1594-63fb).
+- Continue transiently interrupted provider responses from their preserved partial history under the existing recovery limits, without replaying local effects or changing the cached prompt prefix (#1594-63fb).
+
+## [0.5.10] - 2026-12-29
+
+### Added
+
+- Name the MCP server and tool of an ACP v2 permission request in `_meta["it.straus.ego/mcpTool"]`, so a host can show them without reading the title (#1588-ee54).
+- Add default-off `--write-scope DIR` and negotiated ACP session scope: confine native and sandboxed command source writes to a canonical folder, retain common Git metadata/runtime exceptions and inherit the ceiling on resume and fork (#1580-4bb9).
+- Accept repeatable `ego acp --allow-dir PATH[:ro|rw]` launch-only directory grants for built-in tools and sandboxed exec across new, loaded, resumed and forked sessions; ACP additional directories remain read-only (#1559-818b).
+
+### Changed
+
+- Render human permission refusals as complete operation sentences, using the same terminal-safe command quoting as permission receipts (for example `Permission to run seq 1 3 was refused.`), and omit foreign invocation digests from user-facing text, without changing refusal behavior (#1593-0c96).
+- Allow ACP sessions to be deleted after completed turns without releasing their registration before deletion is published; preserve explicit force acknowledgement and writer isolation (#1590-e511).
+- Report completed foreground token totals on ACP v2 idle updates, including billed retries, cache reads/writes and reported reasoning; omit unreported usage and leave v1 unchanged (#1591-568c).
+- Allow an idle ACP registration to pause and resume while retaining its background work, borrowing only its own writer under the exclusive turn guard (#1589-9fcf).
+- Preserve the captured permission snapshot when restoring an unchanged source-write ceiling, without changing its approval semantics (#1580-4bb9).
+- **Breaking:** Identify terminal lifecycle frames with the emitting process PID so the terminal host can distinguish nested agents from its owner. Install the TUIC release containing 3659-c997 before this ego release; older TUIC versions drop these frames and lose ego lifecycle states. No compatibility mode is provided (#1548-ef2c).
+- Keep provider reasoning-drop counts and reasons in diagnostics without interrupting the CLI or ACP conversation with a notice (#1572-b3e0).
+- Put an overflowing child name above its permission command and mark clipped commands with an ellipsis, preserving fitting titles (#1584-dadf).
+- Preserve sealed reasoning and prompt caching; omit reasoning IDs the provider has explicitly rejected from later requests while preserving the stored transcript (#1572-b3e0).
+
+### Fixed
+
+- Send new host-authored instruction, goal and pin updates at their append position with system/developer authority on dialects that support it; user, tool, hook and remote context remain unprivileged. Generic Chat Completions, xAI Responses, Anthropic and other mappings without proven in-history authority support keep their existing user-item bytes and reasoning prefix. Old session records replay unchanged; the first new trusted update adds authority without rewriting earlier requests. Older binaries can read the additive provenance field and retain their former user-item behavior; versioned snapshots rebuild from the unchanged journal so an older reader cannot erase provenance through a cache rewrite (#1587-eff1).
+- Check streamed tool arguments after each 1,024 bytes of growth and stop degenerate streams before a completed call is needed, avoiding a full argument rescan on every tiny delta; discard partial calls and retain the existing safe-retry allowance without promising every aborted generation can retry (#1586-dd32).
+- Keep an ACP session usable after a provider stream cuts off an answer, including after a process restart. Record the lost answer once for the next prompt without replaying it automatically; empty thought chunks no longer block pre-output recovery. Preserve native messages with a separate interruption notice and omit abandoned hosted calls without results from failed-answer replay. Open Ego tool effects still require explicit recovery (#1583-7c20).
+- Search committed history while another process indexes, retry transient locks within a cancellable two-second budget, and report incomplete results instead of database-lock errors without starting redundant maintenance workers; keep index side files private and persist retention truncation until pinned readers release the WAL (#1585-bd64).
+- Show the input line as busy after a `!` command until ego has recorded its result; before, the line could look free for a moment, and a second `!` command sent then was refused (#1579-0232).
+- Launch retained ACP background commands with the current turn's confinement, keep failed replaying resumes closeable, and allow manual compaction through the session-owned writer (#1576-a8f1).
+- Keep ACP v2 background commands alive between turns, wake the session when they finish, and retain their terminals until the real process exit (#1576-a8f1).
+- Tell ACP models without session-owned background execution that a background command stops when the turn ends, so they wait for the command, use a background task or tell the user; before, they could promise work that ego had stopped (#1577-b5b6).
+- Stop the running shell command and settle its turn when an ACP client over stdio closes the input, as a termination signal does; before, `ego acp` exited and the command stayed alive (#1575-3734).
+- Report the current idle state on ACP v2 when `session/cancel` finds nothing in flight. Also report idle after the answer to a repeated `idempotencyKey` when nothing is in flight. A client that waits for the end of such a turn no longer stays busy (#1574-0add).
+- Do not repeat a request automatically when an OpenAI, ChatGPT subscription, xAI or Kimi Responses stream breaks after it announced a web search that did not complete; before, each retry could run the search again (#1573-ed96).
+- Send only the new items when a ChatGPT subscription conversation continues, and replay each assistant message with its provider `phase`; retain sealed reasoning through normal continuations, with a full-history recovery after newly annotated native-search output or a provider-reported prefix mismatch. A session recorded by an older version can still lose its earlier reasoning when it resumes (#1572-b3e0, #1581-fcae).
+- Keep the tools of an MCP server that does not connect when a session resumes, so the provider keeps the held reasoning; a call to such a tool is refused with a reason until the server connects (#1572-b3e0).
+- Preserve tools first offered during an interactive continuation of a headless-created session when it resumes headless, keeping the provider tool list stable (#1571-0233).
+- Fork a session with pins, or switch it to another provider, and keep its pins; a session whose worklist continued automatically can now be forked too (#1569-a213).
+- Keep the tool list of an interactive session when a headless run or an ACP host resumes it, so the provider keeps the held reasoning; a `context` call there is refused with a reason (#1570-f01f).
+- Reopen completed provider WebSocket connections after 45 seconds idle, sending full history on the fresh connection instead of reusing a stale continuation after a long tool wait; short-gap reuse and retry policy are unchanged (#1568-d29c).
+- Preserve background exec, task, and MCP task wakes when Ctrl+Enter interrupts a busy turn to deliver accepted input; bare Escape and Ctrl+C remain stops, including Escape after a steer. Ctrl+Enter now submits a nonempty idle composer exactly once and does nothing when it is empty; Shift+Enter and other newline keys are unchanged (#1567-8c4c).
+- **Breaking:** Restore provider-selected reasoning after model picks, keep discovery caches readable by ego 0.5.9, and apply saved effort preferences with the normal fallback notice. Sessions that record provider-selected reasoning cannot be opened by ego 0.5.9 or earlier; use a current reader (#1566-1a84).
+- Allow default requests when the provider exposes no selectable reasoning effort; keep explicit unsupported efforts refused and show unavailable effort controls (#1566-1a84).
+- Allow `ego fork ID` while the source process remains open, copying through its last successfully completed turn without including incomplete work, using the same settled-source operation as ACP v2 (#1549-5744).
+- Apply changed ACP launch system text on the first resumed prompt after process startup; preserve unchanged prefixes and message history, with a one-time provider reasoning reset when the prefix changes (#1565-a41a).
+- Omit source instruction-refresh records when replaying a neutral provider-switch fork, while retaining the fork's own refreshed instructions (#1547-8828).
+- Remove the local subscription-search stream cutoff so only supported provider-native request fields limit hosted search counts (#1547-8828).
+- Append changed `/refresh` instructions without replacing the earlier conversation prefix; unchanged text adds nothing, and compaction uses current instructions (#1547-8828).
+- Keep hosted web search and its request limit unchanged throughout a turn instead of withdrawing it after five reported searches (#1547-8828).
+- Append goal, pin and MCP instruction changes as context records instead of rewriting earlier provider requests; retain checkpoint pins and current goal state through compaction, resume and retried forks (#1547-8828).
+- Publish a held context-overflow refusal as an error even while background commands remain owned, so hosts no longer see a ready composer as busy (#1564-20a7).
+- Recover a later measured context overflow after a checkpoint continuation finishes, without retrying failed or cancelled compaction on background wakes (#1564-20a7).
+- Wake an idle interactive session once for ready monitored output even when its goal is blocked; keep the goal blocked and preserve operator cancellation and continuation limits (#1563-95c6).
+- Preserve the original blocked goal, blocker reason, and continuation allowance when an owned-result turn rebuilds the interactive loop with its launch goal (#1563-95c6).
+- Rebuild earlier snapshot caches from the journal after renewing the runtime-only session task source guard; persisted state remains unchanged (#1561-a347).
+- Finish ACP v2 session release after settled child executions, preserve an earlier turn's queued completion across cancellation, and check background readiness only after FIFO admission (#1561-a347).
+- Keep ACP v2 background agent executions owned by the session across prompt boundaries, and queue eligible result-consuming continuations without blocking new human input; retain one-shot draining and frozen v1 behavior (#1561-a347).
+- Accept ordinary Windows paths for launch directory grants while retaining canonical root identity and refusing aliases (#1560-11ae).
+- Keep refused turns visible to terminal hosts as errors while owned background commands run, retaining the error through composer repaint and background settlement until the next turn (#1558-198d).
+- Resume uses current tool schemas when parameters change, reports remote skill catalogue changes without rewriting stored descriptions, and follows live hosted-search admission (#1547-8828).
+- Resumed conversations retain their recorded tool descriptions and rendered role text; returning to a reasoning dialect reuses its tool list unless parameter schemas change, while hosted search follows current catalogue admission (#1547-8828).
+- Bound Responses WebSocket image admission and replay to the measured largest accepted source of 6,171,040 raw bytes, replacing repeated size-associated send failures with a named refusal and later-turn omission through the existing shared image flow (#1551-f2d7).
+- Apply declared base64 image limits in the shared admission flow, refusing a newly attached oversized source once and omitting its payload on later turns instead of repeatedly sending a provider-rejected image; preserve raw-byte limits and canonical image evidence (#1551-f2d7).
+- Preserve stated image-input support in the Gemini builtin catalogue and OpenRouter model discovery, while keeping missing modality facts unknown and refusing their attachments (#1556-d4d7).
+- Preserve assistant block order across sibling tool calls, opaque redacted thinking, and separate streamed text blocks during tool loops and durable replay. Keep every final text block in headless and child results, turn summaries, and permission reasons, and do not duplicate earlier blocks when marking an interrupted response. Exclude an earlier tool response's trailing text and answers rejected by a silent Stop hook from the final result (#1547-8828).
+- Keep status snapshot publication ordered across concurrent repaints, so an older reading cannot overwrite the reset after `/clear` (#1555-8e65).
+- Skip fallback models whose replay byte limit cannot accept a newly attached image, so later fallback candidates can answer with the image intact (#1553-d728).
+- Replace older native attachments above a switched model’s per-image byte limit with source-named receipts, so later text-only turns continue; apply the same ceiling to one-time refusals of newly attached images (#1553-d728).
+- Replay the session image budget before model image count and total-byte admission, so histories beyond the image-count limit do not shift an otherwise stable session-budget cut on each new image turn (#1554-2e90).
+- Let images delivered in one message use the full session image budget while preserving half-budget headroom cuts for earlier messages (#1550-67f5).
+- Free half the session image budget at chronological budget crossings, keeping the projected history prefix stable across subsequent image turns until the next crossing; retain the newest supported image and preserve canonical history (#1550-67f5).
+- Refuse current-turn image attachments that exceed the active transport's message budget by their stored image reference. Keep tool images and older oversized attachments as text receipts so turns continue; reserve 2 MiB for text on WebSocket requests and impose no message ceiling on unbounded transports. Preserve canonical image blobs (#1551-f2d7).
+- Refuse `/side` with `not available here` on the OpenAI Codex Responses WebSocket route before any side request, preserving the main conversation parent instead of replaying its context. Other routes retain their existing side behavior. (#1480-0d4f)
+- Keep capability schema 6 readable for stored sessions and user model files; omit the disabled thinking-binding capability from serialized records (#1540-4eaa).
+- Explicitly request dropped prefix-mismatched thinking on capable Claude Opus 5.6 and Sonnet 5.6 bindings instead of inheriting account-dependent errors. Preserve existing beta headers and omit the control when thinking is disabled; append-only reasoning preservation remains a separate redesign (#1540-4eaa).
+- Bound replayed session image payloads to a 4 MiB product budget after model projection, replacing oldest images with text markers while retaining the newest supported image even when it alone exceeds the budget; include the provider error in recovery snapshots so the host can report a managed child outage without stopping its retries (#1539-8097).
+- Refuse obviously oversized first prompts before provider dispatch even when context occupancy is unmeasured; direct users to a new session with a smaller prompt or a larger-window model, preserve automatic compaction for conversations without usage reports, and allow headroom for text estimates without fabricating occupancy (#1543-095d).
+- Read the maintained local product changelog through the existing collector flow, preserving legacy cursors and reviewed receipts while labeling the oldest available snapshot entry with an explicit historical coverage gap on migration or when the saved version falls outside retained history (#1545-2d85).
+- Keep changelog collection within the raw response cap with five-release pages, preserving saved cursors and complete pending review records on fetch errors (#1544-8544).
+- Apply explicit reasoning-drop policy to documented direct and managed-cloud preserved-thinking models in the catalogue; later reasoning-drop reporting stays in diagnostics rather than interrupting the conversation (#1547-8828, #1572-b3e0).
+
+<!-- internal: #1552-fffe isolates test fixtures from context pressure; #1578-fc7b corrects exec-monitor test timing and deadline assertions only. -->
+
+## [0.5.9] - 2026-12-24
+
+### Added
+
+- Add Claude Opus 5.6 and Sonnet 5.6 to the Anthropic and Google Cloud catalogues and make Opus 5.6 their startup default. Keep 5.5 available, including Anthropic fast mode, and resolve portable skill tier aliases to the newest model. Bedrock stays on 5.5 (#1540-4eaa).
+- Record content-free provider exchange diagnostics in failed attempt receipts: transport and failed phase, typed underlying errors and status/close codes, payload size, image counts/bytes, and full versus incremental history; retry policy is unchanged (#1539-8097).
+
+### Changed
+
+- Open the filtered picker for ambiguous `/model` searches. Switch the current session on Enter when the model declares a valid default. Tab opens reasoning and save options (#1541-ba40).
+- Show elapsed silence and queued input after 30 seconds without generation output (#1542-6d25).
+- Avoid extra diagnostic request-body JSON parsing on successful HTTP and WebSocket exchanges (#1539-8097).
+- Scan the CPython DLP rules only where a start literal occurs, with unchanged masking results; a 1 MiB request costs about 85 ms instead of about 262 ms (#1532-695e).
+
+### Fixed
+
+- Keep the draft visible during generation by limiting queued paste previews to one line each and showing at most three recent messages (#1542-6d25).
+- Show cached models from a uniquely eligible saved API-key account when its provider is missing from the interactive picker (#1541-ba40).
+- Explain incompatible inherited reasoning at interactive startup and use the selected model's supported default for this session, or ask when none is known (#1541-ba40).
+- Keep delivery certainty ahead of failed-exchange diagnostics and store error diagnostics out of line (#1539-8097).
+
+<!-- internal: #1538-5731 corrects shell-escape PTY readiness; #732-5e09, #1485-2226 and #1486-2995 adjust platform-specific test fixtures and assertions only. -->
+
 ## [0.5.8] - 2026-12-23
 
 <!-- internal: #1492-a7ff, #1493-99bf, #1518-4dd2 and #1523-2d71 were included in 0.5.7 after its version bump. -->

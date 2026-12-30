@@ -91,17 +91,29 @@ _ego() {
             ego,worktree)
                 cmd="ego__subcmd__worktree"
                 ;;
+            ego__subcmd__auth,import)
+                cmd="ego__subcmd__auth__subcmd__import"
+                ;;
             ego__subcmd__auth,login)
                 cmd="ego__subcmd__auth__subcmd__login"
                 ;;
             ego__subcmd__auth,logout)
                 cmd="ego__subcmd__auth__subcmd__logout"
                 ;;
+            ego__subcmd__auth,providers)
+                cmd="ego__subcmd__auth__subcmd__providers"
+                ;;
             ego__subcmd__auth,remove)
                 cmd="ego__subcmd__auth__subcmd__remove"
                 ;;
+            ego__subcmd__auth,rename)
+                cmd="ego__subcmd__auth__subcmd__rename"
+                ;;
             ego__subcmd__auth,status)
                 cmd="ego__subcmd__auth__subcmd__status"
+                ;;
+            ego__subcmd__auth,token)
+                cmd="ego__subcmd__auth__subcmd__token"
                 ;;
             ego__subcmd__auth,usage)
                 cmd="ego__subcmd__auth__subcmd__usage"
@@ -218,7 +230,7 @@ _ego() {
 
     case "${cmd}" in
         ego)
-            opts="-f -m -C -c -q -h -V --input-format --worktree --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --session --session-id --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --help --version run resume continue fork rewind rm compact export ls usage models hooks doctor checkpoint setup acp a2a auth mcp config roots rules mcp-server worktree build-recipes"
+            opts="-f -m -C -c -q -h -V --input-format --worktree --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --session --session-id --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --help --version run resume continue fork rewind rm compact export ls usage models hooks doctor checkpoint setup acp a2a auth mcp config roots rules mcp-server worktree build-recipes"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -281,6 +293,10 @@ _ego() {
                     return 0
                     ;;
                 --read-only-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --write-scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -438,7 +454,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__acp)
-            opts="-C -h --session-dir --sandbox --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --exclusive-read-only --env-allow --listen --allow-public-bind --max-connections --connection-lifetime --max-ingress-bytes --help"
+            opts="-C -h --session-dir --sandbox --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --exclusive-read-only --env-allow --allow-dir --listen --allow-public-bind --max-connections --connection-lifetime --max-ingress-bytes --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -457,6 +473,10 @@ _ego() {
                     return 0
                     ;;
                 --read-only-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --write-scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -496,6 +516,10 @@ _ego() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --allow-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --listen)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -520,7 +544,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__auth)
-            opts="-h --connection --account --help usage login logout remove status"
+            opts="-h --connection --account --help providers usage login import rename token logout remove status"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -541,8 +565,42 @@ _ego() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        ego__subcmd__auth__subcmd__import)
+            opts="-h --kind --name --expires-at --json --connection --account --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --kind)
+                    COMPREPLY=($(compgen -W "api-key oauth-token" -- "${cur}"))
+                    return 0
+                    ;;
+                --name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --expires-at)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --connection)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --account)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         ego__subcmd__auth__subcmd__login)
-            opts="-h --renew --device --method --connection --account --help"
+            opts="-h --renew --device --method --json --connection --account --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -568,7 +626,29 @@ _ego() {
             return 0
             ;;
         ego__subcmd__auth__subcmd__logout)
-            opts="-h --connection --account --help"
+            opts="-h --json --connection --account --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --connection)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --account)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        ego__subcmd__auth__subcmd__providers)
+            opts="-h --json --connection --account --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -590,7 +670,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__auth__subcmd__remove)
-            opts="-h --connection --account --help"
+            opts="-h --json --connection --account --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -611,8 +691,56 @@ _ego() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        ego__subcmd__auth__subcmd__rename)
+            opts="-h --name --json --connection --account --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --connection)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --account)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         ego__subcmd__auth__subcmd__status)
             opts="-h --json --connection --account --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --connection)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --account)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        ego__subcmd__auth__subcmd__token)
+            opts="-h --connection --account --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1004,7 +1132,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__continue)
-            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
+            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1083,6 +1211,10 @@ _ego() {
                     return 0
                     ;;
                 --read-only-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --write-scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -1586,7 +1718,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__resume)
-            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
+            opts="-f -m -C -c -q -h --answer --accept-authority-delta --title --rank --queue --fork --name --goal-operation --input-format --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1665,6 +1797,10 @@ _ego() {
                     return 0
                     ;;
                 --read-only-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --write-scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -2054,7 +2190,7 @@ _ego() {
             return 0
             ;;
         ego__subcmd__run)
-            opts="-f -m -C -c -q -h --input-format --worktree --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --session --session-id --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --memory --no-session-compression --no-checkpoints --vim --help"
+            opts="-f -m -C -c -q -h --input-format --worktree --file --var --attach --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --session --session-id --ephemeral --session-dir --output --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo --set --quiet --no-color --plain --memory --no-session-compression --no-checkpoints --vim --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2117,6 +2253,10 @@ _ego() {
                     return 0
                     ;;
                 --read-only-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --write-scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

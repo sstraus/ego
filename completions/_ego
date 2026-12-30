@@ -30,6 +30,7 @@ _ego() {
 '--sandbox=[Filesystem confinement\: ro|workspace|adaptive|off; off = no confinement, credentials included]:SANDBOX:_default' \
 '--thinking=[off|minimal|low|medium|high|xhigh|max]:THINKING:_default' \
 '--read-only-dir=[Grant reads of one existing canonical absolute upload directory]:DIR:_files' \
+'--write-scope=[Limit source writes to DIR; requires an enforcing sandbox]:DIR:_files' \
 '--system=[Replace the system prompt. \`@file\` reads it from a file]:SYSTEM:_default' \
 '--append-system=[Append to the system prompt. \`@file\` reads it from a file]:APPEND_SYSTEM:_default' \
 '--output-style=[Select a trusted prompt-only style\: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md]:NAME:_default' \
@@ -112,6 +113,7 @@ _arguments "${_arguments_options[@]}" : \
 '--sandbox=[Filesystem confinement\: ro|workspace|adaptive|off; off = no confinement, credentials included]:SANDBOX:_default' \
 '--thinking=[off|minimal|low|medium|high|xhigh|max]:THINKING:_default' \
 '--read-only-dir=[Grant reads of one existing canonical absolute upload directory]:DIR:_files' \
+'--write-scope=[Limit source writes to DIR; requires an enforcing sandbox]:DIR:_files' \
 '--system=[Replace the system prompt. \`@file\` reads it from a file]:SYSTEM:_default' \
 '--append-system=[Append to the system prompt. \`@file\` reads it from a file]:APPEND_SYSTEM:_default' \
 '--output-style=[Select a trusted prompt-only style\: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md]:NAME:_default' \
@@ -173,8 +175,8 @@ _arguments "${_arguments_options[@]}" : \
 '*--answer=[Settle a pending question. Repeat for multiple sibling questions]:QUESTION_ID=JSON:_default' \
 '(--name --goal-operation)--title=[Resume the session of this workspace whose title is exactly TITLE]:TITLE:_default' \
 '(--title --name --goal-operation --fork)--rank=[Select the Nth session in this workspace'\''s \`ego ls\` order (1 = first)]:N:_default' \
-'(--goal-operation --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--name=[Read or change the session title without starting a turn\: show, set=TEXT, clear]:NAME:_default' \
-'(--name --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--goal-operation=[Read or change goal metadata without starting a turn\: show, stop, set=TEXT, achieve, resume, block=REASON]:GOAL_OPERATION:_default' \
+'(--goal-operation --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--name=[Read or change the session title without starting a turn\: show, set=TEXT, clear]:NAME:_default' \
+'(--name --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--goal-operation=[Read or change goal metadata without starting a turn\: show, stop, set=TEXT, achieve, resume, block=REASON]:GOAL_OPERATION:_default' \
 '(-f --file)--input-format=[Read UTF-8 JSON lines {"prompt"\:"..."} from stdin; run each turn in the same headless session]:INPUT_FORMAT:(jsonl)' \
 '()-f+[Read the instruction and its invocation configuration from an agent file]:FILE:_files' \
 '()--file=[Read the instruction and its invocation configuration from an agent file]:FILE:_files' \
@@ -189,6 +191,7 @@ _arguments "${_arguments_options[@]}" : \
 '--sandbox=[Filesystem confinement\: ro|workspace|adaptive|off; off = no confinement, credentials included]:SANDBOX:_default' \
 '--thinking=[off|minimal|low|medium|high|xhigh|max]:THINKING:_default' \
 '--read-only-dir=[Grant reads of one existing canonical absolute upload directory]:DIR:_files' \
+'--write-scope=[Limit source writes to DIR; requires an enforcing sandbox]:DIR:_files' \
 '--system=[Replace the system prompt. \`@file\` reads it from a file]:SYSTEM:_default' \
 '--append-system=[Append to the system prompt. \`@file\` reads it from a file]:APPEND_SYSTEM:_default' \
 '--output-style=[Select a trusted prompt-only style\: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md]:NAME:_default' \
@@ -255,8 +258,8 @@ _arguments "${_arguments_options[@]}" : \
 '*--answer=[Settle a pending question. Repeat for multiple sibling questions]:QUESTION_ID=JSON:_default' \
 '(--name --goal-operation)--title=[Resume the session of this workspace whose title is exactly TITLE]:TITLE:_default' \
 '(--title --name --goal-operation --fork)--rank=[Select the Nth session in this workspace'\''s \`ego ls\` order (1 = first)]:N:_default' \
-'(--goal-operation --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--name=[Read or change the session title without starting a turn\: show, set=TEXT, clear]:NAME:_default' \
-'(--name --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--goal-operation=[Read or change goal metadata without starting a turn\: show, stop, set=TEXT, achieve, resume, block=REASON]:GOAL_OPERATION:_default' \
+'(--goal-operation --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--name=[Read or change the session title without starting a turn\: show, set=TEXT, clear]:NAME:_default' \
+'(--name --answer --title --rank --queue --fork --input-format -f --file --var --attach -m --model --connection --account --offline --proxy --proxy-ca --sandbox --thinking --read-only-dir --write-scope --system --bare --append-system --output-style --instructions --tools --no-tools --no-hooks --no-skill-safety-check --allow --deny --profile --trust-workspace --trust-development-programs --ephemeral --artifact-dir --schema --schema-retries --retry --fallback --budget --max-output-tokens --goal --no-context-tool --context-clear --context-interval --goal-turns --max-turns --timeout --mcp --mcp-only --allow-dir --mode --plan --yolo -c --set -q --quiet --no-color --plain --vim --memory --no-session-compression --no-checkpoints --session --session-id --worktree)--goal-operation=[Read or change goal metadata without starting a turn\: show, stop, set=TEXT, achieve, resume, block=REASON]:GOAL_OPERATION:_default' \
 '(-f --file)--input-format=[Read UTF-8 JSON lines {"prompt"\:"..."} from stdin; run each turn in the same headless session]:INPUT_FORMAT:(jsonl)' \
 '()-f+[Read the instruction and its invocation configuration from an agent file]:FILE:_files' \
 '()--file=[Read the instruction and its invocation configuration from an agent file]:FILE:_files' \
@@ -271,6 +274,7 @@ _arguments "${_arguments_options[@]}" : \
 '--sandbox=[Filesystem confinement\: ro|workspace|adaptive|off; off = no confinement, credentials included]:SANDBOX:_default' \
 '--thinking=[off|minimal|low|medium|high|xhigh|max]:THINKING:_default' \
 '--read-only-dir=[Grant reads of one existing canonical absolute upload directory]:DIR:_files' \
+'--write-scope=[Limit source writes to DIR; requires an enforcing sandbox]:DIR:_files' \
 '--system=[Replace the system prompt. \`@file\` reads it from a file]:SYSTEM:_default' \
 '--append-system=[Append to the system prompt. \`@file\` reads it from a file]:APPEND_SYSTEM:_default' \
 '--output-style=[Select a trusted prompt-only style\: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md]:NAME:_default' \
@@ -338,8 +342,8 @@ _arguments "${_arguments_options[@]}" : \
 '--session-dir=[Override the store location]:SESSION_DIR:_files' \
 '-C+[Run as if started in DIR]:DIR:_files' \
 '--output=[text|json|jsonl]:OUTPUT:(text json jsonl)' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 ':source -- Stored session ID to fork:_default' \
 && ret=0
 ;;
@@ -536,6 +540,7 @@ _arguments "${_arguments_options[@]}" : \
 '-C+[Run as if started in DIR]:DIR:_files' \
 '--sandbox=[The weakest confinement a session may select\: ro|workspace|adaptive|off; off = no confinement, credentials included]:SANDBOX:_default' \
 '--read-only-dir=[Grant reads of one existing canonical absolute upload directory]:DIR:_files' \
+'--write-scope=[Limit source writes to DIR; requires an enforcing sandbox]:DIR:_files' \
 '--system=[Replace the system prompt. \`@file\` reads it from a file]:SYSTEM:_default' \
 '--append-system=[Append to the system prompt. \`@file\` reads it from a file]:APPEND_SYSTEM:_default' \
 '--output-style=[Select a trusted prompt-only style\: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md]:NAME:_default' \
@@ -545,6 +550,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--deny=[Deny rule, e.g. '\''write(**)'\''. Repeatable]:RULE:_default' \
 '--profile=[Layer \[profile.NAME\] from config]:PROFILE:_default' \
 '*--env-allow=[Keep this environment variable under --exclusive-read-only. Repeatable]:NAME:_default' \
+'*--allow-dir=[Allow this process'\''s sessions to reach PATH (read-only by default; \:rw for writes). Repeatable; not stored]:PATH[:ro|rw]:_default' \
 '--listen=[Serve on a socket path or address instead of stdio]:LISTEN:_default' \
 '--max-connections=[Maximum simultaneous listener connections (runtime default\: 32)]:MAX_CONNECTIONS:_default' \
 '--connection-lifetime=[Maximum lifetime of one listener connection\: 90s, 10m or 2h (runtime default\: 24h)]:CONNECTION_LIFETIME:_default' \
@@ -585,7 +591,16 @@ _arguments "${_arguments_options[@]}" : \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:ego-auth-command-$line[1]:"
         case $line[1] in
-            (usage)
+            (providers)
+_arguments "${_arguments_options[@]}" : \
+'(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
+'--account=[Select an account by its stable number within the provider]:N:_default' \
+'--json[Emit the versioned supported-provider catalogue as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(usage)
 _arguments "${_arguments_options[@]}" : \
 '(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
 '--account=[Select an account by its stable number within the provider]:N:_default' \
@@ -602,15 +617,50 @@ _arguments "${_arguments_options[@]}" : \
 '--account=[Select an account by its stable number within the provider]:N:_default' \
 '--renew[Renew a saved account instead of creating a new account]' \
 '--device[Prefer device-code OAuth login when the provider offers it]' \
+'--json[Emit authorization progress and results as JSON lines]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::provider -- Provider to authenticate:_default' \
+&& ret=0
+;;
+(import)
+_arguments "${_arguments_options[@]}" : \
+'--kind=[Credential kind supplied through piped stdin]:KIND:(api-key oauth-token)' \
+'--name=[Display label for the imported account]:NAME:_default' \
+'--expires-at=[Known OAuth-token expiry, in Unix seconds]:EXPIRES_AT:_default' \
+'(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
+'--account=[Select an account by its stable number within the provider]:N:_default' \
+'--json[Emit a secret-free credential import result]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':provider -- Provider whose credential to import:_default' \
+&& ret=0
+;;
+(rename)
+_arguments "${_arguments_options[@]}" : \
+'--name=[New display label for the selected account]:NAME:_default' \
+'(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
+'--account=[Select an account by its stable number within the provider]:N:_default' \
+'--json[Emit a secret-free account rename result]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':provider -- Provider whose saved account to rename:_default' \
+&& ret=0
+;;
+(token)
+_arguments "${_arguments_options[@]}" : \
+'(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
+'--account=[Select an account by its stable number within the provider]:N:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::provider -- Provider whose selected account to export:_default' \
 && ret=0
 ;;
 (logout)
 _arguments "${_arguments_options[@]}" : \
 '(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
 '--account=[Select an account by its stable number within the provider]:N:_default' \
+'--json[Emit a secret-free JSON result]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::provider -- Provider whose credential to remove:_default' \
@@ -620,6 +670,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '(--account)--connection=[Internal identity override for maintenance]:CONNECTION:_default' \
 '--account=[Select an account by its stable number within the provider]:N:_default' \
+'--json[Emit a secret-free account deletion result]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':provider -- Provider whose saved account to delete:_default' \
@@ -1061,13 +1112,22 @@ _ego__subcmd__acp_commands() {
 (( $+functions[_ego__subcmd__auth_commands] )) ||
 _ego__subcmd__auth_commands() {
     local commands; commands=(
+'providers:List built-in provider sign-in and import capabilities without account access' \
 'usage:Read subscription quota without generating a model response' \
 'login:Authenticate and store a provider credential' \
+'import:Import a key or static OAuth token from bounded piped stdin' \
+'rename:Change only the selected account'\''s display label' \
+'token:Export the current credential for one explicitly selected account to a pipe' \
 'logout:Remove a stored provider credential' \
 'remove:Delete a saved account and its local credential without reusing its number' \
 'status:Show credential type and expiry, never token values' \
     )
     _describe -t commands 'ego auth commands' commands "$@"
+}
+(( $+functions[_ego__subcmd__auth__subcmd__import_commands] )) ||
+_ego__subcmd__auth__subcmd__import_commands() {
+    local commands; commands=()
+    _describe -t commands 'ego auth import commands' commands "$@"
 }
 (( $+functions[_ego__subcmd__auth__subcmd__login_commands] )) ||
 _ego__subcmd__auth__subcmd__login_commands() {
@@ -1079,15 +1139,30 @@ _ego__subcmd__auth__subcmd__logout_commands() {
     local commands; commands=()
     _describe -t commands 'ego auth logout commands' commands "$@"
 }
+(( $+functions[_ego__subcmd__auth__subcmd__providers_commands] )) ||
+_ego__subcmd__auth__subcmd__providers_commands() {
+    local commands; commands=()
+    _describe -t commands 'ego auth providers commands' commands "$@"
+}
 (( $+functions[_ego__subcmd__auth__subcmd__remove_commands] )) ||
 _ego__subcmd__auth__subcmd__remove_commands() {
     local commands; commands=()
     _describe -t commands 'ego auth remove commands' commands "$@"
 }
+(( $+functions[_ego__subcmd__auth__subcmd__rename_commands] )) ||
+_ego__subcmd__auth__subcmd__rename_commands() {
+    local commands; commands=()
+    _describe -t commands 'ego auth rename commands' commands "$@"
+}
 (( $+functions[_ego__subcmd__auth__subcmd__status_commands] )) ||
 _ego__subcmd__auth__subcmd__status_commands() {
     local commands; commands=()
     _describe -t commands 'ego auth status commands' commands "$@"
+}
+(( $+functions[_ego__subcmd__auth__subcmd__token_commands] )) ||
+_ego__subcmd__auth__subcmd__token_commands() {
+    local commands; commands=()
+    _describe -t commands 'ego auth token commands' commands "$@"
 }
 (( $+functions[_ego__subcmd__auth__subcmd__usage_commands] )) ||
 _ego__subcmd__auth__subcmd__usage_commands() {

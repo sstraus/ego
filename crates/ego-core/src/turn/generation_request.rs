@@ -1,4 +1,10 @@
 use super::*;
+use crate::model_prompts::INSTRUCTION_CONTEXT_HEADER;
+
+const GOAL_CONTEXT_HEADER: &str =
+    "Current context data. Ego-owned session goal state (replaces the previous goal state):\n";
+const PIN_CONTEXT_HEADER: &str =
+    "Current context data. Pinned user constraints (replaces the previous pin list):\n";
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     /// The effect tools a generation may offer: the active skill's scope,
@@ -35,21 +41,145 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     ) -> Result<std::ops::ControlFlow<Generated, Option<(GenRequest, Conversation)>>, StoreError>
     {
         let policy_snapshot = walk.capture.snapshot();
-        let descriptors = catalogue.descriptors();
+        let live_descriptors = catalogue.descriptors();
+        let scoped = self.effect_ceiling().is_some();
+        let dialect = &profile.capabilities.reasoning_state_dialect;
+        let snapshots = self.prompt_snapshot.tools.get_or_insert_with(Vec::new);
+        let index = snapshots
+            .iter()
+            .position(|tools| &tools.dialect == dialect)
+            .unwrap_or_else(|| {
+                snapshots.push(crate::session::PromptTools {
+                    dialect: dialect.clone(),
+                    descriptors: live_descriptors.clone(),
+                });
+                snapshots.len() - 1
+            });
+        // A changed schema starts a tool epoch for this dialect. Description-only
+        // changes retain the definitions already sent to the model.
+        if live_descriptors.iter().any(|live| {
+            snapshots[index]
+                .descriptors
+                .iter()
+                .any(|tool| tool.name == live.name && tool.parameters != live.parameters)
+        }) {
+            snapshots[index].descriptors = live_descriptors.clone();
+        }
+        // Remember tools first offered later in the session too: a headless
+        // resume uses this snapshot to retain an interactive offer of `context`.
+        for live in &live_descriptors {
+            if !snapshots[index]
+                .descriptors
+                .iter()
+                .any(|tool| tool.name == live.name)
+            {
+                snapshots[index].descriptors.push(live.clone());
+            }
+        }
+        let frozen = &snapshots[index];
+        // Membership still follows the live catalogue, except for a server that
+        // did not connect: dropping its tools, and offering them again after a
+        // later resume, would invalidate the reasoning the provider holds twice.
+        let descriptors: Vec<_> = frozen
+            .descriptors
+            .iter()
+            .filter(|tool| {
+                live_descriptors.iter().any(|live| live.name == tool.name)
+                    || self.tools.keeps_unconnected(&tool.name, scoped)
+            })
+            .cloned()
+            .collect();
+        let mut notes = self.tools.context_notes();
+        if let (Some(stored), Some(live)) = (
+            frozen
+                .descriptors
+                .iter()
+                .find(|tool| tool.name == "mcp_skill"),
+            live_descriptors
+                .iter()
+                .find(|tool| tool.name == "mcp_skill"),
+        ) && stored.description != live.description
+        {
+            notes.push(live.description.clone());
+        }
         let mcp_servers = catalogue.mcp_servers();
         let measured = self.state();
+        // Only this turn's own attachments can reject it. Old attachments and
+        // tool evidence become receipts in the same capability projection.
+        if let Some(limit) = profile.capabilities.replay_image_byte_limit() {
+            let mut prompts = measured
+                .items
+                .values()
+                .filter(|item| item.turn == turn && item.kind == crate::state::ItemKind::UserPrompt)
+                .collect::<Vec<_>>();
+            prompts.sort_by_key(|item| item.seq);
+            let oversized_images = prompts
+                .into_iter()
+                .flat_map(|item| &item.images)
+                .enumerate()
+                .filter(|(_, image)| image.reference().bytes > limit)
+                .collect::<Vec<_>>();
+            if !oversized_images.is_empty() {
+                if let Some(candidate) = candidate {
+                    let gaps = oversized_images
+                        .into_iter()
+                        .map(|(offset, image)| CapabilityGap::ImageTooLarge {
+                            index: offset + 1,
+                            bytes: image.reference().bytes,
+                            max: limit,
+                        })
+                        .collect();
+                    self.journal.append(
+                        turn,
+                        None,
+                        None,
+                        EventKind::FallbackDecision {
+                            candidate: candidate.clone(),
+                            decision: FallbackDecision::Skipped { gaps },
+                        },
+                    )?;
+                    return Ok(std::ops::ControlFlow::Continue(None));
+                }
+                let refusals = oversized_images
+                    .into_iter()
+                    .map(|(_, image)| format!(
+                        "Image {} refused: {} raw bytes exceed the {limit}-byte replay limit. Resize or compress this image and attach it again; its payload is omitted while this replay limit applies.",
+                        image.reference(), image.reference().bytes,
+                    ))
+                    .collect::<Vec<_>>();
+                return self
+                    .refuse(turn, refusals.join("\n"), ExitReason::Usage)
+                    .map(std::ops::ControlFlow::Break);
+            }
+        }
         let unsent = context_capacity::unsent_delta_tokens(&measured);
         let projected = context_capacity::projected(measured.context, unsent);
-        if let Some(message) =
-            context_capacity::exhausted(projected, profile.capabilities.max_context_tokens, unsent)
-        {
-            if self.automatic_compaction {
+        let has_history = measured.items.values().any(|item| {
+            matches!(
+                item.kind,
+                crate::state::ItemKind::Assistant | crate::state::ItemKind::ToolCall
+            )
+        });
+        if let Some(message) = context_capacity::exhausted(
+            projected,
+            profile.capabilities.max_context_tokens,
+            unsent,
+            has_history,
+        ) {
+            // An oversized first prompt cannot recover through compaction. Existing
+            // conversations still yield pressure when the provider omits usage.
+            let exit = if measured.context.used_tokens.is_none() && !has_history {
+                ExitReason::Usage
+            } else {
+                ExitReason::ContextOverflow
+            };
+            if self.automatic_compaction && exit == ExitReason::ContextOverflow {
                 return Ok(std::ops::ControlFlow::Break(Generated::Ended(
                     ExitReason::ContextOverflow,
                 )));
             }
             return self
-                .refuse(turn, message, ExitReason::ContextOverflow)
+                .refuse(turn, message, exit)
                 .map(std::ops::ControlFlow::Break);
         }
 
@@ -62,8 +192,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
 
         // Per candidate: a fallback runs on a different model, and the
         // model must be told the one actually answering.
-        // Stated whenever this candidate offers hosted search, also after the
-        // turn spent it, so the facts do not churn within a turn.
+        // Stated whenever this candidate offers hosted search.
         let hosted_search =
             profile.generator.supports_web_search() && catalogue.admits_hosted_search();
         let identity = self.config.identity.as_ref().map(|identity| {
@@ -74,7 +203,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 &policy_snapshot,
                 &mcp_servers,
                 (
-                    hosted_search.then_some(crate::generator::types::HostedSearch::TURN_LIMIT),
+                    hosted_search.then_some(crate::generator::types::HostedSearch::REQUEST_LIMIT),
                     profile.capabilities.supports_parallel_tool_calls,
                 ),
             )
@@ -87,25 +216,17 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         };
         let host_context = CandidateHostContext {
             identity: identity.as_deref(),
-            notes: self.tools.context_notes(),
+            notes,
             mcp: mcp_context.as_ref(),
             instructions,
         };
-        let (messages, stable_messages) = self.with_host_context(
-            turn,
-            Self::with_mcp_instructions(candidate_conversation.clone(), instructions),
-            &host_context,
-        )?;
+        let (messages, stable_messages) =
+            self.with_host_context(turn, candidate_conversation.clone(), &host_context)?;
         let mut request = GenRequest {
-            // Once the turn's reported searches reach the budget, hosted
-            // search is no longer offered; the local `web_search` stub then
-            // cannot execute a provider-hosted search.
-            web_search: hosted_search
-                .then(|| {
-                    self.web_searches
-                        .hosted_search(turn, catalogue.admits_live_hosted_search())
-                })
-                .flatten(),
+            web_search: hosted_search.then_some(crate::generator::types::HostedSearch {
+                max_requests: crate::generator::types::HostedSearch::REQUEST_LIMIT,
+                allow_live_access: catalogue.admits_live_hosted_search(),
+            }),
             cache: Some(crate::generator::types::PromptCache {
                 verifier: None,
                 session_id: self.session_id,
@@ -227,14 +348,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     "removed provider state this model does not accept"
                 ),
             }
-            let (messages, stable_messages) = self.with_host_context(
-                turn,
-                Self::with_mcp_instructions(
-                    candidate_conversation.clone(),
-                    host_context.instructions,
-                ),
-                host_context,
-            )?;
+            let (messages, stable_messages) =
+                self.with_host_context(turn, candidate_conversation.clone(), host_context)?;
             request.messages = messages;
             if let Some(cache) = request.cache.as_mut() {
                 cache.stable_messages = stable_messages;
@@ -269,12 +384,17 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     /// fail here — a block of text makes no tool call and answers none, so a
     /// history that validated a moment ago still does — which is what the
     /// `expect` says.
-    pub(super) fn with_system(&self, history: Conversation) -> Conversation {
-        let role_text = match self.prompt_snapshot.role {
-            PromptRole::Plain => None,
-            PromptRole::Root => Some(crate::model_prompts::ROOT_ORCHESTRATION),
-            PromptRole::Worker => Some(crate::model_prompts::INTERNAL_CHILD_ROLE),
-        };
+    pub(super) fn with_system(&mut self, history: Conversation) -> Conversation {
+        let role = self.prompt_snapshot.role;
+        let role_text = self.prompt_snapshot.role_text.get_or_insert_with(|| {
+            match role {
+                PromptRole::Plain => "",
+                PromptRole::Root => crate::model_prompts::ROOT_ORCHESTRATION,
+                PromptRole::Worker => crate::model_prompts::INTERNAL_CHILD_ROLE,
+            }
+            .to_owned()
+        });
+        let role_text = (!role_text.is_empty()).then_some(role_text.as_str());
         let identity = match (self.prompt_snapshot.base_identity.as_deref(), role_text) {
             (Some(base), Some(role)) => Some(format!("{base}\n\n{role}")),
             (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
@@ -283,11 +403,6 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         if self.prompt_snapshot.system.is_none()
             && identity.is_none()
             && self.active_skill_invocations.is_empty()
-            && self
-                .state()
-                .goal
-                .as_ref()
-                .is_none_or(|goal| goal.state != crate::goal::GoalState::Active)
         {
             return history;
         }
@@ -299,76 +414,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         if let Some(system) = self.prompt_snapshot.system.as_ref() {
             system_messages.push(Message::text(Role::System, &system.text));
         }
-        if let Some(goal) = self
-            .state()
-            .goal
-            .filter(|goal| goal.state == crate::goal::GoalState::Active)
-        {
-            system_messages.push(Message::text(
-                Role::System,
-                format!(
-                    "Active session goal: {}\nGoal ID: {}\nGoal owner: {}",
-                    goal.objective,
-                    goal.id,
-                    match goal.owner {
-                        crate::goal::GoalOwner::Operator => "operator",
-                        crate::goal::GoalOwner::Automated => "automated",
-                        crate::goal::GoalOwner::Check => "check",
-                    }
-                ),
-            ));
-        }
         messages.splice(0..0, system_messages);
-        Conversation::new(messages)
-            .expect("a text message adds no call and answers none, so a valid history stays valid")
-    }
-
-    /// One `Role::System` block per admitted MCP server that described itself.
-    ///
-    /// **Composition order is ascending server name**, fixed by the capture
-    /// rather than by arrival. Two servers admitted in a different order on
-    /// two runs would otherwise reach the model in a different order, and the
-    /// answer would stop being reproducible for a reason nothing recorded.
-    ///
-    /// They are placed *after* the leading run of system messages, which is
-    /// exactly the session's own prompt and its active skill instructions
-    /// ([`Self::with_system`]): what the workspace says about itself outranks
-    /// what a foreign server says about itself, and a block spliced at the
-    /// front would silently invert that.
-    ///
-    /// A truncated instruction is marked in the text it is part of, because
-    /// the model is the reader that needs to know its guidance was cut.
-    fn with_mcp_instructions(
-        history: Conversation,
-        instructions: &[crate::mcp::McpServerInstructions],
-    ) -> Conversation {
-        let blocks: Vec<Message> = instructions
-            .iter()
-            .filter(|server| !server.text().is_empty())
-            .map(|server| {
-                let mut rendered = format!(
-                    "Instructions from MCP server \"{}\":\n{}",
-                    server.server(),
-                    server.text()
-                );
-                if server.truncated() {
-                    rendered.push_str(&format!(
-                        "\n…[truncated at {} bytes]",
-                        crate::mcp::FOREIGN_VISIBLE_BYTES
-                    ));
-                }
-                Message::text(Role::System, rendered)
-            })
-            .collect();
-        if blocks.is_empty() {
-            return history;
-        }
-        let mut messages: Vec<Message> = history.into();
-        let after_system = messages
-            .iter()
-            .take_while(|message| message.role == Role::System)
-            .count();
-        messages.splice(after_system..after_system, blocks);
         Conversation::new(messages)
             .expect("a text message adds no call and answers none, so a valid history stays valid")
     }
@@ -405,6 +451,24 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         {
             notes.push(reminder);
         }
+        for server in host_context
+            .instructions
+            .iter()
+            .filter(|server| !server.text().is_empty())
+        {
+            let mut rendered = format!(
+                "Instructions from MCP server \"{}\":\n{}",
+                server.server(),
+                server.text()
+            );
+            if server.truncated() {
+                rendered.push_str(&format!(
+                    "\n…[truncated at {} bytes]",
+                    crate::mcp::FOREIGN_VISIBLE_BYTES
+                ));
+            }
+            notes.push(rendered);
+        }
         let mut messages: Vec<Message> = history.into();
         let stable_messages = messages.len();
         let state = self.state();
@@ -422,6 +486,17 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         // Count occurrences: a repeated delta after a state reversion is not the
         // same evidence as an earlier byte-identical delta.
         let mut occurrences = std::collections::BTreeMap::<&str, usize>::new();
+        if checkpoint.is_none()
+            && let Some(ancestor) = &self.ancestor
+        {
+            for message in ancestor.conversation().messages() {
+                if matches!(message.role, Role::User | Role::HostInstruction)
+                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                {
+                    *occurrences.entry(text.as_str()).or_default() += 1;
+                }
+            }
+        }
         // Memory hints are also HostContext items, but history may merge them
         // with operator input. Only our boundary-preserving context records can
         // be absent from the pre-admission candidate history on this path.
@@ -431,7 +506,14 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         {
             let count = occurrences.entry(item.text.as_str()).or_default();
             *count += 1;
-            let durable = Message::text(Role::User, &item.text);
+            let durable = Message::text(
+                if item.host_instruction {
+                    Role::HostInstruction
+                } else {
+                    Role::User
+                },
+                &item.text,
+            );
             if messages
                 .iter()
                 .filter(|message| **message == durable)
@@ -464,10 +546,65 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 Some(ItemId::new()),
                 None,
                 EventKind::HostContextAppended {
+                    instruction: false,
                     text: rendered.clone(),
                 },
             )?;
             messages.push(Message::text(Role::User, rendered));
+        }
+
+        // A checkpoint or fork can carry a goal without a local state record.
+        // Announce empty goal state too, so clearing an inherited goal takes effect.
+        let inherited = checkpoint.is_some()
+            || self
+                .ancestor
+                .as_ref()
+                .is_some_and(|ancestor| !ancestor.conversation().messages().is_empty());
+        let goal = state
+            .goal
+            .as_ref()
+            .filter(|goal| goal.state == crate::goal::GoalState::Active);
+        let goal_text = match goal {
+            Some(goal) => format!(
+                "Active session goal: {}\nGoal ID: {}\nGoal owner: {}",
+                goal.objective,
+                goal.id,
+                match goal.owner {
+                    crate::goal::GoalOwner::Operator => "operator",
+                    crate::goal::GoalOwner::Automated => "automated",
+                    crate::goal::GoalOwner::Check => "check",
+                }
+            ),
+            None => "No active session goal.".to_owned(),
+        };
+        for (header, text, present) in [
+            (GOAL_CONTEXT_HEADER, goal_text, goal.is_some() || inherited),
+            (
+                PIN_CONTEXT_HEADER,
+                state.constraints.request_frame(),
+                !state.constraints.is_default(),
+            ),
+        ] {
+            let previous = prior
+                .iter()
+                .rev()
+                .find(|item| item.text.starts_with(header));
+            let rendered = format!("{header}{text}");
+            if previous.is_some_and(|item| item.text == rendered)
+                || (!present && previous.is_none())
+            {
+                continue;
+            }
+            self.journal.append(
+                turn,
+                Some(ItemId::new()),
+                None,
+                EventKind::HostContextAppended {
+                    instruction: true,
+                    text: rendered.clone(),
+                },
+            )?;
+            messages.push(Message::text(Role::HostInstruction, rendered));
         }
 
         // Skill instructions are admitted authority, not a host-state refresh.
@@ -497,11 +634,59 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 Some(ItemId::new()),
                 None,
                 EventKind::HostContextAppended {
+                    instruction: false,
                     text: rendered.clone(),
                 },
             )?;
             messages.push(Message::text(Role::User, rendered));
         }
+        if self.refresh_instructions {
+            let rendered = format!(
+                "{INSTRUCTION_CONTEXT_HEADER}{}",
+                self.config.system.as_ref().map_or_else(
+                    || "No session instructions remain.".to_owned(),
+                    |system| format!("Instructions re-read by the host:\n{}", system.text),
+                )
+            );
+            // Read the latest record from the complete candidate history, not
+            // only local items: a fork can inherit an earlier refresh.
+            let previous = messages
+                .iter()
+                .rev()
+                .filter(|message| message.role == Role::HostInstruction)
+                .flat_map(|message| message.content.iter().rev())
+                .find_map(|block| match block {
+                    ContentBlock::Text { text } if text.starts_with(INSTRUCTION_CONTEXT_HEADER) => {
+                        Some(text)
+                    }
+                    _ => None,
+                });
+            let changed = previous.map_or_else(
+                || {
+                    self.config.system.as_ref().map(|system| &system.text)
+                        != self
+                            .prompt_snapshot
+                            .system
+                            .as_ref()
+                            .map(|system| &system.text)
+                },
+                |text| text != &rendered,
+            );
+            if changed {
+                self.journal.append(
+                    turn,
+                    Some(ItemId::new()),
+                    None,
+                    EventKind::HostContextAppended {
+                        instruction: true,
+                        text: rendered.clone(),
+                    },
+                )?;
+                messages.push(Message::text(Role::HostInstruction, rendered));
+            }
+            self.refresh_instructions = false;
+        }
+
         Ok((
             Conversation::new(messages).expect("context data adds no tool call or answer"),
             stable_messages,
@@ -581,20 +766,13 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 if state.context_checkpoint_seq().is_none()
                     && !replayed.conversation().messages().is_empty() =>
             {
-                Some(replayed.conversation_with_constraints(&state.constraints)?)
+                Some(replayed.conversation().clone())
             }
             // Compaction lineage has no fork prefix. In particular, do not
             // synthesize a second ledger ahead of the local checkpoint.
             _ => None,
         };
-        let (history, repairs) = if ancestor.is_some() {
-            crate::generator::history::conversation_from_without_constraint_frame(
-                &state,
-                self.tools.blob_store(),
-            )?
-        } else {
-            conversation_from_with_blobs(&state, self.tools.blob_store())?
-        };
+        let (history, repairs) = conversation_from_with_blobs(&state, self.tools.blob_store())?;
         let Some(ancestor) = ancestor else {
             return Ok((history, repairs));
         };

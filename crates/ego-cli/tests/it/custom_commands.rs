@@ -309,6 +309,120 @@ fn typed_custom_command_selects_its_admitted_operation() {
     assert!(generations[0].to_string().contains("TYPED-EXPANDED"));
 }
 
+// Catches: a headless resume sends another tool list, so the provider drops all held reasoning.
+#[cfg(unix)]
+#[test]
+fn headless_resume_keeps_the_interactive_tool_list_and_refuses_context() {
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(support::text("interactive answer")),
+            Reply::Sse(support::tool_call(
+                "context-1",
+                "context",
+                r#"{"action":"compact","reason":"step done","handoff":"Continue."}"#,
+            )),
+            Reply::Sse(support::text("headless answer")),
+        ],
+        ..plan()
+    });
+    let places = Places::new();
+    let ego = places.ego(&stub);
+    // With headless compaction on, an accepted request would never be served.
+    ego.home_file(
+        "config.toml",
+        "model = \"ollama/qwen3\"\nthinking = \"off\"\nsandbox = \"off\"\n[compaction]\nheadless = true\n",
+    );
+    let result = places
+        .ego(&stub)
+        .conversing()
+        .args(["--session-id", support::FIXTURE_SESSION_ID])
+        .run_pty("first topic");
+    assert_eq!(result.code, Some(0), "{}", result.stdout);
+    let result = places
+        .ego(&stub)
+        .subcommand("resume")
+        .args([support::FIXTURE_SESSION_ID, "second topic"])
+        .run();
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+
+    let requests = stub.conversation_generations();
+    assert_eq!(requests.len(), 3);
+    let names = |request: &serde_json::Value| -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&requests[0]), names(&requests[1]));
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    let refusal = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the context call is answered");
+    assert!(
+        refusal["content"]
+            .as_str()
+            .unwrap()
+            .contains("context is not available in this run"),
+        "{refusal}"
+    );
+}
+
+// Catches: a context tool first offered after a headless birth is absent from the
+// saved tool list, so the next headless resume drops it and provider reasoning.
+#[cfg(unix)]
+#[test]
+fn headless_interactive_headless_resume_keeps_later_offered_context() {
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(support::text("headless birth")),
+            Reply::Sse(support::text("interactive continuation")),
+            Reply::Sse(support::text("headless continuation")),
+        ],
+        ..plan()
+    });
+    let places = Places::new();
+    let ego = places.ego(&stub);
+    ego.home_file(
+        "config.toml",
+        "model = \"ollama/qwen3\"\nthinking = \"off\"\nsandbox = \"off\"\n",
+    );
+    let result = places
+        .ego(&stub)
+        .args(["--session-id", support::FIXTURE_SESSION_ID, "first topic"])
+        .run();
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let result = places
+        .ego(&stub)
+        .subcommand("resume")
+        .args([support::FIXTURE_SESSION_ID])
+        .run_pty("second topic");
+    assert_eq!(result.code, Some(0), "{}", result.stdout);
+    let result = places
+        .ego(&stub)
+        .subcommand("resume")
+        .args([support::FIXTURE_SESSION_ID, "third topic"])
+        .run();
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+
+    let requests = stub.conversation_generations();
+    assert_eq!(requests.len(), 3);
+    let offers_context = |request: &serde_json::Value| {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "context")
+    };
+    assert!(!offers_context(&requests[0]));
+    assert!(offers_context(&requests[1]));
+    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
+}
+
 /// Windows redraws a composer while the turn runs, which the harness reads as
 /// the turn ending and answers with EOF; give the turn time to reach the provider.
 fn settle() -> std::time::Duration {

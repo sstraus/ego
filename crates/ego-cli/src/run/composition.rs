@@ -277,9 +277,12 @@ pub(super) fn tools(
     )
 }
 
-/// The tools a run has only when the owner turned them on.
+/// The tools a run has only when its owner or its arguments admit them.
 #[derive(Default)]
 pub(super) struct OptInTools {
+    /// Offered without an explicit tool list. The headless driver withdraws it
+    /// from a session that never had it.
+    pub(super) context: bool,
     pub(super) subscription_image: Option<ego_tools::tools::ImageGen>,
     pub(super) memory: Option<Arc<dyn ego_core::memory::MemoryStore>>,
     /// The workspace whose language servers the `lsp` tool asks.
@@ -289,6 +292,7 @@ pub(super) struct OptInTools {
 
 pub(super) fn opt_in_tools(effective: &Effective, args: &Args, root: &Path) -> OptInTools {
     OptInTools {
+        context: !args.no_context_tool,
         subscription_image: crate::image_access::for_run(
             effective,
             args,
@@ -411,6 +415,9 @@ pub(super) fn tools_with_mode(
         all.push(RegisteredTool::skill(skills));
     }
     let Some(names) = selected else {
+        if opt_in.context {
+            all.push(RegisteredTool::Context);
+        }
         return Ok(all);
     };
     for name in names {
@@ -898,6 +905,11 @@ pub(super) fn admit_windows_unconfined_start(
         return Ok(());
     };
 
+    if args.write_scope.is_some() && confinement == ego_core::permit::Confinement::Off {
+        return Err(UsageError(
+            "write scope cannot be enforced with sandbox off".into(),
+        ));
+    }
     settings.effective.sandbox = Some(confinement);
     settings.effective.sandbox_provenance =
         ego_core::config::SettingProvenance::UnconfinedAcknowledgement;
@@ -1103,6 +1115,9 @@ pub(super) fn finish_rooted_settings(
     .map_err(|err| UsageError(err.to_string()))?
     .with_exec_paths(exec_paths)
     .with_roots(roots);
+
+    let confinement = ego_tools::exec::scoped_confinement(confinement, args.write_scope.as_deref())
+        .map_err(UsageError)?;
 
     Ok(Settings {
         run_deadline,
@@ -1459,16 +1474,13 @@ impl CliAutoPreflight {
 
     /// Capture only supplied request-shape facts. Dynamic facts defer to generation preflight.
     pub(super) fn capture(effective: &Effective, confinement: &RunConfinement) -> Self {
-        if effective
-            .judge
-            .as_ref()
-            .is_some_and(|model| model.0 == "none")
-        {
-            return Self::new(CapturedAutoPreflight::Valid);
-        }
-        let Some(identity) = effective.judge.as_ref().or(effective.model.as_ref()) else {
-            return Self::new(CapturedAutoPreflight::DeferredDynamic);
-        };
+        let identity =
+            match model::permission_judge_model(effective.judge.as_ref(), effective.model.as_ref())
+            {
+                Err(_) => return Self::new(CapturedAutoPreflight::Valid),
+                Ok(None) => return Self::new(CapturedAutoPreflight::DeferredDynamic),
+                Ok(Some(identity)) => identity,
+            };
         let profile = match model::supplied_request_profile(
             identity,
             &effective.providers,
@@ -1657,9 +1669,46 @@ pub(super) async fn generation_preflight_inner(
             Arc::new(OsIo),
             home.join("config.toml"),
         ));
+        use ego_core::config::{ManagedConfigKey, Source};
+        use ego_core::generator::capabilities::ReasoningSelectionError;
+        let entry = crate::model_picker::available_entry(&catalogue_snapshot, &slug);
+        let origin = effective.managed_source(&ManagedConfigKey::Thinking);
+        let mut picker_notice = None;
+        if let (Ok(row), Some(level)) = (&entry, thinking)
+            && origin != Source::Flags
+            && matches!(
+                row.capabilities.resolve_reasoning_effort(Some(level)),
+                Err(ReasoningSelectionError::EffortUnsupported { .. })
+            )
+        {
+            let reason = format!(
+                "{slug} does not support {} reasoning ({origin} setting).",
+                level.as_str()
+            );
+            thinking = row.capabilities.resolve_reasoning_effort(None).ok();
+            if let Some(default) = thinking {
+                let notice = if default == ThinkingLevel::ProviderDefault {
+                    format!(
+                        "{reason} Using provider-selected reasoning for this session only; this model has no selectable effort."
+                    )
+                } else {
+                    format!(
+                        "{reason} Using the model default, {}, for this session only. Change it with /thinking.",
+                        default.as_str()
+                    )
+                };
+                status
+                    .as_ref()
+                    .expect("human picker")
+                    .seat
+                    .set_notice(notice);
+            } else {
+                picker_notice = Some(format!("{reason} Choose a supported level."));
+            }
+        }
         if thinking.is_none()
-            && crate::model_picker::available_entry(&catalogue_snapshot, &slug)
-                .is_ok_and(|row| row.capabilities.default_reasoning_effort.is_none())
+            && (picker_notice.is_some()
+                || entry.is_ok_and(|row| row.capabilities.resolve_reasoning_effort(None).is_err()))
         {
             let picker =
                 ModelPicker::for_startup_reasoning(Arc::clone(&catalogue_snapshot), slug.clone())
@@ -1670,7 +1719,7 @@ pub(super) async fn generation_preflight_inner(
                 .as_ref()
                 .expect("a human interactive status was checked above")
                 .seat
-                .read_startup_model(Arc::new(Mutex::new(picker)), None)
+                .read_startup_model(Arc::new(Mutex::new(picker)), picker_notice)
             {
                 crate::model_picker::PickerOutcome::ModelSwitch(request) => {
                     let publication = crate::onboarding::persist_startup_selection(
@@ -1731,9 +1780,7 @@ pub(super) async fn generation_preflight_inner(
         .resolve(GenerationModelRequest::new(GenerationRole::Main))
         .await
         .map_err(generation_refusal)?;
-    if let Some(notice) =
-        model::reasoning_default_notice(&main.identity, &main.capabilities, thinking)
-    {
+    if let Some(notice) = model::reasoning_default_notice(&main.capabilities, thinking) {
         if let Some(status) = status.as_ref() {
             status.seat.set_notice(notice.to_owned());
         } else {

@@ -63,7 +63,8 @@ fn terminal_bang_executes_locally_without_a_model_turn() {
         .write_all(b"! printf BANG-755 > shell-marker\r")
         .unwrap();
     input.flush().unwrap();
-    until_prompt_from(&reader, &mut output, start);
+    until_shell_completed(&reader, &mut output, start);
+    assert_shell_still_interactive(&reader, &mut output, &mut input, &places);
     input.write_all(b"/quit\r").unwrap();
     input.flush().unwrap();
     assert!(session.quit(input).success());
@@ -130,7 +131,8 @@ fn busy_bang_is_refused_and_stays_in_the_editor_until_idle() {
         let idle = output.len();
         input.write_all(b"\r").unwrap();
         input.flush().unwrap();
-        until_prompt_from(&reader, &mut output, idle);
+        until_shell_completed(&reader, &mut output, idle);
+        assert_shell_still_interactive(&reader, &mut output, &mut input, &places);
         input.write_all(b"/quit\r").unwrap();
         input.flush().unwrap();
         assert!(session.quit(input).success(), "{label}");
@@ -182,4 +184,57 @@ fn model_text_containing_bang_cannot_execute_a_shell_command() {
     assert!(session.quit(input).success());
     assert!(!places.workspace_path().join("model-marker").exists());
     assert_eq!(stub.generations().len(), 1);
+}
+
+// A prompt repaint or a clean self-exit is not proof of a usable terminal.
+// Exercise a second shell command (a cmd.exe builtin on Windows), then a
+// native action, before /quit can account for the session's exit.
+fn assert_shell_still_interactive(
+    reader: &mpsc::Receiver<Vec<u8>>,
+    output: &mut Vec<u8>,
+    input: &mut PtyWriter,
+    places: &support::Places,
+) {
+    let next = output.len();
+    input
+        .write_all(b"! echo NEXT-755> next-shell-marker\r")
+        .unwrap();
+    input.flush().unwrap();
+    until_shell_completed(reader, output, next);
+    assert_eq!(
+        std::fs::read_to_string(places.workspace_path().join("next-shell-marker"))
+            .unwrap()
+            .trim_end(),
+        "NEXT-755",
+    );
+    let help = output.len();
+    input.write_all(b"/help\r").unwrap();
+    input.flush().unwrap();
+    until_normalized(reader, output, help, "/help details");
+    until_local_action_completed(reader, output, help, "help", PROGRESS_DEADLINE);
+}
+
+// Acceptance redraws still belong to the submitted line. Only a fresh empty
+// composer after the shell's receipt can authorize the next scripted input.
+fn until_shell_completed(reader: &mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>, start: usize) {
+    const RECEIPT: &[u8] = b"[exit 0]";
+    until_observed(
+        reader,
+        output,
+        start,
+        PROGRESS_DEADLINE,
+        |bytes| {
+            bytes
+                .windows(RECEIPT.len())
+                .position(|window| window == RECEIPT)
+                .is_some_and(|receipt| {
+                    let after_receipt = &bytes[receipt + RECEIPT.len()..];
+                    // Empty-frame recognition excludes drafts; completed-frame
+                    // recognition also excludes the current busy status row.
+                    support::ready_prompt_count(after_receipt) > 0
+                        && composer_prompt_count(after_receipt) > 0
+                })
+        },
+        || "shell receipt and subsequent idle composer wait failed".to_owned(),
+    );
 }

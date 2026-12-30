@@ -1333,20 +1333,14 @@ async fn process_signal() -> CancelCause {
     CancelCause::User
 }
 
-/// The text of the last assistant message in the session.
+/// The visible text of the last assistant response in the session.
 ///
 /// Read from `SessionState` rather than accumulated while streaming: the state
 /// is the fold of the durable log, so what is reported is what was written
 /// down. An empty string when the run produced no assistant message — §4.1's
 /// `result` is a string, and a run that said nothing said the empty thing.
 pub(super) fn last_assistant_message(state: &SessionState) -> String {
-    state
-        .items
-        .values()
-        .filter(|item| item.kind == ItemKind::Assistant)
-        .max_by_key(|item| item.seq)
-        .map(|item| item.text.clone())
-        .unwrap_or_default()
+    ego_core::state::last_assistant_response(state, state.items.values())
 }
 
 #[cfg(test)]

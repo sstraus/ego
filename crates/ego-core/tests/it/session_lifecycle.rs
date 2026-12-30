@@ -472,6 +472,7 @@ fn generation_evidence(session: SessionId, context_window: u64) -> EvidenceRecor
         max_output_tokens: None,
         max_tools: None,
         supports_parallel_tool_calls: false,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Unsupported,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -1719,11 +1720,17 @@ fn delete_force_only_overrides_uncertainty_not_active_leased_or_held_sessions() 
     let kept = service.create(root.clone()).unwrap().id;
     let kept_count = store.event_count(kept);
     runs.mark_uncertain(uncertain);
+    let uncertain_count = store.event_count(uncertain);
     assert!(matches!(
         futures::executor::block_on(service.delete(uncertain)),
         Err(LifecycleError::EffectUncertain)
     ));
+    assert_eq!(store.event_count(uncertain), uncertain_count);
     futures::executor::block_on(service.delete_with_force(uncertain, true)).unwrap();
+    assert_eq!(store.event_count(uncertain), uncertain_count + 1);
+    // Lost replies can retry without force once deletion was published.
+    futures::executor::block_on(service.delete(uncertain)).unwrap();
+    assert_eq!(store.event_count(uncertain), uncertain_count + 1);
     assert_eq!(store.event_count(kept), kept_count);
     assert_eq!(service.list(None, 10, None).unwrap().items[0].id, kept);
     for activity in [SessionActivity::Active, SessionActivity::LeaseHeld] {
@@ -1732,7 +1739,14 @@ fn delete_force_only_overrides_uncertainty_not_active_leased_or_held_sessions() 
             SessionActivity::Active => runs.mark_active(id),
             _ => runs.hold_lease(id),
         }
-        assert!(futures::executor::block_on(service.delete_with_force(id, true)).is_err());
+        let error = futures::executor::block_on(service.delete_with_force(id, true)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            match activity {
+                SessionActivity::Active => "session has active work",
+                _ => "session has a live lease",
+            }
+        );
     }
     let held = service.create(root).unwrap().id;
     futures::executor::block_on(

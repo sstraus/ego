@@ -175,9 +175,8 @@ by non-secret identity headers in `[auth.anthropic.headers]`. In the 2026-10-10
 live check, the same valid `ANTHROPIC_API_KEY` worked in a request without the
 old identity headers that imitated another agent client and failed with those headers. The operator
 removed the header overrides. Inspect your own user configuration without
-publishing credentials; remove inappropriate identity overrides with
-`ego config edit`, then restart. This observation does not prove every balance
-error is a header error. The header schema still applies; forbidden wire headers
+publishing credentials. This observation does not prove every balance error is a
+header error. The header schema still applies; forbidden wire headers
 are not valid overrides. See [authentication keys](../reference/configuration.md#authentication-keys).
 
 ## Configured MCP server is unavailable

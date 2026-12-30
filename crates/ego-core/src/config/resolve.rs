@@ -854,6 +854,11 @@ fn resolve_inner(
                 let resolved = auth.entry(id.clone()).or_default();
                 resolved.protocol_filter = provider.protocol_filter.clone();
                 resolved.oauth_login_enabled = provider.oauth_login_enabled;
+                if provider.oauth_login_enabled.is_some() {
+                    origins
+                        .managed
+                        .insert(Key::AuthOAuthLoginEnabled(id.clone()), sourced.source);
+                }
             }
         }
         if let Some(template) = sourced

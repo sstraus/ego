@@ -43,6 +43,7 @@ mod action_registry;
 mod adaptive_startup;
 mod agent_file;
 mod auth;
+mod auth_providers;
 mod boot_diagnostics;
 // Every recipe fixture runs a POSIX shell script.
 #[cfg(unix)]
@@ -122,6 +123,7 @@ mod pty_harness;
 mod question;
 mod rates;
 mod readonly_upload_grant;
+mod readonly_upload_grant_windows;
 mod redirected_exit;
 mod reference;
 mod render_transcripts;

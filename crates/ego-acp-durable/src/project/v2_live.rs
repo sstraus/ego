@@ -22,6 +22,8 @@ pub struct V2Live {
     /// Running children by reported session id; `true` for a durable child,
     /// which outlives the turn that started it.
     children: BTreeMap<String, bool>,
+    /// Detached execs outlive their launching tool call and turn.
+    detached: BTreeMap<ego_core::event::id::DetachedExecId, ItemId>,
     /// A provider wait is shown and not yet cleared.
     retrying: bool,
 }
@@ -57,6 +59,17 @@ impl V2Live {
         let root = self.root.clone();
         let root = root.as_deref();
         let mut projected = V2Projected::default();
+        self.detached.retain(|id, item| {
+            let Some(Some(snapshot)) = state_after.detached_execs.get(id) else {
+                return true;
+            };
+            if snapshot.outcome.is_none() {
+                return true;
+            }
+            projected.updates.push(terminal_settled_v2(*item, snapshot));
+            projected.background_changed = true;
+            false
+        });
         // ego metadata on `session_info_update`: a provider wait until the
         // provider answers, and the goal at each turn boundary, as on v1.
         if let Some(status) = provider_retry_v2(event) {
@@ -125,12 +138,22 @@ impl V2Live {
             } => {
                 let tool = self.tools.remove(item);
                 let exec = tool.as_ref().is_some_and(|tool| tool.start.has_terminal());
-                projected.background_changed = exec;
+                projected.background_changed |= exec;
                 if tool.as_ref().is_some_and(|tool| tool.cancelled) {
                     return projected;
                 }
                 if exec {
-                    projected.updates.push(terminal_exited_v2(*item));
+                    // The exec result names the process admitted before launch.
+                    // Tool completion is not process completion for background exec.
+                    let detached = text
+                        .as_deref()
+                        .and_then(|text| text.strip_prefix("background exec id: "))
+                        .and_then(|id| id.trim().parse().ok());
+                    if let Some(id) = detached {
+                        self.detached.insert(id, *item);
+                    } else {
+                        projected.updates.push(terminal_exited_v2(*item));
+                    }
                 }
                 projected
                     .updates
@@ -166,7 +189,7 @@ impl V2Live {
                 projected.updates.extend(hook_notice_v2(event, state_after));
             }
             PublicEvent::TurnCompleted { .. } => {
-                projected.background_changed = self.end_turn();
+                projected.background_changed |= self.end_turn();
             }
             PublicEvent::ItemCompleted {
                 item,
@@ -181,8 +204,8 @@ impl V2Live {
         projected
     }
 
-    /// The turn ended: its execs and foreground children ended with it, and
-    /// only durable children keep running. Says whether anything was dropped.
+    /// Drop foreground presentation at the turn boundary. Detached terminals
+    /// and durable children remain until their session-owned work settles.
     pub fn end_turn(&mut self) -> bool {
         let before = (self.tools.len(), self.children.len());
         self.tools.clear();
@@ -213,6 +236,23 @@ impl V2Live {
         ])
     }
 
+    /// Publish authoritative process exits even if continuation preflight fails.
+    pub(crate) fn refresh_processes(
+        &mut self,
+        processes: &dyn ego_core::permit::ProcessExecutor,
+    ) -> Vec<v2::SessionUpdate> {
+        let mut updates = Vec::new();
+        self.detached
+            .retain(|id, item| match processes.background_status(*id) {
+                Ok(snapshot) if snapshot.outcome.is_some() => {
+                    updates.push(terminal_settled_v2(*item, &snapshot));
+                    false
+                }
+                _ => true,
+            });
+        updates
+    }
+
     /// The complete background snapshot: running children and running execs.
     pub fn background(&self) -> Vec<v2::BackgroundWork> {
         let children = self.children.keys().map(|session| {
@@ -225,7 +265,10 @@ impl V2Live {
             .map(|(item, _)| {
                 v2::BackgroundWork::Terminal(v2::BackgroundTerminal::new(item_id_string(*item)))
             });
-        let mut terminals: Vec<_> = terminals.collect();
+        let detached = self.detached.values().map(|item| {
+            v2::BackgroundWork::Terminal(v2::BackgroundTerminal::new(item_id_string(*item)))
+        });
+        let mut terminals: Vec<_> = terminals.chain(detached).collect();
         terminals.sort_by_key(|work| serde_json::to_string(work).unwrap_or_default());
         children.chain(terminals).collect()
     }

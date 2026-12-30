@@ -204,6 +204,7 @@ impl EditMode for SurfaceEditMode {
                         KeyCode::Down => key("down"),
                         KeyCode::PageDown => key("next"),
                         KeyCode::Enter => key("enter"),
+                        KeyCode::Tab => key("effort"),
                         KeyCode::Esc => key("escape"),
                         KeyCode::Backspace => key("backspace"),
                         KeyCode::Char(digit @ '1'..='9') => key(&format!("number:{digit}")),
@@ -359,7 +360,15 @@ impl EditMode for SurfaceEditMode {
                 Intercept::SubmitBusy => {
                     return ReedlineEvent::ExecuteHostCommand(BUSY_SUBMIT_COMMAND.to_string());
                 }
-                Intercept::SteerBusy if self.phase.get() == EditPhase::Busy => {
+                // Windows LF is also reported as Ctrl+Enter. At idle it must
+                // remain a newline rather than submit a partial multiline draft.
+                Intercept::SteerBusy
+                    if match self.phase.get() {
+                        EditPhase::Busy => true,
+                        EditPhase::Idle => !cfg!(windows),
+                        EditPhase::Modal => false,
+                    } =>
+                {
                     return ReedlineEvent::ExecuteHostCommand(BUSY_STEER_COMMAND.to_string());
                 }
                 Intercept::Background => {

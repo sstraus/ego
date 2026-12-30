@@ -26,6 +26,15 @@ impl BwrapBackend {
         runtime_roots: &[CanonPath],
         dev: &DevRoots,
     ) -> Result<Self, ProcessError> {
+        super::same_repository::validate_scope_exceptions(
+            policy,
+            &dev.write
+                .iter()
+                .cloned()
+                .map(CanonPath::new)
+                .chain(std::iter::once(scratch.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         if policy.level() != Confinement::Off {
             super::user_config::capture()?;
         }

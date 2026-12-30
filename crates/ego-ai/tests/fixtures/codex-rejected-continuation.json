@@ -1,0 +1,343 @@
+{
+  "provenance": {
+    "kind": "RedactedCapture",
+    "date": "2026-12-28",
+    "provider": "openai-codex",
+    "model": "gpt-6.2-sol",
+    "source": "Native WebSocket uncited search and three read calls. IDs and encrypted reasoning redacted; initial test prompt substituted. Rejection metadata is a scripted fault, not a claim that this capture failed."
+  },
+  "replies": [
+    [
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "id": "rs_1",
+        "type": "reasoning",
+        "content": [],
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [],
+            "logprobs": [],
+            "text": "Step 1: The sum is 4,763,000."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "id": "fc_1",
+        "type": "function_call",
+        "status": "completed",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}",
+        "call_id": "call_1",
+        "name": "read"
+      }
+    ],
+    [
+      {
+        "id": "rs_2",
+        "type": "reasoning",
+        "content": [],
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_2",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [],
+            "logprobs": [],
+            "text": "Step 2: The sum is 20,684,590."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "id": "fc_2",
+        "type": "function_call",
+        "status": "completed",
+        "arguments": "{\"files\":[{\"path\":\"p-20684590.txt\"}]}",
+        "call_id": "call_2",
+        "name": "read"
+      }
+    ],
+    [
+      {
+        "id": "rs_3",
+        "type": "reasoning",
+        "content": [],
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_3",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [],
+            "logprobs": [],
+            "text": "Step 3: The sum is 63,281,166."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "id": "fc_3",
+        "type": "function_call",
+        "status": "completed",
+        "arguments": "{\"files\":[{\"path\":\"p-63281166.txt\"}]}",
+        "call_id": "call_3",
+        "name": "read"
+      }
+    ]
+  ],
+  "expected_inputs": [
+    [
+      {
+        "role": "user",
+        "content": "list the files"
+      },
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 1: The sum is 4,763,000."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-4763000.txt\",\"status\":\"ok\",\"content\":\"Step 1, token: token-1.\\nNext filename is p-N.txt, where N = 8317*2473 + 117*997. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      }
+    ],
+    [
+      {
+        "role": "user",
+        "content": "list the files"
+      },
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 1: The sum is 4,763,000."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-4763000.txt\",\"status\":\"ok\",\"content\":\"Step 1, token: token-1.\\nNext filename is p-N.txt, where N = 8317*2473 + 117*997. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_2",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 2: The sum is 20,684,590."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_2",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-20684590.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_2",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-20684590.txt\",\"status\":\"ok\",\"content\":\"Step 2, token: token-2.\\nNext filename is p-N.txt, where N = 6839*9187 + 593*761. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      }
+    ],
+    [
+      {
+        "role": "user",
+        "content": "list the files"
+      },
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 1: The sum is 4,763,000."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-4763000.txt\",\"status\":\"ok\",\"content\":\"Step 1, token: token-1.\\nNext filename is p-N.txt, where N = 8317*2473 + 117*997. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_2",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 2: The sum is 20,684,590."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_2",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-20684590.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_2",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-20684590.txt\",\"status\":\"ok\",\"content\":\"Step 2, token: token-2.\\nNext filename is p-N.txt, where N = 6839*9187 + 593*761. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_3",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 3: The sum is 63,281,166."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_3",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-63281166.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_3",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-63281166.txt\",\"status\":\"ok\",\"content\":\"Step 3, token: token-3.\\nNext filename is p-N.txt, where N = 4093*8179 + 983*673. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      }
+    ]
+  ]
+}

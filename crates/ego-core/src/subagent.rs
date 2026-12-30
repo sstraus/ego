@@ -469,6 +469,120 @@ impl RecoveredChild {
     }
 }
 
+/// A launched child execution retained by its session across host turns.
+pub type BackgroundTaskJoin =
+    BoxFuture<'static, Result<Result<RunSnapshot, ChildServiceError>, String>>;
+
+pub struct BackgroundTaskExecution {
+    pub service: ChildRunService,
+    pub execution: Option<BackgroundTaskJoin>,
+}
+
+/// Live executions and completion notifications for one persistent host registration.
+#[derive(Default)]
+pub struct SessionBackgroundTasks {
+    pub executions: Arc<Mutex<BTreeMap<SubagentInvocationId, BackgroundTaskExecution>>>,
+    pub admission: futures::lock::Mutex<()>,
+    /// The host's existing process owner, retained across headless turns.
+    pub processes: Mutex<Option<Arc<dyn crate::permit::ProcessExecutor>>>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl SessionBackgroundTasks {
+    pub fn notify(&self) {
+        let wake = self.wake.lock().expect("background task waker").clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    pub fn set_waker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().expect("background task waker") = Some(wake);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Notifications are hints; durable delivery and stop facts decide admission.
+    pub fn ready(&self, state: &crate::state::SessionState) -> Result<bool, String> {
+        if self.is_closed() {
+            return Ok(false);
+        }
+        if let Some(processes) = self.processes.lock().expect("session processes").as_ref() {
+            for id in state.unsettled_detached_execs() {
+                if state.stopped_background_execs.contains(&id) {
+                    continue;
+                }
+                if processes.background_output_ready(id)
+                    || processes
+                        .background_status(id)
+                        .is_ok_and(|status| status.outcome.is_some())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        let tasks = self.executions.lock().expect("background tasks");
+        for id in state.background_tasks.keys() {
+            if state.delivered_subagents.contains_key(id)
+                || state.stopped_background_tasks.contains(id)
+            {
+                continue;
+            }
+            // A resumed registration first passes through the existing durable
+            // child recovery path; it does not launch a replacement child.
+            match tasks.get(id) {
+                None => return Ok(true),
+                Some(task)
+                    if task
+                        .service
+                        .is_settled(*id)
+                        .map_err(|error| error.to_string())? =>
+                {
+                    return Ok(true);
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Revoke admission before cancellation, then join every owned execution.
+    pub async fn close(&self) -> Result<(), String> {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify();
+        let _admission = self.admission.lock().await;
+        let processes = self.processes.lock().expect("session processes").take();
+        if let Some(processes) = processes {
+            processes.shutdown_background();
+        }
+        let tasks = std::mem::take(&mut *self.executions.lock().expect("background tasks"));
+        let mut failure = None;
+        for (id, task) in tasks {
+            if !task.service.is_settled(id).unwrap_or(false)
+                && let Err(error) = task.service.cancel_owned(id).await
+            {
+                tracing::warn!(invocation = %id, %error, "background child cancellation ended before teardown");
+            }
+            if let Some(execution) = task.execution {
+                match execution.await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(invocation = %id, %error, "background child execution failed before teardown");
+                    }
+                    Err(error) => {
+                        failure.get_or_insert_with(|| error.to_string());
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
 pub struct ChildRunService {
     inner: Arc<Inner>,
 }
