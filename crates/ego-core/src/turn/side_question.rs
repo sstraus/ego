@@ -21,14 +21,15 @@ use crate::state::Usage;
 
 /// The newest request the running turn admitted, and the turn that sent it.
 #[derive(Clone, Default)]
-pub(super) struct LiveRequest(Arc<Mutex<Option<(GenRequest, TurnId)>>>);
+pub(super) struct LiveRequest(Arc<Mutex<Option<(GenRequest, TurnId, bool)>>>);
 
 impl LiveRequest {
-    pub(super) fn set(&self, request: &GenRequest, turn: TurnId) {
-        *self.0.lock().expect("live request lock") = Some((request.clone(), turn));
+    pub(super) fn set(&self, request: &GenRequest, turn: TurnId, side_questions_allowed: bool) {
+        *self.0.lock().expect("live request lock") =
+            Some((request.clone(), turn, side_questions_allowed));
     }
 
-    fn get(&self) -> Option<(GenRequest, TurnId)> {
+    fn get(&self) -> Option<(GenRequest, TurnId, bool)> {
         self.0.lock().expect("live request lock").clone()
     }
 }
@@ -113,7 +114,7 @@ impl<'session, 'turn> SideQuestionPort<'session, 'turn> {
         if question.trim().is_empty() {
             return Err(SideQuestionFailure::unsent("the side question is empty"));
         }
-        let Some((mut request, turn)) = self.live.get() else {
+        let Some((mut request, turn, side_questions_allowed)) = self.live.get() else {
             return Err(SideQuestionFailure::unsent(
                 "the turn has not sent its first request yet; ask again in a moment",
             ));
@@ -133,6 +134,11 @@ impl<'session, 'turn> SideQuestionPort<'session, 'turn> {
                 result.map_err(|error| SideQuestionFailure::unsent(error.to_string()))?
             }
         };
+        // Check both routes: auxiliary resolution must not bypass the live
+        // main route's refusal, or introduce an unsafe side route of its own.
+        if !side_questions_allowed || !profile.generator.allows_side_questions() {
+            return Err(SideQuestionFailure::unsent("not available here"));
+        }
         if profile.request_model != request.model {
             return Err(SideQuestionFailure::unsent(
                 "the model changed during the turn; ask again after the next request",

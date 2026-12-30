@@ -51,6 +51,10 @@
 //! `image` after `text`. The pinned host ignores the `steer` entry, as reviewed
 //! above; the hold and compact entries it reads are unchanged.
 
+//! Story 1580 adds only the opt-in `writeScope` metadata advertisement. The pinned
+//! client reads named hold/compact entries and ignores this unknown metadata key;
+//! its existing negotiated capabilities and lifecycle methods remain unchanged.
+
 use std::io::{BufRead, BufReader, Write};
 
 use crate::support;
@@ -180,4 +184,270 @@ fn regenerate() {
     text.push('\n');
     std::fs::write(&path, text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     println!("wrote {}", path.display());
+}
+
+// Catches: the setup catalogue remaining selectable after first-run account
+// binding, or a later offer containing a model its own setter refuses.
+#[test]
+fn acp_model_offers_follow_account_binding_without_hiding_new_session_routes() {
+    use serde_json::{Value, json};
+    use support::{AcpHost, Places, Plan, Reply, Stub, text};
+
+    fn models(options: &Value) -> Vec<String> {
+        options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "model" || option["configId"] == "model")
+            .unwrap_or_else(|| panic!("no model option: {options}"))["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn selection(version: u64, session: &str, model: &str) -> Value {
+        let mut params = json!({"sessionId": session, "configId": "model", "value": model});
+        if version == 2 {
+            params["type"] = json!("id");
+        }
+        params
+    }
+
+    fn open(host: &mut AcpHost, places: &Places) -> (String, Value) {
+        let id = host.send_request(
+            "session/new",
+            json!({
+                "cwd": places.workspace_path(), "mcpServers": []
+            }),
+        );
+        let mut session = None;
+        let mut offers = std::collections::BTreeMap::new();
+        loop {
+            let frame = host.read_frame_with_deadline(support::ACP_MEASURED_OPTIONS_DEADLINE);
+            if frame["id"] == id && frame.get("method").is_none() {
+                assert!(frame.get("error").is_none(), "{frame}");
+                let opened = frame["result"]["sessionId"].as_str().unwrap().to_owned();
+                if frame["result"]["configOptions"]
+                    .as_array()
+                    .is_some_and(|options| !options.is_empty())
+                {
+                    offers.insert(opened.clone(), frame["result"]["configOptions"].clone());
+                }
+                session = Some(opened);
+            }
+            if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                let options = &frame["params"]["update"]["configOptions"];
+                if options
+                    .as_array()
+                    .is_some_and(|options| !options.is_empty())
+                {
+                    offers.insert(
+                        frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                        options.clone(),
+                    );
+                }
+            }
+            if let Some(session) = &session
+                && let Some(offer) = offers.get(session)
+            {
+                return (session.clone(), offer.clone());
+            }
+        }
+    }
+
+    for version in [1, 2] {
+        let places = Places::new();
+        let stub = Stub::start(Plan {
+            completions: vec![Reply::Sse(text("BOUND-MODEL-1596"))],
+            ..Plan::default()
+        });
+        std::fs::write(places.home_path().join("config.toml"), format!(
+            "model='anthropic/claude-sonnet-5-5'\nsandbox='{}'\n[connections.primary]\nname='Fixture'\nvendor='anthropic'\naccess='key'\nkey_env='ACP_MODEL_FIXTURE_KEY'\n[connections.secondary]\nname='Second fixture'\nvendor='gemini'\naccess='key'\nkey_env='ACP_SECOND_FIXTURE_KEY'\n",
+            support::PLATFORM_SANDBOX,
+        )).unwrap();
+        let new_host = || {
+            AcpHost::adopt(
+                Ego::at(places.home_path(), places.workspace_path(), Some(&stub))
+                    .subcommand("acp")
+                    .env("ACP_MODEL_FIXTURE_KEY", "fixture-only-key")
+                    .env("ACP_SECOND_FIXTURE_KEY", "second-fixture-only-key")
+                    .env("GEMINI_BASE_URL", &format!("http://{}", stub.address))
+                    .spawn_conversing(),
+            )
+        };
+        let initialize = || {
+            if version == 1 {
+                recorded_client_initialize()
+            } else {
+                json!({"protocolVersion": 2, "info": {"name":"model-offer-test","version":"0"}, "capabilities": {}})
+            }
+        };
+        let mut host = new_host();
+        let initialized = host.request("initialize", initialize());
+        assert_eq!(
+            initialized["result"]["protocolVersion"], version,
+            "{initialized}"
+        );
+
+        let (unstarted, setup) = open(&mut host, &places);
+        assert!(
+            models(&setup).contains(&"gemini/gemini-3.8-flash".to_owned()),
+            "{setup}"
+        );
+        let selected = host.request(
+            "session/set_config_option",
+            selection(version, &unstarted, "gemini/gemini-3.8-flash"),
+        );
+        assert!(selected.get("error").is_none(), "{selected}");
+
+        let (session, setup) = open(&mut host, &places);
+        assert!(
+            models(&setup).contains(&"gemini/gemini-3.8-flash".to_owned()),
+            "{setup}"
+        );
+        let prompt = host.send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session, "prompt": [{"type":"text", "text":"Reply with the marker"}]
+            }),
+        );
+        let mut bound = None;
+        let mut answered = false;
+        let mut idle = false;
+        let mut saw_text = false;
+        let mut offer_preceded_text = false;
+        loop {
+            let frame = host.read_frame();
+            assert!(frame.get("error").is_none(), "{frame}");
+            let update = if frame["params"]["sessionId"] == session {
+                &frame["params"]["update"]
+            } else {
+                &Value::Null
+            };
+            if update["sessionUpdate"] == "config_option_update" {
+                bound = Some(update["configOptions"].clone());
+            }
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                if !saw_text {
+                    offer_preceded_text = bound.as_ref().is_some_and(|options| {
+                        models(options)
+                            .iter()
+                            .all(|model| model.starts_with("anthropic/"))
+                    });
+                }
+                saw_text = true;
+            }
+            if frame["id"] == prompt && frame.get("method").is_none() {
+                answered = true;
+                if version == 1 {
+                    assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                }
+            }
+            if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+                assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                idle = true;
+            }
+            if answered && (version == 1 || idle) {
+                break;
+            }
+        }
+        assert!(saw_text);
+        // If admission did not refresh the offer, the setup options remain
+        // the client's advertised choices and must still be accepted.
+        let offered = models(bound.as_ref().unwrap_or(&setup));
+        assert!(
+            offered.contains(&"anthropic/claude-sonnet-5-5".to_owned()),
+            "{offered:?}"
+        );
+        for model in offered {
+            let selected = host.request(
+                "session/set_config_option",
+                selection(version, &session, &model),
+            );
+            assert!(
+                selected.get("error").is_none(),
+                "advertised model {model} was refused: {selected}"
+            );
+        }
+        assert!(
+            offer_preceded_text,
+            "the bound offer must precede provider text"
+        );
+        let (_, new_setup) = open(&mut host, &places);
+        assert!(
+            models(&new_setup).contains(&"gemini/gemini-3.8-flash".to_owned()),
+            "{new_setup}"
+        );
+        assert_eq!(stub.generations().len(), 1);
+        host.finish();
+
+        // Reconnecting must preserve the bound current model as a selectable
+        // no-op, not expose another account or require fresh generation.
+        let mut resumed = new_host();
+        let initialized = resumed.request("initialize", initialize());
+        assert_eq!(initialized["result"]["protocolVersion"], version);
+        let attached = resumed.send_request(
+            if version == 1 {
+                "session/load"
+            } else {
+                "session/resume"
+            },
+            json!({"sessionId": session, "cwd": places.workspace_path(), "mcpServers": []}),
+        );
+        let mut answered = false;
+        let mut restored_options = None;
+        loop {
+            let frame = resumed.read_frame_with_deadline(support::ACP_MEASURED_OPTIONS_DEADLINE);
+            if frame["id"] == attached && frame.get("method").is_none() {
+                assert!(frame.get("error").is_none(), "{frame}");
+                answered = true;
+                if frame["result"]["configOptions"]
+                    .as_array()
+                    .is_some_and(|options| !options.is_empty())
+                {
+                    restored_options = Some(frame["result"]["configOptions"].clone());
+                }
+            }
+            if frame["params"]["sessionId"] == session
+                && frame["params"]["update"]["sessionUpdate"] == "config_option_update"
+            {
+                restored_options = Some(frame["params"]["update"]["configOptions"].clone());
+            }
+            if answered && restored_options.is_some() {
+                break;
+            }
+        }
+        let restored_options = restored_options.unwrap();
+        let current = restored_options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "model" || option["configId"] == "model")
+            .unwrap()["currentValue"]
+            .as_str()
+            .unwrap();
+        assert!(
+            models(&restored_options).contains(&current.to_owned()),
+            "{restored_options}"
+        );
+        assert!(
+            models(&restored_options)
+                .iter()
+                .all(|model| model.starts_with("anthropic/")),
+            "{restored_options}"
+        );
+        let kept = resumed.request(
+            "session/set_config_option",
+            selection(version, &session, current),
+        );
+        assert!(kept.get("error").is_none(), "{kept}");
+        assert!(
+            models(&kept["result"]["configOptions"]).contains(&current.to_owned()),
+            "{kept}"
+        );
+        assert_eq!(stub.generations().len(), 1);
+        resumed.finish();
+    }
 }

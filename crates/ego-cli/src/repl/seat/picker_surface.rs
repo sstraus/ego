@@ -175,6 +175,7 @@ fn model_picker_input(command: &str) -> Option<PickerInput> {
         "up" => Some(PickerInput::Up),
         "down" => Some(PickerInput::Down),
         "enter" => Some(PickerInput::Enter),
+        "effort" => Some(PickerInput::ChooseEffort),
         "session" => Some(PickerInput::SessionOnly),
         "escape" => Some(PickerInput::Escape),
         "backspace" => Some(PickerInput::Backspace),
@@ -252,8 +253,8 @@ fn model_picker_prompt(
                 )
             } else {
                 (
-                    "Type to filter; Up/Down or number selects. Enter continues, then s = this session only; Esc cancels.",
-                    "Enter continues; Esc cancels.",
+                    "Type to filter. Enter switches this session. Tab: choose effort (s = this session only, Enter saves). Esc cancels.",
+                    "Enter: use · Tab: effort · Esc cancels",
                 )
             };
             // A short terminal keeps its rows and gives up the typing hint.
@@ -304,7 +305,7 @@ fn model_picker_prompt(
                 if view.persistent_only {
                     "Up/Down or number selects. Enter saves the default; Esc cancels."
                 } else {
-                    "Up/Down or number selects. Enter saves defaults; s uses this session; Esc cancels."
+                    "Up/Down or number selects. Enter saves as default; s = this session only; Esc cancels."
                 },
                 width,
             );
@@ -362,7 +363,7 @@ fn model_picker_prompt(
                 width,
             );
             let instructions = wrap_instruction(
-                "Up/Down or number selects. Enter continues; Esc cancels.",
+                "Choose an account. Enter continues; Tab opens effort options; Esc cancels.",
                 width,
             );
             let visible_rows = height
@@ -475,7 +476,13 @@ fn model_window(
         };
         let label = ego_ai::service_tier::picker_label(row.display_name.as_deref(), &row.slug)
             .unwrap_or(id);
-        let text = model_row(marker, index + 1, &label, suffix, width);
+        let suffix = if matches!(&row.reasoning, ego_core::generator::capabilities::ReasoningEffortSupport::Only(levels) if levels.is_empty())
+        {
+            format!("{suffix} · provider decides; effort unavailable")
+        } else {
+            suffix.to_owned()
+        };
+        let text = model_row(marker, index + 1, &label, &suffix, width);
         lines.push(picker_row(
             text,
             if marker == ">" {

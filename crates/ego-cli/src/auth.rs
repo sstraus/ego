@@ -27,7 +27,9 @@ use ego_core::turn::CancelToken;
 use ego_tools::exec::{SecretChildError, SecretChildRequest, run_secret_child};
 use ego_tools::privacy::{PrivatePathKind, harden_private_path};
 
+mod host;
 mod key_input;
+mod providers;
 pub(crate) mod startup;
 
 const OAUTH_REFRESH_WINDOW_MS: u64 = 300_000;
@@ -47,6 +49,16 @@ pub fn install_test_login_http(
     http: Arc<dyn ego_ai::http::Http>,
 ) -> Result<(), Arc<dyn ego_ai::http::Http>> {
     TEST_LOGIN_HTTP.set(http)
+}
+
+pub(crate) fn command_http(
+    scope: &crate::provider_http::CommandHttpScope,
+) -> &Arc<dyn ego_ai::http::Http> {
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    if let Some(http) = TEST_LOGIN_HTTP.get() {
+        return http;
+    }
+    scope.http()
 }
 
 const FORBIDDEN_HEADERS: &[&str] = &[
@@ -508,6 +520,11 @@ fn oauth_strategy_route(strategy: &ego_ai::provider::CredentialStrategy) -> Opti
 
 #[derive(Debug)]
 pub enum AuthError {
+    /// A stable, secret-free host protocol failure.
+    Host {
+        code: &'static str,
+        message: &'static str,
+    },
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -540,6 +557,7 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Host { message, .. } => f.write_str(message),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::CorruptStore { path, message } => {
                 write!(
@@ -1052,22 +1070,87 @@ pub async fn execute(
     args: &crate::cli::AuthArgs,
     cancel: &CancelToken,
 ) -> Result<String, AuthError> {
+    if args.action == crate::cli::AuthAction::Token && std::io::stdout().is_terminal() {
+        return Err(host::error(
+            "terminal_stdout",
+            "token export requires piped stdout",
+        ));
+    }
+    let result = execute_inner(args, cancel).await;
+    if host::machine_action(args.action)
+        && let Err(error) = &result
+    {
+        host::emit(&host::error_json(error))?;
+        return Err(host::error(
+            "auth_failed",
+            "provider authentication command failed; see JSON stdout",
+        ));
+    }
+    result
+}
+
+async fn execute_inner(
+    args: &crate::cli::AuthArgs,
+    cancel: &CancelToken,
+) -> Result<String, AuthError> {
+    if args.action == crate::cli::AuthAction::ProvidersJson {
+        if args.account.is_some() || args.connection.is_some() {
+            return Err(host::error(
+                "invalid_arguments",
+                "provider capabilities do not accept account or login selections",
+            ));
+        }
+        return providers::json();
+    }
+    if args.account.is_none() && args.connection.is_none() {
+        let message = match args.action {
+            crate::cli::AuthAction::Token => {
+                Some("token export requires --account N or --connection ID")
+            }
+            crate::cli::AuthAction::Rename { .. } => {
+                Some("rename requires --account N or --connection ID")
+            }
+            crate::cli::AuthAction::RemoveJson => {
+                Some("account deletion requires --account N or --connection ID")
+            }
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Err(host::error("account_required", message));
+        }
+    }
     let commands = OsCredentialCommand;
     let home = ego_home()?;
     let store = AuthStore::new(&home);
     let config = connection_layer_at(&home)?;
-    if args.action == crate::cli::AuthAction::Logout
-        && let Some(id) = args.connection.as_deref()
+    if matches!(
+        args.action,
+        crate::cli::AuthAction::Logout | crate::cli::AuthAction::LogoutJson
+    ) && let Some(id) = args.connection.as_deref()
         && !config.connections.contains_key(id)
     {
         let removed = store.remove(&connection_storage_key(id))?;
+        if args.action == crate::cli::AuthAction::LogoutJson {
+            return Ok(host::line(
+                serde_json::json!({"type":"success", "connection":id, "removed":removed}),
+            ));
+        }
         return Ok(if removed {
             format!("logged out {id}\n")
         } else {
             format!("no stored credential for {id}\n")
         });
     }
-    let config = if (args.connection.is_none() || args.action == crate::cli::AuthAction::StatusJson)
+    let config = if (args.connection.is_none()
+        || matches!(
+            args.action,
+            crate::cli::AuthAction::StatusJson
+                | crate::cli::AuthAction::Token
+                | crate::cli::AuthAction::LoginJson
+                | crate::cli::AuthAction::Import { .. }
+                | crate::cli::AuthAction::Rename { .. }
+                | crate::cli::AuthAction::RemoveJson
+        ))
         && !config.connections.is_empty()
     {
         numbered_connection_layer_at(&home, config)?
@@ -1089,7 +1172,12 @@ pub async fn execute(
             .map(|(id, config)| (id.as_str(), config))
     } else if args.connection.is_some()
         || (vendor.is_some()
-            && (args.action != crate::cli::AuthAction::Login || args.renew)
+            && (!matches!(
+                args.action,
+                crate::cli::AuthAction::Login
+                    | crate::cli::AuthAction::LoginJson
+                    | crate::cli::AuthAction::Import { .. }
+            ) || args.renew)
             && !matches!(
                 args.action,
                 crate::cli::AuthAction::Status
@@ -1115,6 +1203,61 @@ pub async fn execute(
         ));
     }
     match args.action {
+        crate::cli::AuthAction::ProvidersJson => {
+            unreachable!("capabilities return before store access")
+        }
+        crate::cli::AuthAction::Import {
+            kind,
+            expires_at,
+            json,
+        } => {
+            let route = args
+                .provider
+                .as_deref()
+                .ok_or_else(|| host::error("provider_required", "import requires a provider"))?;
+            host::validate_import(
+                &config,
+                route,
+                selected.map(|(id, _)| id),
+                kind,
+                expires_at,
+                args.name.as_deref(),
+            )?;
+            ensure_store_may_mutate(cancel, None)?;
+            let secret = host::stdin_text(cancel).await?;
+            ensure_store_may_mutate(cancel, None)?;
+            let id = host::import(
+                &store,
+                &home,
+                host::ImportRequest {
+                    route,
+                    target: selected.map(|(id, _)| id),
+                    kind,
+                    expires_at,
+                    name: args.name.as_deref(),
+                },
+                secret,
+            )?;
+            host::success(&home, &id, json)
+        }
+        crate::cli::AuthAction::Rename { json } => {
+            let (id, connection) = selected.ok_or_else(|| {
+                host::error("account_not_found", "the selected account is not saved")
+            })?;
+            ensure_store_may_mutate(cancel, None)?;
+            host::rename(
+                &home,
+                id,
+                connection,
+                args.name
+                    .as_deref()
+                    .ok_or_else(|| host::error("name_required", "rename requires --name LABEL"))?,
+            )?;
+            host::success(&home, id, json)
+        }
+        crate::cli::AuthAction::Token => {
+            host::token(&store, &home, &config, selected, cancel).await
+        }
         crate::cli::AuthAction::Usage { json } => {
             let key = selected.map(|(id, _)| connection_storage_key(id));
             crate::auth_usage::execute(&home, key.as_deref(), vendor, json, cancel)
@@ -1180,7 +1323,7 @@ pub async fn execute(
                 None => text,
             })
         }
-        crate::cli::AuthAction::Remove => {
+        crate::cli::AuthAction::Remove | crate::cli::AuthAction::RemoveJson => {
             use ego_core::config::{UserConfigMutation, UserConfigStore};
             let (id, connection) = selected
                 .ok_or_else(|| AuthError::InvalidConfig("no saved account to remove".into()))?;
@@ -1201,9 +1344,15 @@ pub async fn execute(
                 entries.remove(&connection_storage_key(id));
                 Ok(())
             })?;
+            if args.action == crate::cli::AuthAction::RemoveJson {
+                return Ok(host::line(
+                    serde_json::json!({"type":"success", "provider":connection.vendor,
+                    "connection":id, "account":account_number(&config, &connection.vendor, id), "name":connection.name, "removed":true}),
+                ));
+            }
             Ok(format!("removed {label}\n"))
         }
-        crate::cli::AuthAction::Logout => {
+        crate::cli::AuthAction::Logout | crate::cli::AuthAction::LogoutJson => {
             let Some((id, connection)) = selected else {
                 return Err(AuthError::InvalidConfig(
                     "no saved account to log out; list saved accounts with 'ego auth status'"
@@ -1219,6 +1368,12 @@ pub async fn execute(
                 )));
             }
             let removed = store.remove(&connection_storage_key(id))?;
+            if args.action == crate::cli::AuthAction::LogoutJson {
+                return Ok(host::line(
+                    serde_json::json!({"type":"success", "provider":connection.vendor,
+                    "connection":id, "account":account_number(&config, &connection.vendor, id), "removed":removed}),
+                ));
+            }
             let id = account_label(&config, &connection.vendor, id);
             Ok(if removed {
                 format!("logged out {id}\n")
@@ -1226,7 +1381,13 @@ pub async fn execute(
                 format!("no stored credential for {id}\n")
             })
         }
-        crate::cli::AuthAction::Login => {
+        crate::cli::AuthAction::Login | crate::cli::AuthAction::LoginJson => {
+            if args.action == crate::cli::AuthAction::LoginJson && args.provider.is_none() {
+                return Err(host::error(
+                    "provider_required",
+                    "JSON login requires a provider",
+                ));
+            }
             let target_route = selected
                 .map(|(id, _)| id)
                 .map(|id| {
@@ -1255,6 +1416,13 @@ pub async fn execute(
             request.connection = selected.map(|(id, _)| id.to_owned());
             let connection = login_from_cli(&store, &home, id, &request, cancel, &commands).await?;
             let config = connection_layer_at(&home)?;
+            if args.action == crate::cli::AuthAction::LoginJson {
+                return Ok(host::line(
+                    serde_json::json!({"type":"success", "provider":connection_vendor(id),
+                    "connection":connection, "account":account_number(&config, connection_vendor(id), &connection),
+                    "name":config.connections.get(&connection).map(|row| &row.name)}),
+                ));
+            }
             Ok(format!(
                 "logged in {}\n",
                 account_label(&config, connection_vendor(id), &connection)
@@ -1282,10 +1450,7 @@ pub(crate) async fn session_login(
         table.extend(
             BuiltInFlow::all()
                 .iter()
-                .filter(|flow| {
-                    oauth_login_enabled(flow.id(), &config)
-                        && ensure_oauth_login_flow(flow.id()).is_ok()
-                })
+                .filter(|flow| oauth_login_enabled(flow.id(), &config))
                 .map(|flow| vec![flow.id().into()]),
         );
         return Ok(format!(
@@ -1295,7 +1460,6 @@ pub(crate) async fn session_login(
     };
     ensure_login_enabled(id, &config)?;
     google_cloud::validate_context(id)?;
-    ensure_oauth_login_flow(id)?;
     let flow = oauth::built_in(id).ok_or_else(|| {
         AuthError::InvalidConfig(format!(
             "{id} is not a built-in OAuth provider; use /login to list supported identities"
@@ -1368,17 +1532,15 @@ pub(crate) async fn session_login(
     let scope = crate::provider_http::CommandHttpScope::online(cancel.clone())
         .await
         .map_err(AuthError::InvalidConfig)?;
-    let http = scope.http();
-    #[cfg(all(feature = "test-support", debug_assertions))]
-    let http = TEST_LOGIN_HTTP.get().unwrap_or(http);
+    let http = command_http(&scope);
     let output = |text: &str| diagnostics.note(text);
     let login = async {
         let token = match (flow, method) {
             (BuiltInFlow::MiniMax, _) => {
-                minimax_login(flow, http.as_ref(), &headers, &output).await?
+                minimax_login(flow, http.as_ref(), &headers, &output, false).await?
             }
             (_, LoginMethod::Device) => {
-                device_login(flow, http.as_ref(), &headers, &output).await?
+                device_login(flow, http.as_ref(), &headers, &output, false).await?
             }
             (_, LoginMethod::Browser) => {
                 browser_login_with_input(
@@ -1431,7 +1593,11 @@ fn status_json(
         connection: Option<String>,
         present: bool,
         account: Option<u32>,
+        name: Option<String>,
+        kind: &'static str,
+        route: Option<String>,
         quota_reason: Option<&'static str>,
+        expires_at: Option<u64>,
     }
     #[derive(serde::Serialize)]
     struct Inventory {
@@ -1464,8 +1630,19 @@ fn status_json(
                 provider: Some(connection.vendor.clone()),
                 connection: Some(id.clone()),
                 present,
+                name: Some(connection.name.clone()),
+                kind: if connection.access == ego_core::config::ConnectionAccess::Key {
+                    "api_key"
+                } else {
+                    "oauth"
+                },
+                route: Some(connection_route(connection)),
                 account: account_number(config, &connection.vendor, id),
                 quota_reason: quota_reason(Some(connection), stored.get(&key), now),
+                expires_at: stored
+                    .get(&key)
+                    .and_then(AuthEntry::expires)
+                    .map(|ms| ms / 1000),
             },
         );
     }
@@ -1481,7 +1658,15 @@ fn status_json(
                     connection: Some(id.to_owned()),
                     present: true,
                     account: None,
+                    name: None,
+                    kind: if matches!(entry, AuthEntry::ApiKey { .. }) {
+                        "api_key"
+                    } else {
+                        "oauth"
+                    },
+                    route: None,
                     quota_reason: quota_reason(None, Some(entry), now),
+                    expires_at: entry.expires().map(|ms| ms / 1000),
                 },
             );
         }
@@ -1772,6 +1957,18 @@ fn publish_login(
     target: Option<&str>,
     entry: AuthEntry,
 ) -> Result<String, AuthError> {
+    if providers::login_access(route) == ego_core::config::ConnectionAccess::Key
+        && matches!(entry, AuthEntry::ApiKey { .. })
+    {
+        return publish_credential(
+            store,
+            home,
+            route,
+            target,
+            ego_core::config::ConnectionAccess::Key,
+            entry,
+        );
+    }
     if !matches!(entry, AuthEntry::OAuth { .. }) {
         return Err(AuthError::InvalidConfig(
             "OAuth login requires OAuth credentials; register an API key through explicit API-key login instead".into(),
@@ -1824,11 +2021,26 @@ fn publish_credential(
     access: ego_core::config::ConnectionAccess,
     entry: AuthEntry,
 ) -> Result<String, AuthError> {
+    publish_credential_named(store, home, route, target, access, entry, None)
+}
+
+fn publish_credential_named(
+    store: &AuthStore,
+    home: &Path,
+    route: &str,
+    target: Option<&str>,
+    access: ego_core::config::ConnectionAccess,
+    entry: AuthEntry,
+    name: Option<&str>,
+) -> Result<String, AuthError> {
     use ego_core::config::{ConnectionConfig, UserConfigMutation, UserConfigStore};
     if let Some(id) = target {
         store.modify(|entries| {
             let config = connection_layer_at(home)?;
             validate_login_target(&config, route, target, access)?;
+            if let Some(name) = name {
+                host::rename(home, id, &config.connections[id], name)?;
+            }
             entries.insert(connection_storage_key(id), entry);
             Ok(())
         })?;
@@ -1837,7 +2049,7 @@ fn publish_credential(
     let id = format!("conn_{}", uuid::Uuid::new_v4().simple());
     let vendor = connection_vendor(route);
     let connection = ConnectionConfig {
-        name: vendor.into(),
+        name: name.unwrap_or(vendor).into(),
         vendor: vendor.into(),
         access,
         key_env: None,
@@ -1881,8 +2093,7 @@ async fn login_from_cli(
         .is_some_and(|row| row.credential.environment_var().is_some());
     let oauth_available = row
         .as_ref()
-        .is_none_or(|row| oauth_connection_supported(&row.credential))
-        && ensure_oauth_login_flow(id).is_ok()
+        .is_none_or(|row| id == "openrouter" || oauth_connection_supported(&row.credential))
         && oauth_login_enabled(id, &auth);
     let metadata = connection_layer_at(home)?;
     let target_method = args
@@ -1898,10 +2109,21 @@ async fn login_from_cli(
             })
         })
         .transpose()?;
+    if args.action == crate::cli::AuthAction::LoginJson
+        && args.method == Some(AuthLoginMethod::ApiKey)
+    {
+        return Err(host::error(
+            "unsupported_login_flow",
+            "JSON authorization requires OAuth; use auth import for API keys",
+        ));
+    }
     let requested = args
         .method
-        .or(target_method)
-        .or(args.device.then_some(AuthLoginMethod::Oauth));
+        .or(
+            (args.device || args.action == crate::cli::AuthAction::LoginJson)
+                .then_some(AuthLoginMethod::Oauth),
+        )
+        .or(target_method);
     let method = match requested {
         Some(method) => method,
         None if key_available && oauth_available => {
@@ -1949,11 +2171,20 @@ async fn login_from_cli(
         home,
         id,
         args.connection.as_deref(),
-        args.device,
+        LoginPresentation {
+            device: args.device,
+            json: args.action == crate::cli::AuthAction::LoginJson,
+        },
         cancel,
         commands,
     )
     .await
+}
+
+#[derive(Clone, Copy)]
+struct LoginPresentation {
+    device: bool,
+    json: bool,
 }
 
 async fn login(
@@ -1961,10 +2192,13 @@ async fn login(
     home: &Path,
     id: &str,
     connection_id: Option<&str>,
-    device: bool,
+    presentation: LoginPresentation,
     cancel: &CancelToken,
     commands: &dyn CredentialCommandPort,
 ) -> Result<String, AuthError> {
+    if presentation.json {
+        host::login_flow(id, presentation.device)?;
+    }
     let config = crate::config::auth().map_err(|err| AuthError::InvalidConfig(err.to_string()))?;
     ensure_login_enabled(id, &config)?;
     if let Some(warning) = login_terms_warning(id) {
@@ -1972,16 +2206,8 @@ async fn login(
     }
     if let Some(connection_id) = connection_id {
         let metadata = connection_layer_at(home)?;
-        let connection = metadata.connections.get(connection_id).ok_or_else(|| {
-            AuthError::InvalidConfig("selected account is no longer saved".into())
-        })?;
-        if connection.access != ego_core::config::ConnectionAccess::Oauth
-            || connection_route(connection) != id
-        {
-            return Err(AuthError::InvalidConfig(format!(
-                "selected account does not use OAuth route {id}"
-            )));
-        }
+        let access = providers::login_access(id);
+        validate_login_target(&metadata, id, Some(connection_id), access)?;
     }
     let command = config
         .get(id)
@@ -2036,6 +2262,12 @@ async fn login(
         oauth::built_in(id).is_some() || google_cloud::is_google_cloud(id),
         environment.as_deref(),
     );
+    if presentation.json && !matches!(&source, CredentialSource::BuiltIn(_)) {
+        return Err(host::error(
+            "unsupported_login_flow",
+            "JSON login requires a built-in authorization flow, not a credential program",
+        ));
+    }
     let entry = match source {
         CredentialSource::Command(program) => {
             run_configured_command_scoped(&program, "login", None, commands, cancel, None, timeout)
@@ -2045,7 +2277,6 @@ async fn login(
             run_program_scoped(&program, "login", None, commands, cancel, None, timeout).await?
         }
         CredentialSource::BuiltIn(provider) => {
-            ensure_oauth_login_flow(&provider)?;
             let scope = crate::provider_http::CommandHttpScope::online(cancel.clone())
                 .await
                 .map_err(|reason| AuthError::MissingCredential {
@@ -2054,7 +2285,7 @@ async fn login(
                 })?;
             if google_cloud::is_google_cloud(&provider) {
                 google_cloud::token_entry(
-                    scope.http().as_ref(),
+                    command_http(&scope).as_ref(),
                     provider == ego_ai::provider::VERTEX_GEMINI,
                 )
                 .await?
@@ -2062,8 +2293,8 @@ async fn login(
                 built_in_login(
                     &provider,
                     std::io::stdin().is_terminal(),
-                    device,
-                    scope.http().as_ref(),
+                    presentation,
+                    command_http(&scope).as_ref(),
                     &headers,
                     cancel,
                 )
@@ -2099,19 +2330,8 @@ enum LoginMethod {
 }
 
 fn login_methods(flow: BuiltInFlow, tty: bool, force_device: bool) -> Vec<LoginMethod> {
-    let supports_device = matches!(
-        flow,
-        BuiltInFlow::OpenAiCodex
-            | BuiltInFlow::GitHubCopilot
-            | BuiltInFlow::Xai
-            | BuiltInFlow::KimiCoding
-            | BuiltInFlow::MiniMax
-            | BuiltInFlow::Nous
-    );
-    let supports_browser = matches!(
-        flow,
-        BuiltInFlow::OpenAiCodex | BuiltInFlow::Anthropic | BuiltInFlow::OpenRouter
-    );
+    let supports_device = providers::supports_device(flow);
+    let supports_browser = providers::supports_browser(flow);
     if force_device {
         return supports_device
             .then_some(LoginMethod::Device)
@@ -2150,7 +2370,7 @@ async fn choose_login_method(
 async fn built_in_login(
     id: &str,
     tty: bool,
-    force_device: bool,
+    presentation: LoginPresentation,
     http: &dyn ego_ai::http::Http,
     headers: &LoginHeaders,
     cancel: &CancelToken,
@@ -2159,13 +2379,30 @@ async fn built_in_login(
         program: format!("ego built-in {id} login"),
         reason: "unknown built-in provider".to_string(),
     })?;
-    let method = choose_login_method(&login_methods(flow, tty, force_device), cancel).await?;
+    let method = if presentation.json {
+        // Validate support before issuing any request or opening an interactive surface.
+        host::login_flow(id, presentation.device)?;
+        if presentation.device {
+            LoginMethod::Device
+        } else {
+            LoginMethod::Browser
+        }
+    } else {
+        choose_login_method(&login_methods(flow, tty, presentation.device), cancel).await?
+    };
     let output = |text: &str| eprintln!("{text}");
     let login = async {
         match (flow, method) {
-            (BuiltInFlow::MiniMax, _) => minimax_login(flow, http, headers, &output).await,
+            (BuiltInFlow::MiniMax, _) => {
+                minimax_login(flow, http, headers, &output, presentation.json).await
+            }
+            (_, LoginMethod::Browser) if presentation.json => {
+                browser_login_machine(flow, http, headers, cancel).await
+            }
             (_, LoginMethod::Browser) => browser_login(flow, http, headers, tty, cancel).await,
-            (_, LoginMethod::Device) => device_login(flow, http, headers, &output).await,
+            (_, LoginMethod::Device) => {
+                device_login(flow, http, headers, &output, presentation.json).await
+            }
         }
     };
     let token = tokio::select! {
@@ -2182,6 +2419,7 @@ async fn device_login(
     http: &dyn ego_ai::http::Http,
     headers: &LoginHeaders,
     output: &dyn Fn(&str),
+    json: bool,
 ) -> Result<OAuthToken, AuthError> {
     let start = flow
         .device_authorization_request()
@@ -2192,10 +2430,20 @@ async fn device_login(
     let device = flow
         .read_device_authorization(response)
         .map_err(login_flow_error)?;
-    output(&format!(
-        "Open {} (code {})",
-        device.verification_link, device.user_code
-    ));
+    if json {
+        host::emit(&host::device_challenge(
+            connection_vendor(flow.id()),
+            &device.verification_link,
+            &device.user_code,
+            (now_ms() / 1000).saturating_add(device.expires_in),
+            device.interval_seconds.max(1),
+        ))?;
+    } else {
+        output(&format!(
+            "Open {} (code {})",
+            device.verification_link, device.user_code
+        ));
+    }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(device.expires_in);
     let mut interval = device.interval_seconds.max(1);
@@ -2212,12 +2460,28 @@ async fn device_login(
         let response = oauth::execute(http, flow, request, headers)
             .await
             .map_err(login_flow_error)?;
+        if json {
+            host::check_device_response(&response)?;
+        }
         match flow
             .read_poll(response, now_ms(), None)
             .map_err(login_flow_error)?
         {
-            PollOutcome::Pending => {}
-            PollOutcome::SlowDown => interval = interval.saturating_add(5),
+            PollOutcome::Pending => {
+                if json {
+                    host::emit(
+                        &serde_json::json!({"type":"pending", "provider":connection_vendor(flow.id())}),
+                    )?;
+                }
+            }
+            PollOutcome::SlowDown => {
+                interval = interval.saturating_add(5);
+                if json {
+                    host::emit(
+                        &serde_json::json!({"type":"pending", "provider":connection_vendor(flow.id()), "interval":interval}),
+                    )?;
+                }
+            }
             PollOutcome::Token(token) => return Ok(token),
             PollOutcome::GitHubToken(github) => {
                 let request = flow
@@ -2247,6 +2511,9 @@ async fn device_login(
                     .map_err(login_flow_error);
             }
         }
+    }
+    if json {
+        return Err(host::error("expired_login", "device authorization expired"));
     }
     Err(AuthError::MissingCredential {
         program: format!("ego built-in {} login", flow.id()),
@@ -2290,6 +2557,37 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, AuthError>>,
 {
+    browser_login_presented(flow, http, headers, output, manual_input, false, input).await
+}
+
+async fn browser_login_machine(
+    flow: BuiltInFlow,
+    http: &dyn ego_ai::http::Http,
+    headers: &LoginHeaders,
+    cancel: &CancelToken,
+) -> Result<OAuthToken, AuthError> {
+    browser_login_presented(flow, http, headers, &|_| {}, true, true, || async {
+        let input = host::stdin_text(cancel).await?;
+        secret_text(&input)
+            .map(str::to_owned)
+            .map_err(|_| host::error("invalid_input", "authorization input must be UTF-8"))
+    })
+    .await
+}
+
+async fn browser_login_presented<F, Fut>(
+    flow: BuiltInFlow,
+    http: &dyn ego_ai::http::Http,
+    headers: &LoginHeaders,
+    output: &dyn Fn(&str),
+    manual_input: bool,
+    json: bool,
+    input: F,
+) -> Result<OAuthToken, AuthError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String, AuthError>>,
+{
     let verifier = verifier();
     let state = uuid::Uuid::new_v4().simple().to_string();
     let (redirect, port, callback_path) = match flow {
@@ -2306,28 +2604,40 @@ where
         ),
         _ => unreachable!("only browser flows call this function"),
     };
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|source| AuthError::Io {
-            path: PathBuf::from(format!("127.0.0.1:{port}")),
-            source,
-        })?;
     let url = flow
         .authorization_url(redirect, &oauth::pkce_challenge(&verifier), &state)
         .map_err(login_flow_error)?;
-    output(&format!("Open this URL to authenticate:\n{url}"));
-    if manual_input {
-        output(
-            "Waiting for the loopback callback; paste the code or redirect URL if it cannot arrive:",
-        );
+    let code = if json {
+        host::emit(
+            &serde_json::json!({"type":"authorization_url", "provider":connection_vendor(flow.id()), "authorization_uri":url}),
+        )?;
+        // A pasted bare code has no state field; a supplied callback state is
+        // still checked, and the process-owned PKCE verifier binds exchange.
+        validated_authorization_code(&input().await?, &state, false)?
     } else {
-        output("Waiting for the loopback callback on this host; press Ctrl-C to cancel.");
-    }
-    // This provider's authorization URL has no state parameter. Its PKCE
-    // verifier still binds the code exchange; other providers require state.
-    let require_state = flow != BuiltInFlow::OpenRouter;
-    let code =
-        wait_for_browser_code(listener, callback_path, &state, require_state, input()).await?;
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|source| AuthError::Io {
+                path: PathBuf::from(format!("127.0.0.1:{port}")),
+                source,
+            })?;
+        output(&format!("Open this URL to authenticate:\n{url}"));
+        if manual_input {
+            output(
+                "Waiting for the loopback callback; paste the code or redirect URL if it cannot arrive:",
+            );
+        } else {
+            output("Waiting for the loopback callback on this host; press Ctrl-C to cancel.");
+        }
+        wait_for_browser_code(
+            listener,
+            callback_path,
+            &state,
+            flow != BuiltInFlow::OpenRouter,
+            input(),
+        )
+        .await?
+    };
     let request = flow
         .login_request(LoginGrant::AuthorizationCode {
             code: &code,
@@ -2454,6 +2764,7 @@ async fn minimax_login(
     http: &dyn ego_ai::http::Http,
     headers: &LoginHeaders,
     output: &dyn Fn(&str),
+    json: bool,
 ) -> Result<OAuthToken, AuthError> {
     let verifier = verifier();
     let state = uuid::Uuid::new_v4().simple().to_string();
@@ -2466,10 +2777,20 @@ async fn minimax_login(
     let code = flow
         .read_minimax_user_code(response, &state)
         .map_err(login_flow_error)?;
-    output(&format!(
-        "Open {} (code {})",
-        code.verification_link, code.user_code
-    ));
+    if json {
+        host::emit(&host::device_challenge(
+            connection_vendor(flow.id()),
+            &code.verification_link,
+            &code.user_code,
+            (now_ms() / 1000).saturating_add(code.expires_in),
+            code.interval_ms.max(2_000).div_ceil(1000),
+        ))?;
+    } else {
+        output(&format!(
+            "Open {} (code {})",
+            code.verification_link, code.user_code
+        ));
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in.max(1));
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(code.interval_ms.max(2_000))).await;
@@ -2482,11 +2803,20 @@ async fn minimax_login(
         let response = oauth::execute(http, flow, request, headers)
             .await
             .map_err(login_flow_error)?;
+        if json {
+            host::check_device_response(&response)?;
+        }
         match flow
             .read_poll(response, now_ms(), None)
             .map_err(login_flow_error)?
         {
-            PollOutcome::Pending | PollOutcome::SlowDown => {}
+            PollOutcome::Pending | PollOutcome::SlowDown => {
+                if json {
+                    host::emit(
+                        &serde_json::json!({"type":"pending", "provider":connection_vendor(flow.id())}),
+                    )?;
+                }
+            }
             PollOutcome::Token(token) => return Ok(token),
             other => {
                 return Err(AuthError::MissingCredential {
@@ -2506,6 +2836,9 @@ async fn minimax_login(
                 });
             }
         }
+    }
+    if json {
+        return Err(host::error("expired_login", "device authorization expired"));
     }
     Err(AuthError::MissingCredential {
         program: "ego built-in minimax-oauth login".to_string(),
@@ -2831,7 +3164,7 @@ async fn refresh_named_oauth(
     let Some(mut current) = store.read_unlocked()?.remove(&storage_id) else {
         return missing_entry();
     };
-    let _slot_lock = if mode.needs_refresh(&current) {
+    let mut slot_lock = if mode.needs_refresh(&current) {
         let lock = store
             .lock_refresh_slot(&storage_id, cancel, run_deadline)
             .await?;
@@ -2867,7 +3200,7 @@ async fn refresh_named_oauth(
     } else if binding != azure_binding.as_deref() {
         return Err(azure::changed_binding());
     }
-    if _slot_lock.is_none() || !mode.needs_refresh(&current) {
+    if slot_lock.is_none() || !mode.needs_refresh(&current) {
         return Ok(binding.map(str::to_owned));
     }
 
@@ -2878,6 +3211,12 @@ async fn refresh_named_oauth(
             .map(|config| config.headers.clone())
             .unwrap_or_default(),
     );
+    // External credential programs own their delivery/retry contract. Fence
+    // only built-in OAuth, whose HTTP delivery ego can classify.
+    let fenced = matches!(&source, CredentialSource::BuiltIn(_)) && oauth::built_in(id).is_some();
+    if fenced && let Some(file) = slot_lock.as_mut() {
+        host::begin_refresh(file, &current)?;
+    }
     let refreshed = match source {
         CredentialSource::Command(program) => {
             run_configured_command_scoped(
@@ -2933,10 +3272,29 @@ async fn refresh_named_oauth(
         }
         Ok(entry)
     });
+    // Only a known response that did not rotate the credential permits a
+    // retry with the old revision. Parsing/transport/cancellation uncertainty
+    // leaves the pre-dispatch fence in place, including across process death.
+    let retry_safe = match &refreshed {
+        Err(AuthError::ReloginRequired { .. }) => true,
+        Err(AuthError::Temporary {
+            cause: oauth::TokenRefusal::TransportUnsent(_),
+            ..
+        }) => true,
+        Err(AuthError::Temporary { status, .. }) => *status >= 100 && !(200..300).contains(status),
+        _ => false,
+    };
     ensure_store_may_mutate(cancel, run_deadline)?;
-    store
+    let result = store
         .commit_refresh(&storage_id, &current, refreshed, cancel, run_deadline)
-        .await?;
+        .await;
+    if fenced
+        && (result.is_ok() || retry_safe)
+        && let Some(file) = slot_lock.as_mut()
+    {
+        host::finish_refresh(file)?;
+    }
+    result?;
     Ok(binding)
 }
 
@@ -3005,6 +3363,15 @@ async fn refresh_built_in(
             connection: connection.to_owned(),
             cause: Some(cause),
         },
+        oauth::FlowError::Protocol {
+            provider,
+            status,
+            cause,
+        } => AuthError::Temporary {
+            provider,
+            status,
+            cause,
+        },
         error => flow_error(error),
     };
     let request = if flow == BuiltInFlow::GitHubCopilot {
@@ -3049,15 +3416,6 @@ fn oauth_login_enabled(
         .unwrap_or(id != "anthropic")
 }
 
-fn ensure_oauth_login_flow(id: &str) -> Result<(), AuthError> {
-    if id == "openrouter" {
-        return Err(AuthError::InvalidConfig(
-            "this login flow issues an API key, not OAuth; configure a key connection with key_env instead".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn ensure_login_enabled(
     id: &str,
     config: &HashMap<String, ego_core::config::AuthProviderLayer>,
@@ -3095,6 +3453,7 @@ pub(crate) async fn session_logout(
 ) -> Result<String, AuthError> {
     let words = arguments.split_whitespace().collect::<Vec<_>>();
     let args = |action, provider: Option<&str>, account| crate::cli::AuthArgs {
+        name: None,
         connection: None,
         account,
         renew: false,
@@ -3144,7 +3503,6 @@ fn known_and_discovered(
 ) -> String {
     let mut ids: Vec<String> = BuiltInFlow::all()
         .iter()
-        .filter(|flow| ensure_oauth_login_flow(flow.id()).is_ok())
         .map(|flow| flow.id().to_string())
         .collect();
     ids.extend(
@@ -3433,6 +3791,7 @@ mod tests {
             let cancel = CancelToken::new();
             let status = super::execute(
                 &crate::cli::AuthArgs {
+                    name: None,
                     account: None,
                     renew: false,
                     action: crate::cli::AuthAction::Status,
@@ -3450,6 +3809,7 @@ mod tests {
             assert!(!status.contains("existing-private-account"));
             let logout = super::execute(
                 &crate::cli::AuthArgs {
+                    name: None,
                     account: None,
                     renew: false,
                     action: crate::cli::AuthAction::Logout,
@@ -3643,52 +4003,67 @@ mod tests {
         assert!(!home.path().join("config.toml").exists());
     }
 
-    // Catches: a key-minting built-in starts network/browser effects before refusing unsupported persistence.
-    #[tokio::test]
-    async fn named_connections_key_minting_login_refuses_before_network() {
-        const CHILD: &str = "EGO_KEY_LOGIN_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "auth::tests::named_connections_key_minting_login_refuses_before_network",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("EGO_HOME", home.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let home = std::path::PathBuf::from(std::env::var_os("EGO_HOME").unwrap());
-        let result = super::login(
-            &AuthStore::new(&home),
-            &home,
+    // Key issuance must publish key metadata and preserve the selected identity.
+    // Wrong-kind renewal must leave the already published key untouched.
+    #[test]
+    fn named_connections_key_minting_login_preserves_key_kind_and_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(home.path());
+        let id = super::publish_login(
+            &store,
+            home.path(),
             "openrouter",
             None,
-            false,
-            &CancelToken::new(),
-            &super::OsCredentialCommand,
+            AuthEntry::ApiKey {
+                key: "issued-key-original".into(),
+            },
         )
-        .await;
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("issues an API key")
+        .unwrap();
+        let config = super::connection_layer_at(home.path()).unwrap();
+        assert_eq!(
+            config.connections[&id].access,
+            ego_core::config::ConnectionAccess::Key
         );
-        assert!(AuthStore::new(&home).read_observed().unwrap().is_empty());
+        assert_eq!(config.connections[&id].name, "openrouter");
+        let number = super::account_number(&config, "openrouter", &id);
+        assert_eq!(
+            super::publish_login(
+                &store,
+                home.path(),
+                "openrouter",
+                Some(&id),
+                AuthEntry::ApiKey {
+                    key: "issued-key-renewed".into()
+                }
+            )
+            .unwrap(),
+            id
+        );
         assert!(
-            super::known_and_discovered(&home, &Default::default())
-                .lines()
-                .any(|id| id == "openrouter")
+            super::publish_login(
+                &store,
+                home.path(),
+                "openrouter",
+                Some(&id),
+                AuthEntry::OAuth {
+                    access: "wrong-kind-token".into(),
+                    refresh: None,
+                    expires: None,
+                    scope_binding: None
+                }
+            )
+            .is_err()
+        );
+        let config = super::connection_layer_at(home.path()).unwrap();
+        assert_eq!(super::account_number(&config, "openrouter", &id), number);
+        let entry = store
+            .read()
+            .unwrap()
+            .remove(&super::connection_storage_key(&id))
+            .unwrap();
+        assert_eq!(
+            super::secret_text(&entry.into_active_secret().unwrap()).unwrap(),
+            "issued-key-renewed"
         );
     }
 
@@ -3880,6 +4255,7 @@ mod tests {
         .unwrap();
         assert!(source.secret("oauth:anthropic").is_err());
         let args = |action| crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             connection: Some("anthropic".into()),
@@ -3948,6 +4324,7 @@ mod tests {
         let key_slot = super::connection_storage_key("key");
         store.put(&key_slot, account_entry("orphan-oauth")).unwrap();
         let key_args = crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             connection: Some("key".into()),
@@ -4006,6 +4383,7 @@ mod tests {
                 )
                 .unwrap();
             let mut args = crate::cli::AuthArgs {
+                name: None,
                 account: None,
                 renew: false,
                 action: crate::cli::AuthAction::Status,
@@ -4022,6 +4400,7 @@ mod tests {
             );
             assert!(!status.contains("[anthropic]"));
             let bare = crate::cli::AuthArgs {
+                name: None,
                 account: None,
                 renew: false,
                 action: crate::cli::AuthAction::Status,
@@ -4039,6 +4418,7 @@ mod tests {
             let all = super::execute(&bare, &cancel).await.unwrap();
             assert!(all.contains("orphan [orphan]"));
             let orphan_logout = crate::cli::AuthArgs {
+                name: None,
                 account: None,
                 renew: false,
                 action: crate::cli::AuthAction::Logout,
@@ -4086,7 +4466,7 @@ mod tests {
         }
     }
 
-    // Catches: machine status collapses named/legacy identities, leaks human metadata, or guesses missing sources.
+    // Catches: machine status collapses identities, leaks secrets/source variables, or guesses missing credentials.
     #[tokio::test]
     async fn named_connections_status_json_preserves_settings_identity_and_presence() {
         const CHILD: &str = "EGO_AUTH_STATUS_CONTRACT_CHILD";
@@ -4162,6 +4542,7 @@ mod tests {
             std::collections::BTreeSet::from(["anthropic".to_owned()])
         );
         let mut args = crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             action: crate::cli::AuthAction::StatusJson,
@@ -4177,20 +4558,22 @@ mod tests {
         assert_eq!(
             selected,
             serde_json::json!({"v":1,"credentials":[
-                {"provider":"anthropic","connection":"anthropic","present":true,
-                 "account":2,"quota_reason":"credential_expired"}
+                {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"anthropic","present":true,
+                 "account":2,"quota_reason":"credential_expired","expires_at":0}
             ]})
         );
         args.connection = None;
         let raw = super::execute(&args, &cancel).await.unwrap();
-        for secret_metadata in [
+        let forbidden_metadata = [
             "synthetic-private",
-            "Hidden label",
             "CONTRACT_",
-            "expires",
+            "access_token",
+            "refresh_token",
+            "scope_binding",
             "key source",
             "legacy ",
-        ] {
+        ];
+        for secret_metadata in forbidden_metadata {
             assert!(
                 !raw.contains(secret_metadata),
                 "machine output must not contain secret or human metadata"
@@ -4198,15 +4581,15 @@ mod tests {
         }
         let actual: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let expected = serde_json::json!({"v":1,"credentials":[
-            {"provider":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired"},
-            {"provider":"openai","connection":"account_b","present":false,"account":1,"quota_reason":null},
-            {"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"},
-            {"provider":"openai","connection":"key_absent","present":false,"account":2,"quota_reason":"api_key"},
-            {"provider":"openai","connection":"key_blank","present":false,"account":3,"quota_reason":"api_key"},
-            {"provider":"openai","connection":"key_empty","present":false,"account":4,"quota_reason":"api_key"},
-            {"provider":"openai","connection":"key_present","present":true,"account":5,"quota_reason":"api_key"},
-            {"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"},
-            {"connection":"orphan","present":true,"account":null,"quota_reason":"no_quota_source"}
+            {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired","expires_at":0},
+            {"provider":"openai","name":"Hidden label","kind":"oauth","route":"openai-codex","connection":"account_b","present":false,"account":1,"quota_reason":null,"expires_at":null},
+            {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired","expires_at":0},
+            {"provider":"openai","name":"Hidden label","kind":"api_key","route":"openai","connection":"key_absent","present":false,"account":2,"quota_reason":"api_key","expires_at":0},
+            {"provider":"openai","name":"Hidden label","kind":"api_key","route":"openai","connection":"key_blank","present":false,"account":3,"quota_reason":"api_key","expires_at":null},
+            {"provider":"openai","name":"Hidden label","kind":"api_key","route":"openai","connection":"key_empty","present":false,"account":4,"quota_reason":"api_key","expires_at":null},
+            {"provider":"openai","name":"Hidden label","kind":"api_key","route":"openai","connection":"key_present","present":true,"account":5,"quota_reason":"api_key","expires_at":null},
+            {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired","expires_at":0},
+            {"connection":"orphan","name":null,"kind":"oauth","route":null,"present":true,"account":null,"quota_reason":"no_quota_source","expires_at":0}
         ]});
         assert_eq!(
             actual, expected,
@@ -4223,25 +4606,25 @@ mod tests {
                 None,
                 Some("anthropic"),
                 serde_json::json!([
-                    {"provider":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired"},
-                    {"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"},
-                    {"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"}
+                    {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"account_a","present":true,"account":1,"quota_reason":"credential_expired","expires_at":0},
+                    {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired","expires_at":0},
+                    {"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired","expires_at":0}
                 ]),
             ),
             (
                 Some("anthropic"),
                 None,
-                serde_json::json!([{"provider":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired"}]),
+                serde_json::json!([{"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":"anthropic","present":true,"account":2,"quota_reason":"credential_expired","expires_at":0}]),
             ),
             (
                 Some("account_b"),
                 None,
-                serde_json::json!([{"provider":"openai","connection":"account_b","present":false,"account":1,"quota_reason":null}]),
+                serde_json::json!([{"provider":"openai","name":"Hidden label","kind":"oauth","route":"openai-codex","connection":"account_b","present":false,"account":1,"quota_reason":null,"expires_at":null}]),
             ),
             (
                 Some(long_id.as_str()),
                 None,
-                serde_json::json!([{"provider":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired"}]),
+                serde_json::json!([{"provider":"anthropic","name":"Hidden label","kind":"oauth","route":"anthropic","connection":long_id,"present":true,"account":3,"quota_reason":"credential_expired","expires_at":0}]),
             ),
             (None, Some("account_b"), serde_json::json!([])),
             (None, Some("missing"), serde_json::json!([])),
@@ -4257,12 +4640,12 @@ mod tests {
         }
         args.connection = Some("orphan".into());
         args.provider = None;
-        assert!(
+        assert_eq!(
             super::execute(&args, &cancel)
                 .await
                 .unwrap_err()
-                .to_string()
-                .contains("unknown connection")
+                .to_string(),
+            "provider authentication command failed; see JSON stdout"
         );
         args.connection = Some("anthropic".into());
         args.provider = Some("openai-codex".into());
@@ -4326,20 +4709,59 @@ mod tests {
                 .unwrap();
         }
         args.action = crate::cli::AuthAction::StatusJson;
-        for (id, provider, account, reason) in [
-            ("codex_valid", "openai-codex", 1, None),
-            ("xai_valid", "xai", 1, Some("no_quota_source")),
-            ("key_saved", "openai", 6, Some("api_key")),
-            ("scoped", "anthropic", 4, Some("no_quota_source")),
+        for (id, provider, account, kind, route, reason, expires_at) in [
+            (
+                "codex_valid",
+                "openai-codex",
+                1,
+                "oauth",
+                "openai-codex",
+                None,
+                Some(18_446_744_073_709_551_u64),
+            ),
+            (
+                "xai_valid",
+                "xai",
+                1,
+                "oauth",
+                "xai-oauth",
+                Some("no_quota_source"),
+                Some(0),
+            ),
+            (
+                "key_saved",
+                "openai",
+                6,
+                "api_key",
+                "openai",
+                Some("api_key"),
+                None,
+            ),
+            (
+                "scoped",
+                "anthropic",
+                4,
+                "oauth",
+                "anthropic",
+                Some("no_quota_source"),
+                Some(0),
+            ),
         ] {
             args.connection = Some(id.into());
-            let output: serde_json::Value =
-                serde_json::from_str(&super::execute(&args, &cancel).await.unwrap()).unwrap();
+            let raw = super::execute(&args, &cancel).await.unwrap();
+            for secret_metadata in forbidden_metadata {
+                assert!(
+                    !raw.contains(secret_metadata),
+                    "machine output must not contain secret or human metadata"
+                );
+            }
+            let output: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(
                 output,
                 serde_json::json!({"v":1,"credentials":[
                     {"provider":provider,"connection":id,"present":true,
-                     "account":account,"quota_reason":reason}
+                     "name":"Fixture","kind":kind,"route":route,
+                     "account":account,"quota_reason":reason,"expires_at":expires_at}
                 ]})
             );
         }
@@ -4434,7 +4856,10 @@ credential_command = {}
             &home,
             AZURE_OPENAI,
             Some("azure"),
-            false,
+            super::LoginPresentation {
+                device: false,
+                json: false,
+            },
             &cancel,
             &Helper,
         )
@@ -4897,6 +5322,7 @@ credential_command = {}
         let enabled = std::env::var("EGO_LOGIN_EXPECT_ENABLED").unwrap() == "true";
         let cancel = ego_core::turn::CancelToken::new();
         let args = |selected: Option<&str>, action| crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             action,
@@ -5015,6 +5441,7 @@ credential_command = {}
         let provider = std::env::var(CHILD).unwrap();
         let cancel = ego_core::turn::CancelToken::new();
         let args = crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             action: crate::cli::AuthAction::Login,
@@ -5536,7 +5963,10 @@ credential_command = {}
         let login = built_in_login(
             "openai-codex",
             false,
-            true,
+            super::LoginPresentation {
+                device: true,
+                json: false,
+            },
             &Refusal(401),
             &headers,
             &cancel,

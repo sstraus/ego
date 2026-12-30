@@ -50,7 +50,10 @@ pub(super) fn fit(
     for message in history {
         for block in &message.content {
             let (text, tool_output) = match block {
-                ContentBlock::Text { text } => (text.clone(), false),
+                ContentBlock::Text { text }
+                | ContentBlock::ProviderContent {
+                    text: Some(text), ..
+                } => (text.clone(), false),
                 ContentBlock::ToolUse { name, args, .. } => {
                     (format!("Tool call {name}: {args}"), false)
                 }

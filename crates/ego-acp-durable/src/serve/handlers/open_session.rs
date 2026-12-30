@@ -213,8 +213,14 @@ where
         } = input;
         let target = self.resolve_open_root(&cwd, &additional_directories)?;
         let held = bind_successor && super::session::holds_session(&self.sessions, &wire);
-        if bind_successor && let Some(mcp) = self.sessions.close(&wire) {
-            mcp.close().await;
+        if bind_successor {
+            let mcp = match replay {
+                Replay::Resume | Replay::Conversation => None,
+                _ => self.sessions.close(&wire),
+            };
+            if let Some(mcp) = mcp {
+                mcp.close().await;
+            }
         }
         let attachment = match replay {
             Replay::Load => lifecycle.load(id, target.root.as_path()).await,

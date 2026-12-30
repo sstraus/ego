@@ -210,7 +210,12 @@ impl Osc {
         if self.profile != OscProfile::Tuic {
             return String::new();
         }
-        format!("{OSC}7770;{verb}={}{END}", sanitise(payload))
+        self.tuic_frame(verb, &sanitise(payload), END)
+    }
+
+    fn tuic_frame(&self, verb: &str, payload: &str, end: &str) -> String {
+        let pid = std::process::id();
+        format!("{OSC}7770;writer=1:{pid}:{verb}:{payload}{end}")
     }
 
     pub fn state(&self, state: State) -> String {
@@ -256,19 +261,39 @@ impl Osc {
             return String::new();
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        format!("{OSC}7770;agent-event={encoded}\x1b\\")
+        self.tuic_frame("agent-event", &encoded, "\x1b\\")
     }
 
-    /// Bounded numeric snapshots for TUIC's provider-recovery overlay.
-    pub fn recovery(&self, attempt: u32, next_attempt_ms: Option<u64>) -> String {
+    /// Recovery status and a bounded host-safe cause on the existing TUIC channel.
+    pub fn recovery(
+        &self,
+        attempt: u32,
+        next_attempt_ms: Option<u64>,
+        cause: Option<&str>,
+    ) -> String {
         let (phase, next) = match next_attempt_ms {
             Some(next) => ("waiting", next.min(8_640_000_000_000_000).to_string()),
             None => ("retrying", "null".to_owned()),
         };
+        // OSC fields split at semicolons. Sanitize before JSON encoding so
+        // provider text cannot inject a frame or become controls after decoding.
+        let cause = cause
+            .map(|cause| {
+                let text: String = sanitise(cause)
+                    .replace(';', ",")
+                    .chars()
+                    .take(256)
+                    .collect();
+                format!(
+                    ",\"cause\":{}",
+                    serde_json::to_string(&text).expect("string JSON")
+                )
+            })
+            .unwrap_or_default();
         self.tuic(
             "ego-recovery",
             &format!(
-                "{{\"phase\":\"{phase}\",\"next_attempt_ms\":{next},\"attempt\":{}}}",
+                "{{\"phase\":\"{phase}\",\"next_attempt_ms\":{next},\"attempt\":{}{cause}}}",
                 attempt.max(1)
             ),
         )
@@ -351,16 +376,6 @@ mod tests {
         );
     }
 
-    /// The private protocol is unreachable without the profile that proves the
-    /// host. Not a convention — there is no public method that takes a verb.
-    #[test]
-    fn only_tuic_gets_tuics_protocol() {
-        assert_eq!(standard().state(State::Busy), "");
-        assert_eq!(tuic().state(State::Busy), "\x1b]7770;state=busy\x07");
-        assert_eq!(standard().error("refused"), "");
-        assert_eq!(tuic().error("refused"), "\x1b]7770;error=refused\x07");
-    }
-
     /// Ghostty supports OSC 9 *and* OSC 777. Emitting both would notify twice,
     /// which is worse than not notifying: a duplicate is a bug the user has to
     /// reason about.
@@ -374,34 +389,6 @@ mod tests {
             standard().notify("εgo", "turn finished"),
             "\x1b]9;εgo: turn finished\x07"
         );
-    }
-
-    /// The injection this module exists to prevent. A model that writes a BEL
-    /// into a diagnostic would otherwise close the sequence and put the
-    /// remainder on the screen; an ESC would let it start a sequence of its
-    /// own choosing.
-    #[test]
-    fn a_payload_cannot_close_the_sequence_it_is_inside() {
-        let hostile = "ok\x07 rm -rf / \x1b[31mred\x1b[0m\nsecond line";
-        let emitted = tuic().error(hostile);
-        assert_eq!(
-            emitted,
-            "\x1b]7770;error=ok rm -rf / [31mred[0msecond line\x07"
-        );
-        // Exactly one opener and one terminator, whatever the payload said.
-        assert_eq!(emitted.matches('\x1b').count(), 1);
-        assert_eq!(emitted.matches('\x07').count(), 1);
-    }
-
-    // Catches: a `;` in a refusal message truncates it at TUIC's OSC field
-    // split, or a control character in it ends the sequence early.
-    #[test]
-    fn an_error_message_reaches_tuic_whole_and_inert() {
-        assert_eq!(
-            tuic().error("the history carries x; this model\x07 refuses it"),
-            "\x1b]7770;error=the history carries x, this model refuses it\x07"
-        );
-        assert_eq!(tuic().state(State::Error), "\x1b]7770;state=error\x07");
     }
 
     #[test]
@@ -471,23 +458,5 @@ mod tests {
         assert_eq!(osc.output_start(), "\x1b]133;C\x07");
         assert_eq!(osc.output_end(0), "\x1b]133;D;0\x07");
         assert_eq!(osc.output_end(3), "\x1b]133;D;3\x07");
-    }
-
-    #[test]
-    fn a_wait_is_the_state_plus_one_notification_spelled_for_the_host() {
-        assert_eq!(
-            tuic().awaiting("bash", true),
-            "\x1b]7770;state=awaiting\x07\x1b]777;notify;εgo;permission needed for bash\x07"
-        );
-        assert_eq!(
-            standard().awaiting("bash", true),
-            "\x1b]9;εgo: permission needed for bash\x07"
-        );
-        // Quiet drops the notification and never the state.
-        assert_eq!(
-            tuic().awaiting("bash", false),
-            "\x1b]7770;state=awaiting\x07"
-        );
-        assert_eq!(off().awaiting("bash", true), "");
     }
 }

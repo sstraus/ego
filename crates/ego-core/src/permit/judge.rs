@@ -425,7 +425,9 @@ impl JudgeDecoder {
                 }
             }
             AiEvent::ProviderContent { .. }
+            | AiEvent::ProviderMessage { .. }
             | AiEvent::Citation { .. }
+            | AiEvent::TextBlockEnd
             | AiEvent::ReasoningDelta { .. }
             | AiEvent::ReasoningState(_)
             | AiEvent::Usage(_)
@@ -436,8 +438,10 @@ impl JudgeDecoder {
             | AiEvent::FilterState(_)
             // The generation owner publishes local diagnostics separately;
             // they are never judge response text or decision evidence.
+            | AiEvent::ReasoningDropped { .. }
             | AiEvent::FilterNotice { .. }
             | AiEvent::CacheTransportObserved(_)
+                | AiEvent::ExchangeFailed(_)
                 | AiEvent::DeliveryObserved(_) => {}
         }
     }

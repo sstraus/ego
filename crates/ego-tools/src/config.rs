@@ -265,7 +265,8 @@ where
             providers.sort();
             for provider in providers {
                 keys.push(ManagedConfigKey::AuthHeaders(provider.clone()));
-                keys.push(ManagedConfigKey::AuthCredentialCommand(provider));
+                keys.push(ManagedConfigKey::AuthCredentialCommand(provider.clone()));
+                keys.push(ManagedConfigKey::AuthOAuthLoginEnabled(provider));
             }
         }
         let values = keys
@@ -664,6 +665,22 @@ fn apply(
             )?;
             Ok(true)
         }
+        UserConfigMutation::RenameConnection { id, expected, name } => {
+            if parsed.connections.get(&id) != Some(&expected) {
+                return Err(UserConfigError::new(
+                    "saved account changed; check auth status and retry",
+                ));
+            }
+            if expected.name == name {
+                return Ok(false);
+            }
+            set_table_path(
+                document.as_table_mut(),
+                &["connections", &id, "name"],
+                value(name),
+            )?;
+            Ok(true)
+        }
         UserConfigMutation::RemoveConnection { id, expected } => {
             if parsed.connections.get(&id) != Some(&expected) {
                 return Err(UserConfigError::new(
@@ -802,10 +819,14 @@ fn apply(
             }
             let root = document.as_table_mut();
             replace_string(root.entry("model").or_insert(Item::None), &model)?;
-            replace_string(
-                root.entry("thinking").or_insert(Item::None),
-                thinking.as_str(),
-            )?;
+            if thinking == ego_core::generator::types::ThinkingLevel::ProviderDefault {
+                root.remove("thinking");
+            } else {
+                replace_string(
+                    root.entry("thinking").or_insert(Item::None),
+                    thinking.as_str(),
+                )?;
+            }
             Ok(true)
         }
         UserConfigMutation::Statusline { template } => {
@@ -1228,6 +1249,9 @@ fn managed_path(key: &ManagedConfigKey) -> Vec<&str> {
         ManagedConfigKey::AuthHeaders(provider) => vec!["auth", provider.as_str(), "headers"],
         ManagedConfigKey::AuthCredentialCommand(provider) => {
             vec!["auth", provider.as_str(), "credential_command"]
+        }
+        ManagedConfigKey::AuthOAuthLoginEnabled(provider) => {
+            vec!["auth", provider.as_str(), "oauth_login_enabled"]
         }
         ManagedConfigKey::Roots => vec!["roots"],
         ManagedConfigKey::Network => vec!["network"],

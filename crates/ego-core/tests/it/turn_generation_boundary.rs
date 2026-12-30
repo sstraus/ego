@@ -307,6 +307,7 @@ fn image_profile(
     use ego_core::generator::capabilities::{ImageInputSupport, ImageLimits};
     use ego_core::generator::types::ImageMediaType;
     let mut p = profile(slug, false, script, trace, Some(1_024));
+    p.capabilities.transport = ego_core::generator::capabilities::Transport::WebSocket;
     p.capabilities.image_input = if vision {
         ImageInputSupport::Supported(
             ImageLimits::new(
@@ -3148,29 +3149,29 @@ fn retry_and_fallback_are_ordered_per_candidate_and_delivery_safe() {
         ["primary-model", "fallback-model"]
     );
 
-    // A possibly-sent transient failure that already showed output
-    // is terminal for automatic delivery, even though its error class
-    // would otherwise retry (Boss decision 2026-10-05 retries only
-    // the possibly-sent attempts that showed nothing).
+    // A possibly-sent partial response continues from its settled history once.
+    // Exhausting that allowance must not replay it on a fallback.
     let trace = GenerationTrace::default();
     let source = Arc::new(
-        ScriptedGenerationSource::new([Ok(profile(
-            primary,
-            false,
-            vec![
-                AiEvent::TextDelta {
-                    text: "partial".to_owned(),
-                },
-                AiEvent::Error {
-                    message: "connection lost after write".to_owned(),
-                    kind: ErrorKind::Transient,
-                },
-                AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
-                AiEvent::Stop(StopReason::Error),
-            ],
-            &trace,
-            Some(1_024),
-        ))])
+        ScriptedGenerationSource::new((0..2).map(|_| {
+            Ok(profile(
+                primary,
+                false,
+                vec![
+                    AiEvent::TextDelta {
+                        text: "partial".to_owned(),
+                    },
+                    AiEvent::Error {
+                        message: "connection lost after write".to_owned(),
+                        kind: ErrorKind::Transient,
+                    },
+                    AiEvent::DeliveryObserved(DeliveryCertainty::PossiblySent),
+                    AiEvent::Stop(StopReason::Error),
+                ],
+                &trace,
+                Some(1_024),
+            ))
+        }))
         .with_trace(trace.clone()),
     );
     let fx = Fixture::new(vec![]);
@@ -3189,11 +3190,49 @@ fn retry_and_fallback_are_ordered_per_candidate_and_delivery_safe() {
         },
     );
     assert!(!ok);
-    assert_eq!(trace.requests.lock().unwrap().len(), 1);
+    assert_eq!(trace.requests.lock().unwrap().len(), 2);
+    let requests = trace.requests.lock().unwrap();
+    assert_continued_history(&requests[0], &requests[1]);
     assert_eq!(
         trace.steps.lock().unwrap().as_slice(),
-        ["resolve:Main", "generate:primary-model"]
+        [
+            "resolve:Main",
+            "generate:primary-model",
+            "resolve:Main",
+            "generate:primary-model"
+        ]
     );
+}
+
+fn assert_continued_history(first: &GenRequest, continued: &GenRequest) {
+    let prefix = first.messages.messages();
+    let messages = continued.messages.messages();
+    assert_eq!(&messages[..prefix.len()], prefix);
+    assert!(
+        messages.len() > prefix.len(),
+        "partial output must not replay the old request"
+    );
+    let suffix = serde_json::to_string(&messages[prefix.len()..]).unwrap();
+    assert_eq!(
+        suffix
+            .matches("Runtime notice: The preceding provider response was interrupted.")
+            .count(),
+        1
+    );
+    assert!(suffix.contains(
+        "Provider-hosted work may have run; verify uncertain outcomes before repeating actions."
+    ));
+    assert_eq!(first.tools, continued.tools);
+    match (&first.cache, &continued.cache) {
+        (Some(first), Some(continued)) => {
+            assert_eq!(first.session_id, continued.session_id);
+            assert_eq!(first.lineage_root, continued.lineage_root);
+            assert_eq!(first.retention, continued.retention);
+            assert_eq!(first.verifier, continued.verifier);
+        }
+        (None, None) => {}
+        _ => panic!("continuation must retain cache admission"),
+    }
 }
 
 /// The wait a retried attempt asked for, and optionally a host that
@@ -3373,11 +3412,7 @@ fn recorded_710_narration_failure_retries_without_resending_partial_text() {
     );
     let requests = trace.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[0].messages, requests[1].messages,
-        "partial narration and opaque state must not be resent"
-    );
-    assert_eq!(requests[0].cache, requests[1].cache);
+    assert_continued_history(&requests[0], &requests[1]);
     assert_eq!(pause.delays.lock().unwrap().len(), 1);
     let events = fx.store.events();
     assert!(events.iter().any(|event| matches!(&event.kind,
@@ -3388,6 +3423,82 @@ fn recorded_710_narration_failure_retries_without_resending_partial_text() {
             .filter(|event| matches!(event.kind, EventKind::AttemptSettled { .. }))
             .count(),
         2
+    );
+}
+
+// Catches: the interrupted marker writes the whole response into its last text
+// block, so the next provider request repeats every block closed before it.
+#[test]
+fn interrupted_second_text_block_does_not_repeat_the_first_in_replay() {
+    let trace = GenerationTrace::default();
+    let source = Arc::new(
+        ScriptedGenerationSource::new([
+            Ok(profile(
+                "ollama/primary-model",
+                false,
+                vec![
+                    AiEvent::TextDelta {
+                        text: "First block.".into(),
+                    },
+                    AiEvent::TextBlockEnd,
+                    AiEvent::TextDelta {
+                        text: "Second bl".into(),
+                    },
+                    AiEvent::Error {
+                        message: "body dropped".into(),
+                        kind: ErrorKind::Transient,
+                    },
+                    AiEvent::Stop(StopReason::Error),
+                ],
+                &trace,
+                Some(1_024),
+            )),
+            Ok(profile(
+                "ollama/primary-model",
+                false,
+                vec![
+                    AiEvent::TextDelta {
+                        text: "Recovered.".into(),
+                    },
+                    AiEvent::Stop(StopReason::Stop),
+                ],
+                &trace,
+                Some(1_024),
+            )),
+        ])
+        .with_trace(trace.clone()),
+    );
+    let fx = Fixture::new(vec![]);
+    let (_ingress, mut control) = ego_core::turn::interactive_control();
+    let outcome = run_retrying_controlled(
+        &fx,
+        source,
+        6,
+        Arc::new(RecordedPause::default()),
+        CancelToken::new(),
+        Some(&mut control),
+        None,
+    );
+    assert_eq!(outcome.exit_reason, ExitReason::Completed);
+    let resumed = SessionState::replay(fx.store.events());
+    let (conversation, _) = conversation_from(&resumed).expect("a resumed history rebuilds");
+    let replayed: Vec<&str> = conversation
+        .messages()
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replayed,
+        ["First block.", "Second bl\n\n[interrupted]", "Recovered."]
+    );
+    assert_eq!(
+        ego_core::state::last_assistant_response(&resumed, resumed.items.values()),
+        "Recovered."
     );
 }
 
@@ -3477,13 +3588,13 @@ fn idle_after_visible_narration_is_reported_without_replay() {
 #[test]
 fn narration_retry_preserves_seat_allowance_and_output_safety() {
     let horizon = Some(ego_core::turn::PROVIDER_RECOVERY_HORIZON);
-    for (name, interactive, retry, recovery, cancel_wait, opaque, extra, expected) in [
-        ("finite cap", true, 6, None, false, true, None, 2),
-        ("text only", true, 6, None, false, false, None, 2),
-        ("horizon cap", true, 6, horizon, false, true, None, 2),
-        ("zero", true, 0, None, false, true, None, 1),
-        ("headless", false, 6, None, false, true, None, 1),
-        ("cancel wait", true, 6, None, true, true, None, 1),
+    for (name, interactive, retry, recovery, cancel_wait, opaque, extra, expected, expected_markers) in [
+        ("finite cap", true, 6, None, false, true, None, 2, 2),
+        ("text only", true, 6, None, false, false, None, 2, 2),
+        ("horizon cap", true, 6, horizon, false, true, None, 2, 2),
+        ("zero", true, 0, None, false, true, None, 1, 1),
+        ("headless", false, 6, None, false, true, None, 2, 2),
+        ("cancel wait", true, 6, None, true, true, None, 1, 0),
         (
             "visible reasoning",
             true,
@@ -3494,7 +3605,8 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
             Some(AiEvent::ReasoningDelta {
                 text: "thinking".into(),
             }),
-            1,
+            2,
+            2,
         ),
         (
             "unrun tool mixed with text",
@@ -3508,6 +3620,21 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
                 name: "write".into(),
                 args: "{}".into(),
             }),
+            2,
+            1,
+        ),
+        (
+            "started provider search",
+            true,
+            6,
+            None,
+            false,
+            true,
+            Some(AiEvent::WebSearch {
+                call_id: "ws_started".into(),
+                query: "web search".into(),
+            }),
+            2,
             2,
         ),
         (
@@ -3525,7 +3652,8 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
                 },
                 visible: false,
             }),
-            1,
+            2,
+            2,
         ),
         (
             "visible provider effects",
@@ -3542,7 +3670,25 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
                 },
                 visible: true,
             }),
-            1,
+            2,
+            2,
+        ),
+        (
+            "text message with its phase",
+            true,
+            6,
+            None,
+            false,
+            true,
+            Some(AiEvent::ProviderMessage {
+                state: ReasoningState {
+                    connection: None,
+                    blob: r#"{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"All four pages"}]}"#.into(),
+                    dialect: "openai-codex-responses".into(),
+                },
+            }),
+            2,
+            2,
         ),
     ] {
         let trace = GenerationTrace::default();
@@ -3589,9 +3735,8 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
         let requests = trace.requests.lock().unwrap();
         assert_eq!(requests.len(), expected, "{name}");
         if mixed {
-            assert_eq!(requests[0].messages, requests[1].messages);
-            assert_eq!(requests[0].cache, requests[1].cache);
-        }
+            assert_continued_history(&requests[0], &requests[1]);
+                }
         assert_eq!(
             pause.delays.lock().unwrap().len(),
             usize::from(expected == 2 || cancel_wait),
@@ -3635,8 +3780,8 @@ fn narration_retry_preserves_seat_allowance_and_output_safety() {
             .count();
         assert_eq!(
             markers,
-            usize::from(expected == 2),
-            "{name}: only retried narration gets a marker"
+            expected_markers,
+            "{name}: interrupted narration markers preserve the output boundary"
         );
         assert!(
             events
@@ -3837,10 +3982,10 @@ fn unrun_retry_respects_one_retry_zero_allowance_and_cancellation() {
                 }
             );
             if !cancel_wait {
-                assert!(
-                    outcome.provider_failure.unwrap().effect_known,
-                    "no output or tool effect is uncertain"
-                );
+                assert!(matches!(
+                    RunTermination::after_outcome(&outcome),
+                    Some(RunTermination::Provider { .. })
+                ));
             }
             let events = fx.store.events();
             let started = events
@@ -4226,7 +4371,6 @@ fn a_transient_failure_that_showed_nothing_retries_six_times_with_backoff_then_s
         outcome.provider_failure,
         Some(ego_core::turn::ProviderFailure {
             cause: OVERLOADED.to_owned(),
-            effect_known: true,
         })
     );
     assert_eq!(
@@ -4402,17 +4546,11 @@ fn outage_415_recovery_preserves_cancel_and_output_safety() {
         );
         assert!(!outcome.ok);
         assert_eq!(trace.requests.lock().unwrap().len(), 1);
-        if output {
-            assert!(
-                pause.delays.lock().unwrap().is_empty(),
-                "observed output suppresses recovery"
-            );
-        } else {
-            assert_eq!(
-                outcome.exit_reason,
-                ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
-            );
-        }
+        assert_eq!(pause.delays.lock().unwrap().len(), 1);
+        assert_eq!(
+            outcome.exit_reason,
+            ExitReason::Cancelled(ego_core::event::domain::CancelCause::Host)
+        );
     }
 }
 
@@ -4697,19 +4835,17 @@ fn an_attempt_that_showed_output_before_failing_is_not_retried() {
         script.push(AiEvent::Stop(StopReason::Error));
         script
     };
-    for (head, reported, effect_known) in [
+    for (head, reported) in [
         (
             AiEvent::TextDelta {
                 text: "half an answer".to_owned(),
             },
-            false,
             false,
         ),
         (
             AiEvent::ReasoningDelta {
                 text: "thinking".to_owned(),
             },
-            false,
             false,
         ),
         (
@@ -4721,7 +4857,6 @@ fn an_attempt_that_showed_output_before_failing_is_not_retried() {
                 },
                 visible: false,
             },
-            false,
             false,
         ),
     ] {
@@ -4741,25 +4876,22 @@ fn an_attempt_that_showed_output_before_failing_is_not_retried() {
         let fx = Fixture::new(vec![]);
         let pause = Arc::new(RecordedPause::default());
         let outcome = run_retrying(&fx, source, 6, pause.clone(), CancelToken::new());
-        assert_eq!(trace.requests.lock().unwrap().len(), 1, "{head:?}");
-        assert!(pause.delays.lock().unwrap().is_empty(), "{head:?}");
-        assert!(retries(&fx).is_empty(), "{head:?}");
+        assert_eq!(trace.requests.lock().unwrap().len(), 2, "{head:?}");
+        assert_eq!(pause.delays.lock().unwrap().len(), 1, "{head:?}");
+        assert_eq!(retries(&fx).len(), 1, "{head:?}");
+        let requests = trace.requests.lock().unwrap();
+        assert_continued_history(&requests[0], &requests[1]);
         assert_eq!(outcome.exit_reason, ExitReason::Provider, "{head:?}");
         let failure = outcome
             .provider_failure
             .clone()
             .expect("a provider failure");
         assert_eq!(
-            failure.effect_known, effect_known,
-            "only a lost exchange after output is uncertain: {head:?}"
-        );
-        assert_eq!(
-            matches!(
-                RunTermination::after_outcome(&outcome),
-                Some(RunTermination::ProviderUncertain { .. })
-            ),
-            !effect_known,
-            "{head:?}"
+            RunTermination::after_outcome(&outcome),
+            Some(RunTermination::Provider {
+                message: failure.cause
+            }),
+            "lost output is not an open Ego tool effect: {head:?}"
         );
     }
 }

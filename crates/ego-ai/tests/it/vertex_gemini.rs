@@ -28,6 +28,7 @@ fn instance(base: &str) -> ProviderInstance {
                     max_output_tokens: Some(65_536),
                     max_tools: Some(8),
                     supports_parallel_tool_calls: false,
+                    supports_thinking_block_binding: false,
                     reasoning_carryover: ReasoningCarryover::SameProviderOnly,
                     reasoning_efforts: ReasoningEffortSupport::Only(
                         [

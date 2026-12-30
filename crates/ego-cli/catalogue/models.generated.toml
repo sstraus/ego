@@ -7,7 +7,10 @@
 # read = 2026-11-19
 # overlay revision = 684c6c62f511b68b4af3f65ce3f0d37503f84a64
 # overlay read = 2026-12-12
-# overlay = every row's display name and the rows listed in the snapshot's overlay.rows
+# overlay rows = openai/gpt-6.3-astra
+# overlay revision = aaad62a0bb0c8ad8452d0ba36241ab5a24df2ff9
+# overlay read = 2026-12-23
+# overlay rows = anthropic/claude-opus-5-6, anthropic/claude-sonnet-5-6
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-1
 [model."anthropic/claude-fable-5-1"]
@@ -19,6 +22,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "anthropic-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -30,7 +34,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -44,6 +48,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "anthropic-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -55,7 +60,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -69,6 +74,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "anthropic-messages"
 reasoning_efforts = { only = ["off", "low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
@@ -79,7 +85,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -93,6 +99,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "anthropic-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "medium"
@@ -104,7 +111,33 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
+max_width = 8000
+max_height = 8000
+
+# models.dev aaad62a0 read 2026-12-23 (row added after the pinned revision): anthropic/claude-opus-5-6
+[model."anthropic/claude-opus-5-6"]
+display_name = "Claude Opus 5.6"
+
+[model."anthropic/claude-opus-5-6".capabilities]
+schema_version = 6
+max_context_tokens = 1000000
+max_output_tokens = 128000
+supports_parallel_tool_calls = true
+reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
+reasoning_state_dialect = "anthropic-messages"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+default_reasoning_effort = "medium"
+cancel = "cooperative"
+cache = "long"
+transport = "sse"
+
+[model."anthropic/claude-opus-5-6".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["jpeg", "png", "gif", "webp"]
+max_images = 100
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -118,6 +151,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "anthropic-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -129,7 +163,33 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
+max_width = 8000
+max_height = 8000
+
+# models.dev aaad62a0 read 2026-12-23 (row added after the pinned revision): anthropic/claude-sonnet-5-6
+[model."anthropic/claude-sonnet-5-6"]
+display_name = "Claude Sonnet 5.6"
+
+[model."anthropic/claude-sonnet-5-6".capabilities]
+schema_version = 6
+max_context_tokens = 1000000
+max_output_tokens = 128000
+supports_parallel_tool_calls = true
+reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
+reasoning_state_dialect = "anthropic-messages"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+default_reasoning_effort = "medium"
+cancel = "cooperative"
+cache = "long"
+transport = "sse"
+
+[model."anthropic/claude-sonnet-5-6".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["jpeg", "png", "gif", "webp"]
+max_images = 100
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -154,7 +214,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -179,7 +239,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -203,7 +263,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -228,7 +288,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -253,7 +313,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -307,6 +367,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
+[model."gemini/gemini-3.1-pro-preview".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
+
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-3.5-flash-lite
 [model."gemini/gemini-3.5-flash-lite"]
 display_name = "Gemini 3.5 Flash Lite"
@@ -322,6 +386,10 @@ reasoning_efforts = { only = ["minimal", "low", "medium", "high"] }
 cancel = "cooperative"
 cache = "short"
 transport = "sse"
+
+[model."gemini/gemini-3.5-flash-lite".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-3.8-flash
 [model."gemini/gemini-3.8-flash"]
@@ -340,6 +408,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
+[model."gemini/gemini-3.8-flash".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
+
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-argon
 [model."gemini/gemini-4-argon"]
 display_name = "Gemini 4 Argon"
@@ -355,6 +427,10 @@ reasoning_efforts = { only = ["low", "medium", "high"] }
 cancel = "cooperative"
 cache = "short"
 transport = "sse"
+
+[model."gemini/gemini-4-argon".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-carbon
 [model."gemini/gemini-4-carbon"]
@@ -372,6 +448,10 @@ cancel = "cooperative"
 cache = "short"
 transport = "sse"
 
+[model."gemini/gemini-4-carbon".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
+
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: google/gemini-4-hydrogen
 [model."gemini/gemini-4-hydrogen"]
 display_name = "Gemini 4 Hydrogen"
@@ -387,6 +467,10 @@ reasoning_efforts = { only = ["low", "medium", "high", "xhigh"] }
 cancel = "cooperative"
 cache = "short"
 transport = "sse"
+
+[model."gemini/gemini-4-hydrogen".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["png", "jpeg", "webp"]
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: github-copilot/claude-fable-5.1
 [model."github-copilot/claude-fable-5.1"]
@@ -924,6 +1008,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-luna
 [model."openai-codex/gpt-6-luna"]
@@ -945,6 +1030,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6-sol
 [model."openai-codex/gpt-6-sol"]
@@ -967,6 +1053,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-sol
 [model."openai-codex/gpt-6.1-sol"]
@@ -989,6 +1076,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.1-terra
 [model."openai-codex/gpt-6.1-terra"]
@@ -1011,6 +1099,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-astra
 [model."openai-codex/gpt-6.2-astra"]
@@ -1032,6 +1121,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: openai/gpt-6.2-sol
 [model."openai-codex/gpt-6.2-sol"]
@@ -1053,6 +1143,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev 684c6c62 read 2026-12-12 (row added after the pinned revision): openai/gpt-6.3-astra
 [model."openai-codex/gpt-6.3-astra"]
@@ -1074,6 +1165,7 @@ transport = "web_socket"
 kind = "supported"
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+max_bytes_per_image = 6171040
 
 # models.dev cca43975 read 2026-11-19, name from models.dev 684c6c62 read 2026-12-12: anthropic/claude-fable-5-1
 [model."vertex/claude-fable-5-1"]
@@ -1085,6 +1177,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "vertex-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -1096,7 +1189,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -1110,6 +1203,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "vertex-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -1121,7 +1215,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -1135,6 +1229,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "vertex-messages"
 reasoning_efforts = { only = ["off", "low", "medium", "high", "xhigh", "max"] }
 cancel = "cooperative"
@@ -1145,7 +1240,7 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -1159,6 +1254,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "vertex-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "medium"
@@ -1170,7 +1266,33 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
+max_width = 8000
+max_height = 8000
+
+# models.dev aaad62a0 read 2026-12-23 (row added after the pinned revision): anthropic/claude-opus-5-6
+[model."vertex/claude-opus-5-6"]
+display_name = "Claude Opus 5.6"
+
+[model."vertex/claude-opus-5-6".capabilities]
+schema_version = 6
+max_context_tokens = 1000000
+max_output_tokens = 128000
+supports_parallel_tool_calls = true
+reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
+reasoning_state_dialect = "vertex-messages"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+default_reasoning_effort = "medium"
+cancel = "cooperative"
+cache = "long"
+transport = "sse"
+
+[model."vertex/claude-opus-5-6".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["jpeg", "png", "gif", "webp"]
+max_images = 100
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -1184,6 +1306,7 @@ max_context_tokens = 1000000
 max_output_tokens = 128000
 supports_parallel_tool_calls = true
 reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
 reasoning_state_dialect = "vertex-messages"
 reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
 default_reasoning_effort = "high"
@@ -1195,7 +1318,33 @@ transport = "sse"
 kind = "supported"
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
+max_width = 8000
+max_height = 8000
+
+# models.dev aaad62a0 read 2026-12-23 (row added after the pinned revision): anthropic/claude-sonnet-5-6
+[model."vertex/claude-sonnet-5-6"]
+display_name = "Claude Sonnet 5.6"
+
+[model."vertex/claude-sonnet-5-6".capabilities]
+schema_version = 6
+max_context_tokens = 1000000
+max_output_tokens = 128000
+supports_parallel_tool_calls = true
+reasoning_carryover = "same_provider_only"
+supports_thinking_block_binding = true
+reasoning_state_dialect = "vertex-messages"
+reasoning_efforts = { only = ["low", "medium", "high", "xhigh", "max"] }
+default_reasoning_effort = "medium"
+cancel = "cooperative"
+cache = "long"
+transport = "sse"
+
+[model."vertex/claude-sonnet-5-6".capabilities.image_input]
+kind = "supported"
+accepted_media_types = ["jpeg", "png", "gif", "webp"]
+max_images = 100
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 

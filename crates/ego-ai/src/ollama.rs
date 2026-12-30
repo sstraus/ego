@@ -417,6 +417,7 @@ fn capabilities_from(tag: &Tag, served_context: Option<u64>) -> ModelCapabilitie
         max_output_tokens: None,
         max_tools: None,
         supports_parallel_tool_calls: false,
+        supports_thinking_block_binding: false,
         image_input: if sees_images {
             ImageInputSupport::Supported(
                 ImageLimits::new(

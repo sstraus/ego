@@ -3,7 +3,7 @@
 //! The wire half lives in `ego-acp`; this is the half that decides what a
 //! host may be offered at all. The rules it has to keep: never offer a model
 //! the catalogue calls unavailable, never offer an effort the model does not
-//! accept, offer `yolo` only by explicit host selection, never offer `auto` without a judge, and never
+//! accept, offer `yolo` only by explicit host selection, never offer `auto` with its judge disabled, and never
 //! report a chosen value the operator did not choose.
 
 use ego_ai::catalogue::{
@@ -42,6 +42,7 @@ fn entry(
             max_output_tokens: None,
             max_tools: None,
             supports_parallel_tool_calls: false,
+            supports_thinking_block_binding: false,
             reasoning_carryover: ReasoningCarryover::Unsupported,
             reasoning_efforts: efforts,
             reasoning_state_dialect: None,
@@ -320,32 +321,105 @@ fn session_mode_picker_offers_yolo_and_applies_it_to_the_next_generation() {
     );
 }
 
-/// `auto` delegates to a judge model. Without one the run refuses at startup,
-/// so offering it would be offering a mode that cannot be entered.
+/// Catches: ACP hides the terminal's main-model judge fallback or enables auto despite a disablement.
 #[test]
-fn auto_is_offered_only_where_a_judge_is_configured() {
-    let without_judge_session = SessionId::new();
-    let without_judge = seat(false);
-    admit_all(&without_judge, without_judge_session);
-    assert!(
-        !without_judge
-            .state(without_judge_session)
-            .expect("a readable seat")
-            .mode
-            .available
-            .contains(&Mode::Auto)
-    );
-    let with_judge_session = SessionId::new();
-    let with_judge = seat(true);
-    admit_all(&with_judge, with_judge_session);
-    assert!(
-        with_judge
-            .state(with_judge_session)
-            .expect("a readable seat")
-            .mode
-            .available
-            .contains(&Mode::Auto)
-    );
+fn acp_auto_uses_terminal_judge_fallback_and_preserves_explicit_limits() {
+    use agent_client_protocol_schema::v1;
+    use ego_acp_durable::controls;
+    use ego_core::config::{ConfigLayer, Source, Trust, resolve};
+
+    for (name, config, offered, reason) in [
+        ("main fallback", "", true, None),
+        (
+            "explicit judge",
+            "[permissions]\njudge = 'ollama/gemma4'",
+            true,
+            None,
+        ),
+        (
+            "disabled judge",
+            "[permissions]\njudge = 'none'",
+            false,
+            Some("permissions.judge=\"none\""),
+        ),
+        (
+            "mode ceiling",
+            "max_mode = 'default'",
+            false,
+            Some("max_mode default"),
+        ),
+    ] {
+        let system = ConfigLayer::parse(
+            Source::System,
+            &format!("model = 'ollama/gemma4'\n{config}"),
+        )
+        .unwrap();
+        let effective = resolve(&[system], Trust::Untrusted, None).unwrap();
+        let seat = AcpSessionControls::new(&effective, Confinement::Workspace, None);
+        let session = SessionId::new();
+        admit_all(&seat, session);
+        let state = seat.state(session).unwrap();
+        assert_eq!(
+            state.mode.current,
+            Some(Mode::Default),
+            "{name}: mode changed implicitly"
+        );
+        assert_eq!(state.mode.chosen, None, "{name}: mode chosen implicitly");
+        let options = controls::options(&state);
+        let mode = options
+            .iter()
+            .find(|option| option.id.0.as_ref() == controls::MODE)
+            .unwrap();
+        let v1::SessionConfigKind::Select(select) = &mode.kind else {
+            panic!("mode select")
+        };
+        let v1::SessionConfigSelectOptions::Ungrouped(values) = &select.options else {
+            panic!("mode values")
+        };
+        let actual = values.iter().any(|value| value.value.0.as_ref() == "auto");
+        assert_eq!(
+            actual, offered,
+            "{name}: ACP auto offer disagrees with terminal judge fallback"
+        );
+        let request = v1::SetSessionConfigOptionRequest::new(
+            v1::SessionId::new(session.to_string()),
+            v1::SessionConfigId::new(controls::MODE),
+            v1::SessionConfigOptionValue::ValueId {
+                value: v1::SessionConfigValueId::new("auto"),
+            },
+        );
+        let change = controls::change(&state, &request);
+        if let Some(reason) = reason {
+            assert!(
+                mode.description.as_deref().unwrap().contains(reason),
+                "{name}: {:?}",
+                mode.description
+            );
+            assert!(
+                change.unwrap_err().message.contains(reason),
+                "{name}: refusal must explain the actual limit"
+            );
+            assert!(
+                seat.stage(session, SessionControlChange::Mode(Mode::Auto))
+                    .is_err(),
+                "{name}: core accepted unavailable auto"
+            );
+            assert_eq!(
+                seat.state(session).unwrap().mode.current,
+                Some(Mode::Default)
+            );
+        } else {
+            assert!(
+                !mode.description.as_deref().unwrap().contains("unavailable"),
+                "{name}"
+            );
+            let change = change.unwrap().unwrap();
+            assert_eq!(change, SessionControlChange::Mode(Mode::Auto), "{name}");
+            let changed = seat.stage(session, change).unwrap();
+            assert_eq!(changed.mode.current, Some(Mode::Auto), "{name}");
+            assert_eq!(changed.mode.chosen, Some(Mode::Auto), "{name}");
+        }
+    }
 }
 
 /// One connection holds many sessions. A pick in one is not a pick in any
@@ -395,6 +469,23 @@ fn a_seat_with_no_catalogue_offers_only_what_it_can_vouch_for() {
     );
     assert_eq!(state.effort.available, vec![ThinkingLevel::Low]);
     assert!(state.mode.available.contains(&Mode::Plan));
+    let unchanged = seat
+        .stage(
+            session,
+            SessionControlChange::Model(ModelRef("ollama/gemma4".to_owned())),
+        )
+        .expect("choosing the current model is a no-op without catalogue facts");
+    assert_eq!(
+        unchanged.model.current,
+        Some(ModelRef("ollama/gemma4".to_owned()))
+    );
+    assert_eq!(
+        unchanged.model.available,
+        vec![ModelRef("ollama/gemma4".to_owned())]
+    );
+    assert_eq!(unchanged.model.chosen, None);
+    assert_eq!(unchanged.effort.current, Some(ThinkingLevel::Low));
+    assert_eq!(unchanged.effort.chosen, None);
 }
 
 #[test]

@@ -290,6 +290,11 @@ These facts are read from the source and apply to attached servers.
   attach only one server for each tool name". Prompts and resources become
   `/mcp__SERVER__PROMPT` and `/mcp_resource__SERVER__URI` commands, with the server
   and name escaped.
+- **A server that does not connect on resume.** The tools it offered earlier in
+  the session stay in the request, because a changed tool list makes some
+  providers drop the reasoning they hold. A call is refused with the reason. A
+  server that you remove or disable leaves the request, unless another server
+  is unconnected at that time. Tools that a skill scope excludes also leave it.
 - **Fixed limits.** One operation may run 30 minutes. An SSE event and a JSON
   response may be 16 MiB each. An OAuth response may be 1 MiB. `ego mcp login`
   waits 120 seconds for the callback. None of these is configurable.

@@ -77,6 +77,7 @@ pub(crate) enum ControlIntent {
         reply: oneshot::Sender<Result<QueueStatus, ControlError>>,
     },
     Interrupt {
+        cause: crate::event::domain::CancelCause,
         reply: oneshot::Sender<Result<QueueStatus, ControlError>>,
     },
 }
@@ -259,6 +260,20 @@ impl InteractiveIngress {
     }
 
     pub async fn interrupt(&self) -> Result<QueueStatus, ControlError> {
+        self.interrupt_for(crate::event::domain::CancelCause::User)
+            .await
+    }
+
+    /// Expedite accepted input without withdrawing the interrupted turn's wakes.
+    pub async fn steer(&self) -> Result<QueueStatus, ControlError> {
+        self.interrupt_for(crate::event::domain::CancelCause::Steer)
+            .await
+    }
+
+    async fn interrupt_for(
+        &self,
+        cause: crate::event::domain::CancelCause,
+    ) -> Result<QueueStatus, ControlError> {
         let (reply, answer) = oneshot::channel();
         let mut sender = self.sender.lock().await;
         // Checkpoint generation can close prompt admission while still owning
@@ -268,7 +283,7 @@ impl InteractiveIngress {
             return Err(ControlError::Closed);
         }
         sender
-            .send(ControlIntent::Interrupt { reply })
+            .send(ControlIntent::Interrupt { cause, reply })
             .await
             .map_err(|_| ControlError::Closed)?;
         drop(sender);
@@ -439,7 +454,7 @@ mod tests {
             assert_eq!(prompt.await, Ok(control.status()));
             let mut interrupt = Box::pin(ingress.interrupt());
             assert!(poll!(interrupt.as_mut()).is_pending());
-            let Some(ControlIntent::Interrupt { reply }) = control.next().await else {
+            let Some(ControlIntent::Interrupt { reply, .. }) = control.next().await else {
                 panic!("a new turn must receive only its own interrupt");
             };
             let _ = reply.send(Ok(control.status()));
@@ -464,7 +479,7 @@ mod tests {
             );
             let mut interrupt = Box::pin(ingress.interrupt());
             assert!(poll!(interrupt.as_mut()).is_pending());
-            let Some(ControlIntent::Interrupt { reply }) = control.next().await else {
+            let Some(ControlIntent::Interrupt { reply, .. }) = control.next().await else {
                 panic!("the automatic turn lost its early interrupt");
             };
             let _ = reply.send(Ok(control.status()));
@@ -490,7 +505,7 @@ mod tests {
             );
             let mut interrupt = Box::pin(ingress.interrupt());
             assert!(poll!(interrupt.as_mut()).is_pending());
-            let BoundaryIntent::Intent(ControlIntent::Interrupt { reply }) =
+            let BoundaryIntent::Intent(ControlIntent::Interrupt { reply, .. }) =
                 control.next_or_close(ControlBoundary::Idle).await
             else {
                 panic!("settlement must acknowledge the interrupt ordered before it");

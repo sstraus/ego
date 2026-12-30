@@ -93,6 +93,15 @@ pub trait SessionLifecycleStore:
 
     fn lifecycle_meta(&self, id: SessionId) -> Result<Option<SessionMeta>, StoreError>;
 
+    /// Borrow this runtime's retained session owner, under its exclusive turn guard.
+    /// A foreign owner is absence, not authority to borrow its native lease.
+    fn borrow_retained_lease(
+        &self,
+        _id: SessionId,
+    ) -> Result<Option<Box<dyn InactiveSessionLease + '_>>, LifecycleAppendError> {
+        Ok(None)
+    }
+
     fn acquire_inactive_lease(
         &self,
         id: SessionId,
@@ -1912,7 +1921,7 @@ where
                 }
                 _ => None,
             })
-            .ok_or(ForkError::UnsettledTurn)?;
+            .ok_or(ForkError::NoCompletedTurn)?;
         self.metadata.reduce_prefix(source, Some(cutoff))
     }
 
@@ -2030,7 +2039,7 @@ where
         id: SessionId,
         force: bool,
     ) -> Result<LifecyclePublication, LifecycleError> {
-        let append = self.metadata.store.acquire_inactive_lease(id)?;
+        let append = self.lifecycle_lease(id)?;
         let state = self.metadata.state(id)?;
         if state.deleted {
             return Ok(LifecyclePublication::Published);
@@ -2142,11 +2151,24 @@ where
         self.metadata.hold(id)
     }
 
+    /// Acquisition is shared; each operation keeps its own activity policy.
+    /// In particular, delete can explicitly acknowledge uncertainty, but never
+    /// a foreign owner or a busy retained turn guard.
+    fn lifecycle_lease(
+        &self,
+        id: SessionId,
+    ) -> Result<Box<dyn InactiveSessionLease + '_>, LifecycleError> {
+        Ok(match self.metadata.store.borrow_retained_lease(id)? {
+            Some(lease) => lease,
+            None => self.metadata.store.acquire_inactive_lease(id)?,
+        })
+    }
+
     async fn require_inactive(
         &self,
         id: SessionId,
     ) -> Result<Box<dyn InactiveSessionLease + '_>, LifecycleError> {
-        let lease = self.metadata.store.acquire_inactive_lease(id)?;
+        let lease = self.lifecycle_lease(id)?;
         match self.runs.activity(id).await? {
             SessionActivity::Inactive => {}
             SessionActivity::LeaseHeld => return Err(LifecycleError::LeaseHeld),

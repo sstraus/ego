@@ -1859,3 +1859,47 @@ mod permit {
         }
     }
 }
+
+// N3: widening, omitting or relocating a saved ceiling is never equal authority.
+#[test]
+fn folder_write_scope_execution_policy_retains_only_equal_or_narrower_roots() {
+    use ego_core::permit::{CanonPath, Confinement, ExecutionPolicy, RunConfinement, WriteScope};
+    let workspace = std::env::current_dir().unwrap().join("workspace");
+    let source = workspace.join("source");
+    let nested = source.join("nested");
+    let sibling = workspace.join("sibling");
+    let policy = |scope: Option<&std::path::Path>| {
+        let confinement =
+            RunConfinement::new(Confinement::Workspace, false, CanonPath::new(&workspace)).unwrap();
+        let confinement = match scope {
+            Some(root) => confinement.with_write_scope(WriteScope::new(CanonPath::new(root), None)),
+            None => confinement,
+        };
+        ExecutionPolicy::capture(&confinement, vec![])
+    };
+    let saved = policy(Some(&source));
+    let observed = [
+        Some(source.as_path()),
+        Some(nested.as_path()),
+        Some(workspace.as_path()),
+        None,
+        Some(sibling.as_path()),
+    ]
+    .into_iter()
+    .map(|root| policy(root).not_more_permissive_than(&saved))
+    .collect::<Vec<_>>();
+    assert_eq!(observed, vec![true, true, false, false, false]);
+    use ego_core::permit::{BackendIdentity, ExecCaps, ExecObservation, PolicyDigest};
+    let missing = ExecObservation::new(
+        BackendIdentity::new("scope-test", "1"),
+        ExecCaps::empty(),
+        PolicyDigest::try_from("0".repeat(64)).unwrap(),
+    );
+    assert_eq!(
+        [
+            missing.retains_write_scope(&missing.clone().with_policy(saved)),
+            missing.retains_write_scope(&missing.clone().with_policy(policy(None))),
+        ],
+        [false, true]
+    );
+}

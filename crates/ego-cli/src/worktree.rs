@@ -192,7 +192,7 @@ impl LocalRepository {
             // Removal may have completed before the final receipt was durable.
             // Do not remove/prune anything during this recovery observation.
             let registered = git(&receipt.source, &["worktree", "list", "--porcelain", "-z"])?;
-            let checkout = git_path(&receipt.worktree)?;
+            let checkout = ordinary_path(&receipt.worktree)?;
             if registered
                 .split('\0')
                 .filter_map(|field| field.strip_prefix("worktree "))
@@ -265,7 +265,7 @@ impl LocalRepository {
         // refuses worktrees containing submodules rather than discarding them.
         // Run Git from the source: Windows cannot delete a process's working
         // directory, so removal started inside the checkout always fails there.
-        let checkout = git_path(&receipt.worktree)?;
+        let checkout = ordinary_path(&receipt.worktree)?;
         git(
             &receipt.source,
             &[
@@ -402,9 +402,10 @@ fn common_dir(source: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(error)
 }
 
-// Keep the canonical spelling for filesystem identity and receipt checks.
-// Git for Windows does not accept Rust's verbatim spelling for worktree paths.
-fn git_path(path: &Path) -> Result<PathBuf, String> {
+/// The ordinary spelling of a canonical path, without resolving aliases.
+/// Keep the original canonical spelling for filesystem identity and receipts;
+/// Git for Windows and launch hosts also use the non-verbatim spelling.
+pub(crate) fn ordinary_path(path: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let text = path.to_str().ok_or("non-UTF-8 Git path")?;
@@ -425,7 +426,7 @@ fn git_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn git_directory(path: &Path) -> Result<PathBuf, String> {
-    let ordinary = git_path(path)?;
+    let ordinary = ordinary_path(path)?;
     if ordinary != path && fs::canonicalize(&ordinary).map_err(error)? != path {
         return Err("ordinary Git path does not identify the canonical directory".into());
     }

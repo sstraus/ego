@@ -2,14 +2,14 @@
 //!
 //! Two different protections live here. A *degenerate* argument (a long run of
 //! whitespace or of one repeated short unit) is a provider/model malfunction:
-//! the generation is aborted as a retryable failure and the flood is never
+//! the generation is aborted as a transient failure and the flood is never
 //! journaled. An *oversize* argument that is not degenerate is a mistaken call:
 //! it is refused with a model-visible error and journaled only as a bounded
 //! prefix. The replay bound for what is already journaled is
 //! `generator::history::bounded_replay_args`.
 
 /// Largest argument text a tool call may carry and still be dispatched.
-pub(super) const MAX_TOOL_CALL_ARGS_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOOL_CALL_ARGS_BYTES: usize = 256 * 1024;
 
 /// Consecutive whitespace characters that no real argument contains.
 const WHITESPACE_RUN_LIMIT: usize = 2_048;
@@ -21,7 +21,7 @@ const REPEAT_RUN_LIMIT: usize = 8_192;
 const MAX_REPEAT_PERIOD: usize = 8;
 
 /// Why this argument text is a degenerate flood, if it is one.
-pub(super) fn degenerate_cause(args: &str) -> Option<&'static str> {
+pub fn degenerate_cause(args: &str) -> Option<&'static str> {
     if args.len() < WHITESPACE_RUN_LIMIT {
         return None;
     }
@@ -58,7 +58,7 @@ pub(super) fn degenerate_cause(args: &str) -> Option<&'static str> {
 
 /// The model-visible error for an accepted-shape call whose arguments exceed
 /// [`MAX_TOOL_CALL_ARGS_BYTES`].
-pub(super) fn oversize_refusal(name: &str, length: usize) -> String {
+pub(crate) fn oversize_refusal(name: &str, length: usize) -> String {
     format!(
         "tool call `{name}` was not run: its arguments are {length} bytes, over the \
          {MAX_TOOL_CALL_ARGS_BYTES}-byte limit, so nothing was changed. Sending the same call \
@@ -68,12 +68,12 @@ pub(super) fn oversize_refusal(name: &str, length: usize) -> String {
     )
 }
 
-/// The journaled, retryable explanation for an aborted degenerate generation.
-pub(super) fn degenerate_message(name: &str, length: usize, cause: &str) -> String {
+/// The explanation for an aborted degenerate generation. Retry safety and limits
+/// belong to the generation owner, not to the argument classifier.
+pub fn degenerate_message(name: &str, length: usize, cause: &str) -> String {
     format!(
         "the provider streamed arguments for tool call `{name}` that are {length} bytes of \
-         {cause}; the generation was aborted, the call was not stored or run, and the request \
-         can be retried"
+         {cause}; the generation was aborted, the call was not stored or run"
     )
 }
 

@@ -647,6 +647,7 @@ fn native_instance() -> ego_core::config::ProviderInstance {
                     max_output_tokens: Some(8192),
                     max_tools: Some(8),
                     supports_parallel_tool_calls: false,
+                    supports_thinking_block_binding: false,
                     reasoning_carryover: ReasoningCarryover::Unsupported,
                     reasoning_efforts: ReasoningEffortSupport::Only([ThinkingLevel::Off].into()),
                     default_reasoning_effort: Some(ThinkingLevel::Off),

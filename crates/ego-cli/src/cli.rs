@@ -574,6 +574,10 @@ pub struct AcpArgs {
     #[arg(long, value_name = "NAME", action = ArgAction::Append, requires = "exclusive_read_only")]
     pub env_allow: Vec<String>,
 
+    /// Allow this process's sessions to reach PATH (read-only by default; :rw for writes). Repeatable; not stored.
+    #[arg(long = "allow-dir", value_name = "PATH[:ro|rw]", action = ArgAction::Append, value_parser = parse_allow_dir)]
+    pub allow_dirs: Vec<AllowDir>,
+
     /// Serve on a socket path or address instead of stdio.
     #[arg(long)]
     pub listen: Option<String>,
@@ -603,7 +607,10 @@ pub struct AcpArgs {
 /// session a host got before a served protocol could be shaped at all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionShape {
+    /// Launch-only directory authority; never restored from session requests or records.
+    pub allow_dirs: Vec<AllowDir>,
     pub read_only_dir: Option<PathBuf>,
+    pub write_scope: Option<PathBuf>,
     pub system: Option<String>,
     pub bare: bool,
     pub append_system: Option<String>,
@@ -627,7 +634,9 @@ pub struct SessionShape {
 impl From<Shape> for SessionShape {
     fn from(shape: Shape) -> Self {
         Self {
+            allow_dirs: Vec::new(),
             read_only_dir: shape.read_only_dir,
+            write_scope: shape.write_scope,
             system: shape.system,
             bare: shape.bare,
             append_system: shape.append_system,
@@ -828,6 +837,7 @@ pub struct Args {
     pub worktree: Option<String>,
     /// Launch-owned read grant; never accepted from a configuration layer.
     pub read_only_dir: Option<PathBuf>,
+    pub write_scope: Option<PathBuf>,
     pub prompt: Option<String>,
     pub(crate) agent_file: Option<AgentFile>,
     pub(crate) attach: Vec<String>,
@@ -940,7 +950,8 @@ mod proxy;
 mod resume_seat;
 use commands::*;
 pub use commands::{
-    AuthAction, AuthArgs, AuthLoginMethod, DoctorArgs, HooksArgs, ModelsArgs, SetupArgs,
+    AuthAction, AuthArgs, AuthImportKind, AuthLoginMethod, DoctorArgs, HooksArgs, ModelsArgs,
+    SetupArgs,
 };
 
 fn parse_mode(value: &str) -> Result<Mode, String> {
@@ -1352,6 +1363,10 @@ pub fn parse(argv: Vec<String>) -> Result<Invocation, UsageError> {
     } else {
         argv.remove(0)
     };
+    // Short auth forms use the same grammar and execution path.
+    if matches!(argv.first().map(String::as_str), Some("login" | "logout")) {
+        argv.insert(0, "auth".into());
+    }
     let (head, tail) = split_at_separator(argv);
 
     // `ego --help` on its own, which reached the interactive refusal below and
@@ -1636,7 +1651,11 @@ fn parse_management_command(
             Parsed::Command(parsed) => {
                 let mut method = None;
                 let mut renew = false;
+                let mut name = None;
                 let (action, provider, device) = match parsed.action {
+                    AuthSubcommand::Providers { json: _ } => {
+                        (AuthAction::ProvidersJson, None, false)
+                    }
                     AuthSubcommand::Usage { provider, json } => {
                         (AuthAction::Usage { json }, provider, false)
                     }
@@ -1645,6 +1664,7 @@ fn parse_management_command(
                         device,
                         method: selected,
                         renew: renew_saved,
+                        json,
                     } => {
                         if device && selected == Some(AuthLoginMethod::ApiKey) {
                             return Err(UsageError(
@@ -1653,12 +1673,61 @@ fn parse_management_command(
                         }
                         method = selected;
                         renew = renew_saved;
-                        (AuthAction::Login, provider, device)
+                        (
+                            if json {
+                                AuthAction::LoginJson
+                            } else {
+                                AuthAction::Login
+                            },
+                            provider,
+                            device,
+                        )
                     }
-                    AuthSubcommand::Remove { provider } => {
-                        (AuthAction::Remove, Some(provider), false)
+                    AuthSubcommand::Import {
+                        provider,
+                        kind,
+                        name: label,
+                        expires_at,
+                        json,
+                    } => {
+                        name = label;
+                        (
+                            AuthAction::Import {
+                                kind,
+                                expires_at,
+                                json,
+                            },
+                            Some(provider),
+                            false,
+                        )
                     }
-                    AuthSubcommand::Logout { provider } => (AuthAction::Logout, provider, false),
+                    AuthSubcommand::Rename {
+                        provider,
+                        name: label,
+                        json,
+                    } => {
+                        name = Some(label);
+                        (AuthAction::Rename { json }, Some(provider), false)
+                    }
+                    AuthSubcommand::Remove { provider, json } => (
+                        if json {
+                            AuthAction::RemoveJson
+                        } else {
+                            AuthAction::Remove
+                        },
+                        Some(provider),
+                        false,
+                    ),
+                    AuthSubcommand::Logout { provider, json } => (
+                        if json {
+                            AuthAction::LogoutJson
+                        } else {
+                            AuthAction::Logout
+                        },
+                        provider,
+                        false,
+                    ),
+                    AuthSubcommand::Token { provider } => (AuthAction::Token, provider, false),
                     AuthSubcommand::Status { provider, json } => (
                         if json {
                             AuthAction::StatusJson
@@ -1670,6 +1739,7 @@ fn parse_management_command(
                     ),
                 };
                 Ok(Invocation::Auth(Box::new(AuthArgs {
+                    name,
                     connection: parsed.connection,
                     account: parsed.account,
                     renew,
@@ -1729,6 +1799,7 @@ fn into_acp_invocation(mut parsed: AcpArgs) -> Result<Invocation, UsageError> {
     )
     .map_err(|message| UsageError(message.to_owned()))?;
     parsed.shape = SessionShape::from(std::mem::take(&mut parsed.shape_flags));
+    parsed.shape.allow_dirs = parsed.allow_dirs.clone();
     parsed.shape.exclusive_read_only = parsed.exclusive_read_only;
     Ok(Invocation::Acp(Box::new(parsed)))
 }
@@ -2268,6 +2339,7 @@ fn into_args(command: RunCommand, retry_default: u32) -> Result<Args, UsageError
     Ok(Args {
         worktree: flags.worktree,
         read_only_dir: shape.read_only_dir,
+        write_scope: shape.write_scope,
         prompt,
         agent_file,
         attach: flags.attach,

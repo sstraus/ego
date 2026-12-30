@@ -2,7 +2,7 @@ use super::*;
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
     /// Attach the session's sole bounded interactive-intent receiver.
-    /// Enable delivery-safe long-outage recovery at the host composition boundary.
+    /// Enable bounded long-outage recovery at the host composition boundary.
     pub fn with_provider_recovery(mut self, horizon: Option<Duration>) -> Self {
         self.provider_recovery = horizon;
         self
@@ -19,7 +19,6 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
 
     /// One generation: reserve, stream it into the log, settle.
     pub(super) async fn generate(&mut self, turn: TurnId) -> Result<Generated, StoreError> {
-        self.restore_web_search_budget(turn).await?;
         self.provider_failure = None;
         self.guard_failure = None;
         self.refresh_owned_evidence(turn).await?;
@@ -143,8 +142,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         }
         let mut candidate_conversation = walk.conversation.clone();
         let mut additional_attempts = 0_u32;
-        let mut unrun_retry_used = false;
-        let mut narration_retry_used = false;
+        let mut partial_retry_used = false;
 
         loop {
             let PreparedCandidate {
@@ -209,8 +207,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     },
                 )
                 .await;
-            let retryable =
-                self.candidate_retryable(&drained, unrun_retry_used, narration_retry_used);
+            // Partial transient output is not safe to replay from the old input.
+            // Continue from its settled history instead, under the same retry owner.
+            let continuation = !partial_retry_used
+                && drained.error_kind == Some(ErrorKind::Transient)
+                && (drained.replay_unsafe || drained.visible_text || drained.unrun_output);
+            let retryable = continuation || self.candidate_retryable(&drained, partial_retry_used);
             let cache_prefix = drained.stream.cache_prefix().cloned();
             let settlement = match self.gate.settle(drained.stream) {
                 Ok(settlement) => settlement,
@@ -248,13 +250,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             let unsent = settlement.outcome.delivery() == DeliveryCertainty::DefinitelyUnsent;
             let (reported, retry_after) = drained.provider_failure.unzip();
             let capacity = drained.capacity;
-            let cause = self.record_candidate_failure(
-                stop,
-                reported.as_deref(),
-                drained.error_kind,
-                drained.replay_unsafe,
-                drained.visible_text,
-            );
+            let cause =
+                self.record_candidate_failure(stop, reported.as_deref(), drained.error_kind);
             let retryable = stop == StopReason::Error && retryable;
             if retryable {
                 // Close before publishing/waiting for a retry, including when
@@ -274,14 +271,35 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 .await?
             {
                 RetryProgress::Retry => {
-                    unrun_retry_used |= drained.unrun_output;
-                    narration_retry_used |= drained.visible_text;
+                    partial_retry_used |=
+                        drained.replay_unsafe || drained.visible_text || drained.unrun_output;
                     self.mark_interrupted_candidate(
                         turn,
                         generation,
                         drained.message,
-                        &drained.private_text,
+                        &drained.message_text,
                     )?;
+                    if continuation {
+                        self.journal.append(
+                            turn,
+                            Some(ItemId::new()),
+                            Some(generation),
+                            EventKind::HostContextAppended {
+                                instruction: false,
+                                text: crate::state::PROVIDER_INTERRUPTION_NOTICE.into(),
+                            },
+                        )?;
+                        let (history, _) = match self.rebuild_history() {
+                            Ok(history) => history,
+                            Err(error) => {
+                                return self
+                                    .refuse(turn, error.to_string(), ExitReason::Provider)
+                                    .map(std::ops::ControlFlow::Break);
+                            }
+                        };
+                        candidate_conversation = self.with_system(history);
+                        walk.conversation = candidate_conversation.clone();
+                    }
                     continue;
                 }
                 RetryProgress::Cancelled => {
@@ -291,6 +309,30 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     }));
                 }
                 RetryProgress::Finished => {}
+            }
+            if matches!(
+                stop,
+                StopReason::Error | StopReason::Aborted | StopReason::Deferred
+            ) && reported.is_none()
+                && !unsent
+            {
+                let opaque = self.mark_interrupted_candidate(
+                    turn,
+                    generation,
+                    drained.message,
+                    &drained.message_text,
+                )?;
+                if drained.message.is_none() || opaque {
+                    self.journal.append(
+                        turn,
+                        Some(ItemId::new()),
+                        Some(generation),
+                        EventKind::HostContextAppended {
+                            instruction: false,
+                            text: "Runtime notice: The preceding answer was interrupted by a provider or network failure. It is incomplete; no Ego tool call from that answer was executed.".into(),
+                        },
+                    )?;
+                }
             }
             return Ok(Self::finish_candidate(
                 walk,
@@ -428,11 +470,14 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         generation: EventId,
         message: Option<ItemId>,
         text: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let native = self.journal.inspect(|state| {
+            message.and_then(|id| state.items.get(&id)?.provider_content.clone())
+        })?;
         if let Some(item) = message {
             // The live chunk reaches append-only ACP clients; the assembled
             // replacement is the only durable copy (story 842).
-            let marker = "\n\n[interrupted]";
+            let marker = crate::state::INTERRUPTED_RESPONSE_MARKER;
             self.journal.publish(&PublicEvent::ItemDelta {
                 turn,
                 item,
@@ -447,26 +492,33 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     text: format!("{text}{marker}"),
                 },
             )?;
+            if let Some(state) = native.as_ref() {
+                // A display replacement clears native state. Restore the exact sealed
+                // item; its wire replay needs a separate host-context notice.
+                self.journal.append(
+                    turn,
+                    Some(item),
+                    None,
+                    EventKind::ProviderContent {
+                        state: state.clone(),
+                        visible: true,
+                    },
+                )?;
+            }
         }
-        Ok(())
+        Ok(native.is_some())
     }
 
-    fn candidate_retryable(
-        &self,
-        drained: &Drained,
-        unrun_retry_used: bool,
-        narration_retry_used: bool,
-    ) -> bool {
-        // Interactive narration and parsed but unrun calls can recover together.
-        // Each consumes its one retry; visible reasoning and unknown provider
-        // effects still make replay unsafe.
+    fn candidate_retryable(&self, drained: &Drained, partial_retry_used: bool) -> bool {
+        // Only an output-free request may be replayed unchanged. Parsed but unrun
+        // calls on idle timeout share the single partial-output retry allowance
+        // with transient stream continuations; visible output never replays.
         matches!(
             drained.error_kind,
             Some(ErrorKind::Transient | ErrorKind::IdleTimeout)
-        ) && !(drained.visible_text && drained.error_kind == Some(ErrorKind::IdleTimeout))
-            && !drained.replay_unsafe
-            && (!drained.visible_text || (self.control.is_some() && !narration_retry_used))
-            && (!drained.unrun_output || !unrun_retry_used)
+        ) && !drained.replay_unsafe
+            && !drained.visible_text
+            && (!drained.unrun_output || !partial_retry_used)
     }
 
     fn record_candidate_failure(
@@ -474,8 +526,6 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         stop: StopReason,
         reported: Option<&str>,
         error_kind: Option<ErrorKind>,
-        replay_unsafe: bool,
-        visible_text: bool,
     ) -> String {
         let cause = provider_cause(reported, error_kind);
         self.provider_failure = matches!(
@@ -484,7 +534,6 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         )
         .then(|| ProviderFailure {
             cause: cause.clone(),
-            effect_known: !(replay_unsafe || visible_text) || reported.is_some(),
         });
         cause
     }
@@ -582,7 +631,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             },
         )?;
         self.last_request = Some(request.clone());
-        self.live_request.set(request, turn);
+        self.live_request
+            .set(request, turn, profile.generator.allows_side_questions());
         if additional_attempts > 0 {
             self.journal.publish(&PublicEvent::ProviderRetrying {
                 turn,

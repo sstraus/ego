@@ -130,7 +130,7 @@ async fn resolve_invocation_phase(
     };
     match preflight {
         Some(ExecutionPreflight {
-            settings,
+            mut settings,
             ci,
             refresh,
             mcp_refusals,
@@ -153,6 +153,24 @@ async fn resolve_invocation_phase(
                             "cannot replay session roots before direct preflight: {error}"
                         ),
                     })?;
+                let saved = entries.iter().rev().find_map(|entry| match entry {
+                    SessionEntry::Event(event) => match &event.kind {
+                        EventKind::SessionSelectionsSelected { selections } => {
+                            selections.write_scope()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let scope = ego_tools::exec::intersect_write_scopes(
+                    &settings.root,
+                    args.write_scope.as_deref(),
+                    saved,
+                )
+                .map_err(|message| usage(UsageError(message)))?;
+                settings.confinement =
+                    ego_tools::exec::scoped_confinement(settings.confinement, scope.as_deref())
+                        .map_err(|message| usage(UsageError(message)))?;
                 if entries.iter().any(|entry| matches!(entry, SessionEntry::Event(event) if matches!(event.kind, EventKind::SessionRootGranted { .. }))) {
                     return Err(RunTermination::Failed {
                         message: "direct CI preflight cannot restore session roots before confinement; use an ordinary fresh-process resume".into(),
@@ -208,6 +226,12 @@ async fn resolve_invocation_phase(
                     if let SessionEntry::Event(event) = entry
                         && let EventKind::SessionSelectionsSelected { selections } = event.kind
                     {
+                        resumed.write_scope = ego_tools::exec::intersect_write_scopes(
+                            &cwd,
+                            resumed.write_scope.as_deref(),
+                            selections.write_scope(),
+                        )
+                        .map_err(|message| usage(UsageError(message)))?;
                         if resumed.model.is_none() {
                             resumed.model = selections.model().map(|model| model.0.clone());
                         }
@@ -798,6 +822,7 @@ fn materialize_run_phase<'store>(
     // Children inherit the admitted identity, not the user-facing selector.
     child_args.account = None;
     let child_executor = Arc::new(CliRunExecutor {
+        launch_prompts: None,
         args: child_args.clone(),
         store: Arc::clone(&scoped.jsonl_store),
         concurrency: None,
@@ -1071,6 +1096,10 @@ impl AdmittedToolSource for McpTransportRefusalNotes {
             "MCP server '{name}' is unavailable under offline confinement. No tool call was attempted. Do not retry under the current confinement."
         )));
         notes
+    }
+
+    fn has_unconnected_server(&self) -> bool {
+        !self.refused.is_empty() || self.admitted_tools.has_unconnected_server()
     }
 }
 

@@ -56,6 +56,12 @@ impl AgentIdentity {
             Some(host) => format!("{} {} over ACP", host.name, host.version),
             None => "CLI".to_owned(),
         };
+        // Hosts without session ownership must not promise detached completion.
+        let commands = if self.host.is_some() && !self.background_completion_wakes {
+            "\n- A background exec stops when the turn ends, and no completion follows. Run it in the foreground, wait for it before you end the turn, give the work to a background task that runs it in the foreground, or tell the user that it stops."
+        } else {
+            ""
+        };
         let network = if self.offline { "offline" } else { "online" };
         let servers = if mcp_servers.is_empty() {
             String::new()
@@ -86,7 +92,7 @@ impl AgentIdentity {
              - Posture: permission mode: {mode}; sandbox: {sandbox}; network: {network}\n\
              - Host: {host}\n\
              - Tool calls per response: {calls}\n\
-             - Background completion wakes this session: {wakes}{servers}{search}{notices}",
+             - Background completion wakes this session: {wakes}{commands}{servers}{search}{notices}",
             thinking = thinking.as_str(),
             workspace = policy.workspace().as_path().display(),
             mode = policy.mode(),

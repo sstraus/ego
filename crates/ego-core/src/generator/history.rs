@@ -109,7 +109,7 @@ pub(crate) fn bounded_replay_args(args: &str) -> std::borrow::Cow<'_, str> {
 pub fn conversation_from(
     state: &SessionState,
 ) -> Result<(Conversation, Vec<Repair>), HistoryError> {
-    conversation_from_inner(state, None, &state.constraints, true)
+    conversation_from_inner(state, None)
 }
 
 /// Rebuild and hydrate every durable image through the session blob port.
@@ -125,35 +125,12 @@ pub(crate) fn conversation_from_with_blob_reader(
     state: &SessionState,
     read_blob: &BlobReader<'_>,
 ) -> Result<(Conversation, Vec<Repair>), HistoryError> {
-    conversation_from_inner(state, Some(read_blob), &state.constraints, true)
-}
-
-pub(crate) fn conversation_from_with_constraints(
-    state: &SessionState,
-    read_blob: &BlobReader<'_>,
-    constraints: &crate::compact::ConstraintLedger,
-) -> Result<(Conversation, Vec<Repair>), HistoryError> {
-    conversation_from_inner(state, Some(read_blob), constraints, true)
-}
-
-/// Rebuild a local fork suffix whose verified ancestor owns the current ledger.
-pub(crate) fn conversation_from_without_constraint_frame(
-    state: &SessionState,
-    blobs: &dyn BlobStore,
-) -> Result<(Conversation, Vec<Repair>), HistoryError> {
-    conversation_from_inner(
-        state,
-        Some(&|reference| blobs.read(reference)),
-        &state.constraints,
-        false,
-    )
+    conversation_from_inner(state, Some(read_blob))
 }
 
 fn conversation_from_inner(
     state: &SessionState,
     read_blob: Option<&BlobReader<'_>>,
-    constraints: &crate::compact::ConstraintLedger,
-    standalone_constraints: bool,
 ) -> Result<(Conversation, Vec<Repair>), HistoryError> {
     let mut place_image = |messages: &mut Vec<Message>,
                            durable: &ImageRef,
@@ -206,15 +183,9 @@ fn conversation_from_inner(
         items.retain(|item| item.seq >= boundary);
     }
 
+    omit_abandoned_hosted_calls(&mut items, state);
+
     let mut messages: Vec<Message> = Vec::new();
-    if standalone_constraints
-        && !constraints.is_default()
-        && !items
-            .iter()
-            .any(|item| item.kind == ItemKind::ContextCheckpoint)
-    {
-        messages.push(Message::text(Role::User, constraints.request_frame()));
-    }
     let mut repairs = Vec::new();
     // Calls this history is still waiting on. A `Vec` and not an `Option`:
     // one generation can dispatch several calls in parallel and the crash
@@ -224,16 +195,8 @@ fn conversation_from_inner(
     let mut next = 0;
     while let Some(item) = items.get(next).copied() {
         next += 1;
-        if let Some(state) = item.provider_content.clone() {
-            push(
-                &mut messages,
-                Role::Assistant,
-                ContentBlock::ProviderContent {
-                    state,
-                    text: (item.kind == ItemKind::Assistant && !item.text.is_empty())
-                        .then(|| item.text.clone()),
-                },
-            );
+        if let Some(block) = assistant_block(item) {
+            push(&mut messages, Role::Assistant, block);
             continue;
         }
         match item.kind {
@@ -255,36 +218,11 @@ fn conversation_from_inner(
                     Role::User,
                     text_block(&crate::compact::checkpoint_frame(
                         &item.text,
-                        constraints,
+                        &item.checkpoint_constraints,
                         item.latest_user_request.as_deref(),
                         &item.earlier_user_requests,
                     )),
                 );
-            }
-            // Replayed if — and only if — the provider sealed the block with
-            // continuation state.
-            //
-            // The *text* is still never rebuilt, and that half of the
-            // original reason is unchanged: promoting reasoning to assistant
-            // text would put words in the model's mouth it never published.
-            // What changed is that a block carrying state is no longer the
-            // same case. The state is what the provider asks to have handed
-            // back, opaque and positional, and dropping it is what produces
-            // the documented `400` — including for a block whose `thinking`
-            // field is empty, which is exactly the item with state and no
-            // text.
-            //
-            // So the two are separate questions and this asks the right one:
-            // state present, replay it; state absent, nothing to replay, and
-            // the text is not a substitute for it.
-            ItemKind::Reasoning => {
-                if let Some(state) = item.reasoning_state.clone() {
-                    push(
-                        &mut messages,
-                        Role::Assistant,
-                        ContentBlock::Reasoning { state },
-                    );
-                }
             }
             ItemKind::UserPrompt => {
                 let total = item
@@ -401,19 +339,21 @@ fn conversation_from_inner(
                     );
                     place_result_images(&mut messages, result, &source, &mut place_image)?;
                 } else {
-                    messages.push(Message::text(Role::User, &item.text));
+                    messages.push(Message::text(
+                        if item.host_instruction {
+                            Role::HostInstruction
+                        } else {
+                            Role::User
+                        },
+                        &item.text,
+                    ));
                 }
             }
             ItemKind::DetachedExecNotification => {
                 push(&mut messages, Role::User, text_block(&item.text));
             }
-            // A message killed between its `AssistantMessageStarted` and its
-            // close has no text, and providers refuse an empty text block.
-            ItemKind::Assistant => {
-                if !item.text.is_empty() {
-                    push(&mut messages, Role::Assistant, text_block(&item.text));
-                }
-            }
+            // Empty messages and reasoning without sealed state have no wire block.
+            ItemKind::Assistant | ItemKind::Reasoning => {}
             // Questions are control state for one pure tool call. Their
             // request and settlement are not conversation messages; the
             // correlated `ToolCallCompleted` is the provider-visible answer.
@@ -456,6 +396,7 @@ fn conversation_from_inner(
                 next += run.len() - 1;
                 let sendable: Vec<_> = run
                     .iter()
+                    .filter(|item| item.kind == ItemKind::ToolCall)
                     .map(|&call| {
                         call.call_id
                             .as_ref()
@@ -463,16 +404,19 @@ fn conversation_from_inner(
                             .ok_or(HistoryError::MissingCallId)
                     })
                     .collect::<Result<_, _>>()?;
-                for &(call, call_id) in &sendable {
-                    push(
-                        &mut messages,
-                        Role::Assistant,
+                for item in run {
+                    let block = if item.kind == ItemKind::ToolCall {
                         ContentBlock::ToolUse {
-                            call_id: call_id.clone(),
-                            name: call.tool_name.clone().unwrap_or_default(),
-                            args: bounded_replay_args(&call.args).into_owned(),
-                        },
-                    );
+                            call_id: item.call_id.clone().ok_or(HistoryError::MissingCallId)?,
+                            name: item.tool_name.clone().unwrap_or_default(),
+                            args: bounded_replay_args(&item.args).into_owned(),
+                        }
+                    } else if let Some(block) = assistant_block(item) {
+                        block
+                    } else {
+                        continue;
+                    };
+                    push(&mut messages, Role::Assistant, block);
                 }
                 for &(call, call_id) in &sendable {
                     if call.completed
@@ -582,34 +526,114 @@ fn finish(
     Conversation::new(messages)
 }
 
-/// The leading run of tool calls the log attributes to one generation.
+/// A failed Anthropic answer may end between a server call and its result.
+/// Abandon only those unmatched calls in the request projection: never replay
+/// them for a result, invent a result, or discard adjacent sealed reasoning.
+fn omit_abandoned_hosted_calls(items: &mut Vec<&ItemState>, state: &SessionState) {
+    // Items are chronological: the last recovery receipt bounds the settled
+    // failed attempts in each turn, without abandoning newer paused work.
+    let recovery_boundaries: std::collections::HashMap<_, _> = items
+        .iter()
+        .filter(|item| {
+            item.kind == ItemKind::HostContext
+                && item.text == crate::state::PROVIDER_INTERRUPTION_NOTICE
+                && item
+                    .generation
+                    .is_some_and(|attempt| state.settled_attempts.contains_key(&attempt.attempt()))
+        })
+        .map(|item| (item.turn, item.seq))
+        .collect();
+    let mut calls = Vec::new();
+    let mut results = std::collections::HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(native) = item
+            .provider_content
+            .as_ref()
+            .filter(|native| native.dialect == "anthropic-messages")
+        else {
+            continue;
+        };
+        let Ok(block) = serde_json::from_str::<serde_json::Value>(&native.blob) else {
+            continue;
+        };
+        match block["type"].as_str() {
+            Some("server_tool_use") => {
+                let abandoned = state
+                    .turns
+                    .get(&item.turn)
+                    .is_some_and(|turn| turn.completed && !turn.ok)
+                    || recovery_boundaries
+                        .get(&item.turn)
+                        .is_some_and(|boundary| item.seq < *boundary);
+                if abandoned && let Some(id) = block["id"].as_str() {
+                    calls.push((index, item.turn, id.to_owned()));
+                }
+            }
+            Some(kind) if kind.ends_with("_tool_result") => {
+                if let Some(id) = block["tool_use_id"].as_str() {
+                    results.insert((item.turn, id.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let omitted: std::collections::HashSet<_> = calls
+        .into_iter()
+        .filter_map(|(index, turn, id)| (!results.contains(&(turn, id))).then_some(index))
+        .collect();
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = !omitted.contains(&index);
+        index += 1;
+        keep
+    });
+}
+
+/// Assistant blocks through the last call attributed to this attempt.
 ///
-/// `items[0]` is a tool call; the run is every call immediately after it that
-/// the log says came out of the same [`AttemptRef`]. The full ref and not the
-/// generation alone, because a retry deliberately reuses the generation id —
-/// grouping by generation would put a call in the same turn as the attempt it
-/// replaced.
-///
-/// A call the log does not attribute is a run of one. `None` means "this log
-/// does not say", not "this call stood alone", and grouping on absence would
-/// fabricate parallelism out of a log that never claimed any. Adjacency alone
-/// cannot stand in either: sequential and parallel dispatch reduce to the
-/// identical item sequence, so neighbouring calls are not evidence of
-/// anything.
+/// Updates and narration can separate sibling calls. Their results follow the
+/// whole response, never an intermediate block. A missing attribution remains
+/// a single call; a different attempt or a non-assistant item ends the scan.
 fn generation_run<'a, 'b>(items: &'b [&'a ItemState]) -> &'b [&'a ItemState] {
     let Some(generation) = items[0].generation else {
         return &items[..1];
     };
     let len = items
         .iter()
-        .take_while(|item| {
-            item.kind == ItemKind::ToolCall
-                && !item.context_command
-                && !item.command_capture
-                && item.generation == Some(generation)
+        .take_while(|item| match item.kind {
+            ItemKind::ToolCall => {
+                !item.context_command
+                    && !item.command_capture
+                    && item.batch_member.is_none()
+                    && item.generation == Some(generation)
+            }
+            ItemKind::Assistant | ItemKind::Reasoning => true,
+            _ => false,
         })
-        .count();
+        .enumerate()
+        .filter_map(|(index, item)| (item.kind == ItemKind::ToolCall).then_some(index + 1))
+        .last()
+        .unwrap_or(1);
     &items[..len]
+}
+
+/// The same positional block projection, inside and outside a call group.
+fn assistant_block(item: &ItemState) -> Option<ContentBlock> {
+    if let Some(state) = item.provider_content.clone() {
+        return Some(ContentBlock::ProviderContent {
+            state,
+            text: (item.kind == ItemKind::Assistant && !item.text.is_empty())
+                .then(|| item.text.clone()),
+        });
+    }
+    match item.kind {
+        ItemKind::Assistant if !item.text.is_empty() => Some(text_block(&item.text)),
+        ItemKind::Reasoning => item
+            .reasoning_state
+            .clone()
+            .map(|state| ContentBlock::Reasoning { state }),
+        _ => None,
+    }
 }
 
 fn text_block(text: &str) -> ContentBlock {

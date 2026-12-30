@@ -25,6 +25,7 @@ where
         &self,
         request: AcpCompactRequest,
         preserve_identity: bool,
+        progress: Option<ConnectionTo<Client>>,
     ) -> impl Future<Output = Result<CompactionReceipt, Error>> + Send + 'static {
         let compaction = self.compaction.clone();
         let controller = Arc::clone(&self.controller);
@@ -83,12 +84,38 @@ where
                 }
                 None => None,
             };
-            let receipt = compaction
-                .compact(CompactionTransitionRequest { request_id, source })
+            let notify = |status, error: Option<String>| {
+                if let Some(cx) = &progress {
+                    let mut update =
+                        v2::CompactionUpdate::new(request_id.uuid().to_string()).status(status);
+                    if let Some(error) = error {
+                        update = update.error(error);
+                    }
+                    v2_turn::send_update(cx, &wire, v2::SessionUpdate::CompactionUpdate(update));
+                }
+            };
+            notify(v2::CompactionStatus::InProgress, None);
+            let receipt = match compaction
+                .compact_bound(
+                    CompactionTransitionRequest { request_id, source },
+                    preserve_identity.then(|| sessions.tasks(&wire)).flatten(),
+                )
                 .await
-                .map_err(|error| Error::internal_error().data(error.to_string()))?;
-            if let (Some(lifecycle), Some(root)) = (&lifecycle, &profile_root) {
-                restore_session_profiles(
+            {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    let status = match &error {
+                        ego_core::compact::CompactionTransitionError::Preparation(
+                            ego_core::compact::CompactionError::Cancelled(_),
+                        ) => v2::CompactionStatus::Cancelled,
+                        _ => v2::CompactionStatus::Failed,
+                    };
+                    notify(status, Some(error.to_string()));
+                    return Err(Error::internal_error().data(error.to_string()));
+                }
+            };
+            if let (Some(lifecycle), Some(root)) = (&lifecycle, &profile_root)
+                && let Err(error) = restore_session_profiles(
                     controller.as_ref(),
                     lifecycle.as_ref(),
                     confinement.as_ref(),
@@ -96,7 +123,10 @@ where
                     receipt.target,
                     root,
                 )
-                .await?;
+                .await
+            {
+                notify(v2::CompactionStatus::Failed, Some(error.to_string()));
+                return Err(error);
             }
             Ok(receipt)
         }
@@ -116,7 +146,7 @@ where
     ) -> BackendFuture {
         let wire = v1::SessionId::new(request.session_id.clone());
         let sessions = self.sessions.clone();
-        let compaction = self.compaction(request, true);
+        let compaction = self.compaction(request, true, Some(cx.clone()));
         Box::pin(async move {
             let receipt = match compaction.await {
                 Ok(receipt) => receipt,
@@ -182,6 +212,9 @@ where
             answer["sessionId"] = serde_json::json!(request.session_id);
             responder.respond(answer)?;
             v2_turn::send_update(&cx, &wire, v2_turn::hold_info_v2(state));
+            if RELEASE && let Some(tasks) = sessions.tasks(&wire) {
+                tasks.notify();
+            }
             Ok(())
         })
     }

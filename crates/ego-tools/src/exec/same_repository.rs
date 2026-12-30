@@ -44,6 +44,89 @@ pub fn same_repository_roots(workspace: &Path) -> Vec<CanonPath> {
         .collect()
 }
 
+/// Resolve/intersect launch ceilings. A saved canonical root may not be retargeted.
+pub fn intersect_write_scopes(
+    workspace: &Path,
+    launch: Option<&Path>,
+    saved: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let resolve = |path: &Path| -> Result<PathBuf, String> {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace.join(path)
+        };
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|error| format!("cannot resolve write scope {}: {error}", path.display()))?;
+        if !canonical.is_dir() {
+            return Err("write scope must be an existing directory".into());
+        }
+        Ok(canonical)
+    };
+    let launch = launch.map(resolve).transpose()?;
+    let saved = saved
+        .map(|path| -> Result<PathBuf, String> {
+            let actual = resolve(path)?;
+            if actual != path {
+                return Err("saved write scope changed its canonical target".into());
+            }
+            Ok(actual)
+        })
+        .transpose()?;
+    match (launch, saved) {
+        (Some(a), Some(b)) if a.starts_with(&b) => Ok(Some(a)),
+        (Some(a), Some(b)) if b.starts_with(&a) => Ok(Some(b)),
+        (Some(_), Some(_)) => Err("launch and session write scopes do not intersect".into()),
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
+/// Bind the immutable source ceiling to validated Git metadata, without granting authority.
+pub fn scoped_confinement(
+    policy: ego_core::permit::RunConfinement,
+    root: Option<&Path>,
+) -> Result<ego_core::permit::RunConfinement, String> {
+    let Some(root) = intersect_write_scopes(policy.workspace().as_path(), root, None)? else {
+        return Ok(policy);
+    };
+    if policy.level() == ego_core::permit::Confinement::Off {
+        return Err("--write-scope requires an enforcing sandbox; sandbox off cannot contain command writes".into());
+    }
+    if !root.starts_with(policy.workspace().as_path()) {
+        return Err("write scope must be inside the selected workspace directory".into());
+    }
+    let common = super::adaptive::git_roots(policy.workspace().as_path())
+        .ok()
+        .and_then(|(roots, _)| roots.get(1).cloned())
+        .map(CanonPath::new);
+    Ok(policy.with_write_scope(ego_core::permit::WriteScope::new(
+        CanonPath::new(root),
+        common,
+    )))
+}
+
+pub(super) fn validate_scope_exceptions(
+    policy: &ego_core::permit::RunConfinement,
+    roots: &[CanonPath],
+) -> Result<(), ego_core::permit::ProcessError> {
+    let Some(scope) = policy.write_scope() else {
+        return Ok(());
+    };
+    let checkouts = same_repository_roots(policy.workspace().as_path());
+    for checkout in checkouts.iter().chain(std::iter::once(policy.workspace())) {
+        if !scope.allows(checkout)
+            && roots.iter().any(|root| {
+                !scope.allows(root) && (checkout.is_or_under(root) || root.is_or_under(checkout))
+            })
+        {
+            return Err(ego_core::permit::ProcessError::Backend(format!(
+                "runtime write exception exposes checkout {checkout} outside write scope"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The checkout of one `worktrees/<id>` entry, only when its back pointer and
 /// the checkout's `.git` file name each other.
 fn linked(entry: &Path) -> Option<PathBuf> {

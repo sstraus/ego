@@ -124,6 +124,7 @@ pub enum ManagedConfigKey {
     ExecPaths,
     AuthHeaders(String),
     AuthCredentialCommand(String),
+    AuthOAuthLoginEnabled(String),
     ExecEnv,
     ExecEnvAllowlist,
     Network,
@@ -232,6 +233,9 @@ impl ManagedConfigKey {
             Self::AuthCredentialCommand(provider) => {
                 return Cow::Owned(format!("auth.{provider}.credential_command"));
             }
+            Self::AuthOAuthLoginEnabled(provider) => {
+                return Cow::Owned(format!("auth.{provider}.oauth_login_enabled"));
+            }
             Self::Network => "network",
             Self::WebPrivateNetwork => "web_private_network",
             Self::Budget => "budget",
@@ -274,7 +278,7 @@ impl ManagedConfigKey {
 
     /// Dynamic authentication keys are available only at the user base.
     pub fn available_in(&self, target: &UserConfigTarget) -> bool {
-        if self.is_secret() {
+        if self.is_secret() || matches!(self, Self::AuthOAuthLoginEnabled(_)) {
             matches!(target, UserConfigTarget::Base)
         } else {
             Self::for_target(target.clone()).contains(self)
@@ -296,6 +300,9 @@ impl ManagedConfigKey {
                 "headers" => return Ok(Self::AuthHeaders(provider.to_owned())),
                 "credential_command" => {
                     return Ok(Self::AuthCredentialCommand(provider.to_owned()));
+                }
+                "oauth_login_enabled" => {
+                    return Ok(Self::AuthOAuthLoginEnabled(provider.to_owned()));
                 }
                 _ => {}
             }
@@ -367,6 +374,7 @@ pub enum ManagedConfigValue {
     ExecPaths(Vec<PathBuf>),
     AuthHeaders(std::collections::HashMap<String, String>),
     AuthCredentialCommand(String),
+    AuthOAuthLoginEnabled(bool),
     ExecEnv(super::ExecEnvironment),
     ExecEnvAllowlist(Vec<String>),
     Network(super::Network),
@@ -414,6 +422,9 @@ impl ManagedConfigValue {
             }
             ManagedConfigKey::AuthCredentialCommand(_) => {
                 decode(&key, value).map(Self::AuthCredentialCommand)
+            }
+            ManagedConfigKey::AuthOAuthLoginEnabled(_) => {
+                decode(&key, value).map(Self::AuthOAuthLoginEnabled)
             }
             ManagedConfigKey::Model => decode(&key, value).map(Self::Model),
             ManagedConfigKey::Thinking => decode(&key, value).map(Self::Thinking),
@@ -495,7 +506,8 @@ impl ManagedConfigValue {
             ),
             Self::Sandbox(sandbox) => toml::Value::String(sandbox.to_string()),
             Self::Budget(budget) => toml::Value::String(canonical_budget(budget)),
-            Self::Bare(flag)
+            Self::AuthOAuthLoginEnabled(flag)
+            | Self::Bare(flag)
             | Self::Vim(flag)
             | Self::CompactionIdle(flag)
             | Self::CompactionHeadless(flag)

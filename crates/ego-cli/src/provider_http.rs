@@ -175,6 +175,9 @@ struct ProviderWebSocket {
 }
 
 impl HttpWebSocket for ProviderWebSocket {
+    fn close_code(&self) -> Option<u16> {
+        self.socket.close_code()
+    }
     fn send(&mut self, call: PreparedHttpCall) -> BoxFuture<'_, Result<(), TransportError>> {
         let (profile, route, connect, request) = call.into_parts();
         if profile != self.profile || route != self.route {

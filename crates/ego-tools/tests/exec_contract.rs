@@ -625,6 +625,44 @@ fn detached_exec_cannot_write_through_read_only_confinement() {
     );
 }
 
+/// A retained registry is ownership, not authority to launch a later turn's effects.
+#[test]
+fn retained_background_launch_uses_current_read_only_confinement() {
+    use ego_core::permit::DetachedExecOutcome;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = CanonPath::new(std::fs::canonicalize(workspace.path()).unwrap());
+    let owner = open_run(Confinement::Off, false, root.clone(), 1024 * 1024, 64).unwrap();
+    let Some(current) = open_confined_run(Confinement::Ro, false, root.clone(), 1024 * 1024, 64)
+    else {
+        return;
+    };
+    let ports = current.ports.with_session_processes(&owner.ports);
+    let target = workspace.path().join("later-turn-must-not-write");
+    let id = DetachedExecId::new();
+    let spec = mutation_spec("create", &[&target], root);
+    block_on(ports.process().start_background(id, &spec)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let outcome = loop {
+        if let Some(outcome) = owner.ports.process().background_status(id).unwrap().outcome {
+            break outcome;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background command did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        matches!(outcome, DetachedExecOutcome::Exited { code, .. } if code != 0),
+        "later read-only turn used the first turn's unrestricted backend: {outcome:?}"
+    );
+    assert!(
+        !target.exists(),
+        "later turn wrote through retained authority"
+    );
+}
+
 #[test]
 fn detached_exec_timeout_and_launch_failure_keep_distinct_outcomes() {
     use ego_core::permit::DetachedExecOutcome;
@@ -935,6 +973,9 @@ fn the_probe_envelope_delivers_its_sentinel_from_a_real_child() {
                 }
             }
         };
+        stream
+            .set_nonblocking(false)
+            .expect("blocking accepted probe stream");
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("read timeout");
@@ -1949,8 +1990,30 @@ fn deadline_notice_respects_delivery_limit_with_pending_output() {
     call("exec_cancel", serde_json::json!({"id": id})).unwrap();
 }
 
+/// Catches: a monitor deadline that still fires after the match or the settlement it waited for.
 #[test]
 fn deadline_is_disarmed_after_match_and_settlement() {
+    // On a loaded host the deadline can expire before the child reaches the event. Such a
+    // trial says nothing about disarming, so a new child gets a longer deadline.
+    assert!(
+        [600, 1_800, 5_400]
+            .into_iter()
+            .any(disarmed_deadline_stays_silent),
+        "the child never reached both events within the deadline"
+    );
+}
+
+/// `false` when the deadline expired before the event that must disarm it. The child waits
+/// 10 seconds for each marker, so the quiet windows must stay shorter than that.
+fn disarmed_deadline_stays_silent(until_ms: u64) -> bool {
+    let event = Duration::from_millis(until_ms) + Duration::from_secs(5);
+    let quiet = Duration::from_millis(until_ms) + Duration::from_millis(300);
+    let expired = |output: &ego_core::permit::DetachedExecLines| {
+        output
+            .lines
+            .iter()
+            .any(|line| line.text.contains("no matching line"))
+    };
     let directory = tempfile::tempdir().expect("fixture directory");
     let marker = |name: &str| directory.path().join(name);
     let root = cwd();
@@ -2041,14 +2104,17 @@ fn deadline_is_disarmed_after_match_and_settlement() {
     let process = run.ports.process();
     call(
         "exec_monitor",
-        serde_json::json!({"id": id, "pattern": "server ready", "until_ms": 600}),
+        serde_json::json!({"id": id, "pattern": "server ready", "until_ms": until_ms}),
     )
     .unwrap();
     std::fs::write(marker("go"), b"go").unwrap();
     woken
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(event)
         .expect("matching output wakes host");
     let matched = take_background_output(process, exec_id).expect("matching output");
+    if expired(&matched) {
+        return false;
+    }
     assert!(
         matched
             .lines
@@ -2056,7 +2122,7 @@ fn deadline_is_disarmed_after_match_and_settlement() {
             .any(|line| line.text.contains("server ready on 3000"))
     );
     assert!(
-        woken.recv_timeout(Duration::from_millis(900)).is_err(),
+        woken.recv_timeout(quiet).is_err(),
         "matched deadline must not wake later"
     );
     assert_eq!(
@@ -2074,13 +2140,16 @@ fn deadline_is_disarmed_after_match_and_settlement() {
 
     call(
         "exec_monitor",
-        serde_json::json!({"id": id, "pattern": "never-matches", "until_ms": 600}),
+        serde_json::json!({"id": id, "pattern": "never-matches", "until_ms": until_ms}),
     )
     .unwrap();
     std::fs::write(marker("release"), b"release").unwrap();
-    woken
-        .recv_timeout(Duration::from_secs(5))
-        .expect("settlement wakes host");
+    woken.recv_timeout(event).expect("settlement wakes host");
+    // Only an expiry queues output here. Taking it would also drop the settled monitor, and
+    // the quiet window below would then watch nothing.
+    if process.background_output_ready(exec_id) {
+        return false;
+    }
     assert!(
         process
             .background_status(exec_id)
@@ -2089,7 +2158,7 @@ fn deadline_is_disarmed_after_match_and_settlement() {
             .is_some()
     );
     assert!(
-        woken.recv_timeout(Duration::from_millis(900)).is_err(),
+        woken.recv_timeout(quiet).is_err(),
         "settled deadline must not wake later"
     );
     assert_eq!(
@@ -2097,6 +2166,7 @@ fn deadline_is_disarmed_after_match_and_settlement() {
         None,
         "no expiry after settlement"
     );
+    true
 }
 
 #[test]
