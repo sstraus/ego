@@ -91,6 +91,14 @@ gets no new features.
 Each entry changed the frozen v1 wire to fix a conformance defect, with the
 golden in the same commit.
 
+- 2026-12-29, story 1596-5d47: model options use the same explicit-effort and
+  bound-account admission policy as model selection. First admission sends the
+  existing standard `config_option_update` before generation, replacing the
+  pre-run offer when its account becomes bound. This adds no capability, method,
+  metadata key or projection variant; the initialize and projection goldens are
+  unchanged. The real-CLI host contract covers the additional first-run update
+  on both served versions.
+
 - 2026-11-28, story 1225-14f2 (acp-tck ACP-AUTH-002): a v1 `initialize`
   advertises the `terminal` authentication method only when the client sets
   `clientCapabilities.auth.terminal`, as the v1 schema requires and v2 already

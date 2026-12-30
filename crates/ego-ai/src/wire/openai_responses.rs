@@ -178,7 +178,8 @@ enum WireInput<'a> {
 
 #[derive(Debug, Serialize)]
 struct WireReasoning {
-    effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,15 +207,11 @@ enum WireTool<'a> {
 ///
 /// Total, and that is the point — see this module's header. Which of these a
 /// given model accepts is a per-model fact the catalogue already holds.
-fn reasoning_effort(level: ThinkingLevel) -> &'static str {
+fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
-        ThinkingLevel::Off => "none",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
+        ThinkingLevel::ProviderDefault => None,
+        ThinkingLevel::Off => Some("none"),
+        level => Some(level.as_str()),
     }
 }
 
@@ -294,10 +291,12 @@ fn input_items(req: &GenRequest) -> Result<Vec<WireInput<'_>>, Inexpressible> {
                 ContentBlock::Audio { .. } => return Err(Inexpressible::AudioNotSupported),
                 ContentBlock::Image { .. } => {}
                 ContentBlock::Text { text } if !has_image => match message.role {
-                    Role::System => items.push(WireInput::Value(serde_json::json!({
-                        "role": "system",
-                        "content": text,
-                    }))),
+                    Role::System | Role::HostInstruction => {
+                        items.push(WireInput::Value(serde_json::json!({
+                            "role": "system",
+                            "content": text,
+                        })))
+                    }
                     Role::User => items.push(WireInput::Value(serde_json::json!({
                         "role": "user",
                         "content": text,
@@ -359,9 +358,8 @@ pub fn request_body(req: &GenRequest) -> Result<Vec<u8>, Inexpressible> {
         tools.push(WireTool::WebSearch { kind: "web_search" });
     }
     let wire = WireRequest {
-        // `max_tool_calls` bounds one response, so it gets what the turn has
-        // left; ego's own turn count stops offering search at zero.
-        max_tool_calls: req.web_search.map(|search| search.remaining().get()),
+        // The native bound applies to one response and stays constant.
+        max_tool_calls: req.web_search.map(|search| search.max_requests.get()),
         prompt_cache_key: super::cache::routing_key(req, "openai"),
         prompt_cache_retention: cache_retention(req),
         model: &req.model,
@@ -389,7 +387,7 @@ pub fn decode(
     response: Result<HttpResponse, HttpError>,
     cost: Option<Arc<dyn ProviderCost>>,
 ) -> BoxStream<'static, AiEvent> {
-    super::responses::decode(response, cost, super::responses::Dialect::OpenAi, None)
+    super::responses::decode(response, cost, super::responses::Dialect::OpenAi)
 }
 
 fn cache_retention(req: &GenRequest) -> Option<&'static str> {

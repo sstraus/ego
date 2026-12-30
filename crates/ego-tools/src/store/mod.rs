@@ -36,7 +36,7 @@ pub use jsonl_store::{EntryCursor, JsonlStore, Repair, ResumeListing};
 pub use lease::{Lease, LeaseError};
 pub use retention::RetentionReport;
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotRejection};
-pub use writer::{LeaseInputs, OpenError, OpenSession, SessionWriter};
+pub use writer::{LeaseInputs, OpenError, OpenSession, SessionOwner, SessionWriter};
 
 /// Return the complete JSONL records, including the final newline but not a torn tail.
 pub(crate) fn committed_jsonl_prefix(bytes: &[u8]) -> &[u8] {

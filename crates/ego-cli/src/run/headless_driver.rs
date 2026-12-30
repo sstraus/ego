@@ -13,6 +13,7 @@ pub(super) struct HeadlessSession<'run, 'store> {
 }
 
 pub(super) struct HeadlessGeneration<'a> {
+    pub(super) launch_prompts: Option<&'a executor::LaunchPrompts>,
     pub(super) source: Arc<model::CliGenerationModelSource>,
     pub(super) model_ceiling: Option<ego_core::model_catalogue::ModelSelectionCeiling>,
     pub(super) model_catalogue: Option<Arc<ego_core::model_catalogue::ModelCatalogue>>,
@@ -34,6 +35,7 @@ pub(super) struct HeadlessGeneration<'a> {
 }
 
 pub(super) struct HeadlessChild {
+    pub(super) session_tasks: Option<Arc<ego_core::subagent::SessionBackgroundTasks>>,
     pub(super) worker: bool,
     pub(super) parent_run: RunId,
     pub(super) root: RunRoot,
@@ -163,6 +165,7 @@ pub(super) async fn drive_headless_turn(
         mut control,
     } = session;
     let HeadlessGeneration {
+        launch_prompts,
         source,
         model_ceiling,
         model_catalogue,
@@ -183,6 +186,7 @@ pub(super) async fn drive_headless_turn(
         judge_available,
     } = generation;
     let HeadlessChild {
+        session_tasks,
         worker,
         parent_run,
         root: child_root,
@@ -212,17 +216,32 @@ pub(super) async fn drive_headless_turn(
         automatic_compaction,
     } = turn;
     let opening_turns = opening.turns.len();
+    // A changed tool list invalidates the reasoning the provider still holds,
+    // so a session that offered `context` keeps it here and a call is refused,
+    // even if its first offer came after a headless birth.
+    let offered_context = opening
+        .prompt_snapshot
+        .iter()
+        .flat_map(|snapshot| snapshot.tools.iter().flatten())
+        .any(|tools| tools.descriptors.iter().any(|tool| tool.name == "context"));
+    let registry: &[RegisteredTool] = &registry
+        .iter()
+        .filter(|tool| offered_context || !matches!(tool, RegisteredTool::Context))
+        .cloned()
+        .collect::<Vec<_>>();
     let recovered_policy = match &input {
         HeadlessInput::Answered { policy, .. } => Some(Arc::clone(policy)),
-        HeadlessInput::Prompt(_) | HeadlessInput::Resumed(_) | HeadlessInput::Checkpoint { .. } => {
-            None
-        }
+        HeadlessInput::Prompt(_)
+        | HeadlessInput::OwnedWake
+        | HeadlessInput::Resumed(_)
+        | HeadlessInput::Checkpoint { .. } => None,
     };
     let images = acquire_attachments(
         Attachments {
             inline: match &input {
                 HeadlessInput::Prompt(prompt) => prompt.images(),
-                HeadlessInput::Resumed(_)
+                HeadlessInput::OwnedWake
+                | HeadlessInput::Resumed(_)
                 | HeadlessInput::Answered { .. }
                 | HeadlessInput::Checkpoint { .. } => &[],
             },
@@ -329,6 +348,18 @@ pub(super) async fn drive_headless_turn(
     if let (Some(admitted), Some(mcp)) = (admitted_tools.as_ref(), mcp_runtime.as_ref()) {
         child_bindings = child_bindings.with_mcp(Arc::clone(admitted), Vec::new(), Arc::clone(mcp));
     }
+    // The service outlives this turn, so its CAS handle must not retain the
+    // parent writer lease. Result copies run at collection under the next
+    // admitted turn's lease; task creation keeps its writer-bound handle.
+    let child_blobs = if session_tasks.is_some() {
+        child_store
+            .probe_evidence_store(active.id(), EVIDENCE_CAP)
+            .map_err(|error| RunTermination::Failed {
+                message: error.to_string(),
+            })?
+    } else {
+        active.evidence().clone()
+    };
     let child_service = compose_child_service(ChildComposition {
         parent_run,
         parent_session: active.id(),
@@ -337,25 +368,27 @@ pub(super) async fn drive_headless_turn(
         executor: child_executor,
         gate: gate.clone(),
         bindings: child_bindings,
-        blobs: active.evidence().clone(),
+        blobs: child_blobs,
     });
-    let skill_owner = Arc::new(
-        CliSkillInvocationOwner::new(
-            child_service,
-            hooks.runtime.clone(),
-            cancel.clone(),
-            hook_trust,
-        )
-        .with_token_family(family_store, token_family)
-        .with_task_blobs(active.evidence().clone())
-        .with_task_policy(
-            policy_source
-                .capture()
-                .map_err(|message| RunTermination::Failed { message })?
-                .snapshot()
-                .digest(),
-        ),
+    let skill_owner = CliSkillInvocationOwner::new(
+        child_service,
+        hooks.runtime.clone(),
+        cancel.clone(),
+        hook_trust,
+    )
+    .with_token_family(family_store, token_family)
+    .with_task_blobs(active.evidence().clone())
+    .with_task_policy(
+        policy_source
+            .capture()
+            .map_err(|message| RunTermination::Failed { message })?
+            .snapshot()
+            .digest(),
     );
+    let skill_owner = Arc::new(match session_tasks.as_ref() {
+        Some(tasks) => skill_owner.with_session_tasks(tasks),
+        None => skill_owner,
+    });
     // Headless CLI and ACP prompts are explicit command input adapters. Ordinary
     // interactive/queued prompt data never passes through this selection.
     let actions = repl::actions::ActionRegistry::final_surface();
@@ -390,7 +423,8 @@ pub(super) async fn drive_headless_turn(
                 catalogue.user_command(&named[..end], named[end..].trim_start())
             })
         }),
-        HeadlessInput::Resumed(_)
+        HeadlessInput::OwnedWake
+        | HeadlessInput::Resumed(_)
         | HeadlessInput::Answered { .. }
         | HeadlessInput::Checkpoint { .. } => None,
     };
@@ -439,6 +473,18 @@ pub(super) async fn drive_headless_turn(
             trust: hook_trust,
         },
     )?;
+    let loop_ = loop_.with_detached_exec_handover(session_tasks.is_some());
+    let loop_ = if launch_prompts.is_some_and(|sessions| {
+        opening_turns > 0
+            && !sessions
+                .lock()
+                .expect("launch prompts")
+                .contains(&active.id())
+    }) {
+        loop_.with_prompt_refresh()
+    } else {
+        loop_
+    };
     let has_interactive_input = control.is_some();
     let mut loop_ = match control.as_mut() {
         Some(control) => {
@@ -481,6 +527,7 @@ pub(super) async fn drive_headless_turn(
         }
         None => loop_,
     };
+    loop_.set_owned_work_wakes(session_tasks.is_some());
     let context_descriptors = mcp_runtime
         .as_ref()
         .and_then(|runtime| runtime.context_commands().ok())
@@ -544,6 +591,11 @@ pub(super) async fn drive_headless_turn(
                 .drive_answered(&mut loop_, question, answer, cancel, diagnostics)
                 .await
         }
+        HeadlessInput::OwnedWake => {
+            turns
+                .drive_owned_work(&mut loop_, cancel, diagnostics)
+                .await
+        }
         HeadlessInput::Checkpoint { .. } => {
             turns
                 .drive_checkpoint(&mut loop_, cancel, diagnostics)
@@ -569,6 +621,11 @@ pub(super) async fn drive_headless_turn(
         (termination, result) = queued_turns
             .drive_queued(&mut loop_, cancel, diagnostics)
             .await;
+    }
+    if loop_.last_generation_request().is_some()
+        && let Some(sessions) = launch_prompts
+    {
+        sessions.lock().expect("launch prompts").insert(active.id());
     }
     // A successor that overflows before any measured reply would compact the
     // same checkpoint again; it keeps the typed overflow instead.
@@ -628,12 +685,14 @@ pub(super) async fn drive_headless_turn(
             .as_ref()
             .map(|compaction| compaction.receipt.target),
         async {
-            skill_owner
-                .drain_tasks()
-                .await
-                .map_err(|error| RunTermination::Failed {
-                    message: error.to_string(),
-                })?;
+            if session_tasks.is_none() {
+                skill_owner
+                    .drain_tasks()
+                    .await
+                    .map_err(|error| RunTermination::Failed {
+                        message: error.to_string(),
+                    })?;
+            }
             skill_owner
                 .drain()
                 .await

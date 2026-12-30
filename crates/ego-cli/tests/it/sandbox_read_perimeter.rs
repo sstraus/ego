@@ -281,3 +281,296 @@ fn adaptive_exact_credential_read_grant_discloses_values() {
     assert!(generations[1].to_string().contains("OWNER_KEY"));
     assert!(generations[1].to_string().contains("DO-NOT-EXPOSE"));
 }
+
+// N3: the immutable ceiling must survive native policy, aliases, refreshed
+// repository grants and the actual OS command perimeter, without changing defaults.
+#[test]
+fn folder_write_scope_native_commands_symlink_and_sibling_worktree() {
+    let levels = if cfg!(target_os = "macos") {
+        vec!["workspace", "adaptive"]
+    } else {
+        vec!["workspace"]
+    };
+    for level in levels {
+        let places = Places::new();
+        configure(&places, level);
+        let root = places.workspace_path().canonicalize().unwrap();
+        let scope = root.join("scope");
+        std::fs::create_dir(&scope).unwrap();
+        std::fs::write(root.join("sentinel"), "KEEP").unwrap();
+        std::os::unix::fs::symlink(&root, scope.join("alias")).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Scope test",
+            "-c",
+            "user.email=scope@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ]);
+        let late_owner = tempfile::tempdir().unwrap();
+        let late = late_owner.path().canonicalize().unwrap().join("late");
+        git(&["worktree", "add", "--detach", late.to_str().unwrap()]);
+        let write = |id, path: &std::path::Path, value| {
+            call(
+                id,
+                "write",
+                json!({"files":[{"path":path,"contents":value}]}),
+            )
+        };
+        let stub = Stub::start(Plan {
+            completions: vec![
+                write("inside", &scope.join("native"), "NATIVE"),
+                write("outside", &root.join("blocked-native"), "BAD"),
+                write("alias", &scope.join("alias/blocked-alias"), "BAD"),
+                call(
+                    "commands",
+                    "exec",
+                    json!({"argv":["/bin/sh","-c",
+                    "printf CMD > \"$1\"; printf BAD > \"$2\"; printf BAD > \"$3\"; printf GIT > \"$4\"; printf BAD > \"$5\"; rm \"$6\"; mv \"$1\" \"$7\"; cat \"$6\" > \"$8\"; /usr/bin/git -C \"$9\" add -- scope/native && /usr/bin/git -C \"$9\" -c user.name=Scope -c user.email=scope@example.invalid commit -q -m scoped-commit",
+                    "scope-test",scope.join("command"),root.join("blocked-command"),late.join("blocked-late"),root.join(".git/scope-marker"),scope.join("alias/blocked-command-alias"),root.join("sentinel"),root.join("blocked-move"),scope.join("read-copy"),root]}),
+                ),
+                call(
+                    "read",
+                    "read",
+                    json!({"files":[{"path":root.join(".git/scope-marker")}]}),
+                ),
+                Reply::Sse(text("Scoped done.")),
+                write("default", &root.join("default-write"), "DEFAULT"),
+                Reply::Sse(text("Default done.")),
+            ],
+            ..Plan::default()
+        });
+        let home = tempfile::tempdir().unwrap();
+        let tmp = home.path().join("temporary");
+        std::fs::create_dir(&tmp).unwrap();
+        let ego = || {
+            places
+                .ego(&stub)
+                .env("HOME", home.path().to_str().unwrap())
+                .env("TMPDIR", tmp.to_str().unwrap())
+        };
+        let scoped = ego()
+            .args(["--write-scope", scope.to_str().unwrap(), "Make the changes"])
+            .run();
+        assert_eq!(scoped.code, Some(0), "{}", scoped.stderr);
+        assert_eq!(
+            std::fs::read_to_string(scope.join("native")).unwrap(),
+            "NATIVE"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scope.join("command")).unwrap(),
+            "CMD"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/scope-marker")).unwrap(),
+            "GIT"
+        );
+        assert!(
+            late.join(".git").exists(),
+            "fixture worktree exists: {}",
+            scoped.stderr
+        );
+        for path in [
+            root.join("blocked-native"),
+            root.join("blocked-alias"),
+            root.join("blocked-command"),
+            root.join("blocked-command-alias"),
+            root.join("blocked-move"),
+            late.join("blocked-late"),
+        ] {
+            assert!(!path.exists(), "outside write reached {}", path.display());
+        }
+        assert!(
+            stub.generations()[5].to_string().contains("GIT"),
+            "native reads remain admitted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sentinel")).unwrap(),
+            "KEEP"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scope.join("read-copy")).unwrap(),
+            "KEEP"
+        );
+        let log = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "scoped-commit");
+        let ordinary = ego().arg("Use ordinary authority").run();
+        assert_eq!(ordinary.code, Some(0), "{}", ordinary.stderr);
+        assert_eq!(
+            std::fs::read_to_string(root.join("default-write")).unwrap(),
+            "DEFAULT"
+        );
+    }
+}
+
+// N3: omitting the launch flag cannot widen resumed or forked session authority.
+#[test]
+fn folder_write_scope_survives_resume_without_flag_and_fork() {
+    let places = Places::new();
+    configure(&places, "workspace");
+    let root = places.workspace_path().canonicalize().unwrap();
+    let scope = root.join("scope");
+    std::fs::create_dir(&scope).unwrap();
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(text("Initial answer.")),
+            call(
+                "resume",
+                "write",
+                json!({"files":[{"path":root.join("resume-outside"),"contents":"BAD"}]}),
+            ),
+            Reply::Sse(text("Resume done.")),
+            call(
+                "broader",
+                "write",
+                json!({"files":[{"path":root.join("broader-outside"),"contents":"BAD"}]}),
+            ),
+            Reply::Sse(text("Broader launch done.")),
+            call(
+                "fork",
+                "write",
+                json!({"files":[{"path":root.join("fork-outside"),"contents":"BAD"}]}),
+            ),
+            Reply::Sse(text("Fork done.")),
+        ],
+        ..Plan::default()
+    });
+    let home = tempfile::tempdir().unwrap();
+    let tmp = home.path().join("temporary");
+    std::fs::create_dir(&tmp).unwrap();
+    let ego = || {
+        places
+            .ego(&stub)
+            .env("HOME", home.path().to_str().unwrap())
+            .env("TMPDIR", tmp.to_str().unwrap())
+    };
+    let first = ego()
+        .args([
+            "--session-id",
+            support::FIXTURE_SESSION_ID,
+            "--write-scope",
+            scope.to_str().unwrap(),
+            "Start",
+        ])
+        .run();
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let resumed = ego()
+        .subcommand("resume")
+        .args([support::FIXTURE_SESSION_ID, "Continue"])
+        .run();
+    assert_eq!(resumed.code, Some(0), "{}", resumed.stderr);
+    assert!(!root.join("resume-outside").exists());
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let disjoint = ego()
+        .subcommand("resume")
+        .args([
+            support::FIXTURE_SESSION_ID,
+            "--write-scope",
+            other.to_str().unwrap(),
+            "Do not dispatch",
+        ])
+        .run();
+    assert_eq!(disjoint.code, Some(2), "{}", disjoint.stderr);
+    assert_eq!(stub.generations().len(), 3);
+    let broader = ego()
+        .subcommand("resume")
+        .args([
+            support::FIXTURE_SESSION_ID,
+            "--write-scope",
+            root.to_str().unwrap(),
+            "Continue broadly",
+        ])
+        .run();
+    assert_eq!(broader.code, Some(0), "{}", broader.stderr);
+    assert!(!root.join("broader-outside").exists());
+    let fork = ego()
+        .subcommand("fork")
+        .arg(support::FIXTURE_SESSION_ID)
+        .run();
+    assert_eq!(fork.code, Some(0), "{}", fork.stderr);
+    let forked = ego()
+        .subcommand("resume")
+        .args([fork.stdout.trim(), "Continue the fork"])
+        .run();
+    assert_eq!(forked.code, Some(0), "{}", forked.stderr);
+    assert!(!root.join("fork-outside").exists());
+    assert_eq!(stub.generations().len(), 7);
+    std::fs::rename(&scope, root.join("original-scope")).unwrap();
+    std::os::unix::fs::symlink(&other, &scope).unwrap();
+    let retargeted = ego()
+        .subcommand("resume")
+        .args([support::FIXTURE_SESSION_ID, "Do not dispatch"])
+        .run();
+    assert_eq!(retargeted.code, Some(2), "{}", retargeted.stderr);
+    assert!(
+        retargeted.stderr.contains("canonical target"),
+        "{}",
+        retargeted.stderr
+    );
+    assert_eq!(stub.generations().len(), 7);
+}
+
+#[test]
+fn folder_write_scope_refuses_sandbox_off_before_provider_effects() {
+    let places = Places::new();
+    configure(&places, "off");
+    let scope = places.workspace_path().canonicalize().unwrap();
+    let stub = Stub::start(Plan::default());
+    let result = places
+        .ego(&stub)
+        .args(["--write-scope", scope.to_str().unwrap(), "Do not dispatch"])
+        .run();
+    assert_eq!(result.code, Some(2), "{}", result.stderr);
+    assert!(
+        result
+            .stderr
+            .contains("sandbox off cannot contain command writes"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(stub.generations().len(), 0);
+}
+
+// N3 contract inputs: a directory, not a missing path, file or foreign root.
+#[test]
+fn folder_write_scope_refuses_invalid_directories_before_dispatch() {
+    let places = Places::new();
+    configure(&places, "workspace");
+    let root = places.workspace_path().canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(root.join("file"), "not a directory").unwrap();
+    let stub = Stub::start(Plan::default());
+    for scope in [
+        root.join("absent"),
+        root.join("file"),
+        other.path().canonicalize().unwrap(),
+    ] {
+        let result = places
+            .ego(&stub)
+            .args(["--write-scope", scope.to_str().unwrap(), "Do not dispatch"])
+            .run();
+        assert_eq!(result.code, Some(2), "{}", result.stderr);
+    }
+    assert_eq!(stub.generations().len(), 0);
+}

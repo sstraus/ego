@@ -89,10 +89,24 @@ impl LandlockBackend {
         let mut writable = super::user_config::writable_roots(policy, private_scratch.as_path());
         writable.extend(dev.write.iter().map(PathBuf::as_path));
         let protected = super::user_config::capture_for(&writable)?;
+        super::same_repository::validate_scope_exceptions(
+            policy,
+            &dev.write
+                .iter()
+                .cloned()
+                .map(CanonPath::new)
+                .chain(std::iter::once(private_scratch.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         let runtime_roots = derived_runtime_roots
             .iter()
             .map(CanonPath::as_path)
             .map(Path::to_path_buf)
+            .chain(
+                policy
+                    .write_scope()
+                    .map(|_| policy.workspace().as_path().to_path_buf()),
+            )
             .collect::<Vec<_>>();
         if runtime_roots.len() > MAX_RUNTIME_ROOTS {
             return Err(ProcessError::Backend(format!(
@@ -158,10 +172,13 @@ impl LandlockBackend {
         }).map(|root| {
             let access = match root.access() {
                 ego_core::permit::RootAccess::Read => Access::Read,
-                ego_core::permit::RootAccess::ReadWrite => Access::ReadWrite,
+                ego_core::permit::RootAccess::ReadWrite if policy.allows_source_write(root.path()) => Access::ReadWrite,
+                _ => Access::Read,
             };
             (root.path().as_path().to_path_buf(), access)
         })
+        .chain(policy.write_scope().into_iter().flat_map(|scope| scope.write_roots())
+            .map(|path| (path.as_path().to_path_buf(), if level == Level::Workspace { Access::ReadWrite } else { Access::Read })))
         .chain(dev.read.iter().cloned().map(|path| (path, Access::Read)))
         .chain(dev.write.iter().cloned().map(|path| (path, Access::WriteData)))
         .collect::<Vec<_>>();
@@ -174,7 +191,7 @@ impl LandlockBackend {
         Ok(Self {
             helper,
             level,
-            workspace: policy.workspace().as_path().to_path_buf(),
+            workspace: policy.write_workspace().as_path().to_path_buf(),
             private_scratch: private_scratch.as_path().to_path_buf(),
             runtime_roots,
             roots,

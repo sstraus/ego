@@ -276,9 +276,10 @@ fn thinking_level(level: ThinkingLevel) -> Result<&'static str, Inexpressible> {
         // `Off` has no spelling, and `XHigh`/`Max` are above this API's
         // ceiling. Clamping either down to `high` would bill for less thinking
         // than the caller asked for and say nothing about having done so.
-        ThinkingLevel::Off | ThinkingLevel::XHigh | ThinkingLevel::Max => {
-            Err(Inexpressible::ThinkingLevelUnavailable { level })
-        }
+        ThinkingLevel::Off
+        | ThinkingLevel::XHigh
+        | ThinkingLevel::Max
+        | ThinkingLevel::ProviderDefault => Err(Inexpressible::ThinkingLevelUnavailable { level }),
     }
 }
 
@@ -719,6 +720,14 @@ pub struct StreamDecoder {
 }
 
 impl super::StreamSink for StreamDecoder {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        for (index, step) in &self.steps {
+            if let StepState::Call { name, args, .. } = step {
+                visit(&index.to_string(), name, args);
+            }
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         StreamDecoder::push(self, chunk)
     }

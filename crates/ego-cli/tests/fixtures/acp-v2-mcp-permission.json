@@ -1,0 +1,61 @@
+[
+  {
+    "sessionId": "SESSION",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "CALL",
+      "name": "search_tools",
+      "title": "search_tools",
+      "kind": "other",
+      "status": "pending",
+      "locations": [],
+      "rawInput": {
+        "query": "open stories"
+      }
+    }
+  },
+  {
+    "sessionId": "SESSION",
+    "title": "search_tools needs permission: default mode does not approve opaque tuicommander/search_tools (sha256:f4176a4bd49de94f90bff4e7b25ab2484898ffb3f0875542119d7915ab184471) on its own\n- invoke tuicommander/search_tools (sha256:f4176a4bd49de94f90bff4e7b25ab2484898ffb3f0875542119d7915ab184471) over acp:tuicommander\nRemembered rule: tool(tuicommander/search_tools)\nRemembering omits: parametersdigest\nRemembering omits: transport",
+    "subject": {
+      "type": "tool_call",
+      "toolCall": {
+        "toolCallId": "CALL",
+        "title": "search_tools needs permission: default mode does not approve opaque tuicommander/search_tools (sha256:f4176a4bd49de94f90bff4e7b25ab2484898ffb3f0875542119d7915ab184471) on its own\n- invoke tuicommander/search_tools (sha256:f4176a4bd49de94f90bff4e7b25ab2484898ffb3f0875542119d7915ab184471) over acp:tuicommander\nRemembered rule: tool(tuicommander/search_tools)\nRemembering omits: parametersdigest\nRemembering omits: transport",
+        "_meta": {
+          "it.straus.ego/mcpTool": {
+            "server": "tuicommander",
+            "tool": "search_tools"
+          }
+        }
+      }
+    },
+    "options": [
+      {
+        "optionId": "allow-once",
+        "name": "Allow once",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "reject-once",
+        "name": "Reject once",
+        "kind": "reject_once"
+      },
+      {
+        "optionId": "allow-session",
+        "name": "Allow all for this session",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "allow-always",
+        "name": "Allow always (remember displayed rules)",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "reject-always",
+        "name": "Reject always (remember displayed rules)",
+        "kind": "reject_always"
+      }
+    ]
+  }
+]

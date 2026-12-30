@@ -10,6 +10,99 @@ const SETTLEMENT_SANDBOX: &str = support::PLATFORM_SANDBOX;
 
 const HOLD_REQUEST: &str = "00000000-0000-0000-0000-000000000154";
 
+// Catches: a lost reasoning stream permanently poisons ACP admission, including
+// after process resume, or replays work already completed by automatic continuation.
+#[test]
+fn cut_reasoning_stream_accepts_next_prompt_live_and_after_process_resume() {
+    const RECORDED: &str = include_str!("../../../ego-ai/tests/goldens/ollama_reasoning_high.sse");
+    const NOTICE: &str = "Runtime notice: The preceding provider response was interrupted.";
+    let prefix = format!("{}\n\n", RECORDED.split("\n\n").next().unwrap());
+    for resume in [false, true] {
+        let places = Places::new();
+        let stub = Stub::start(Plan {
+            completions: vec![
+                // The local HTTP server closes after a recorded reasoning chunk,
+                // before either a finish reason or the SSE terminal frame.
+                Reply::WireSse(prefix.clone()),
+                Reply::Sse(text("RECOVERED-1583")),
+                Reply::Sse(text("STILL-READY-1583")),
+                Reply::Sse(text("STILL-READY-1594")),
+            ],
+            ..Plan::default()
+        });
+        let mut host = host(&places, &stub);
+        let initialize = |host: &mut AcpHost| {
+            let response = host.request(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": 2,
+                    "info": {"name": "cut-stream-regression", "version": "0"},
+                    "capabilities": {}
+                }),
+            );
+            assert_eq!(response["result"]["protocolVersion"], 2, "{response}");
+        };
+        initialize(&mut host);
+        let session = host.new_session(places.workspace_path().to_str().unwrap());
+        let cut = cut_stream_prompt_to_idle(&mut host, &session);
+        assert_eq!(cut["stopReason"], "end_turn", "resume={resume}: {cut}");
+        assert_eq!(
+            stub.generations().len(),
+            2,
+            "the cut continues once inside the turn"
+        );
+        if resume {
+            host.finish();
+            host = self::host(&places, &stub);
+            initialize(&mut host);
+            let loaded = host.request(
+                "session/resume",
+                serde_json::json!({
+                    "sessionId": session,
+                    "cwd": places.workspace_path(),
+                    "replayFrom": {"type": "start"}
+                }),
+            );
+            assert!(loaded["result"].is_object(), "{loaded}");
+            assert_eq!(stub.generations().len(), 2, "resume must not replay work");
+        }
+        for expected_count in [3, 4] {
+            let response = cut_stream_prompt_to_idle(&mut host, &session);
+            assert_eq!(response["stopReason"], "end_turn", "{response}");
+            let requests = stub.generations();
+            assert_eq!(requests.len(), expected_count);
+            assert_eq!(
+                requests.last().unwrap().to_string().matches(NOTICE).count(),
+                1,
+                "the interruption is recorded once in provider history: {requests:?}"
+            );
+        }
+        host.finish();
+    }
+}
+
+fn cut_stream_prompt_to_idle(host: &mut AcpHost, session: &str) -> serde_json::Value {
+    let id = host.send_request("session/prompt", prompt(session));
+    let mut accepted = false;
+    let mut idle = None;
+    loop {
+        let frame = host.read_frame();
+        if frame["id"] == id {
+            assert!(frame["result"]["messageId"].is_string(), "{frame}");
+            accepted = true;
+        }
+        if frame["params"]["sessionId"] == session
+            && frame["params"]["update"]["sessionUpdate"] == "state_update"
+            && frame["params"]["update"]["state"] == "idle"
+        {
+            idle = Some(frame["params"]["update"].clone());
+        }
+        if accepted && let Some(idle) = idle {
+            return idle;
+        }
+    }
+}
+
 /// Catches: unavailable elicitation poisons a session as uncertain, or loses
 /// the durable question instead of allowing an explicit validated answer.
 #[test]

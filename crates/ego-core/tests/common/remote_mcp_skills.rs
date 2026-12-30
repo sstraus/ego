@@ -614,3 +614,49 @@ fn an_unlisted_skill_resolves_through_get_and_reads_stay_inside_its_manifest() {
         && text.contains("secret.md")
         && text.contains("nothing was requested")));
 }
+
+// Catches: a skill listed after the first request never reaches the model,
+// because the stored `mcp_skill` description hides it and no note reports it.
+#[test]
+fn a_remote_skill_listed_after_the_first_request_reaches_the_model() {
+    let fx = Fixture::new(vec![done(), done()]);
+    let listed = [(SKILL_URI, "body")];
+    let mut state = SessionState::default();
+    for catalogue in [
+        FixtureCatalogue::new(Vec::new(), &[]),
+        FixtureCatalogue::new(vec![entry(plain_frontmatter(), &listed)], &listed),
+    ] {
+        let evidence = SkillEvidence::new();
+        let mut gate = fx.gate.borrow_mut();
+        let tools = Tools::from_registry(
+            &[RegisteredTool::RemoteSkill(catalogue)],
+            ToolEffectPorts::new(
+                &fx.fs,
+                fx.process.as_ref(),
+                &evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let mut turn = TurnLoop::open(
+            session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new()),
+            model_for(&fx, &fx.generator, &mut gate),
+            tools,
+        );
+        block_on(turn.run("continue")).expect("turn is recorded");
+        state = turn.into_state().expect("unique turn journal state");
+    }
+    let announced: Vec<_> = fx
+        .generator
+        .calls()
+        .iter()
+        .map(|request| {
+            serde_json::to_string(request)
+                .unwrap()
+                .contains("docs:release-notes")
+        })
+        .collect();
+    assert_eq!(announced, [false, true]);
+}

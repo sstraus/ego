@@ -228,6 +228,7 @@ pub(crate) struct CliGenerationPolicySource {
     roots: Vec<ProfileRoot>,
     read_perimeter: ego_core::permit::ReadPerimeter,
     root_ceilings: ego_core::permit::RootCeilings,
+    write_scope: Option<ego_core::permit::WriteScope>,
     human: Option<Arc<dyn HumanApprover>>,
     session_approvals: ego_core::permit::SessionApprovals,
 }
@@ -244,6 +245,7 @@ impl CliGenerationPolicySource {
             roots: Vec::new(),
             read_perimeter: ego_core::permit::ReadPerimeter::default(),
             root_ceilings: ego_core::permit::RootCeilings::default(),
+            write_scope: None,
             human,
             session_approvals: ego_core::permit::SessionApprovals::default(),
         }
@@ -260,6 +262,7 @@ impl CliGenerationPolicySource {
         confinement: &ego_core::permit::RunConfinement,
     ) -> Self {
         self.read_perimeter = ego_core::permit::ReadPerimeter::from_confinement(confinement);
+        self.write_scope = confinement.write_scope().cloned();
         self
     }
 
@@ -303,7 +306,8 @@ impl CliGenerationPolicySource {
             .with_session_approvals(self.session_approvals.clone())
             .with_profile_roots(self.live_roots())
             .with_read_perimeter(self.read_perimeter.clone())
-            .with_root_ceilings(self.root_ceilings.clone()),
+            .with_root_ceilings(self.root_ceilings.clone())
+            .with_write_scope(self.write_scope.clone()),
         )
     }
 }
@@ -331,6 +335,7 @@ impl GenerationPolicySource for CliGenerationPolicySource {
         .and_then(|capture| capture.with_session_approvals(self.session_approvals.clone()))
         .and_then(|capture| capture.with_read_perimeter(self.read_perimeter.clone()))
         .and_then(|capture| capture.with_root_ceilings(self.root_ceilings.clone()))
+        .and_then(|capture| capture.with_write_scope(self.write_scope.clone()))
         .map_err(|error| error.to_string())
     }
 
@@ -344,6 +349,7 @@ impl GenerationPolicySource for CliGenerationPolicySource {
         GenerationPolicyCapture::restore(snapshot, self.human.clone())
             .and_then(|capture| capture.with_session_approvals(self.session_approvals.clone()))
             .and_then(|capture| capture.with_root_ceilings(self.root_ceilings.clone()))
+            .and_then(|capture| capture.with_write_scope(self.write_scope.clone()))
             .map_err(|error| error.to_string())
     }
 }

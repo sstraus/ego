@@ -145,6 +145,12 @@ pub trait AdmittedToolSource: Send + Sync {
     fn context_notes(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Whether a configured server has not connected in this process, so the
+    /// tools it offered earlier are missing from the capture, not withdrawn.
+    fn has_unconnected_server(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn validate_distinct(tools: &[RegisteredTool]) -> Result<(), ToolCatalogueError> {

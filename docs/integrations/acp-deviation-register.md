@@ -48,6 +48,7 @@ inside the values use their enclosing key's contract.
 | `it.straus.ego/salience` | 1 | Marks tool and reasoning activity for the host's presentation. V1 has no activity salience field. |
 | `it.straus.ego/callId` | 1 | Correlates projected tool calls with host MCP dispatch. A v1 ACP tool call ID alone does not carry the dispatch identity. The draft v2 MCP request carries `toolCallId`. |
 | `it.straus.ego/parentToolCallId` | 2 | Links a subagent update to its spawning tool call. Standard `subagent_update` has no parent tool call field. |
+| `it.straus.ego/mcpTool` | 2 | Names the MCP server and tool of a permission request. A standard tool call has a name and a title but no MCP server field. |
 | `it.straus.ego/durable` | 2 | Tells the host whether the child is durable or foreground-only. Standard `subagent_update` does not distinguish the two. |
 | `it.straus.ego/sessionInfo` | 2 | Advertises `hold`, `summary`, and `lineage`. ACP session metadata has no capability for those fields. |
 | `it.straus.ego/summary` | 1, 2 | Reports a saved synopsis in session metadata. The standard title field is a label and ACP has no synopsis field. |
@@ -68,6 +69,7 @@ inside the values use their enclosing key's contract.
 | `it.straus.ego/mcpRetry` | 1, 2 | Explicitly retries an admitted session MCP selection after repair, bypassing its cooldown. ACP has no MCP admission retry intent. |
 | `it.straus.ego/trust` | 1, 2 | Accepts a workspace-trust attestation from the host. ACP has no session input for a host's trust decision. |
 | `it.straus.ego/profile` | 1, 2 | Selects the named Ego confinement profile and reports the selection. ACP session setup has no profile field. |
+| `it.straus.ego/writeScope` | 1, 2 | Negotiates an opt-in immutable source-folder write ceiling with version 1 capability and canonical `session/new` acknowledgement. ACP has no source-write ceiling input. This safety correction also covers the frozen v1 host path, which otherwise retains repository-wide write access. See [write scope](../write-scope.md). |
 | `it.straus.ego/ceilingProfile` | 1, 2 | Selects and reports the profile that bounds session choices. ACP has no operator profile ceiling field. |
 | `it.straus.ego/effective` | 1, 2 | Reports the resolved mode, sandbox, roots and executable paths after profile admission. ACP has no resolved confinement snapshot. |
 | `it.straus.ego/warnings` | 1, 2 | Reports profile constraints applied during admission. The standard creation response has no profile warning field. |

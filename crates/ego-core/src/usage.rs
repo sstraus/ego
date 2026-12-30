@@ -221,7 +221,11 @@ impl UsageLine {
             + u128::from(self.usage.cache_read_tokens)
             + u128::from(self.usage.cache_write_tokens)
             + u128::from(self.usage.cache_write_extended_tokens);
-        (input != 0).then(|| self.usage.cache_read_tokens as f64 / input as f64)
+        if input == 0 {
+            None
+        } else {
+            Some(self.usage.cache_read_tokens as f64 / input as f64)
+        }
     }
 }
 

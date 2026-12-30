@@ -136,16 +136,22 @@ still needs to be restored.
 
 ## Fork
 
-`ego fork SOURCE` branches at the inactive tip. `--at ITEM_ID` selects the
-successful completed turn containing a durable user/assistant message, including
+`ego fork SOURCE` branches at the inactive tip. If the source process is still
+open, it copies through the last successfully completed turn without waiting for
+or copying incomplete work. An open source with no completed turn is refused.
+`--at ITEM_ID` selects the successful completed turn containing a durable
+user/assistant message, including
 its full answer. Unknown/foreign IDs, incomplete/failed turns, and checkpoints
 are refused. Inherited messages branch at their owning ancestor's boundary.
-A selected completed boundary can be read while source work is active; a tip
-fork needs an inactive source. `/fork [message-id]` uses the same service.
+A selected completed boundary can be read while source work is active.
+`/fork [message-id]` branches the interactive conversation through the same
+lifecycle service.
 
 A fork retains lineage and conversation; it does not duplicate charges or live
 run state. Instructions captured for the prompt epoch are inherited; `/refresh`
-opens a new epoch when idle. Current tool admission remains current.
+appends changed instructions when idle without replacing the inherited prefix.
+Unchanged text appends nothing; compaction uses the latest instructions.
+Current tool admission remains current.
 
 ## File checkpoints
 
@@ -218,8 +224,12 @@ handoff note.
 | `--no-context-tool` | Removes the tool; automatic compaction under context pressure still runs |
 
 The tool is also absent when `--tools` selects an explicit tool list. Headless
-runs and ACP sessions do not offer it; their explicit compaction commands are
-unchanged.
+runs and ACP sessions do not offer it in a session of their own. When they
+resume a session that already offered it, it stays in the tool list, because a
+changed list discards the reasoning the provider still holds, and a call is
+refused. This also applies to a session created headless that later offered
+`context` during an interactive continuation. Their explicit compaction commands
+are unchanged.
 
 ## Delete sessions
 

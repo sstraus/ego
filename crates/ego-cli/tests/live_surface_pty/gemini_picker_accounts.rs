@@ -63,7 +63,7 @@ fn model_picker_offers_a_numbered_account_choice_for_a_second_gemini_login() {
     input.flush().unwrap();
     until_normalized(&reader, &mut output, start, "Select model");
     let start = output.len();
-    input.write_all(b"gemini-3.8-flash\r").unwrap();
+    input.write_all(b"gemini-3.8-flash\t").unwrap();
     input.flush().unwrap();
     until_normalized(
         &reader,
@@ -189,7 +189,7 @@ fn model_picker_refuses_ambiguous_captured_accounts_and_keeps_wire_route() {
     until_normalized(&reader, &mut output, start, "Select model");
     let start = output.len();
     // Slash starts a command in the modal; use the model's literal fragment.
-    input.write_all(b"gemini-3.8-flash\r").unwrap();
+    input.write_all(b"gemini-3.8-flash\t").unwrap();
     input.flush().unwrap();
     until_normalized(
         &reader,

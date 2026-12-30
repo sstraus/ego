@@ -21,6 +21,35 @@ def envelope(body, direction="request", values=None, sequence=0, eof=False, stat
     return frame
 
 
+CREDENTIALS = [
+    "ghp_" + "A" * 36, "github_pat_" + "B" * 82,
+    "ghs_12345_eyJhbGciOiJSUzI1NiJ9.payloadsignature.signaturevalue",
+    "glpat-" + "C" * 20, "npm_" + "D" * 36,
+    "pypi-" + "E" * 40, "xoxb-" + "1234567890-" * 2 + "abcdefghijklmnop",
+    "AIza" + "F" * 35, "AKIA" + "G" * 16, "ASIA" + "H" * 16,
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljc2lnbmF0dXJl",
+    "sk_live_" + "I" * 24,
+]
+# One sample for every alternative of every rule. A new rule or alternative
+# needs its sample here, or nothing checks its start literal in long strings.
+LEAKS = CREDENTIALS + [
+    "-----BEGIN RSA PRIVATE KEY-----\nc3ludGhldGlj\n-----END RSA PRIVATE KEY-----",
+    "sk-" + "J" * 24, SECRET,
+    *(prefix + "K" * 24 for prefix in (
+        "gho_", "ghu_", "ghr_", "gloas-", "gldt-", "glrt-", "glrtr-", "glcbt-",
+        "xoxa-", "xoxp-", "xoxr-", "xoxs-", "sk_test_", "rk_live_", "rk_test_")),
+    "postgres://developer:synthetic-db-pass@db.example.test/app",
+    "Authorization: Bearer opaque-bearer-token",
+    "proxy-authorization: Basic c3ludGhldGljOnBhc3N3b3Jk",
+    "https://storage.example.test/file?X-Amz-Signature=synthetic-signature&part=1",
+    # The last two use U+017F and U+212A, which `re.I` accepts as s and k.
+    *("%s=opaque-%02d-value" % (field, index) for index, field in enumerate((
+        "DB_PASSWORD", "passwd", "pwd", "secret", "TOKEN", "api_key", "apikey",
+        "access_key", "secret_access_key", "secret_key", "client_secret", "private_key",
+        "_authToken", "_auth", "x-api-key", "api-key", "\u017fecret", "api_\u212aey"))),
+]
+
+
 RUN = subprocess.run
 
 
@@ -82,15 +111,7 @@ class DlpTest(unittest.TestCase):
     # Catches: developer credentials leaking from pasted files/logs, an original
     # written to filter state, or a later process needing an earlier token.
     def test_developer_leaks_are_masked_without_state_in_every_process(self):
-        secrets = [
-            "ghp_" + "A" * 36, "github_pat_" + "B" * 82,
-            "ghs_12345_eyJhbGciOiJSUzI1NiJ9.payloadsignature.signaturevalue",
-            "glpat-" + "C" * 20, "npm_" + "D" * 36,
-            "pypi-" + "E" * 40, "xoxb-" + "1234567890-" * 2 + "abcdefghijklmnop",
-            "AIza" + "F" * 35, "AKIA" + "G" * 16, "ASIA" + "H" * 16,
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljc2lnbmF0dXJl",
-            "sk_live_" + "I" * 24,
-        ]
+        secrets = CREDENTIALS
         pasted = ("\n".join(secrets) + '\nexport DATABASE_PASSWORD="synthetic db password"'
                   '\n//registry.npmjs.org/:_authToken=opaque-npm-credential'
                   '\naws_secret_access_key=opaque-aws-secret'
@@ -122,6 +143,25 @@ class DlpTest(unittest.TestCase):
                 self.assertIn("&part=1", masked)
                 self.assertIn('"Authorization":"Bearer __EGO_DLP_',
                               json.loads(masked)["messages"][0]["content"])
+
+    # Catches: a rule whose start literal is missing from the candidate scan,
+    # which masks a short string and leaves the same leak in a long string.
+    def test_long_strings_mask_every_rule_like_short_strings(self):
+        filler = "plain words " * 60
+
+        def masked(contents):
+            exchange = Exchange()
+            output = exchange.request(json.dumps({"messages": [
+                {"role": "user", "content": content} for content in contents]}).encode())
+            exchange.respond([])
+            return [re.sub(r"__EGO_DLP_[0-9a-f]{32}__", "<masked>", message["content"])
+                    for message in json.loads(masked_text(output))["messages"]]
+
+        short = masked(LEAKS)
+        for leak, text in zip(LEAKS, short):
+            self.assertIn("<masked>", text, leak)
+        self.assertEqual([filler + "\n" + text for text in short],
+                         masked([filler + "\n" + leak for leak in LEAKS]))
 
     # Catches: discovery after an earlier string, or within the same string,
     # leaving an opaque copy of a newly discovered credential outbound.

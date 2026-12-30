@@ -63,6 +63,7 @@ fn live_and_replay_replace_the_same_plan_including_clear_and_blocked_metadata() 
                 max_output_tokens: None,
                 max_tools: None,
                 supports_parallel_tool_calls: true,
+                supports_thinking_block_binding: false,
                 reasoning_carryover: ReasoningCarryover::Portable,
                 reasoning_efforts: ReasoningEffortSupport::Any,
                 reasoning_state_dialect: None,

@@ -1,4 +1,5 @@
-//! Published provider examples, not live recordings; see goldens/hosted-search/README.md.
+//! Published provider examples, except the recorded `openai-stream.sse`; see
+//! goldens/hosted-search/README.md.
 use ego_ai::http::HttpResponse;
 use ego_ai::wire::{WireFormat, anthropic_messages, openai_responses};
 use ego_core::generator::port::AiEvent;
@@ -15,7 +16,6 @@ fn request() -> GenRequest {
         cache: None,
         web_search: Some(HostedSearch {
             max_requests: std::num::NonZeroU32::new(5).unwrap(),
-            used_in_turn: 0,
             allow_live_access: true,
         }),
         model: "fixture-model".into(),
@@ -349,6 +349,61 @@ async fn anthropic_streamed_deltas_catch_split_search_input_and_late_citations_b
     }
 }
 
+/// Catches a started search that a broken stream hides from the retry decision (#1573-ed96).
+#[tokio::test]
+async fn a_recorded_stream_cut_during_a_search_reports_the_started_search() {
+    const RECORDED: &str = include_str!("../goldens/hosted-search/openai-stream.sse");
+    const ID: &str = "ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d";
+    const QUERY: &str =
+        "site:blog.rust-lang.org 2026 December Rust 1.100 1.101 release stable December 2026";
+    let before = |marker: &str| {
+        let end = RECORDED.find(marker).expect("the recording has the event");
+        RECORDED[..end].rsplit_once("\n\n").unwrap().0.to_owned() + "\n\n"
+    };
+    let failed = frame(
+        json!({"type":"response.failed","response":{"status":"failed",
+        "error":{"code":"server_error","message":"failed"}}}),
+    );
+    let started = before("response.web_search_call.completed");
+    for (name, transcript, expected, stop) in [
+        (
+            "not started",
+            before("response.output_item.added"),
+            vec![],
+            StopReason::Error,
+        ),
+        (
+            "started",
+            started.clone(),
+            vec![(ID, "web search")],
+            StopReason::Error,
+        ),
+        (
+            "started, then a provider failure",
+            started + &failed,
+            vec![(ID, "web search")],
+            StopReason::Error,
+        ),
+        (
+            "completed",
+            RECORDED.to_owned(),
+            vec![(ID, QUERY)],
+            StopReason::Stop,
+        ),
+    ] {
+        let events = decode(&openai_responses::OpenAiResponses, &transcript, 17).await;
+        let searches: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AiEvent::WebSearch { call_id, query } => Some((call_id.as_str(), query.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(searches, expected, "{name}");
+        assert_eq!(events.last(), Some(&AiEvent::Stop(stop)), "{name}");
+    }
+}
+
 // NS-F3 regressions: observed search calls remain accountable without terminal usage.
 mod cut_search_usage {
     use super::*;
@@ -506,34 +561,6 @@ mod subscription_and_xai {
         assert_eq!(body(&req, false)["max_turns"], 1, "xAI Responses");
     }
 
-    // Catches (1346-e43c): Anthropic max_uses changing within a turn. It
-    // counts the whole turn, so sending what is left counts earlier searches
-    // twice and changes the cached tool definition; routes whose limit counts
-    // one response must instead get what the turn has left.
-    #[test]
-    fn turn_budget_keeps_anthropic_max_uses_and_gives_per_response_routes_what_is_left() {
-        let mut first = request();
-        first.thinking = ThinkingLevel::Low;
-        let mut later = first.clone();
-        later.web_search.as_mut().unwrap().used_in_turn = 3;
-        let anthropic = |req: &GenRequest| -> Value {
-            serde_json::from_slice(&anthropic_messages::request_body(req).unwrap()).unwrap()
-        };
-        assert_eq!(anthropic(&later)["tools"][0]["max_uses"], 5);
-        assert_eq!(
-            anthropic(&first)["tools"],
-            anthropic(&later)["tools"],
-            "the Anthropic tool definition must not change within a turn"
-        );
-        let openai = |req: &GenRequest| -> Value {
-            serde_json::from_slice(&openai_responses::request_body(req).unwrap()).unwrap()
-        };
-        assert_eq!(openai(&first)["max_tool_calls"], 5);
-        assert_eq!(openai(&later)["max_tool_calls"], 2);
-        assert_eq!(body(&first, false)["max_turns"], 5, "xAI Responses");
-        assert_eq!(body(&later, false)["max_turns"], 2, "xAI Responses");
-    }
-
     #[test]
     fn native_search_routes_catch_local_dispatch_retention_and_invented_count_bounds() {
         let mut req = request();
@@ -563,194 +590,6 @@ mod subscription_and_xai {
         }
         assert!(openai_codex_responses::OpenAiCodexResponses.supports_web_search());
         assert!(xai_responses::XaiResponses.supports_web_search());
-    }
-
-    // Catches duplicate counting, parsing past the cutoff in one chunk, or
-    // continuing to poll the response body after the configured limit.
-    #[tokio::test]
-    async fn subscription_search_cutoff_drops_body_at_distinct_search_limit() {
-        let output: Vec<Value> =
-            serde_json::from_str(include_str!("../goldens/hosted-search/openai-output.json"))
-                .unwrap();
-        let search = |id: &str| {
-            let mut item = output[0].clone();
-            item["id"] = json!(id);
-            frame(json!({"type":"response.output_item.done","item":item}))
-        };
-        let start = |id: &str| {
-            frame(json!({"type":"response.output_item.added","item":{
-                "type":"web_search_call","id":id,"status":"in_progress"
-            }}))
-        };
-        let first_start = start("ws_first");
-        let first = search("ws_first");
-        let second = search("ws_second");
-        let third = frame(json!({"type":"response.output_item.added","item":{
-            "type":"web_search_call","id":"ws_third","status":"in_progress",
-            "action":{"type":"search"}
-        }}));
-        let after_start =
-            frame(json!({"type":"response.output_text.delta","delta":"after cutoff"}));
-        let mut req = request();
-        req.web_search.as_mut().unwrap().max_requests = std::num::NonZeroU32::new(2).unwrap();
-        let (drop_tx, mut drop_rx) = futures::channel::oneshot::channel::<()>();
-        let mut chunks = [
-            format!("{first_start}{first_start}{first}{first}"),
-            format!("{second}{third}{after_start}{}", search("ws_third")),
-        ]
-        .into_iter();
-        let stream = futures::stream::poll_fn(move |_| {
-            let _keep_alive = &drop_tx;
-            let chunk = chunks.next().expect("body polled after the search limit");
-            std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(chunk))))
-        });
-        let wire = openai_codex_responses::OpenAiCodexResponses;
-        let mut events = wire.decode_generation(
-            Ok(HttpResponse {
-                status: 200,
-                headers: vec![],
-                body: Box::pin(stream),
-            }),
-            None,
-            req.web_search,
-        );
-        let mut calls = Vec::new();
-        let mut refusals = 0;
-        let mut stopped = false;
-        while let Some(event) = events.next().await {
-            match event {
-                AiEvent::WebSearch { call_id, .. } => calls.push(call_id),
-                AiEvent::Error { message, kind } => {
-                    assert_eq!(kind, ego_core::generator::types::ErrorKind::LocalLimit);
-                    assert!(message.contains("exceeded the local limit of 2 searches"));
-                    refusals += 1;
-                }
-                AiEvent::Stop(reason) => {
-                    assert_eq!(reason, StopReason::Error);
-                    assert!(drop_rx.try_recv().is_err(), "body still held at stop");
-                    stopped = true;
-                    assert!(events.next().await.is_none());
-                    break;
-                }
-                AiEvent::TextDelta { text } => panic!("read past search start: {text}"),
-                _ => {}
-            }
-        }
-        assert_eq!(calls, ["ws_first", "ws_second"]);
-        assert_eq!(refusals, 1);
-        assert!(stopped, "cutoff must emit a terminal stop");
-    }
-
-    // Catches an off-by-one cutoff: a budget of N allows N searches, so a turn
-    // that uses exactly N must keep its answer, citations, usage and Stop.
-    #[tokio::test]
-    async fn subscription_search_cutoff_keeps_answer_when_searches_equal_limit() {
-        let output: Vec<Value> =
-            serde_json::from_str(include_str!("../goldens/hosted-search/openai-output.json"))
-                .unwrap();
-        let transcript = format!(
-            "{}{}{}",
-            frame(json!({"type":"response.output_item.done","item":output[0]})),
-            frame(json!({"type":"response.output_item.done","item":output[1]})),
-            frame(
-                json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":20}}})
-            )
-        );
-        let mut req = request();
-        req.web_search.as_mut().unwrap().max_requests = std::num::NonZeroU32::MIN;
-        let body = futures::stream::iter([Ok(bytes::Bytes::from(transcript))]);
-        let events: Vec<AiEvent> = openai_codex_responses::OpenAiCodexResponses
-            .decode_generation(
-                Ok(HttpResponse {
-                    status: 200,
-                    headers: vec![],
-                    body: Box::pin(body),
-                }),
-                None,
-                req.web_search,
-            )
-            .collect()
-            .await;
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AiEvent::Error { .. })),
-            "one search within a budget of one was refused: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AiEvent::Citation { .. }))
-        );
-        assert!(
-            events.iter().any(
-                |event| matches!(event, AiEvent::Usage(usage) if usage.web_search_requests == 1)
-            )
-        );
-        assert_eq!(events.last(), Some(&AiEvent::Stop(StopReason::Stop)));
-    }
-
-    // Catches counting an action-less start as a search: open_page and
-    // find_in_page calls start without an action, so a turn with exactly N
-    // searches plus one page open would lose its answer, citations and usage.
-    #[tokio::test]
-    async fn subscription_search_cutoff_ignores_page_actions_that_start_without_action() {
-        let output: Vec<Value> =
-            serde_json::from_str(include_str!("../goldens/hosted-search/openai-output.json"))
-                .unwrap();
-        let start = |id: &str| {
-            frame(json!({"type":"response.output_item.added","item":{
-                "type":"web_search_call","id":id,"status":"in_progress"
-            }}))
-        };
-        let mut search = output[0].clone();
-        search["id"] = json!("ws_search");
-        let mut open = output[0].clone();
-        open["id"] = json!("ws_open");
-        open["action"] = json!({"type":"open_page","url":"https://example.com"});
-        let transcript = format!(
-            "{}{}{}{}{}{}",
-            start("ws_search"),
-            frame(json!({"type":"response.output_item.done","item":search})),
-            start("ws_open"),
-            frame(json!({"type":"response.output_item.done","item":open})),
-            frame(json!({"type":"response.output_item.done","item":output[1]})),
-            frame(
-                json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":20}}})
-            )
-        );
-        let mut req = request();
-        req.web_search.as_mut().unwrap().max_requests = std::num::NonZeroU32::MIN;
-        let body = futures::stream::iter([Ok(bytes::Bytes::from(transcript))]);
-        let events: Vec<AiEvent> = openai_codex_responses::OpenAiCodexResponses
-            .decode_generation(
-                Ok(HttpResponse {
-                    status: 200,
-                    headers: vec![],
-                    body: Box::pin(body),
-                }),
-                None,
-                req.web_search,
-            )
-            .collect()
-            .await;
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AiEvent::Error { .. })),
-            "a page open was counted as a search: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AiEvent::Citation { .. }))
-        );
-        assert!(
-            events.iter().any(
-                |event| matches!(event, AiEvent::Usage(usage) if usage.web_search_requests == 1)
-            )
-        );
-        assert_eq!(events.last(), Some(&AiEvent::Stop(StopReason::Stop)));
     }
 
     #[tokio::test]

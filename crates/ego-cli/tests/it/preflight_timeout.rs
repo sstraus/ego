@@ -142,12 +142,24 @@ fn make_executable(path: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) {}
 
+fn recorded_pid(path: &Path) -> Option<i32> {
+    fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
 fn wait_for_marker(path: &Path) {
     let deadline = Instant::now() + OBSERVATION_WINDOW;
-    while !path.exists() && Instant::now() < deadline {
+    while recorded_pid(path).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(path.exists(), "credential fixture did not reach {:?}", path);
+    assert!(
+        recorded_pid(path).is_some(),
+        "credential fixture did not write a process ID to {path:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -293,7 +305,7 @@ printf '%s\n' '{"access":"judge-refresh","refresh":"judge-refresh","expires":0}'
         ])
         .spawn();
     let observation_deadline = Instant::now() + OBSERVATION_WINDOW;
-    while !fixture.descendant_pid.exists() {
+    while recorded_pid(&fixture.descendant_pid).is_none() {
         if running
             .child
             .try_wait()

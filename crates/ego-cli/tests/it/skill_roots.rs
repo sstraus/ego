@@ -44,7 +44,8 @@ fn boss_portable_layout_lists_once_and_invokes_admitted_body() {
         listing.stdout
     );
     // A long absolute location wraps across terminal rows. Read the full
-    // location field of /foo rather than matching raw terminal bytes.
+    // location field of /foo rather than matching raw terminal bytes. A composer
+    // repaint can leave a standalone prompt between retained output rows.
     let mut entry = retained
         .lines()
         .map(str::trim)
@@ -54,6 +55,7 @@ fn boss_portable_layout_lists_once_and_invokes_admitted_body() {
         .expect("/foo has a location");
     let location = std::iter::once(first)
         .chain(entry.take_while(|line| !line.starts_with("source_digest=")))
+        .filter(|line| *line != ">")
         .flat_map(str::split_whitespace)
         .collect::<String>();
     assert_eq!(

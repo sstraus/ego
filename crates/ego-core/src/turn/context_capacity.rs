@@ -2,8 +2,8 @@ use crate::compact::ContextPercent;
 use crate::state::{ContextWindow, SessionState};
 
 /// Conservative bytes per token for text nothing has measured yet. Real text
-/// averages three to four bytes a token; CJK and whitespace floods are denser,
-/// and an over-estimate only compacts early.
+/// varies with content. The estimate can compact measured history early;
+/// unmeasured text needs twice the window estimate before a hard refusal.
 const BYTES_PER_TOKEN: u64 = 3;
 
 /// Unsent deltas smaller than this are within the estimator's error.
@@ -12,8 +12,8 @@ const NOISE_FLOOR_TOKENS: u64 = 1_024;
 /// The measured occupancy plus an estimate of what the next request adds.
 ///
 /// `used_tokens` stays `None` while nothing has been measured: an unmeasured
-/// session has no base to add a delta to, and inventing one would refuse or
-/// compact a fresh session.
+/// session has no base to add a delta to. Unsent text alone can still exhaust
+/// the model window; [`exhausted`] checks that without inventing occupancy.
 pub(super) fn projected(context: ContextWindow, unsent_tokens: u64) -> ContextWindow {
     ContextWindow {
         used_tokens: context
@@ -55,15 +55,29 @@ pub(super) fn unsent_delta_tokens(state: &SessionState) -> u64 {
 /// Refuse known exhaustion without inventing a token count for unsent history.
 ///
 /// `unsent_tokens` is how much of `context.used_tokens` is a projection, so
-/// the message says what was measured and what was estimated. It never names
-/// a command that cannot run: `/compact` prepares its summarizer input to fit
-/// even an over-window history, and the other offered paths are always open.
+/// the message says what was measured and what was estimated. It gives
+/// recovery advice appropriate to a first prompt or an existing conversation.
 pub(super) fn exhausted(
     context: ContextWindow,
     window: Option<u64>,
     unsent_tokens: u64,
+    has_history: bool,
 ) -> Option<String> {
-    let (used, window) = (context.used_tokens?, window?);
+    let window = window?;
+    let Some(used) = context.used_tokens else {
+        return (unsent_tokens >= window.saturating_mul(2)).then(|| {
+            let recovery = if has_history {
+                "Run /compact, select a model with a larger window, or start a new session with a smaller prompt."
+            } else {
+                "Start a new session with a smaller prompt, or select a model with a larger window."
+            };
+            format!(
+                "The unsent text alone is estimated at about {unsent_tokens} tokens against a \
+                 {window}-token model window, so the request was not sent. Context occupancy \
+                 has not been measured. {recovery}"
+            )
+        });
+    };
     (used >= window).then(|| {
         let basis = if unsent_tokens == 0 {
             format!("The last measured context occupancy is {used} tokens")

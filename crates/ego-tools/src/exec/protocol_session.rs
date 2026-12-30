@@ -157,7 +157,7 @@ pub fn start_protocol_session(
                 #[cfg(unix)]
                 command.env("PATH", "/usr/bin:/bin");
                 #[cfg(windows)]
-                for name in ["SystemRoot", "WINDIR"] {
+                for name in ego_core::environment::WINDOWS_PLATFORM_ENV {
                     if let Some(value) = std::env::var_os(name) {
                         command.env(name, value);
                     }

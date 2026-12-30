@@ -224,6 +224,11 @@ where
     }
 
     async fn release_registration(&self, wire: &v1::SessionId) {
+        if let Some(tasks) = self.sessions.tasks(wire)
+            && let Err(error) = tasks.close().await
+        {
+            tracing::warn!(session = %wire, %error, "session background task join failed during release");
+        }
         self.notices.detach(wire);
         if let Some(mcp) = self.sessions.close(wire) {
             mcp.close().await;

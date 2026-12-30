@@ -1125,17 +1125,25 @@ impl<'a> Announce<'a> {
             // Resumed and automatic turns need not publish a new user message.
             PublicEvent::TurnStarted { .. } => self.osc.state(State::Busy),
             PublicEvent::ProviderRetry {
-                attempt, delay_ms, ..
+                attempt,
+                delay_ms,
+                cause,
+                ..
             } => {
                 *self.recovering.lock().expect("recovery signal lock") = true;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 let epoch_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-                self.osc
-                    .recovery(*attempt, Some(epoch_ms.saturating_add(*delay_ms)))
+                self.osc.recovery(
+                    *attempt,
+                    Some(epoch_ms.saturating_add(*delay_ms)),
+                    Some(cause),
+                )
             }
-            PublicEvent::ProviderRetrying { attempt, .. } => self.osc.recovery(*attempt, None),
+            PublicEvent::ProviderRetrying { attempt, .. } => {
+                self.osc.recovery(*attempt, None, None)
+            }
             PublicEvent::ItemStarted { .. } | PublicEvent::ItemDelta { .. } => {
                 self.clear_recovery()
             }
@@ -1159,10 +1167,7 @@ impl<'a> Announce<'a> {
                 let refusal = failure
                     .as_ref()
                     .and_then(crate::output::TurnFailure::refusal);
-                let activity = match (native_activity(state, false), &refusal) {
-                    (State::Idle | State::Awaiting, Some(_)) => State::Error,
-                    (activity, _) => activity,
-                };
+                let activity = native_activity(state, false, refusal.is_some());
                 // A context-limit turn is followed at once by the automatic
                 // compaction, whose turn starts busy, or by an explicit error
                 // from the driver. An idle edge between them lets a supervisor
@@ -1206,7 +1211,7 @@ impl<'a> Announce<'a> {
                 // stays on screen; the state says owned work or the operator.
                 [
                     self.clear_recovery(),
-                    self.osc.state(native_activity(state, false)),
+                    self.osc.state(native_activity(state, false, false)),
                 ]
                 .concat()
             }
@@ -1318,8 +1323,12 @@ fn excerpt(text: Option<&str>, cells: usize) -> Option<String> {
 }
 
 /// Shared host activity for the event and terminal presentation owners.
-pub(crate) fn native_activity(state: &SessionState, turn_running: bool) -> State {
-    if turn_running || owned_work_running(state) {
+pub(crate) fn native_activity(state: &SessionState, turn_running: bool, refused: bool) -> State {
+    if refused {
+        // A stopped request cannot be revived by owned work or its settlement.
+        // The next turn clears the refusal before projecting its activity.
+        State::Error
+    } else if turn_running || owned_work_running(state) {
         // Owned work still runs after a goal stop; it settles without
         // admitting model work beyond the stop.
         State::Busy

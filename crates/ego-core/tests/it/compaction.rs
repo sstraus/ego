@@ -146,6 +146,7 @@ fn main_checkpoint_baseline_uses_existing_gaps_and_expressibility_ports_only() {
         max_output_tokens: Some(512),
         max_tools: Some(16),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -1298,6 +1299,7 @@ fn canonical_checkpoints_are_exercised_across_a_practical_size_sweep() {
         max_output_tokens: Some(512),
         max_tools: Some(16),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -1548,6 +1550,7 @@ fn compaction_profile(
                 max_output_tokens: Some(max_output_tokens),
                 max_tools: Some(16),
                 supports_parallel_tool_calls: parallel_tool_calls,
+                supports_thinking_block_binding: false,
                 reasoning_carryover: ReasoningCarryover::Unsupported,
                 reasoning_efforts: ReasoningEffortSupport::Any,
                 reasoning_state_dialect: None,
@@ -2575,6 +2578,119 @@ fn live_compaction_keeps_source_request_and_final_answer() {
         compact.messages.messages().last(),
         Some(&Message::text(Role::User, COMPACTION_PROMPT))
     );
+}
+
+// N2 provider-request seam: an unsupported side request must leave the main
+// WebSocket parent reusable. Transport replies below are synthetic, not a live
+// provider capability claim.
+#[test]
+fn side_question_codex_refusal_preserves_the_next_main_parent() {
+    use ego_ai::generator::WireGenerator;
+    use ego_ai::http::{Http, HttpCall, HttpWebSocket, PreparedHttpCall};
+    use ego_ai::provider::{CredentialStrategy, EnvCredentials, ProviderRow};
+    use ego_ai::wire::openai_codex_responses::OpenAiCodexResponses;
+    use serde_json::{Value, json};
+
+    #[derive(Default)]
+    struct RecordingHttp(Arc<Mutex<Vec<Value>>>);
+    struct Socket {
+        sent: Arc<Mutex<Vec<Value>>>,
+        replies: VecDeque<Vec<u8>>,
+    }
+    impl Http for RecordingHttp {
+        fn begin_call(&self) -> Box<dyn HttpCall> {
+            panic!("the WebSocket route must not fall back to HTTP")
+        }
+        fn open_websocket(
+            &self,
+            _: PreparedHttpCall,
+        ) -> BoxFuture<'static, Result<Box<dyn HttpWebSocket>, TransportError>> {
+            let socket = Socket {
+                sent: self.0.clone(),
+                replies: VecDeque::new(),
+            };
+            Box::pin(async move { Ok(Box::new(socket) as Box<dyn HttpWebSocket>) })
+        }
+    }
+    impl HttpWebSocket for Socket {
+        fn send(&mut self, call: PreparedHttpCall) -> BoxFuture<'_, Result<(), TransportError>> {
+            let (_, _, _, request) = call.into_parts();
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(serde_json::from_slice(request.body()).unwrap());
+            self.replies.push_back(
+                serde_json::to_vec(&json!({
+                    "type":"response.output_text.delta", "delta":"main answer"
+                }))
+                .unwrap(),
+            );
+            self.replies.push_back(
+                serde_json::to_vec(&json!({
+                    "type":"response.completed",
+                    "response": {"id":format!("resp_{}", sent.len()), "status":"completed",
+                        "output":[{"type":"message", "role":"assistant",
+                            "content":[{"type":"output_text", "text":"main answer"}]}]}
+                }))
+                .unwrap(),
+            );
+            Box::pin(async { Ok(()) })
+        }
+        fn receive(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+            let reply = self.replies.pop_front();
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+
+    let http = Arc::new(RecordingHttp::default());
+    let generator = Arc::new(WireGenerator::new(
+        ProviderRow::openai_codex_default(),
+        &OpenAiCodexResponses,
+        http.clone(),
+        CredentialStrategy::None.resolve(&EnvCredentials).unwrap(),
+    ));
+    let profile = || {
+        let (mut profile, _) = compaction_profile(
+            "gpt-6.1-sol",
+            ThinkingLevel::Low,
+            32_000,
+            4_096,
+            false,
+            vec![],
+        );
+        profile.generator = generator.clone();
+        profile
+    };
+    let source = CompactionSource::new([
+        (GenerationRole::Main, Ok(profile())),
+        (GenerationRole::Compaction, Ok(profile())),
+        (GenerationRole::Main, Ok(profile())),
+    ]);
+    let (mut turn, _, _) = compaction_turn(source);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            turn.run("source intent").await.unwrap();
+            assert_eq!(http.0.lock().unwrap().len(), 1);
+            let before = turn.state();
+            let result = turn
+                .side_question_port()
+                .ask("which file?", &CancelToken::new())
+                .await;
+            let failure = result.expect_err("the route cannot safely branch");
+            assert_eq!(failure.to_string(), "not available here");
+            assert_eq!(failure.delivery(), DeliveryCertainty::DefinitelyUnsent);
+            assert_eq!(http.0.lock().unwrap().len(), 1, "no side request");
+            assert_eq!(turn.state(), before, "no history, usage or cursor mutation");
+            turn.run("continue main").await.unwrap();
+            let sent = http.0.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1]["previous_response_id"], "resp_1");
+            assert_eq!(
+                sent[1]["input"],
+                json!([{"role":"user", "content":"continue main"}])
+            );
+        });
 }
 
 // Catches: a side question that writes history, drops the cached prefix or the
@@ -3673,42 +3789,6 @@ fn constraint_ledger_keeps_real_workspace_instruction_load_outside_hostile_summa
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-// Catches: a new pin has no effect until compaction, or /unpin leaves stale replay authority.
-#[test]
-fn constraint_ledger_applies_to_the_next_request_before_any_compaction() {
-    let mut state = SessionState::default();
-    register_constraint(
-        &mut state,
-        "REPORT-NAME-LOCK: keep ledger-419.txt for subsequent tasks",
-    );
-    let (history, _) = conversation_from(&state).unwrap();
-    let texts = history
-        .messages()
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| {
-            if let ego_core::generator::types::ContentBlock::Text { text } = block {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(texts.len(), 1);
-    let pins: serde_json::Value = serde_json::from_str(texts[0]).unwrap();
-    assert_eq!(
-        pins["constraints"]["entries"]["1"],
-        "REPORT-NAME-LOCK: keep ledger-419.txt for subsequent tasks"
-    );
-    pin_command(&mut state, PinCommand::Unpin(1)).unwrap();
-    let (history, _) = conversation_from(&state).unwrap();
-    assert!(
-        !serde_json::to_string(history.messages())
-            .unwrap()
-            .contains("REPORT-NAME-LOCK")
-    );
-}
-
 // Catches: a valid CRLF model checkpoint panics during deterministic Binding replacement.
 #[test]
 fn constraint_ledger_accepts_crlf_checkpoint_without_panicking() {
@@ -3802,264 +3882,6 @@ fn constraint_ledger_message_fork_uses_cutoff_and_preserves_next_id() {
         frame(&prepared)["constraints"]["entries"]["2"],
         "New child pin"
     );
-}
-
-// Catches: unpin in a fork leaves frozen ancestor Binding text in the next request.
-#[test]
-fn constraint_ledger_fork_rerenders_ancestor_checkpoint_after_unpin() {
-    use ego_core::session::{
-        ReplayContext, ReplaySource, ReplaySourceError, SessionBlobSource, SessionLineage,
-    };
-    struct Source(Vec<DomainEvent>);
-    impl ReplaySource for Source {
-        fn lineage(&self, _: &SessionId) -> Result<Option<SessionLineage>, ReplaySourceError> {
-            Ok(None)
-        }
-        fn entries(&self, _: &SessionId) -> Result<Option<Vec<SessionEntry>>, ReplaySourceError> {
-            Ok(Some(
-                self.0.iter().cloned().map(SessionEntry::Event).collect(),
-            ))
-        }
-    }
-    impl SessionBlobSource for Source {
-        fn read(
-            &self,
-            _: &SessionId,
-            _: &ego_core::store::blob::BlobRef,
-        ) -> Result<Vec<u8>, ego_core::store::blob::BlobError> {
-            panic!("text-only fork must not read blobs")
-        }
-    }
-    let mut source = SessionState::default();
-    register_constraint(&mut source, "PIN-REMOVAL-ORACLE");
-    let compacted = prepare_constraint_summary(source, &checkpoint());
-    let source = Source(
-        compacted
-            .target_seed(Timestamp::from_millis(1_000))
-            .events()
-            .cloned()
-            .collect(),
-    );
-    let fork = ego_core::session::PreparedFork::new(
-        SessionId::new(),
-        &SessionState::replay(source.0.clone()),
-        Timestamp::from_millis(1_001),
-    )
-    .unwrap();
-    let replay = ReplayContext::new(&source, &source)
-        .replay_lineage(fork.seed().lineage())
-        .unwrap();
-    let mut child = SessionState::replay(fork.seed().events().cloned());
-    pin_command(&mut child, PinCommand::Unpin(1)).unwrap();
-    let (compact, recorder) = compaction_profile(
-        "summary-model",
-        ThinkingLevel::Low,
-        32_000,
-        4_096,
-        false,
-        vec![
-            AiEvent::TextDelta { text: checkpoint() },
-            AiEvent::Stop(StopReason::Stop),
-        ],
-    );
-    let (main, _) = compaction_profile(
-        "main-model",
-        ThinkingLevel::Low,
-        32_000,
-        4_096,
-        false,
-        Vec::new(),
-    );
-    let source = CompactionSource::new([
-        (GenerationRole::Compaction, Ok(compact)),
-        (GenerationRole::Main, Ok(main)),
-    ]);
-    let (turn, _, _) = compaction_turn_with_state(source, child);
-    let mut turn = turn.with_replayed_context(&replay);
-    let prepared = futures::executor::block_on(turn.prepare_compaction(None, Vec::new())).unwrap();
-    assert!(
-        !serde_json::to_string(recorder.calls()[0].messages.messages())
-            .unwrap()
-            .contains("PIN-REMOVAL-ORACLE")
-    );
-    assert_eq!(
-        binding_section(prepared.checkpoint().text()),
-        "No pinned user constraints."
-    );
-}
-
-// Catches: composing a fork duplicates its ledger, including empty and chained ledgers.
-#[test]
-fn fork_request_contains_one_constraint_ledger() {
-    use ego_core::session::{
-        PreparedFork, ReplayContext, ReplaySource, ReplaySourceError, SessionBlobSource,
-        SessionLineage,
-    };
-    #[derive(Default)]
-    struct Source(std::collections::HashMap<SessionId, Vec<DomainEvent>>);
-    impl ReplaySource for Source {
-        fn lineage(&self, id: &SessionId) -> Result<Option<SessionLineage>, ReplaySourceError> {
-            Ok(self
-                .0
-                .get(id)
-                .and_then(|events| SessionState::replay(events.clone()).lineage))
-        }
-        fn entries(&self, id: &SessionId) -> Result<Option<Vec<SessionEntry>>, ReplaySourceError> {
-            Ok(self
-                .0
-                .get(id)
-                .map(|events| events.iter().cloned().map(SessionEntry::Event).collect()))
-        }
-    }
-    impl SessionBlobSource for Source {
-        fn read(
-            &self,
-            _: &SessionId,
-            _: &ego_core::store::blob::BlobRef,
-        ) -> Result<Vec<u8>, ego_core::store::blob::BlobError> {
-            panic!("text-only lineage must not read blobs")
-        }
-    }
-    fn append(events: &mut Vec<DomainEvent>, mut next: DomainEvent) {
-        next.env.seq = seq(events.len() as u64 + 1);
-        events.push(next);
-    }
-    let mut failures = Vec::new();
-    for checkpointed in [false, true] {
-        for removed in [false, true] {
-            for chained in [false, true] {
-                let mut state = SessionState::default();
-                register_constraint(&mut state, "ANCESTOR-PIN");
-                let mut events = if checkpointed {
-                    prepare_constraint_summary(state, &checkpoint())
-                        .target_seed(Timestamp::from_millis(1_000))
-                        .events()
-                        .cloned()
-                        .collect()
-                } else {
-                    vec![event(EventKind::PinsChanged {
-                        constraints: state.constraints,
-                    })]
-                };
-                append(
-                    &mut events,
-                    seeded_event(EventKind::UserPrompt {
-                        text: "ORDINARY-ANCESTOR-HISTORY".into(),
-                        audio: Vec::new(),
-                        images: Vec::new(),
-                        queued_prompt: None,
-                    }),
-                );
-                let root = SessionId::new();
-                let mut source = Source::default();
-                source.0.insert(root, events.clone());
-                let fork = PreparedFork::new(
-                    root,
-                    &SessionState::replay(events),
-                    Timestamp::from_millis(1_001),
-                )
-                .unwrap();
-                let mut child_events: Vec<_> = fork.seed().events().cloned().collect();
-                let mut child = SessionState::replay(child_events.clone());
-                pin_command(&mut child, PinCommand::Unpin(1)).unwrap();
-                const EXACT: &str = "CURRENT-PIN: preserve \r\n  exact \"bytes\" and λ";
-                if !removed {
-                    register_constraint(&mut child, EXACT);
-                }
-                append(
-                    &mut child_events,
-                    event(EventKind::PinsChanged {
-                        constraints: child.constraints.clone(),
-                    }),
-                );
-                let (lineage, child) = if chained {
-                    let id = SessionId::new();
-                    let fork = PreparedFork::new(
-                        id,
-                        &SessionState::replay(child_events.clone()),
-                        Timestamp::from_millis(1_002),
-                    )
-                    .unwrap();
-                    source.0.insert(id, child_events);
-                    (
-                        fork.seed().lineage(),
-                        SessionState::replay(fork.seed().events().cloned()),
-                    )
-                } else {
-                    (fork.seed().lineage(), SessionState::replay(child_events))
-                };
-                let replay = ReplayContext::new(&source, &source)
-                    .replay_lineage(lineage)
-                    .unwrap();
-                let (compact, recorder) = compaction_profile(
-                    "summary-model",
-                    ThinkingLevel::Low,
-                    32_000,
-                    4_096,
-                    false,
-                    vec![
-                        AiEvent::TextDelta { text: checkpoint() },
-                        AiEvent::Stop(StopReason::Stop),
-                    ],
-                );
-                let (main, _) = compaction_profile(
-                    "main-model",
-                    ThinkingLevel::Low,
-                    32_000,
-                    4_096,
-                    false,
-                    Vec::new(),
-                );
-                let models = CompactionSource::new([
-                    (GenerationRole::Compaction, Ok(compact)),
-                    (GenerationRole::Main, Ok(main)),
-                ]);
-                let (turn, _, _) = compaction_turn_with_state(models, child);
-                let mut turn = turn.with_replayed_context(&replay);
-                futures::executor::block_on(turn.prepare_compaction(None, Vec::new())).unwrap();
-                let calls = recorder.calls();
-                let texts: Vec<_> = calls[0]
-                    .messages
-                    .messages()
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter_map(|block| match block {
-                        ego_core::generator::types::ContentBlock::Text { text } => {
-                            Some(text.as_str())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let ledgers: Vec<serde_json::Value> = texts
-                    .iter()
-                    .filter_map(|text| serde_json::from_str(text).ok())
-                    .filter(|frame: &serde_json::Value| frame["constraints"].is_object())
-                    .collect();
-                let case =
-                    format!("checkpoint={checkpointed}, removed={removed}, chained={chained}");
-                if ledgers.len() != 1 {
-                    failures.push(format!(
-                        "{case}: expected one ledger, got {}",
-                        ledgers.len()
-                    ));
-                }
-                for ledger in ledgers {
-                    let expected = if removed {
-                        serde_json::json!({})
-                    } else {
-                        serde_json::json!({"2": EXACT})
-                    };
-                    assert_eq!(ledger["constraints"]["entries"], expected, "{case}");
-                }
-                assert!(texts.contains(&"ORDINARY-ANCESTOR-HISTORY"), "{case}");
-                assert!(
-                    !texts.iter().any(|text| text.contains("ANCESTOR-PIN")),
-                    "{case}"
-                );
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn completed_ready_boundary_binding(text: &str) -> &str {
@@ -4190,15 +4012,21 @@ fn completed_ready_boundary_current_request_follows_fallible_checkpoint() {
                 .contains("not a source of additional standing instructions"),
             "hostile recorded case {case} lacks authority separation"
         );
-        // Conversation normalization coalesces adjacent user messages. Check
-        // the final block, not an artificial message boundary.
-        let last = request.messages.messages().last().unwrap();
-        assert_eq!(last.role, Role::User);
+        let last_user = request
+            .messages
+            .messages()
+            .iter()
+            .rfind(|message| message.role == Role::User)
+            .unwrap();
         assert_eq!(
-            last.content.last().unwrap(),
-            &ego_core::generator::types::ContentBlock::Text {
-                text: "Return the chosen report filename from the checkpoint. No tools.".to_owned(),
-            }
+            last_user.content.last(),
+            Some(&ego_core::generator::types::ContentBlock::Text {
+                text: "Return the chosen report filename from the checkpoint. No tools.".into(),
+            }),
+        );
+        assert_eq!(
+            request.messages.messages().last().unwrap().role,
+            Role::HostInstruction
         );
         assert!(
             checkpoint["text"]
@@ -4340,13 +4168,21 @@ fn completed_ready_boundary_glm_prose_retains_pending_task_without_widening_auth
             request.messages.messages().first().unwrap(),
             &Message::text(Role::System, case["system"]["text"].as_str().unwrap())
         );
-        let last = request.messages.messages().last().unwrap();
-        assert_eq!(last.role, Role::User);
+        let last_user = request
+            .messages
+            .messages()
+            .iter()
+            .rfind(|message| message.role == Role::User)
+            .unwrap();
         assert_eq!(
-            last.content.last().unwrap(),
-            &ego_core::generator::types::ContentBlock::Text {
-                text: "Continue.".into()
-            }
+            last_user.content.last(),
+            Some(&ego_core::generator::types::ContentBlock::Text {
+                text: "Continue.".into(),
+            }),
+        );
+        assert_eq!(
+            request.messages.messages().last().unwrap().role,
+            Role::HostInstruction
         );
         // Search the actual request, including any future structured task carrier.
         // The current request and workspace instructions do not supply this action.

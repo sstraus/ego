@@ -85,6 +85,7 @@ mod login {
 
     pub struct FixtureHttp;
     struct FixtureCall;
+    static CODEX_POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     impl Http for FixtureHttp {
         fn begin_call(&self) -> Box<dyn HttpCall> {
@@ -101,10 +102,53 @@ mod login {
             Box::pin(async move {
                 assert_eq!(route.scheme(), ego_core::permit::HttpScheme::Https);
                 assert_eq!(route.target().port(), 443);
+                if request.method() == "GET"
+                    && route.target().host() == "openrouter.ai"
+                    && request.path() == "/api/v1/models"
+                {
+                    return Ok(OneHopResponse::response(
+                        200,
+                        Vec::new(),
+                        include_bytes!(
+                            "../../../ego-ai/tests/goldens/openrouter/models-2026-10-15.json"
+                        )
+                        .to_vec(),
+                    ));
+                }
                 assert_eq!(request.method(), "POST");
                 // Schema fixtures from ego-ai/tests/it/oauth.rs; these prove
                 // seat/store orchestration, not live provider compatibility.
+                if let Some(trace) = std::env::var_os("EGO_FIXTURE_AUTH_TRACE") {
+                    use std::io::Write;
+                    let mut trace = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(trace)
+                        .unwrap();
+                    writeln!(trace, "{} {}", route.target().host(), request.path()).unwrap();
+                }
                 let body = match (route.target().host(), request.path()) {
+                    ("auth.openai.com", "/api/accounts/deviceauth/usercode") => {
+                        br#"{"device_auth_id":"fixture-private-device","user_code":"PUBLIC-CODE","verification_uri":"https://verify.example/device","interval":1,"expires_in":600}"#.to_vec()
+                    }
+                    ("auth.openai.com", "/api/accounts/deviceauth/token") => {
+                        if CODEX_POLLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            return Ok(OneHopResponse::response(400, Vec::new(), br#"{"error":"authorization_pending"}"#.to_vec()));
+                        }
+                        br#"{"authorization_code":"fixture-private-code","code_verifier":"fixture-private-verifier"}"#.to_vec()
+                    }
+                    ("auth.openai.com", "/oauth/token") => {
+                        use base64::Engine;
+                        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"},"exp":4102444800}"#);
+                        serde_json::to_vec(&serde_json::json!({"access_token":format!("e30.{claims}.fixture-signature"),
+                            "refresh_token":"fixture-private-refresh", "expires_in":3600})).unwrap()
+                    }
+                    ("openrouter.ai", "/api/v1/auth/keys") => {
+                        let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+                        assert_eq!(body["code"], "fixture-code");
+                        assert!(body["code_verifier"].as_str().unwrap().len() >= 43);
+                        br#"{"key":"fixture-openrouter-key"}"#.to_vec()
+                    }
                     ("platform.claude.com", "/v1/oauth/token") => {
                         let body: serde_json::Value =
                             serde_json::from_slice(request.body()).unwrap();

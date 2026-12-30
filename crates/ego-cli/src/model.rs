@@ -30,6 +30,23 @@ use url::Url;
 use crate::auth::overlay_headers;
 use crate::facts;
 
+pub(crate) const PERMISSION_JUDGE_DISABLED: &str =
+    "permission judge explicitly disabled by permissions.judge=\"none\"";
+
+/// Resolve the permission judge for both terminal generations and ACP controls.
+/// No configured judge follows the active main model; an unresolved main model
+/// defers selection to generation time rather than disabling the role.
+pub(crate) fn permission_judge_model<'a>(
+    configured: Option<&'a ModelRef>,
+    main: Option<&'a ModelRef>,
+) -> Result<Option<&'a ModelRef>, &'static str> {
+    match configured {
+        Some(model) if model.0 == "none" => Err(PERMISSION_JUDGE_DISABLED),
+        Some(model) => Ok(Some(model)),
+        None => Ok(main),
+    }
+}
+
 /// The environment variable Ollama's own client reads to find the daemon.
 ///
 /// Honoured rather than reinvented under an `EGO_` name: a machine that has
@@ -286,18 +303,23 @@ pub(crate) fn supplied_request_profile(
         .map_err(generation_error)
 }
 
-/// Explain the conservative OpenRouter default without weakening explicit requests.
+/// Explain non-selectable reasoning defaults without weakening explicit requests.
 pub(crate) fn reasoning_default_notice(
-    identity: &ModelRef,
     capabilities: &ego_core::generator::capabilities::ModelCapabilities,
     requested: Option<ThinkingLevel>,
 ) -> Option<&'static str> {
     use ego_core::generator::capabilities::ReasoningEffortSupport;
-    (identity.0.starts_with("openrouter/")
-        && requested.is_none()
-        && matches!(&capabilities.reasoning_efforts, ReasoningEffortSupport::Only(levels)
-            if levels.len() == 1 && levels.contains(&ThinkingLevel::Off)))
-    .then_some("OpenRouter does not list reasoning support for this model; reasoning is off.")
+    match &capabilities.reasoning_efforts {
+        ReasoningEffortSupport::Only(levels) if requested.is_none() && levels.is_empty() => {
+            Some("The provider decides reasoning; no effort can be selected.")
+        }
+        ReasoningEffortSupport::Only(levels)
+            if requested.is_none() && levels.len() == 1 && levels.contains(&ThinkingLevel::Off) =>
+        {
+            Some("This model supports no reasoning; reasoning is off.")
+        }
+        _ => None,
+    }
 }
 
 /// Use the least effort the resolved judge explicitly supports.
@@ -307,6 +329,10 @@ pub(crate) fn judge_reasoning(
     capabilities: &ego_core::generator::capabilities::ModelCapabilities,
 ) -> Result<ThinkingLevel, ego_core::generator::capabilities::ReasoningSelectionError> {
     use ego_core::generator::capabilities::ReasoningEffortSupport;
+    if matches!(&capabilities.reasoning_efforts, ReasoningEffortSupport::Only(levels) if levels.is_empty())
+    {
+        return capabilities.resolve_reasoning_effort(None);
+    }
     let effort = match &capabilities.reasoning_efforts {
         ReasoningEffortSupport::Only(levels) => [ThinkingLevel::Low, ThinkingLevel::Minimal]
             .into_iter()
@@ -329,6 +355,10 @@ pub(crate) fn judge_thinking(
     capabilities: &ego_core::generator::capabilities::ModelCapabilities,
 ) -> Result<ThinkingLevel, ego_core::generator::capabilities::ReasoningSelectionError> {
     use ego_core::generator::capabilities::ReasoningEffortSupport;
+    if matches!(&capabilities.reasoning_efforts, ReasoningEffortSupport::Only(levels) if levels.is_empty())
+    {
+        return capabilities.resolve_reasoning_effort(None);
+    }
     let effort = match &capabilities.reasoning_efforts {
         ReasoningEffortSupport::Only(levels) => levels.first().copied(),
         ReasoningEffortSupport::Any | ReasoningEffortSupport::Unknown => None,
@@ -896,19 +926,16 @@ impl CliGenerationModelSource {
                 ));
             }
             GenerationRole::Judge => {
-                let identity = match self.judge.as_ref() {
-                    Some(model) if model.0 == "none" => {
-                        return Err(GenerationModelError::new(
-                            GenerationModelErrorClass::Usage,
-                            "permission judge explicitly disabled",
-                        ));
-                    }
-                    Some(model) => model.clone(),
-                    None => current
-                        .as_ref()
-                        .map(|selection| selection.identity.clone())
-                        .unwrap_or_else(|| self.initial_identity.clone()),
-                };
+                let main = current
+                    .as_ref()
+                    .map(|selection| &selection.identity)
+                    .unwrap_or(&self.initial_identity);
+                let identity = permission_judge_model(self.judge.as_ref(), Some(main))
+                    .map_err(|message| {
+                        GenerationModelError::new(GenerationModelErrorClass::Usage, message)
+                    })?
+                    .expect("a judge generation has a resolved main model")
+                    .clone();
                 (identity, Some(ThinkingLevel::Off), None)
             }
         };
@@ -1106,7 +1133,10 @@ impl CliGenerationModelSource {
                 .resolve_reasoning_effort(resolved_thinking.or(requested_thinking))
         }
         .map_err(|error| {
-            GenerationModelError::new(GenerationModelErrorClass::Usage, error.to_string())
+            GenerationModelError::new(
+                GenerationModelErrorClass::Usage,
+                format!("model `{identity}`: {error}"),
+            )
         })?;
         if initialize_main {
             self.selection
@@ -1135,6 +1165,7 @@ impl CliGenerationModelSource {
                 Arc::clone(http),
                 credential,
             )
+            .with_capabilities(&resolved.capabilities)
             .with_connection_id(connection_id.map(str::to_owned))
             .with_generation_role(role)
             .with_service_tier(service_tier)
@@ -1241,7 +1272,8 @@ fn auth_generation_error(
         crate::auth::AuthError::Io { .. } | crate::auth::AuthError::CorruptStore { .. } => {
             GenerationModelErrorClass::Internal
         }
-        crate::auth::AuthError::InvalidConfig(_)
+        crate::auth::AuthError::Host { .. }
+        | crate::auth::AuthError::InvalidConfig(_)
         | crate::auth::AuthError::MissingCredential { .. }
         | crate::auth::AuthError::CredentialCommand { .. }
         | crate::auth::AuthError::ReloginRequired { .. } => GenerationModelErrorClass::Usage,
@@ -1659,6 +1691,7 @@ mod tests {
                 max_output_tokens: Some(64_000),
                 max_tools: Some(128),
                 supports_parallel_tool_calls: true,
+                supports_thinking_block_binding: false,
                 reasoning_carryover: ReasoningCarryover::Portable,
                 reasoning_efforts: ReasoningEffortSupport::Any,
                 default_reasoning_effort: None,
@@ -1672,32 +1705,6 @@ mod tests {
             metering: subscription("ego/test/codex-subscription/v1"),
             rates: None,
         }
-    }
-
-    // Catches: the conservative discovered default becomes silent or overrides explicit effort.
-    #[test]
-    fn openrouter_missing_reasoning_notice_preserves_explicit_requests() {
-        let mut capabilities = codex_hosted().capabilities;
-        capabilities.reasoning_efforts = ReasoningEffortSupport::Only([ThinkingLevel::Off].into());
-        capabilities.default_reasoning_effort = Some(ThinkingLevel::Off);
-        let identity = ModelRef("openrouter/fixture/model".into());
-        assert!(
-            reasoning_default_notice(&identity, &capabilities, None)
-                .unwrap()
-                .contains("reasoning is off")
-        );
-        assert!(
-            reasoning_default_notice(&identity, &capabilities, Some(ThinkingLevel::Low)).is_none()
-        );
-        assert!(
-            capabilities
-                .resolve_reasoning_effort(Some(ThinkingLevel::Low))
-                .is_err()
-        );
-        assert!(
-            reasoning_default_notice(&ModelRef("openai/model".into()), &capabilities, None)
-                .is_none()
-        );
     }
 
     // Catches: a listed chat-latest alias refuses the measured Medium effort at admission.

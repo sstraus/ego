@@ -316,6 +316,104 @@ fn a_json_run_writes_one_object_whose_success_and_reason_cannot_disagree() {
     }
 }
 
+fn check_multiblock_headless_result(schema: bool, hosted: bool) {
+    let (first, last) = if schema {
+        (r#"{"first":"é","#, r#""last":"🦀"}"#)
+    } else {
+        ("First é. ", "Second 🦀.")
+    };
+    let frames = [
+        serde_json::json!({"type":"message_start","message":{"id":"result-blocks","type":"message","role":"assistant","content":[],"model":"claude-test-5","usage":{"input_tokens":10,"output_tokens":0}}}),
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":first}}),
+        serde_json::json!({"type":"content_block_stop","index":0}),
+        serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}),
+        serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"private thought"}}),
+        serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"result-signature"}}),
+        serde_json::json!({"type":"content_block_stop","index":1}),
+        serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+        serde_json::json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":last}}),
+        serde_json::json!({"type":"content_block_stop","index":2}),
+        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}),
+        serde_json::json!({"type":"message_stop"}),
+    ];
+    let mut frames = Vec::from(frames);
+    if hosted {
+        for frame in &mut frames {
+            if let Some(index) = frame.get_mut("index") {
+                *index = serde_json::json!(index.as_u64().unwrap() + 2);
+            }
+        }
+        frames.splice(1..1, [
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"search-1","name":"web_search","input":{"query":"fixture"}}}),
+                serde_json::json!({"type":"content_block_stop","index":0}),
+                serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"search-1","content":[]}}),
+                serde_json::json!({"type":"content_block_stop","index":1}),
+            ]);
+    }
+    let body = frames
+        .iter()
+        .map(|frame| {
+            format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+    let stub = Stub::start(Plan {
+        completions: vec![Reply::WireSse(body)],
+        ..Plan::default()
+    });
+    let ego = Ego::against(&stub);
+    ego.home_file("models.toml", ANTHROPIC_FACTS);
+    let mut ego = ego.env("ANTHROPIC_API_KEY", "sk-test").args([
+        "--model",
+        "anthropic/claude-test-5",
+        "--output",
+        "json",
+        "--schema-retries",
+        "0",
+    ]);
+    if schema {
+        ego = ego.args([
+            "--schema",
+            r#"{"type":"object","required":["first","last"]}"#,
+        ]);
+    }
+    let finished = ego.args(["Ask"]).run();
+    assert_eq!(
+        finished.code,
+        Some(0),
+        "schema={schema}: {}",
+        finished.stderr
+    );
+    let expected = if schema {
+        serde_json::json!({"first":"é","last":"🦀"})
+    } else {
+        serde_json::json!("First é. Second 🦀.")
+    };
+    assert_eq!(finished.report()["result"], expected, "schema={schema}");
+    assert_eq!(stub.generations().len(), 1);
+}
+
+// Catches: headless JSON receiving only the final text item.
+#[test]
+fn headless_result_keeps_text_on_both_sides_of_thinking() {
+    check_multiblock_headless_result(false, false);
+}
+
+// Catches: schema validation receiving an incomplete JSON document.
+#[test]
+fn headless_schema_result_keeps_text_on_both_sides_of_thinking() {
+    check_multiblock_headless_result(true, false);
+}
+
+// Catches: hosted-search text already stored as separate visible items being truncated.
+#[test]
+fn headless_result_keeps_hosted_search_text_blocks() {
+    check_multiblock_headless_result(false, true);
+}
+
 /// The other side of the same rule: a run that did not finish says so in both
 /// fields at once, and neither is derived from the other by the binary.
 #[test]
@@ -3437,7 +3535,7 @@ fn a_retired_model_is_refused_by_name_before_anything_is_sent() {
     assert!(
         refused.stderr.contains("claude-3-opus-20240229")
             && refused.stderr.contains("retired")
-            && refused.stderr.contains("claude-opus-5-5"),
+            && refused.stderr.contains("claude-opus-5-6"),
         "the refusal must name the slug, the retirement and the replacement: {}",
         refused.stderr
     );

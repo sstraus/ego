@@ -44,7 +44,7 @@ mod policy;
 mod policy_contract;
 pub mod provider_cost;
 mod responses;
-mod responses_search;
+pub(crate) mod responses_search;
 pub mod sse;
 pub mod xai_responses;
 pub mod zai;
@@ -53,6 +53,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use ego_core::generator::attempt::DeliveryCertainty;
+use ego_core::generator::exchange::ExchangeFailure;
 use ego_core::generator::port::AiEvent;
 use ego_core::generator::types::{ContentBlock, ErrorKind, GenRequest, StopReason};
 use futures::stream::{self, BoxStream, StreamExt};
@@ -61,6 +62,33 @@ use url::Url;
 
 use crate::http::{HttpError, HttpRequest, HttpResponse, Method};
 use provider_cost::ProviderCost;
+
+/// Collapse one response's removal records into one content-free diagnostic.
+/// Only documented reason tokens reach public output; paths and item IDs do not.
+fn reasoning_dropped<'a>(entries: impl Iterator<Item = &'a serde_json::Value>) -> Option<AiEvent> {
+    let mut count = 0;
+    let mut reasons = std::collections::BTreeSet::new();
+    for entry in entries {
+        count += 1;
+        let reason = match entry["reason"].as_str() {
+            Some("prefix_binding_mismatch") => "prefix_binding_mismatch",
+            Some("model_binding_mismatch") => "model_binding_mismatch",
+            Some("organization_binding_mismatch") => "organization_binding_mismatch",
+            Some("prefix_mismatch") => "prefix_mismatch",
+            Some("end_user_mismatch") => "end_user_mismatch",
+            Some("model_mismatch") => "model_mismatch",
+            Some("organization_mismatch") => "organization_mismatch",
+            Some("turn_boundary") => "turn_boundary",
+            Some(_) => "unrecognized reason",
+            None => "reason not reported",
+        };
+        reasons.insert(reason);
+    }
+    (count > 0).then(|| AiEvent::ReasoningDropped {
+        count,
+        reason: reasons.into_iter().collect::<Vec<_>>().join(", "),
+    })
+}
 
 pub(crate) fn request_has_images(req: &GenRequest) -> bool {
     req.messages
@@ -177,16 +205,6 @@ pub trait WireFormat: fmt::Debug + Send + Sync {
         response: Result<HttpResponse, HttpError>,
         cost: Option<Arc<dyn ProviderCost>>,
     ) -> BoxStream<'static, AiEvent>;
-
-    /// Decode a live generation with any request-specific response policy.
-    fn decode_generation(
-        &self,
-        response: Result<HttpResponse, HttpError>,
-        cost: Option<Arc<dyn ProviderCost>>,
-        _search: Option<ego_core::generator::types::HostedSearch>,
-    ) -> BoxStream<'static, AiEvent> {
-        self.decode(response, cost)
-    }
 }
 
 /// Everything a mapping needs about where a request goes.
@@ -216,6 +234,7 @@ pub trait WireFormat: fmt::Debug + Send + Sync {
 pub struct RequestTarget<'a> {
     base: &'a Url,
     headers: &'a [ego_core::permit::HttpHeader],
+    pub(crate) supports_thinking_block_binding: bool,
 }
 
 impl<'a> RequestTarget<'a> {
@@ -225,7 +244,16 @@ impl<'a> RequestTarget<'a> {
     /// credential above all, and it is opaque here because a wire format is
     /// not allowed to know a credential (`ARCHITECTURE.md` ).
     pub fn new(base: &'a Url, headers: &'a [ego_core::permit::HttpHeader]) -> Self {
-        RequestTarget { base, headers }
+        RequestTarget {
+            base,
+            headers,
+            supports_thinking_block_binding: false,
+        }
+    }
+
+    pub(crate) fn with_thinking_block_binding(mut self, supported: bool) -> Self {
+        self.supports_thinking_block_binding = supported;
+        self
     }
 
     /// The row's base with this mapping's own path joined onto it.
@@ -316,6 +344,16 @@ impl fmt::Display for RequestRefused {
 
 impl std::error::Error for RequestRefused {}
 
+fn insert_exchange_failure(diagnostic: Option<ExchangeFailure>, events: &mut Vec<AiEvent>) {
+    if let Some(diagnostic) = diagnostic {
+        let position = events
+            .iter()
+            .position(|event| matches!(event, AiEvent::DeliveryObserved(_)))
+            .map_or(0, |position| position + 1);
+        events.insert(position, AiEvent::ExchangeFailed(diagnostic));
+    }
+}
+
 /// The events a generation that produced no terminal frame still owes.
 ///
 /// Three of them, always in this order, and exactly once: what the transport
@@ -361,12 +399,12 @@ pub fn failed(message: String, delivery: DeliveryCertainty, kind: ErrorKind) -> 
 /// decoder that could be pushed to after its terminal frame is a decoder that
 /// could emit two `Stop`s.
 pub(crate) trait StreamSink: Send + 'static {
+    /// Borrow a stable per-call key, name and growing argument buffer. Adapters report bytes only;
+    /// the shared response boundary applies the core argument policy.
+    fn visit_tool_arguments(&self, _visit: &mut dyn FnMut(&str, &str, &str)) {}
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent>;
     fn finish(self: Box<Self>, transport: Option<HttpError>) -> Vec<AiEvent>;
-    /// True if `push` emitted a terminal stop and the body must be dropped.
-    fn stop_reading(&self) -> bool {
-        false
-    }
     /// Whether the wire's usage report did not partition its own input total.
     /// The adapter states the fact; [`policy`] decides what it means.
     fn usage_incoherent(&self) -> bool {
@@ -377,11 +415,36 @@ pub(crate) trait StreamSink: Send + 'static {
 /// End the decoder, with the shared notice when its usage was incoherent.
 fn finish(decoder: Box<dyn StreamSink>, transport: Option<HttpError>) -> Vec<AiEvent> {
     let incoherent = decoder.usage_incoherent();
+    let diagnostic = transport.as_ref().and_then(HttpError::exchange_failure);
     let mut events = decoder.finish(transport);
+    insert_exchange_failure(diagnostic, &mut events);
     if incoherent {
         events.insert(0, policy::incoherent_usage());
     }
     events
+}
+
+/// Scan cadence, not a second argument policy. The complete-call guard checks
+/// the remainder. Tiny deltas can add less than this step between scans;
+/// a larger transport chunk is checked as soon as its buffers are decoded.
+const ARGUMENT_SCAN_STEP: usize = 1_024;
+
+#[derive(Default)]
+struct ArgumentScans {
+    checked_lengths: std::collections::BTreeMap<String, usize>,
+}
+
+impl ArgumentScans {
+    fn check(&mut self, key: &str, name: &str, args: &str) -> Option<String> {
+        let checked = self.checked_lengths.get(key).copied().unwrap_or_default();
+        if args.len().saturating_sub(checked) < ARGUMENT_SCAN_STEP {
+            return None;
+        }
+        self.checked_lengths.insert(key.to_owned(), args.len());
+        ego_core::generator::call_args::degenerate_cause(args).map(|cause| {
+            ego_core::generator::call_args::degenerate_message(name, args.len(), cause)
+        })
+    }
 }
 
 enum State {
@@ -393,6 +456,7 @@ enum State {
         body: crate::http::ByteStream,
         decoder: Box<dyn StreamSink>,
         capture: Option<failure_capture::FailureCapture>,
+        argument_scans: ArgumentScans,
     },
     Done,
 }
@@ -430,7 +494,12 @@ pub(crate) fn decode_response(
                 // Both readings come off the transport error, and neither is
                 // recoverable from the prose it renders to — see
                 // `HttpError::kind`.
-                failed(error.to_string(), error.delivery(), error.kind()).to_vec(),
+                {
+                    let mut events =
+                        failed(error.to_string(), error.delivery(), error.kind()).to_vec();
+                    insert_exchange_failure(error.exchange_failure(), &mut events);
+                    events
+                },
                 State::Done,
             )),
             State::Head {
@@ -459,6 +528,7 @@ pub(crate) fn decode_response(
                             body: response.body,
                             decoder,
                             capture,
+                            argument_scans: ArgumentScans::default(),
                         },
                     ));
                 }
@@ -484,7 +554,8 @@ pub(crate) fn decode_response(
                 // all proves the request arrived. The provider answered, so
                 // its host-safe cause goes before the terminal `Stop`.
                 let mut events = failed(message, DeliveryCertainty::PossiblySent, kind).to_vec();
-                events.insert(2, AiEvent::ProviderFailure {
+                insert_exchange_failure(diagnostic.exchange_failure, &mut events);
+                events.insert(events.len() - 1, AiEvent::ProviderFailure {
                         cause,
                         retry_after,
                         capacity,
@@ -496,22 +567,34 @@ pub(crate) fn decode_response(
                 mut body,
                 mut decoder,
                 mut capture,
+                mut argument_scans,
             } => match body.next().await {
                 Some(Ok(bytes)) => {
-                    let events = decoder.push(&bytes);
+                    let mut events = decoder.push(&bytes);
+                    let mut flood = None;
+                    decoder.visit_tool_arguments(&mut |key, name, args| {
+                        if flood.is_none() {
+                            flood = argument_scans.check(key, name, args);
+                        }
+                    });
+                    if let Some(message) = flood {
+                        // Do not finish the decoder: that would publish its partial calls.
+                        // Dropping Body cancels the transport before its next chunk is polled.
+                        events.push(AiEvent::Error { message, kind: ErrorKind::Transient });
+                        events.push(AiEvent::Stop(StopReason::Error));
+                        return Some((events, State::Done));
+                    }
                     if let Some(capture) = capture.as_mut() {
                         capture.observe(&bytes);
                     }
                     let capture = capture.and_then(|capture| capture.settle(&events));
-                    if decoder.stop_reading() {
-                        return Some((events, State::Done));
-                    }
                     Some((
                         events,
                         State::Body {
                             body,
                             decoder,
                             capture,
+                            argument_scans,
                         },
                     ))
                 }
@@ -894,6 +977,7 @@ async fn read_error_body(
     mut body: crate::http::ByteStream,
 ) -> Result<ErrorDiagnostic, HttpError> {
     let mut raw = Vec::new();
+    let mut exchange_failure = None;
     while let Some(chunk) = body.next().await {
         match chunk {
             Ok(bytes) => {
@@ -906,7 +990,10 @@ async fn read_error_body(
             // The status is the news; a body that also failed to arrive does
             // not change it.
             Err(error) if error.is_protocol_filter() => return Err(error),
-            Err(_) => break,
+            Err(error) => {
+                exchange_failure = error.exchange_failure();
+                break;
+            }
         }
     }
     let text = String::from_utf8_lossy(&raw);
@@ -941,7 +1028,11 @@ async fn read_error_body(
         _ if quota => format!("{cause} — {QUOTA_HINT}"),
         _ => cause,
     };
-    Ok(ErrorDiagnostic { cause, quota })
+    Ok(ErrorDiagnostic {
+        cause,
+        quota,
+        exchange_failure,
+    })
 }
 
 /// What a non-200 body says: the host-safe cause, and whether it documents an
@@ -949,4 +1040,8 @@ async fn read_error_body(
 struct ErrorDiagnostic {
     cause: String,
     quota: bool,
+    exchange_failure: Option<ego_core::generator::exchange::ExchangeFailure>,
 }
+
+#[cfg(test)]
+mod argument_flood_tests;
