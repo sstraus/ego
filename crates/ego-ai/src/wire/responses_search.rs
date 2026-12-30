@@ -1,16 +1,14 @@
-//! Shared Responses search items and client-side cutoff for routes without a count field.
+//! Shared Responses search items, citations and observed usage.
 use std::collections::BTreeSet;
-use std::num::NonZeroU32;
 
 use ego_core::generator::port::AiEvent;
-use ego_core::generator::types::{ErrorKind, ReasoningState, StopReason};
+use ego_core::generator::types::ReasoningState;
 use serde_json::Value;
 
 #[derive(Debug, Default)]
 pub(super) struct SearchItems {
     items: BTreeSet<String>,
     searches: BTreeSet<String>,
-    budgeted: BTreeSet<String>,
 }
 
 impl SearchItems {
@@ -18,64 +16,31 @@ impl SearchItems {
         self.searches.len() as u64
     }
 
-    /// Capture a frame, or stop before delivering an over-budget search item.
-    pub(super) fn capture(
-        &mut self,
-        frame: &str,
-        dialect: &str,
-        out: &mut Vec<AiEvent>,
-        limit: Option<NonZeroU32>,
-    ) -> bool {
+    /// Capture completed search and citation items without limiting provider work.
+    pub(super) fn capture(&mut self, frame: &str, dialect: &str, out: &mut Vec<AiEvent>) {
         let Ok(frame) = serde_json::from_str::<Value>(frame) else {
-            return false;
+            return;
         };
-        let added = frame["type"] == "response.output_item.added";
         let done = frame["type"] == "response.output_item.done";
         let item = &frame["item"];
         let search = item["type"] == "web_search_call";
-        let action = item["action"]["type"].as_str();
-        // Only a search action spends the budget. A page open or in-page find
-        // also arrives as a web_search_call and can start without an action,
-        // so an action-less start is not counted; the item counts once its
-        // action is known, on the added or the done frame.
-        if let Some(limit) = limit
-            && search
-            && (added || done)
-            && action == Some("search")
-            && self.budgeted.insert(
-                item["id"]
-                    .as_str()
-                    .map_or_else(|| item.to_string(), str::to_owned),
-            )
-            && self.budgeted.len() as u64 > u64::from(limit.get())
-        {
-            let cause = format!(
-                "Native web search exceeded the local limit of {limit} searches. Ego stopped reading the response; the provider may already have started or charged for more searches."
-            );
-            out.extend([
-                AiEvent::Error {
-                    message: cause.clone(),
-                    kind: ErrorKind::LocalLimit,
-                },
-                AiEvent::LocalFailure { cause },
-                AiEvent::Stop(StopReason::Error),
-            ]);
-            return true;
-        }
         if !done {
-            return false;
+            return;
         }
-        let cited_message = item["type"] == "message" && has_annotations(item);
-        if !search && !cited_message {
-            return false;
+        let message = item["type"] == "message";
+        if !search && !(message && (has_annotations(item) || item["phase"].is_string())) {
+            return;
         }
-        let blob = item.to_string();
+        let Some(replayed) = output_item(item) else {
+            return;
+        };
+        let blob = replayed.to_string();
         let key = item["id"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| blob.clone());
         if !self.items.insert(key.clone()) {
-            return false;
+            return;
         }
         if search && item["action"]["type"] == "search" && self.searches.insert(key.clone()) {
             let query = item["action"]["query"]
@@ -97,16 +62,58 @@ impl SearchItems {
             out.push(AiEvent::WebSearch { call_id, query });
         }
         emit_annotations(item, out);
-        out.push(AiEvent::ProviderContent {
-            state: ReasoningState {
-                connection: None,
-                dialect: dialect.into(),
-                blob,
-            },
-            visible: cited_message,
+        let state = ReasoningState {
+            connection: None,
+            dialect: dialect.into(),
+            blob,
+        };
+        out.push(if message && !has_annotations(item) {
+            AiEvent::ProviderMessage { state }
+        } else {
+            AiEvent::ProviderContent {
+                state,
+                visible: message,
+            }
         });
-        false
     }
+}
+
+/// The input form of a completed search or message item. A cited message stays
+/// complete. `phase` stays because GPT-6.2 discards the reasoning that follows
+/// a message replayed without it:
+/// https://developers.openai.com/api/docs/guides/reasoning
+pub(crate) fn output_item(item: &Value) -> Option<Value> {
+    match item["type"].as_str()? {
+        "web_search_call" => Some(item.clone()),
+        "message" if has_annotations(item) => Some(item.clone()),
+        "message" => {
+            let text: String = item["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect();
+            if text.is_empty() {
+                return None;
+            }
+            let mut message = serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text }],
+            });
+            if item["phase"].is_string() {
+                message["phase"] = item["phase"].clone();
+            }
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// A message that [`output_item`] rebuilt from its text and `phase`. It names no
+/// provider object, so any connection may replay it, like plain text.
+pub(crate) fn is_plain_message(state: &ReasoningState) -> bool {
+    serde_json::from_str::<Value>(&state.blob)
+        .is_ok_and(|item| item["type"] == "message" && item.get("id").is_none())
 }
 
 pub(super) fn has_annotations(item: &Value) -> bool {

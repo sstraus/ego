@@ -44,6 +44,7 @@ pub struct GenerationPolicySnapshot {
     roots: Vec<ProfileRoot>,
     read_perimeter: crate::permit::ReadPerimeter,
     root_ceilings: crate::permit::RootCeilings,
+    write_scope: Option<crate::permit::WriteScope>,
     mode: Mode,
     ruleset: Ruleset,
     canonical: SecretMaterial,
@@ -82,6 +83,7 @@ impl GenerationPolicySnapshot {
             self.ruleset.clone(),
             self.read_perimeter.clone(),
             self.root_ceilings.clone(),
+            self.write_scope.clone(),
         )?
         .digest())
     }
@@ -136,6 +138,7 @@ impl GenerationPolicySnapshot {
             roots,
             read_perimeter,
             root_ceilings,
+            write_scope,
             mode,
             allow,
             deny,
@@ -158,6 +161,7 @@ impl GenerationPolicySnapshot {
             ruleset,
             read_perimeter,
             root_ceilings,
+            write_scope,
         )?;
         if snapshot.canonical.expose_secret_bytes() != encoded {
             return Err(GenerationPolicyCaptureError::NonCanonicalSnapshot);
@@ -172,6 +176,7 @@ impl GenerationPolicySnapshot {
         ruleset: Ruleset,
         read_perimeter: crate::permit::ReadPerimeter,
         root_ceilings: crate::permit::RootCeilings,
+        write_scope: Option<crate::permit::WriteScope>,
     ) -> Result<Self, GenerationPolicyCaptureError> {
         let wire = PolicyWire::from_semantics(
             &workspace,
@@ -180,6 +185,7 @@ impl GenerationPolicySnapshot {
             &ruleset,
             &read_perimeter,
             &root_ceilings,
+            write_scope.clone(),
         );
         let canonical =
             serde_json::to_vec(&wire).map_err(|_| GenerationPolicyCaptureError::EncodingFailed)?;
@@ -192,6 +198,7 @@ impl GenerationPolicySnapshot {
             roots,
             read_perimeter,
             root_ceilings,
+            write_scope,
             mode,
             ruleset,
             canonical: SecretMaterial::new(canonical),
@@ -244,6 +251,7 @@ impl GenerationPolicyCapture {
                 ruleset,
                 crate::permit::ReadPerimeter::default(),
                 crate::permit::RootCeilings::default(),
+                None,
             )?),
             human,
         )
@@ -281,7 +289,8 @@ impl GenerationPolicyCapture {
         .with_session_approvals(approvals)
         .with_profile_roots(snapshot.roots.clone())
         .with_read_perimeter(snapshot.read_perimeter.clone())
-        .with_root_ceilings(snapshot.root_ceilings.clone());
+        .with_root_ceilings(snapshot.root_ceilings.clone())
+        .with_write_scope(snapshot.write_scope.clone());
         Ok(Self {
             policy: Arc::new(policy),
             snapshot,
@@ -309,6 +318,7 @@ impl GenerationPolicyCapture {
             self.snapshot.ruleset.clone(),
             read_perimeter,
             self.snapshot.root_ceilings.clone(),
+            self.snapshot.write_scope.clone(),
         )?;
         let approvals = self.policy.session_approvals();
         Self::restore_with_session_approvals(Arc::new(snapshot), self.human, approvals)
@@ -330,6 +340,40 @@ impl GenerationPolicyCapture {
             self.snapshot.ruleset.clone(),
             self.snapshot.read_perimeter.clone(),
             root_ceilings,
+            self.snapshot.write_scope.clone(),
+        )?;
+        let approvals = self.policy.session_approvals();
+        Self::restore_with_session_approvals(Arc::new(snapshot), self.human, approvals)
+    }
+
+    pub fn with_write_scope(
+        self,
+        scope: Option<crate::permit::WriteScope>,
+    ) -> Result<Self, GenerationPolicyCaptureError> {
+        let scope = match (self.snapshot.write_scope.as_ref(), scope) {
+            (Some(old), Some(new))
+                if new.root().is_or_under(old.root())
+                    && new.write_roots().all(|root| old.allows(root)) =>
+            {
+                Some(new)
+            }
+            (Some(old), Some(new)) if !old.root().is_or_under(new.root()) => {
+                return Err(GenerationPolicyCaptureError::InvalidSnapshot);
+            }
+            (Some(old), _) => Some(old.clone()),
+            (None, new) => new,
+        };
+        if scope == self.snapshot.write_scope {
+            return Ok(self);
+        }
+        let snapshot = GenerationPolicySnapshot::from_semantics(
+            self.snapshot.workspace.clone(),
+            self.snapshot.roots.clone(),
+            self.snapshot.mode,
+            self.snapshot.ruleset.clone(),
+            self.snapshot.read_perimeter.clone(),
+            self.snapshot.root_ceilings.clone(),
+            scope,
         )?;
         let approvals = self.policy.session_approvals();
         Self::restore_with_session_approvals(Arc::new(snapshot), self.human, approvals)
@@ -355,6 +399,7 @@ impl GenerationPolicyCapture {
             self.snapshot.ruleset.clone(),
             self.snapshot.read_perimeter.clone(),
             self.snapshot.root_ceilings.clone(),
+            self.snapshot.write_scope.clone(),
         )?;
         let approvals = self.policy.session_approvals();
         Self::restore_with_session_approvals(Arc::new(snapshot), self.human, approvals)
@@ -395,6 +440,7 @@ impl GenerationPolicyCapture {
             ruleset,
             self.snapshot.read_perimeter.clone(),
             self.snapshot.root_ceilings.clone(),
+            self.snapshot.write_scope.clone(),
         )?;
         let approvals = self.policy.session_approvals();
         Self::restore_with_session_approvals(Arc::new(snapshot), self.human, approvals)
@@ -576,6 +622,8 @@ struct PolicyWire {
         skip_serializing_if = "crate::permit::RootCeilings::is_unbounded"
     )]
     root_ceilings: crate::permit::RootCeilings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_scope: Option<crate::permit::WriteScope>,
     // Snapshot v1 is a content-addressed authority format, not public UI grammar.
     // Keep its original spelling so old edits sessions retain the exact digest.
     #[serde(serialize_with = "snapshot_mode")]
@@ -603,6 +651,7 @@ impl PolicyWire {
         ruleset: &Ruleset,
         read_perimeter: &crate::permit::ReadPerimeter,
         root_ceilings: &crate::permit::RootCeilings,
+        write_scope: Option<crate::permit::WriteScope>,
     ) -> Self {
         Self {
             version: WIRE_VERSION,
@@ -610,6 +659,7 @@ impl PolicyWire {
             roots: roots.to_vec(),
             read_perimeter: read_perimeter.clone(),
             root_ceilings: root_ceilings.clone(),
+            write_scope,
             mode,
             allow: encode_rules(&ruleset.allow),
             deny: encode_rules(&ruleset.deny),

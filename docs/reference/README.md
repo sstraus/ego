@@ -19,6 +19,7 @@ name does not prove a provider credential or confinement backend is available.
 | `ego usage` | Report context, tokens, roles, and monetary state |
 | `ego models` | Inspect model facts, source, freshness, and availability |
 | `ego auth login\|logout\|remove\|status` | Manage saved OAuth or API-key accounts; `status --json` prints versioned credential presence without secret metadata |
+| `ego auth providers --json` | Discover static built-in provider families, offered login/import methods, credential kinds and exact routes without reading accounts or user policy |
 | `ego auth usage [PROVIDER]` | Read subscription quota without generating a model response; `--json` prints quota and provider issues |
 | `ego config get\|set\|unset\|ls\|edit\|capabilities\|snapshot\|batch` | Manage user configuration; `ls --effective` observes the current untrusted perimeter |
 | `ego roots add\|rm\|ls` | Manage user/profile extra roots |

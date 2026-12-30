@@ -46,7 +46,6 @@ pub(super) fn run_executor_error(termination: RunTermination) -> RunExecutorErro
     RunExecutorError::new(match termination {
         RunTermination::UsageError { message }
         | RunTermination::Provider { message }
-        | RunTermination::ProviderUncertain { message }
         | RunTermination::ContextOverflow { message }
         | RunTermination::Failed { message } => message,
         other => format!(
@@ -72,8 +71,7 @@ pub(super) fn settlement(termination: RunTermination) -> Result<RunSettlement, R
         // A known failure, not an executor error: the turn ended and its
         // effect is known, so the run settles and the next prompt is admitted.
         // A post-submission UsageError also records a known refusal (such as
-        // HTTP 400), not transport ambiguity. ProviderUncertain still falls
-        // to the catch-all and leaves the run uncertain.
+        // HTTP 400). Lost provider output is not an open Ego tool effect.
         RunTermination::UsageError { message } | RunTermination::Provider { message } => {
             Ok(RunSettlement::Interrupted {
                 diagnostic: Some(message),
@@ -190,9 +188,13 @@ impl CliRunAuthority {
     }
 }
 
+/// ACP sessions that have made a generation request in this process.
+pub(super) type LaunchPrompts = Mutex<BTreeSet<SessionId>>;
+
 /// Production executor adapter for controller-owned headless turns.
 #[derive(Clone)]
 pub struct CliRunExecutor {
+    pub(super) launch_prompts: Option<Arc<LaunchPrompts>>,
     pub(super) args: Args,
     pub(super) store: Arc<JsonlStore>,
     pub(super) concurrency: Option<Arc<Semaphore>>,
@@ -216,6 +218,7 @@ pub(super) struct ChildAuthorityCeiling {
     mode: Mode,
     sandbox: Confinement,
     offline: bool,
+    write_scope: Option<PathBuf>,
     permissions: Ruleset,
     ceilings: Ceilings,
 }
@@ -245,12 +248,23 @@ impl ChildAuthorityCeiling {
             mode: effective.mode.unwrap_or(Mode::Default),
             sandbox: effective.sandbox.unwrap_or_default(),
             offline: confinement.offline(),
+            write_scope: confinement
+                .write_scope()
+                .map(|scope| scope.root().as_path().to_path_buf()),
             permissions: effective.permissions.clone(),
             ceilings: effective.ceilings.clone(),
         }
     }
 
-    fn inherit_selections(&self, selections: RunSelections) -> Result<RunSelections, String> {
+    fn inherit_selections(&self, mut selections: RunSelections) -> Result<RunSelections, String> {
+        if let Some(scope) = &self.write_scope {
+            let root = ego_tools::exec::intersect_write_scopes(
+                scope,
+                selections.write_scope(),
+                Some(scope),
+            )?;
+            selections = selections.with_write_scope(root.expect("inherited scope"));
+        }
         let connection = self
             .live_connection()
             .map(|(id, _)| id)
@@ -474,6 +488,7 @@ pub(crate) fn protocol_args(session_dir: Option<PathBuf>, shape: SessionShape) -
     Args {
         worktree: None,
         read_only_dir: shape.read_only_dir,
+        write_scope: shape.write_scope,
         prompt: None,
         agent_file: None,
         attach: Vec::new(),
@@ -529,7 +544,7 @@ pub(crate) fn protocol_args(session_dir: Option<PathBuf>, shape: SessionShape) -
         },
         mcp: Vec::new(),
         mcp_only: false,
-        allow_dirs: Vec::new(),
+        allow_dirs: shape.allow_dirs,
         directory: None,
         set: Vec::new(),
         profile: shape.profile,
@@ -700,15 +715,29 @@ impl CliCompactionCommand {
     async fn prepare_source(
         &self,
         request: CompactionTransitionRequest,
+        tasks: Option<Arc<ego_core::subagent::SessionBackgroundTasks>>,
     ) -> Result<PreparedCompaction, CompactionError> {
         let source_id = request.source;
         let clock = SystemClock;
         // Project the account, sandbox, model and catalogue from the same
         // source revision whose transcript the writer opens.
-        let opened = Opened::from(
-            session::open_candidate(self.store.as_ref(), &source_id, &clock)
+        let processes = tasks
+            .as_ref()
+            .and_then(|tasks| tasks.processes.lock().expect("session processes").clone());
+        let owner = processes
+            .as_ref()
+            .map(RunEffectPorts::session_writer)
+            .transpose()
+            .map_err(|error| CompactionError::Internal(error.to_string()))?
+            .flatten();
+        let opened = Opened::from(match &owner {
+            Some(owner) => self
+                .store
+                .open_retained(owner, &source_id)
                 .map_err(|error| CompactionError::Internal(error.to_string()))?,
-        );
+            None => session::open_candidate(self.store.as_ref(), &source_id, &clock)
+                .map_err(|error| CompactionError::Internal(error.to_string()))?,
+        });
         // Cold compaction has no live selection. Recover the last admitted
         // source model rather than silently using the user's current default.
         use ego_core::evidence::EvidenceLogSource;
@@ -801,6 +830,7 @@ impl CliCompactionCommand {
         let policy_selection = GenerationPolicySelection::new(mode, effective.permissions.clone());
         let policy_source: Arc<dyn GenerationPolicySource> = Arc::new(
             CliGenerationPolicySource::new(policy_selection, CanonPath::new(&root), None)
+                .with_read_perimeter(&confinement)
                 .with_root_ceilings(super::profile_roots::write_ceilings(&effective).0),
         );
         let currency = CurrencyCode::new(SETTLEMENT).expect("a constant this file controls");
@@ -904,6 +934,7 @@ impl CliCompactionCommand {
                 trust: Trust::Untrusted,
             },
         )?;
+        loop_ = loop_.with_detached_exec_handover(tasks.is_some());
         let target_tools = registry.iter().map(RegisteredTool::descriptor).collect();
         prepare_with_pre_compact(
             &hooks,
@@ -1001,6 +1032,18 @@ fn admit_compaction_connection(args: &Args, effective: &Effective) -> Result<(),
 }
 
 impl CompactionCommand for CliCompactionCommand {
+    fn compact_bound<'a>(
+        &'a self,
+        request: CompactionTransitionRequest,
+        tasks: Option<Arc<ego_core::subagent::SessionBackgroundTasks>>,
+    ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>> {
+        Box::pin(publish_compaction(
+            self.store.as_ref(),
+            request,
+            self.prepare_source(request, tasks),
+        ))
+    }
+
     fn compact<'a>(
         &'a self,
         request: CompactionTransitionRequest,
@@ -1008,7 +1051,7 @@ impl CompactionCommand for CliCompactionCommand {
         Box::pin(publish_compaction(
             self.store.as_ref(),
             request,
-            self.prepare_source(request),
+            self.prepare_source(request, None),
         ))
     }
 }
@@ -1189,6 +1232,7 @@ impl CliRunExecutor {
             child_authority: None,
             child: false,
             token_family: None,
+            launch_prompts: Some(Arc::default()),
         }
     }
 
@@ -1301,6 +1345,7 @@ impl CliRunExecutor {
                 child_authority: None,
                 child: false,
                 token_family: None,
+                launch_prompts: None,
             },
             policy,
         ))
@@ -1457,6 +1502,40 @@ impl RunExecutor for CliRunExecutor {
         })
     }
 
+    fn admit_bound_run_context<'a>(
+        &'a self,
+        prepared: &'a Self::Prepared,
+        bindings: &'a RunExecutionBindings,
+    ) -> ego_core::run::RunFuture<'a, Result<EvidenceWrite, EvidenceError>> {
+        Box::pin(async move {
+            let processes = bindings
+                .session_tasks()
+                .and_then(|tasks| tasks.processes.lock().expect("session processes").clone());
+            let key = EvidenceRecord::RunContext(prepared.run_context.clone()).key();
+            let failed = |diagnostic| EvidenceError::Store {
+                key: key.clone(),
+                diagnostic,
+            };
+            let owner = processes
+                .as_ref()
+                .map(RunEffectPorts::session_writer)
+                .transpose()
+                .map_err(|error| failed(error.to_string()))?
+                .flatten();
+            match owner {
+                Some(owner) => {
+                    let opened = self
+                        .store
+                        .open_retained(&owner, &prepared.session_id)
+                        .map_err(|error| failed(error.to_string()))?;
+                    self.admission
+                        .admit_run_context(&opened.writer, prepared.run_context.clone())
+                }
+                None => self.admit_run_context(prepared).await,
+            }
+        })
+    }
+
     fn attach<'a>(
         &'a self,
         request: &'a RunAttachment,
@@ -1556,16 +1635,6 @@ mod defaults_107_tests;
 #[cfg(test)]
 mod settlement_301_tests {
     use super::*;
-
-    // Catches: widening known-failure settlement to include a lost exchange.
-    #[test]
-    fn ambiguous_provider_failure_remains_an_executor_error() {
-        let error = settlement(RunTermination::ProviderUncertain {
-            message: "response lost after output".to_owned(),
-        })
-        .expect_err("an ambiguous exchange must not settle as known");
-        assert_eq!(error.to_string(), "response lost after output");
-    }
 
     // Catches: regression of the existing known transient-failure path.
     #[test]

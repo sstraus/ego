@@ -136,7 +136,7 @@ available as `ANTHROPIC_API_KEY` in ego's process environment works; a key only
 in `.env` does not. Do not print the key or paste it into the conversation. Then select a listed full slug with `-m`. Current built-in defaults
 come from [models.toml](../../crates/ego-cli/catalogue/models.toml), not a hard-coded
 name in this guide. They currently name `openai/gpt-6.1-sol`,
-`openai-codex/gpt-6.1-sol`, `anthropic/claude-opus-5-5`, and
+`openai-codex/gpt-6.1-sol`, `anthropic/claude-opus-5-6`, and
 `gemini/gemini-3.8-flash`. This describes repository policy, not external vendor
 availability. `ego models` and generation-time resolution check credentials and
 capabilities again.
@@ -552,7 +552,7 @@ exact-loopback `openai-compatible` instance may omit the reference. Select
 contract. A loopback proxy can forward to a paid provider, so declare unmetered
 use only when the deployment actually has no per-use charge.
 
-### Live verification boundary (2026-12-11)
+### Live verification boundary
 
 The named local deployment receipts prove LM Studio, vLLM, llama.cpp and the
 local LiteLLM proxy only. They are not interchangeable with hosted gateways or
@@ -569,12 +569,35 @@ It does not prove a native vendor dialect or subscription route.
 | Hugging Face Inference | **Not verified live** | No native account available for this verification; no call made |
 | Vercel AI Gateway | **Not verified live** | No native gateway account available for this verification; no call made |
 | Cloudflare AI Gateway | **Not verified live** | No native gateway account available for this verification; no call made |
-| Mistral, Together AI, Fireworks, MiniMax, Alibaba/Qwen through OpenRouter | Verified live through OpenRouter (2026-12-20) | One exact model per upstream, pinned with `provider.order` and `allow_fallbacks=false`; served provider, stream, usage and metered cost recorded. Routed evidence only, not the native vendor API |
-| DeepSeek, Groq, Cerebras, Z.ai/GLM, Moonshot/Kimi through OpenRouter | **Not verified live** | The pinned request was refused with HTTP 404 by the key owner's OpenRouter allowed-providers setting; no generation |
 
-The maintainer keeps the deployment receipts, the remaining-row scope and the
-pinned OpenRouter receipts with the project records. No routed or unverified
-row is promoted to native API support.
+The following OpenRouter observations are dated **2026-12-20**, not a current
+availability or entitlement guarantee. Every request pinned exactly the listed
+upstream with `provider.order=[pin]` and `allow_fallbacks=false`.
+
+| Upstream (pin) | Exact model | Live verification status / served provider |
+| --- | --- | --- |
+| DeepSeek (`deepseek`) | `deepseek/deepseek-v4.1-flash-1214` | **Not verified live**: HTTP 404; the account allowed-providers filter removed `deepseek`; no generation |
+| Mistral (`mistral`) | `mistralai/ministral-3b-2512` | Verified routed request, SSE, usage and metered cost; served by **Mistral** |
+| Groq (`groq`) | `openai/gpt-oss-20b` | **Not verified live**: HTTP 404; the account allowed-providers filter removed `groq`; no generation |
+| Together AI (`together`) | `deepseek/deepseek-v4.1-flash-1017` | Verified routed request, SSE, usage and metered cost; served by **Together** |
+| Fireworks (`fireworks`) | `deepseek/deepseek-v4.1-flash-1017` | Verified routed request, SSE, usage and metered cost; served by **Fireworks** |
+| Cerebras (`cerebras`) | `openai/gpt-oss-120b` | **Not verified live**: HTTP 404; the account allowed-providers filter removed `cerebras/fp16`; no generation |
+| Z.ai / GLM (`z-ai`) | `z-ai/glm-5.3-flash` | **Not verified live**: HTTP 404; the account allowed-providers filter removed `z-ai/fp8`; no generation |
+| Moonshot / Kimi (`moonshotai`) | `moonshotai/kimi-k3.1-pro` | **Not verified live**: HTTP 404; the account allowed-providers filter removed `moonshotai/mxfp4` and `moonshotai/highspeed`; no generation |
+| MiniMax (`minimax`) | `minimax/minimax-m4` | Verified routed request, SSE, usage and metered cost; served by **Minimax** |
+| Alibaba / Qwen (`alibaba`) | `qwen/qwen3.8-flash` | Verified routed request, SSE, usage and metered cost; served by **Alibaba**; required an isolated operator capability row for Off-only reasoning |
+
+The five refusals identify the key-owning OpenRouter organization's
+**allowed-providers setting**, at the routing step **Filter by Allowed Providers**.
+The recorded reason was **not in your account's allowed-providers setting**.
+Allowing `deepseek`, `groq`, `cerebras`, `z-ai` and `moonshotai` there removes
+that recorded policy exclusion; it does not guarantee current route availability.
+Do not enable fallbacks or substitute a different host to claim these rows work.
+
+The pinned receipts record authentication, request instrumentation, stream
+usage, exact metered costs and the 2026-12-30 evidence audit. These single-turn, no-tools receipts do
+not verify tool continuation or reasoning replay. No routed
+or unverified row is promoted to native API or subscription support.
 
 ### Provider-specific exclusions
 
@@ -715,3 +738,32 @@ map encodes historical tool calls and restores streamed calls before dispatch.
 Names in the reserved `__ego_` namespace are also mapped to prevent an original
 name from impersonating an encoded name. Assignment is deterministic and checks
 collisions across the complete request, including historical tool names.
+
+## Drive login from a host program
+
+`ego auth login PROVIDER --device --json` (also `ego login`) emits flushed JSON
+lines for the public device challenge, pending authorization and the saved
+account result. It never emits a token. Save the returned `connection` ID.
+
+`ego auth token PROVIDER --connection ID` returns one secret JSON object on a
+pipe: `provider`, `connection`, stable numeric `account`, `env`, `access_token`
+and `expires_at` (Unix seconds or null). `--account N` is an alternative; an
+explicit selection is mandatory. Terminal stdout is refused. API keys and
+static OAuth credentials use the same shape. An unsupported token environment
+has `env:null`; the host must not invent one. An environment-owned key account
+is not exported as though it were a saved key.
+
+The token command refreshes under the existing account lock. An uncertain
+refresh is durably fenced: do not retry an old refresh credential after a lost
+response; obtain a new login. Machine failures emit a fixed, secret-free error
+code and exit nonzero. `expired_login`, `revoked_login` and `refresh_uncertain`
+are distinct outcomes.
+
+`ego auth list --json` aliases the existing `ego auth status --json` inventory,
+which includes nonsecret expiry metadata. `ego auth logout PROVIDER
+--connection ID --json` removes only that account's saved credential and emits
+a nonsecret result. Human output without `--json` is unchanged.
+
+See the [host authentication contract](../integrations/host-auth.md) for
+the exact JSON shapes and refresh journal semantics. A host should consume the
+pipe in memory, never log it or copy the access token into process arguments.

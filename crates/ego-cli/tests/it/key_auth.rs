@@ -586,3 +586,74 @@ fn provider_account_numbers_migrate_legacy_names_once_and_ignore_renames() {
     let after = status();
     assert!(after.contains("gemini account 2: Renamed"), "{after}");
 }
+
+// Inputs: bounded piped import with no EOF and SIGTERM after startup.
+// Cancellation must exit promptly without publishing the partial credential,
+// even while the parent deliberately retains the open stdin writer.
+#[test]
+#[cfg(unix)]
+fn cancelled_host_import_exits_with_an_open_stdin_pipe_without_storing() {
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let mut child = command(home.path())
+        .args([
+            "auth",
+            "import",
+            "anthropic",
+            "--kind",
+            "oauth-token",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"PARTIAL-PRIVATE-INPUT").unwrap();
+    stdin.flush().unwrap();
+    // Import intentionally emits nothing before EOF; allow startup to install
+    // its signal handler before sending the cancellation under test.
+    std::thread::sleep(Duration::from_secs(1));
+    let sent = Command::new("/bin/kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    if !sent.success() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("could not signal the owned import process");
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cancelled import waited for EOF on an open stdin pipe");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Dropping stdin before observing exit would hide the shutdown regression.
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        event,
+        serde_json::json!({"type":"error", "error":{"code":"cancelled", "message":"authentication input cancelled"}})
+    );
+    assert_eq!(
+        std::fs::read(home.path().join("auth.json"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+}

@@ -285,6 +285,7 @@ pub fn cancelled_termination(cancel: &CancelToken) -> RunTermination {
 
 pub(super) enum HeadlessInput<'a> {
     Prompt(&'a RunPrompt),
+    OwnedWake,
     Resumed(ego_core::event::id::TurnId),
     Answered {
         question: ItemId,
@@ -838,13 +839,9 @@ pub(super) fn compose_child_service(composition: ChildComposition) -> ChildRunSe
     )
 }
 
-pub(super) type ChildExecutionTask =
-    tokio::task::JoinHandle<Result<RunSnapshot, ChildServiceError>>;
+pub(super) type ChildExecutionTask = ego_core::subagent::BackgroundTaskJoin;
 
-pub(super) struct BackgroundTask {
-    pub(super) service: ChildRunService,
-    pub(super) execution: Option<ChildExecutionTask>,
-}
+pub(super) use ego_core::subagent::BackgroundTaskExecution as BackgroundTask;
 
 pub(super) struct BackgroundSkill {
     pub(super) service: ChildRunService,
@@ -889,7 +886,8 @@ pub(super) struct CliSkillInvocationOwner<'a> {
     task_refresh: futures::lock::Mutex<()>,
     task_surface: Option<repl::BackgroundTaskSurface>,
     task_waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub(super) tasks: Mutex<BTreeMap<SubagentInvocationId, BackgroundTask>>,
+    session_tasks: Option<Arc<ego_core::subagent::SessionBackgroundTasks>>,
+    pub(super) tasks: Arc<Mutex<BTreeMap<SubagentInvocationId, BackgroundTask>>>,
 }
 
 impl<'a> CliSkillInvocationOwner<'a> {
@@ -905,13 +903,14 @@ impl<'a> CliSkillInvocationOwner<'a> {
             parent_cancel,
             trust,
             background: Arc::new(Mutex::new(BTreeMap::new())),
-            tasks: Mutex::new(BTreeMap::new()),
+            tasks: Arc::new(Mutex::new(BTreeMap::new())),
             task_blobs: None,
             task_policy: None,
             token_family: None,
             task_refresh: futures::lock::Mutex::new(()),
             task_surface: None,
             task_waker: None,
+            session_tasks: None,
         }
     }
 
@@ -921,6 +920,16 @@ impl<'a> CliSkillInvocationOwner<'a> {
     ) -> Self {
         self.task_surface = surface;
         self
+    }
+
+    pub(super) fn with_session_tasks(
+        mut self,
+        tasks: &Arc<ego_core::subagent::SessionBackgroundTasks>,
+    ) -> Self {
+        self.tasks = Arc::clone(&tasks.executions);
+        self.session_tasks = Some(Arc::clone(tasks));
+        let tasks = Arc::clone(tasks);
+        self.with_task_waker(Arc::new(move || tasks.notify()))
     }
 
     pub(super) fn with_task_waker(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -1133,7 +1142,7 @@ impl<'a> CliSkillInvocationOwner<'a> {
             return Ok(None);
         };
         let service = service.clone();
-        Ok(Some(tokio::spawn(async move {
+        let execution = tokio::spawn(async move {
             let result = service.execute(execution).await;
             if (activity.is_some() || wake.is_some())
                 && service.is_settled(invocation).unwrap_or(false)
@@ -1147,6 +1156,9 @@ impl<'a> CliSkillInvocationOwner<'a> {
                 }
             }
             result
+        });
+        Ok(Some(Box::pin(async move {
+            execution.await.map_err(|error| error.to_string())
         })))
     }
 
@@ -1417,6 +1429,18 @@ impl ego_core::turn::BackgroundTaskPort for CliSkillInvocationOwner<'_> {
         task: ego_core::turn::BackgroundTaskLaunch,
     ) -> futures::future::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            let _admission = match &self.session_tasks {
+                Some(tasks) => {
+                    let admission = tasks.admission.lock().await;
+                    if tasks.is_closed() {
+                        return Err(
+                            "the session is closed; background work was not admitted".into()
+                        );
+                    }
+                    Some(admission)
+                }
+                None => None,
+            };
             if self
                 .tasks
                 .lock()

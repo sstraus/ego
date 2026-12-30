@@ -1,36 +1,13 @@
 use super::*;
 
 impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
-    /// Give the open message item its place in the log, once.
-    ///
-    /// Story 842: chunks are live only, and `ItemState::seq` comes from an
-    /// item's first durable event. A text-free `AssistantMessageStarted` is
-    /// written before the generation opens any other item, so a resumed
-    /// history keeps narration ahead of the tool call that follows it, and
-    /// the item still completes only once, at its close.
-    fn start_open_message(
-        &self,
-        turn: TurnId,
-        output: &mut GenerationOutput,
-    ) -> Result<(), crate::turn::journal::SharedJournalError> {
-        let Some(item) = output.message else {
-            return Ok(());
-        };
-        if output.message_started {
-            return Ok(());
-        }
-        self.journal
-            .append(turn, Some(item), None, EventKind::AssistantMessageStarted)?;
-        output.message_started = true;
-        Ok(())
-    }
-
     /// Write the open message's one assembled `AssistantMessage`: the item's
     /// only durable text and its only completion.
     fn close_open_message(
         &self,
         turn: TurnId,
-        output: &GenerationOutput,
+        generation: EventId,
+        output: &mut GenerationOutput,
     ) -> Result<(), crate::turn::journal::SharedJournalError> {
         let Some(item) = output.message else {
             return Ok(());
@@ -38,11 +15,13 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         self.journal.append(
             turn,
             Some(item),
-            None,
+            Some(generation),
             EventKind::AssistantMessage {
                 text: output.message_text.clone(),
             },
         )?;
+        output.last_message = Some(item);
+        output.message = None;
         Ok(())
     }
 
@@ -64,29 +43,28 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     Ok(())
                 } else {
                     let item = if visible {
-                        output.message_started = false;
+                        if output.message.is_none() {
+                            output.message_text.clear();
+                        }
                         output.message.take().unwrap_or_default()
                     } else {
                         output.reasoning.take().unwrap_or_default()
                     };
                     let close = if visible {
+                        output.last_message = Some(item);
                         self.journal
                             .append(
                                 turn,
                                 Some(item),
-                                None,
+                                Some(generation),
                                 EventKind::AssistantMessage {
-                                    text: std::mem::take(&mut output.message_text),
+                                    text: output.message_text.clone(),
                                 },
                             )
                             .map(|_| ())
                     } else {
                         // The next visible block must not append to text preceding this server block.
-                        let closed = self.close_open_message(turn, output);
-                        output.message = None;
-                        output.message_started = false;
-                        output.message_text.clear();
-                        closed
+                        self.close_open_message(turn, generation, output)
                     };
                     close.and_then(|_| {
                         self.journal
@@ -100,8 +78,19 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     })
                 }
             }
+            AiEvent::TextBlockEnd => {
+                if visibility == GenerationVisibility::CompactionPrivate {
+                    Ok(())
+                } else {
+                    self.close_open_message(turn, generation, output)?;
+                    Ok(())
+                }
+            }
             AiEvent::TextDelta { text } => {
                 output.assembled.push_str(&text);
+                if output.message.is_none() {
+                    output.message_text.clear();
+                }
                 output.message_text.push_str(&text);
                 if visibility == GenerationVisibility::CompactionPrivate {
                     Ok(())
@@ -122,7 +111,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     Ok(())
                 } else {
                     if output.reasoning.is_none() {
-                        self.start_open_message(turn, output)?;
+                        self.close_open_message(turn, generation, output)?;
                     }
                     let item = *output.reasoning.get_or_insert_with(ItemId::new);
                     self.journal
@@ -181,7 +170,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     Ok(())
                 } else {
                     if output.reasoning.is_none() {
-                        self.start_open_message(turn, output)?;
+                        self.close_open_message(turn, generation, output)?;
                     }
                     // `unwrap_or_default` mints a fresh id here, not a nil
                     // one: `ItemId`'s `Default` is written as `new()`.
@@ -200,12 +189,25 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     output.private_tool_use = true;
                     Ok(())
                 } else {
-                    self.start_open_message(turn, output)?;
+                    self.close_open_message(turn, generation, output)?;
                     let item = ItemId::new();
                     output.seen.insert(call_id.clone());
                     let catalogue = catalogue
                         .expect("a conversation generation always retains its captured catalogue");
-                    let selected = refusal.map_or_else(|| catalogue.select(&name), Err);
+                    let selected = refusal.map_or_else(
+                        || {
+                            catalogue.select(&name).map_err(|cause| {
+                                if self.tools.keeps_unconnected(&name, self.effect_ceiling().is_some()) {
+                                    format!(
+                                        "{name} did not run: no connected MCP server offers it. Retrying unchanged cannot help in this turn. Continue without it, or ask the user to restore the MCP server."
+                                    )
+                                } else {
+                                    cause
+                                }
+                            })
+                        },
+                        Err,
+                    );
                     let catalogue_generation = catalogue.generation();
                     let capture_authority = catalogue.authority();
                     self.journal
@@ -389,6 +391,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     break;
                 }
             };
+            // Empty deltas neither open a visible item nor consume the
+            // pre-output retry authority.
+            if matches!(&event, AiEvent::ReasoningDelta { text } | AiEvent::TextDelta { text } if text.is_empty())
+            {
+                continue;
+            }
             // Normalize rejected calls before the shared tool-loop guard sees
             // them: mistaken calls consume its existing response/turn budget.
             let (event, refusal) = match event {
@@ -408,7 +416,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 event => (event, None),
             };
             let event = project_generation_event(event);
-            // A degenerate argument flood aborts the generation as a retryable
+            // A degenerate argument flood aborts the generation as a transient
             // failure and is never stored; an oversize one is refused with a
             // bounded journal copy.
             let (event, refusal) = match event {
@@ -486,14 +494,18 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 ) {
                     Ok(Some(text)) => {
                         // The warning opens an item; the narration before it keeps its place.
-                        if let Err(error) =
-                            self.start_open_message(turn, &mut output).and_then(|()| {
+                        if let Err(error) = self
+                            .close_open_message(turn, context.event, &mut output)
+                            .and_then(|()| {
                                 self.journal
                                     .append(
                                         turn,
                                         Some(ItemId::new()),
                                         None,
-                                        EventKind::HostContextAppended { text },
+                                        EventKind::HostContextAppended {
+                                            text,
+                                            instruction: false,
+                                        },
                                     )
                                     .map(|_| ())
                             })
@@ -532,18 +544,34 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 event,
                 AiEvent::ProviderContent { .. } | AiEvent::ReasoningDelta { .. }
             );
-            visible_text |= matches!(event, AiEvent::TextDelta { .. });
+            visible_text |= matches!(
+                event,
+                AiEvent::TextDelta { .. } | AiEvent::ProviderMessage { .. }
+            );
             unrun_output |= matches!(event, AiEvent::ReasoningState(_) | AiEvent::ToolCall { .. });
+            // The two differ only in retry safety; the journal records them alike.
+            let event = match event {
+                AiEvent::ProviderMessage { state } => AiEvent::ProviderContent {
+                    state,
+                    visible: true,
+                },
+                event => event,
+            };
             let appended = match event {
-                AiEvent::FilterNotice { .. } | AiEvent::FilterState(_) => {
+                AiEvent::ReasoningDropped { .. }
+                | AiEvent::FilterNotice { .. }
+                | AiEvent::FilterState(_) => {
                     unreachable!("observed by the runner")
                 }
                 AiEvent::WebSearch { .. } | AiEvent::Citation { .. } => {
                     unreachable!("projected above")
                 }
-                AiEvent::ToolCallRejected { .. } => unreachable!("normalized above"),
+                AiEvent::ToolCallRejected { .. } | AiEvent::ProviderMessage { .. } => {
+                    unreachable!("normalized above")
+                }
                 event @ (AiEvent::ProviderContent { .. }
                 | AiEvent::TextDelta { .. }
+                | AiEvent::TextBlockEnd
                 | AiEvent::ReasoningDelta { .. }
                 | AiEvent::ToolCall { .. }
                 | AiEvent::ReasoningState(_)) => self.append_generation_output(
@@ -555,14 +583,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     mcp_bucket,
                 ),
                 AiEvent::Usage(usage) if held => {
-                    self.web_searches.record(turn, usage.web_search_requests);
                     let mut total = held_usage.unwrap_or(Usage::IDENTITY);
                     total.add(&usage);
                     held_usage = Some(total);
                     Ok(())
                 }
                 AiEvent::Usage(usage) => {
-                    self.web_searches.record(turn, usage.web_search_requests);
                     self.journal
                         .append(
                             turn,
@@ -637,7 +663,8 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                     capacity = false;
                     Ok(())
                 }
-                AiEvent::CacheTransportObserved(_)
+                AiEvent::ExchangeFailed(_)
+                | AiEvent::CacheTransportObserved(_)
                 | AiEvent::DeliveryObserved(_)
                 | AiEvent::Stop(_) => Ok(()),
             };
@@ -669,7 +696,7 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         // it is what tells a host the item finished.
         if visibility == GenerationVisibility::Conversation
             && failure.is_none()
-            && let Err(cause) = self.close_open_message(turn, &output)
+            && let Err(cause) = self.close_open_message(turn, context.event, &mut output)
         {
             failure = Some(cause.into());
         }
@@ -692,11 +719,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             error_kind,
             error_message,
             private_text: output.assembled,
+            message_text: output.message_text,
             private_tool_use: output.private_tool_use,
             accounting_booked,
             replay_unsafe,
             visible_text,
-            message: output.message,
+            message: output.message.or(output.last_message),
             unrun_output,
             degenerate,
             provider_failure,
@@ -736,11 +764,11 @@ fn project_generation_event(event: AiEvent) -> AiEvent {
 struct GenerationOutput {
     pending: Vec<PendingCall>,
     message: Option<ItemId>,
+    // Recovery can mark the last visible item after a block boundary closed it.
+    last_message: Option<ItemId>,
     reasoning: Option<ItemId>,
     assembled: String,
     message_text: String,
-    /// Whether the open message's `AssistantMessageStarted` is written.
-    message_started: bool,
     seen: BTreeSet<String>,
     corrupt: Option<String>,
     private_tool_use: bool,

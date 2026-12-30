@@ -260,7 +260,7 @@ pub async fn execute(args: &ModelsArgs, cancel: &CancelToken) -> Result<String, 
     let scope = crate::provider_http::CommandHttpScope::online(cancel.clone())
         .await
         .map_err(|message| RunTermination::Provider { message })?;
-    let snapshot = build_catalogue_snapshot(args, scope.http()).await?;
+    let snapshot = build_catalogue_snapshot(args, crate::auth::command_http(&scope)).await?;
     if args.json {
         serde_json::to_string(&snapshot).map_err(|error| RunTermination::Failed {
             message: format!("the model catalogue could not be rendered: {error}"),
@@ -1063,6 +1063,42 @@ fn select_rows(
         .ok_or_else(|| usage_message(format!("no admitted model provider `{provider}`")))
 }
 
+/// A live key account owns a separate discovery cache. Never use a different
+/// account's rows as a fallback or fetch from the network while painting.
+pub(crate) fn append_cached_route(
+    snapshot: &mut ModelCatalogueSnapshot,
+    account: &crate::auth::SavedKeyAccount,
+) {
+    let Some(home) = config::ego_home() else {
+        return;
+    };
+    let Ok((cache, _)) = read_cache(&connection_cache(&OsIo, &home, Some(&account.id))) else {
+        return;
+    };
+    let Some(slice) = cache.providers.get(&account.route) else {
+        return;
+    };
+    let Ok(rows) = model::rows(&Default::default()) else {
+        return;
+    };
+    let Some(row) = rows.iter().find(|row| row.id() == account.route) else {
+        return;
+    };
+    snapshot
+        .sources
+        .retain(|source| source.provider != account.route);
+    project_cached(
+        row,
+        slice,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        None,
+        mapping_unavailability(row).as_ref(),
+        &mut snapshot.models,
+        &mut snapshot.sources,
+    );
+}
+
 fn read_saved_cache(
     connection: Option<&DiscoveryConnection>,
 ) -> Result<DiscoveryCacheV2, RunTermination> {
@@ -1328,6 +1364,9 @@ fn reasoning(support: &ReasoningEffortSupport) -> String {
     match support {
         ReasoningEffortSupport::Unknown => "unknown".to_string(),
         ReasoningEffortSupport::Any => "any".to_string(),
+        ReasoningEffortSupport::Only(levels) if levels.is_empty() => {
+            "provider decides (no selectable effort)".to_owned()
+        }
         ReasoningEffortSupport::Only(levels) => levels
             .iter()
             .map(|level| level.as_str())
@@ -1815,6 +1854,7 @@ mod agent_catalogue_tests {
                     max_output_tokens: None,
                     max_tools: None,
                     supports_parallel_tool_calls: false,
+                    supports_thinking_block_binding: false,
                     reasoning_carryover:
                         ego_core::generator::capabilities::ReasoningCarryover::Portable,
                     reasoning_efforts: ReasoningEffortSupport::Only(
@@ -2233,6 +2273,7 @@ mod provider_instance_tests {
             max_output_tokens: Some(2048),
             max_tools: Some(8),
             supports_parallel_tool_calls: false,
+            supports_thinking_block_binding: false,
             reasoning_carryover: ReasoningCarryover::Unsupported,
             reasoning_efforts: ReasoningEffortSupport::Unknown,
             default_reasoning_effort: None,

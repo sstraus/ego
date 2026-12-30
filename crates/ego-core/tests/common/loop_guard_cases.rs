@@ -158,6 +158,10 @@ fn changing_result_polling_still_stops_at_turn_budget() {
         .collect();
     let count = Arc::new(AtomicUsize::new(0));
     let fx = progressing_reads(scripts, count.clone());
+    // Exercise the call budget without exhausting the unmeasured context first.
+    for index in 0..16 {
+        fx.fs.file(&format!("/ws/status-{index}"), "status");
+    }
     let (reason, ok, _) = run(&fx, SessionState::default(), "poll");
     assert_eq!(reason, ExitReason::Guard);
     assert!(!ok);

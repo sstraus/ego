@@ -234,7 +234,53 @@ async fn the_same_idempotency_key_answers_the_original_message_after_a_restart()
         !kinds(&between).contains(&"state_update"),
         "a retry starts no turn: {between:#?}"
     );
+    // A client whose process ended before the first answer opened a turn for this
+    // retry, and only an idle state with a stop reason ends it.
+    let frames = until_idle(&mut connection).await;
+    let last = frames.last().expect("the idle state");
+    assert_eq!(kinds(&frames), ["state_update"], "{frames:#?}");
+    assert_eq!(last["params"]["update"]["stopReason"], "end_turn", "{last}");
     assert_eq!(fixture.executor_effect_counts().1, 1, "no second turn ran");
+    connection.abort().await;
+}
+
+// Catches: the idle of a repeated key sent while a new prompt waits behind it, which ends
+// the turn of the new prompt at the client while the agent still works on it.
+#[tokio::test]
+async fn a_repeated_key_after_a_restart_reports_no_idle_while_a_new_prompt_waits() {
+    let fixture = DurableAcpFixture::new();
+    let (session, message) = settled_turn(&fixture, "once").await;
+    let (mut connection, _, _) = resumed(&fixture, &session, json!({}), false).await;
+    fixture.block_next_turn();
+    let prompt = |text, key| json!({"sessionId": session, "prompt": [{"type": "text", "text": text}], "idempotencyKey": key});
+    let retry = connection
+        .send_request("session/prompt", prompt("once", "k-1"))
+        .await;
+    connection
+        .send_request("session/prompt", prompt("new work", "k-2"))
+        .await;
+    tokio::time::timeout(WAIT, fixture.turn_began())
+        .await
+        .expect("the new prompt runs");
+    let (_, frames) = tokio::time::timeout(WAIT, connection.request("session/list", json!({})))
+        .await
+        .expect("the session list is answered");
+    let answer = frames
+        .iter()
+        .find(|frame| frame["id"] == retry)
+        .expect("the retry is answered");
+    assert_eq!(answer["result"]["messageId"], message, "{answer}");
+    let states = |frames: &[Value]| -> Vec<Value> {
+        frames
+            .iter()
+            .map(|frame| frame["params"]["update"]["state"].clone())
+            .filter(|state| !state.is_null())
+            .collect()
+    };
+    assert_eq!(states(&frames), ["running"], "{frames:#?}");
+    fixture.release_turn();
+    let frames = until_idle(&mut connection).await;
+    assert_eq!(states(&frames), ["idle"], "{frames:#?}");
     connection.abort().await;
 }
 

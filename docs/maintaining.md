@@ -51,13 +51,13 @@ these steps in the **public** `sstraus/ego` repository:
 
 1. Open **Settings → Pages → Build and deployment** and select **GitHub Actions**
    as the source. Do not select branch-based publication.
-2. Review the `github-pages` environment deployment rules. They must permit
-   `main` and release tags matching `v*` for both workflow triggers to deploy.
+2. Review the `github-pages` environment deployment rules. Permit only the
+   `main` branch; stable tags do not trigger website publication.
 3. Under **Custom domain**, enter `ego.tuicommander.com` (an Actions deployment
    ignores a `CNAME` file, so the setting is the only source) and enable **Enforce HTTPS** once the certificate exists. The DNS zone of
    `tuicommander.com` needs a `CNAME` record `ego` → `sstraus.github.io`.
-4. After the workflow is present on `main`, run **website** manually
-   or allow an authorized push or release tag to trigger it.
+4. After the workflow is present on `main`, run **website** manually from `main`
+   or allow an authorized push to `main` to trigger it.
 5. Check the build and deployment receipts and open
    <https://ego.tuicommander.com/> and <https://ego.tuicommander.com/docs/>.
    The site may return 404 until the first successful deployment. A local build alone does not prove publication.

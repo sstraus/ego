@@ -126,6 +126,35 @@ pub struct OpenSession<'a> {
     pub writer: SessionWriter<'a>,
 }
 
+/// Native ownership retained by one persistent host registration. This is a
+/// capability for this store and session, not a generally reentrant lease.
+pub struct SessionOwner {
+    store: Arc<JsonlStore>,
+    id: SessionId,
+    pid: u32,
+    appender: Arc<Mutex<AppendState>>,
+    lease: Arc<Lease>,
+    evidence: SessionEvidenceStore,
+    evidence_index: Arc<Mutex<EvidenceIndex>>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SessionOwner {
+    pub(crate) fn writer_lease(
+        &self,
+        id: &SessionId,
+    ) -> Result<ego_core::store::session_store::SessionWriterLease<'_>, StoreError> {
+        let opened = self
+            .store
+            .open_retained(self, id)
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        Ok(ego_core::store::session_store::SessionWriterLease {
+            state: opened.state,
+            writer: Box::new(opened.writer),
+        })
+    }
+}
+
 /// The only `SessionStore` whose `append` is covered by a writer lease.
 ///
 /// It exists because a `Lease` kept as a private field of the opened session
@@ -151,7 +180,9 @@ pub struct SessionWriter<'a> {
     /// References derived from the repaired log and accepted snapshot state.
     reachable_blobs: Vec<BlobRef>,
     /// Rebuilt once from log truth and discarded with this lease.
-    evidence_index: Mutex<EvidenceIndex>,
+    evidence_index: Arc<Mutex<EvidenceIndex>>,
+    retained_evidence: Option<SessionEvidenceStore>,
+    _retained_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Drop for SessionWriter<'_> {
@@ -165,6 +196,52 @@ impl Drop for SessionWriter<'_> {
 }
 
 impl SessionWriter<'_> {
+    /// Retain the already-admitted native owner across headless host turns.
+    pub fn retain(
+        &mut self,
+        store: Arc<JsonlStore>,
+        hard_cap: u64,
+    ) -> Result<Arc<SessionOwner>, BlobEvidenceError> {
+        if !std::ptr::eq(self.store, store.as_ref()) {
+            return Err(BlobEvidenceError::Io {
+                message: "session owner belongs to a different store".into(),
+            });
+        }
+        if self.retained_evidence.is_some() {
+            return Err(BlobEvidenceError::Io {
+                message: "native session writer is already retained".into(),
+            });
+        }
+        let evidence = self.evidence_store(hard_cap)?;
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        self._retained_turn =
+            Some(
+                Arc::clone(&turn)
+                    .try_lock_owned()
+                    .map_err(|error| BlobEvidenceError::Io {
+                        message: error.to_string(),
+                    })?,
+            );
+        self.retained_evidence = Some(evidence.clone());
+        let owner = Arc::new(SessionOwner {
+            store: Arc::clone(&store),
+            id: self.id,
+            pid: self.pid,
+            appender: Arc::clone(&self._appender),
+            lease: Arc::clone(&self._lease),
+            evidence,
+            evidence_index: Arc::clone(&self.evidence_index),
+            turn,
+        });
+        let mut owners = store
+            .retained_owners
+            .lock()
+            .expect("retained session owners");
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        owners.insert(self.id, Arc::downgrade(&owner));
+        Ok(owner)
+    }
+
     /// Publish this writer as the process's active session after candidate acceptance.
     pub fn publish_pid_index(&self) -> std::io::Result<()> {
         self.store.index_lease(&self._lease, &self.id, self.pid)
@@ -177,6 +254,17 @@ impl SessionWriter<'_> {
 
     /// Bind complete tool evidence to this lease-held session.
     pub fn evidence_store(&self, hard_cap: u64) -> Result<SessionEvidenceStore, BlobEvidenceError> {
+        if let Some(evidence) = &self.retained_evidence {
+            if evidence.hard_cap() != hard_cap {
+                return Err(BlobEvidenceError::Io {
+                    message: "retained session evidence limit differs from the requested limit"
+                        .into(),
+                });
+            }
+            // Live background writers still use this CAS. Reopening a turn
+            // must neither recover their staging nor collect pending outputs.
+            return Ok(evidence.clone());
+        }
         let store = SessionEvidenceStore::with_io(
             self.store.session_dir(&self.id),
             hard_cap,
@@ -270,6 +358,56 @@ impl LeasedLifecycleAppend for SessionWriter<'_> {
     ) -> Result<LifecyclePublication, LifecycleAppendError> {
         self.store
             .compare_and_append_lifecycle_leased(self.id, expected, event)
+    }
+}
+
+struct RetainedLifecycleAppend<'a>(SessionWriter<'a>);
+
+impl LeasedLifecycleAppend for RetainedLifecycleAppend<'_> {
+    fn session_id(&self) -> SessionId {
+        self.0.session_id()
+    }
+
+    fn compare_and_append_lifecycle(
+        &self,
+        expected: ego_core::event::id::Seq,
+        event: DomainEvent,
+    ) -> Result<LifecyclePublication, LifecycleAppendError> {
+        self.0.compare_and_append_lifecycle(expected, event)
+    }
+}
+
+impl ego_core::session_lifecycle::InactiveSessionLease for RetainedLifecycleAppend<'_> {}
+
+impl JsonlStore {
+    pub(super) fn retained_lifecycle_lease(
+        &self,
+        id: SessionId,
+    ) -> Result<
+        Option<Box<dyn ego_core::session_lifecycle::InactiveSessionLease + '_>>,
+        LifecycleAppendError,
+    > {
+        let owner = self
+            .retained_owners
+            .lock()
+            .expect("retained session owners")
+            .get(&id)
+            .and_then(std::sync::Weak::upgrade);
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        // open_retained checks the exact store/session capability and takes
+        // owner.turn with try_lock_owned. The returned writer retains that
+        // guard through the activity check and the complete metadata append.
+        let opened = self
+            .open_retained(&owner, &id)
+            .map_err(|error| match error {
+                OpenError::Lease(LeaseError::LeaseHeld { .. }) => LifecycleAppendError::LeaseHeld,
+                error => LifecycleAppendError::Store(StoreError::Io(std::io::Error::other(
+                    error.to_string(),
+                ))),
+            })?;
+        Ok(Some(Box::new(RetainedLifecycleAppend(opened.writer))))
     }
 }
 
@@ -391,6 +529,41 @@ impl JsonlStore {
         Ok(opened)
     }
 
+    /// Reborrow the same registration's writer without taking another lease or
+    /// performing destructive recovery while its background effects are live.
+    pub fn open_retained(
+        &self,
+        owner: &SessionOwner,
+        id: &SessionId,
+    ) -> Result<OpenSession<'_>, OpenError> {
+        if !std::ptr::eq(self, owner.store.as_ref()) || *id != owner.id {
+            return Err(OpenError::Recover(StoreError::Io(std::io::Error::other(
+                "retained session owner does not authorize this store and session",
+            ))));
+        }
+        let turn = Arc::clone(&owner.turn)
+            .try_lock_owned()
+            .map_err(|_| OpenError::Lease(LeaseError::LeaseHeld { pid: owner.pid }))?;
+        let (state, snapshot) = self.resume(id).map_err(OpenError::Recover)?;
+        let reachable_blobs = state.blob_references();
+        Ok(OpenSession {
+            state,
+            repair: Repair::default(),
+            snapshot,
+            writer: SessionWriter {
+                store: self,
+                id: *id,
+                pid: owner.pid,
+                _appender: Arc::clone(&owner.appender),
+                _lease: Arc::clone(&owner.lease),
+                reachable_blobs,
+                evidence_index: Arc::clone(&owner.evidence_index),
+                retained_evidence: Some(owner.evidence.clone()),
+                _retained_turn: Some(turn),
+            },
+        })
+    }
+
     /// Lease and rebuild a candidate without replacing the active process index.
     /// The accepting caller publishes through [`SessionWriter::publish_pid_index`].
     pub fn open_candidate(
@@ -424,7 +597,9 @@ impl JsonlStore {
                 _lease: Arc::new(held),
                 _appender: indexed.appender,
                 reachable_blobs: indexed.reachable_blobs,
-                evidence_index: Mutex::new(indexed.evidence_index),
+                evidence_index: Arc::new(Mutex::new(indexed.evidence_index)),
+                retained_evidence: None,
+                _retained_turn: None,
             },
         })
     }

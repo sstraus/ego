@@ -496,38 +496,35 @@ fn rebuild_snapshot(
 }
 
 fn repaint_status(status: &SharedStatus) {
-    let (painter, line) = {
-        let mut status = status.lock().expect("surface status lock");
-        let painter = Arc::clone(&status.painter);
-        if let Some(snapshot) = status.snapshot.as_mut() {
-            snapshot.set_time(ego_core::event::time::Clock::now(
-                &ego_tools::clock::SystemClock,
-            ));
-        }
-        let rendered = status
-            .native_status
-            .then(|| status.snapshot.as_ref())
-            .flatten()
-            .map(|snapshot| {
-                status
-                    .template
-                    .render(snapshot, &status.provider_values, status.width)
-            });
-        let line = rendered.map(|(line, diagnostic)| {
-            if let Some(diagnostic) = diagnostic
-                && status.template_diagnostic.is_none()
-            {
-                status.notice = Some(diagnostic.clone());
-                status.template_diagnostic = Some(diagnostic);
-            }
-            line
+    // Publish under the snapshot lock so a concurrent repaint cannot restore an older row.
+    let mut status = status.lock().expect("surface status lock");
+    if let Some(snapshot) = status.snapshot.as_mut() {
+        snapshot.set_time(ego_core::event::time::Clock::now(
+            &ego_tools::clock::SystemClock,
+        ));
+    }
+    let rendered = status
+        .native_status
+        .then(|| status.snapshot.as_ref())
+        .flatten()
+        .map(|snapshot| {
+            status
+                .template
+                .render(snapshot, &status.provider_values, status.width)
         });
-        (painter, line)
-    };
+    let line = rendered.map(|(line, diagnostic)| {
+        if let Some(diagnostic) = diagnostic
+            && status.template_diagnostic.is_none()
+        {
+            status.notice = Some(diagnostic.clone());
+            status.template_diagnostic = Some(diagnostic);
+        }
+        line
+    });
     if let Some(line) = line {
-        painter.paint_status(line);
+        status.painter.paint_status(line);
     } else {
-        painter.clear_status();
+        status.painter.clear_status();
     }
 }
 
@@ -588,6 +585,7 @@ struct SurfaceStatus {
     /// reported as error until a turn starts.
     refused: bool,
     activity_since: Option<Instant>,
+    generation_progress: Option<Instant>,
     activity_output_chars: usize,
     children: std::collections::BTreeMap<ItemId, ChildActivity>,
     background_children: background::BackgroundRows,
@@ -747,20 +745,14 @@ impl SurfaceStatus {
     }
 
     fn refresh_native_activity(&mut self, state: &SessionState) {
-        self.native_activity = match crate::run::native_activity(state, self.native_turn.is_some())
-        {
-            crate::render::osc::State::Idle | crate::render::osc::State::Awaiting
-                if self.refused =>
-            {
-                crate::render::osc::State::Error
-            }
-            activity => activity,
-        };
+        self.native_activity =
+            crate::run::native_activity(state, self.native_turn.is_some(), self.refused);
     }
 
     fn begin_activity(&mut self) {
         if !self.activity {
             self.activity_since = Some(Instant::now());
+            self.generation_progress = None;
             self.activity_output_chars = 0;
             self.thinking_since = None;
             self.modal_waited = std::time::Duration::ZERO;
@@ -773,6 +765,21 @@ impl SurfaceStatus {
         use ego_core::public::{ItemKind, PublicEvent};
         if !self.activity {
             return;
+        }
+        match event {
+            PublicEvent::GenerationProfileSelected { item: None, .. }
+            | PublicEvent::ItemDelta {
+                kind: ItemKind::Reasoning | ItemKind::AgentMessage,
+                ..
+            } => {
+                self.generation_progress = Some(Instant::now());
+            }
+            PublicEvent::ItemStarted {
+                kind: ItemKind::Tool,
+                ..
+            }
+            | PublicEvent::TurnCompleted { .. } => self.generation_progress = None,
+            _ => {}
         }
         match event {
             PublicEvent::ItemStarted {
@@ -873,6 +880,7 @@ impl Default for SurfaceStatus {
             native_activity: crate::render::osc::State::Idle,
             refused: false,
             activity_since: None,
+            generation_progress: None,
             activity_output_chars: 0,
             children: Default::default(),
             background_children: Default::default(),
@@ -2813,12 +2821,7 @@ impl crate::run::InteractiveSeat for Seat {
             {
                 let mut status = live.status.lock().expect("surface status lock");
                 status.refused = true;
-                if matches!(
-                    status.native_activity,
-                    crate::render::osc::State::Idle | crate::render::osc::State::Awaiting
-                ) {
-                    status.native_activity = crate::render::osc::State::Error;
-                }
+                status.native_activity = crate::render::osc::State::Error;
             }
             question::tell_host_current(&live.status, |osc, _, current| {
                 [osc.error(message), osc.state(current.native_activity)].concat()
@@ -3275,7 +3278,7 @@ fn own_terminal(
             restore_latest_draft(&mut editor, &status, &mut drafts);
             if accepted {
                 if steer {
-                    request_interrupt(&mut editor, &status, &ingress);
+                    action_execution::request_steer(&mut editor, &status, &ingress);
                 }
                 repaint_status(&status);
                 continue;
@@ -3299,12 +3302,14 @@ fn own_terminal(
                 commit_to_transcript(&status, "shell escapes require an idle terminal");
                 continue;
             }
-            Line::HostCommand(HostCommand::ShellCompleted(owner_shell::run(
-                &mut editor,
-                &status,
-                command,
-                &cancel,
-            )))
+            let receipt = owner_shell::run(&mut editor, &status, command, &cancel);
+            // The driver records the receipt in a turn. An idle composer painted
+            // before that turn would take input that the turn then treats as busy.
+            let mut current = status.lock().expect("surface status lock");
+            current.begin_activity();
+            phase.set_activity(EditPhase::Busy);
+            drop(current);
+            Line::HostCommand(HostCommand::ShellCompleted(receipt))
         } else {
             line
         };
@@ -3394,7 +3399,10 @@ fn own_terminal(
                 let ended = matches!(line, Line::Ended);
                 if phase.get() == EditPhase::Busy
                     && let Line::HostCommand(command) = &line
-                    && !matches!(command, HostCommand::SubmittedDraft { .. })
+                    && !matches!(
+                        command,
+                        HostCommand::SubmittedDraft { .. } | HostCommand::ShellCompleted(_)
+                    )
                 {
                     let label = match command {
                         HostCommand::Action(action) => {
@@ -3520,11 +3528,11 @@ pub use owner_shell::ShellReceipt;
 mod waiting;
 
 #[cfg(test)]
-use action_execution::apply_surface_effect;
+use action_execution::{apply_surface_effect, request_interrupt};
 pub(crate) use action_execution::{
     render_action_help, render_action_help_details, render_key_hints, render_startup_key_hints,
 };
-use action_execution::{request_interrupt, restore_latest_draft, surface_line};
+use action_execution::{restore_latest_draft, surface_line};
 pub use edit_mode::SurfaceEditMode;
 pub(crate) use permission::Confirmation;
 #[cfg(test)]

@@ -14,6 +14,7 @@ struct McpHost {
     subscribed: Vec<String>,
     workspace_text: Option<String>,
     inbox_text: Option<String>,
+    tool_schema: Option<serde_json::Value>,
     fail_discovery: bool,
     fail_subscribe: bool,
     bare_resource_list: bool,
@@ -120,7 +121,7 @@ impl McpHost {
                         Some("tools/list") => serde_json::json!({
                             "resultType": "complete", "tools": [{
                                 "name":"search_tools", "description":"fixture search",
-                                "inputSchema":{"type":"object","additionalProperties":false}
+                                "inputSchema":self.tool_schema.clone().unwrap_or_else(|| serde_json::json!({"type":"object","additionalProperties":false}))
                             }], "nextCursor": null, "ttlMs": 0, "cacheScope": "private"
                         }),
                         Some("tools/call") => {
@@ -812,6 +813,83 @@ fn two_acp_mcp_tool_calls_share_one_host_connection() {
 }
 
 #[test]
+fn v2_acp_mcp_permission_names_its_server_and_tool() {
+    // catches: a host that must read the title prose to learn which MCP server
+    // and tool a permission is for. The fixture is the wire contract hosts copy.
+    let places = Places::new();
+    std::fs::write(
+        places.home_path().join("config.toml"),
+        "[profile.acp]\nmodel = \"ollama/qwen3\"\nthinking = \"off\"\nsandbox = \"off\"\nmode = \"default\"\n",
+    )
+    .expect("isolated profile configuration");
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "v2-permission",
+                "search_tools",
+                r#"{"query":"open stories"}"#,
+            )),
+            Reply::Sse(text("done")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = AcpHost::adopt(
+        Ego::at(places.home_path(), places.workspace_path(), Some(&stub))
+            .subcommand("acp")
+            .args(["--profile", "acp"])
+            .spawn_conversing(),
+    );
+    host.request(
+        "initialize",
+        serde_json::json!({"protocolVersion": 2, "info": {"name": "v2-mcp", "version": "0"}, "capabilities": {}}),
+    );
+    let mut mcp = McpHost {
+        tool_schema: Some(serde_json::json!({
+            "type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false
+        })),
+        ..McpHost::default()
+    };
+    let opened = host.send_request(
+        "session/new",
+        serde_json::json!({
+            "cwd": places.workspace_path(),
+            "mcpServers": [{"type":"acp","name":"tuicommander","serverId":"tuicommander"}]
+        }),
+    );
+    let opened = mcp.until(&mut host, opened);
+    let session = opened["result"]["sessionId"].as_str().expect("ACP session");
+    let prompt = host.send_request(
+        "session/prompt",
+        serde_json::json!({"sessionId": session, "prompt": [{"type":"text","text":"Search"}]}),
+    );
+    mcp.until(&mut host, prompt);
+    let call = mcp.until_frame(&mut host, |frame| {
+        frame["params"]["update"]["rawInput"].is_object()
+    });
+    let permission = mcp.until_frame(&mut host, |frame| {
+        frame["method"] == "session/request_permission"
+    });
+    host.write_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":permission["id"],
+        "result":{"outcome":{"outcome":"selected","optionId":"reject-once"}}
+    }));
+    mcp.until_idle(&mut host);
+    host.finish();
+    let id = call["params"]["update"]["toolCallId"]
+        .as_str()
+        .expect("tool call id");
+    let recorded = serde_json::json!([call["params"], permission["params"]])
+        .to_string()
+        .replace(session, "SESSION")
+        .replace(id, "CALL");
+    let recorded: serde_json::Value = serde_json::from_str(&recorded).expect("recorded frames");
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/acp-v2-mcp-permission.json"))
+            .expect("fixture JSON");
+    assert_eq!(recorded, expected, "{recorded}");
+}
+
+#[test]
 fn rejected_acp_mcp_permission_never_sends_the_tool_call() {
     let places = Places::new();
     std::fs::write(
@@ -867,10 +945,9 @@ fn rejected_acp_mcp_permission_never_sends_the_tool_call() {
         "result":{"outcome":{"outcome":"selected","optionId":"reject-once"}}
     }));
     let finished = mcp.until(&mut host, prompt);
-    assert!(
-        finished["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("permission was refused")),
+    assert_eq!(
+        finished["error"]["message"],
+        "the turn stopped because Permission to use tuicommander/search_tools was refused.",
         "{finished}"
     );
     host.finish();

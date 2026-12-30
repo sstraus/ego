@@ -250,7 +250,9 @@ impl<'session, 'effects> ToollessGenerationOwner<'session, 'effects> {
                 }
             };
             match event {
-                AiEvent::FilterNotice { .. } | AiEvent::FilterState(_) => {
+                AiEvent::ReasoningDropped { .. }
+                | AiEvent::FilterNotice { .. }
+                | AiEvent::FilterState(_) => {
                     unreachable!("observed by the runner")
                 }
                 AiEvent::TextDelta { text } => raw.extend_from_slice(text.as_bytes()),
@@ -261,11 +263,14 @@ impl<'session, 'effects> ToollessGenerationOwner<'session, 'effects> {
                 }
                 AiEvent::ProviderLimits { .. }
                 | AiEvent::ProviderContent { .. }
+                | AiEvent::ProviderMessage { .. }
                 | AiEvent::WebSearch { .. }
                 | AiEvent::Citation { .. }
+                | AiEvent::TextBlockEnd
                 | AiEvent::ReasoningDelta { .. }
                 | AiEvent::ReasoningState(_)
                 | AiEvent::CacheTransportObserved(_)
+                | AiEvent::ExchangeFailed(_)
                 | AiEvent::DeliveryObserved(_)
                 | AiEvent::ProviderFailure { .. }
                 | AiEvent::LocalFailure { .. }

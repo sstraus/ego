@@ -182,7 +182,7 @@ fn record_session_selections(
             .and_then(|(_, instance)| instance.value.credential_ref.as_ref())
             .map(|id| id.as_str())
     });
-    let selections = RunSelections::new(
+    let mut selections = RunSelections::new(
         Some(selected.identity),
         selected.explicit_thinking,
         Some(effective.mode.unwrap_or(Mode::Default)),
@@ -192,6 +192,9 @@ fn record_session_selections(
     .with_connection(connection.map(str::to_owned))
     .with_tools(tools)
     .with_sandbox(confinement.level());
+    if let Some(scope) = confinement.write_scope() {
+        selections = selections.with_write_scope(scope.root().as_path().to_path_buf());
+    }
     if active.state().session_selections.as_ref() == Some(&selections) {
         return Ok(());
     }
@@ -588,6 +591,7 @@ async fn drive_headless_execution<S: EventSink>(
                         control: None,
                     },
                     HeadlessGeneration {
+                        launch_prompts: None,
                         source: Arc::clone(&source),
                         model_ceiling: None,
                         model_catalogue: None,
@@ -608,6 +612,7 @@ async fn drive_headless_execution<S: EventSink>(
                         judge_available,
                     },
                     HeadlessChild {
+                        session_tasks: None,
                         worker: false,
                         parent_run: run_id,
                         root: child_root.clone(),
@@ -794,10 +799,10 @@ async fn drive_interactive_execution<S: EventSink>(
     let mut remember_account = args.account.is_some() && matches!(args.session, SessionChoice::New);
     // The owner's option covers the resume it was given for, not a later `/resume`.
     let mut accept_authority_delta = args.accept_authority_delta;
-    register_context_tool(&args, &effective, &mut registry);
     let mut checkpoint_pending = false;
     let mut last_generation_request = None;
     let mut automatic_compaction_failed = false;
+    let mut checkpoint_finished = false;
     // The prompt-cache deadline of the last idle compaction attempt.
     let mut idle_compaction_attempt = None;
     // Session-owned background processes a compaction hands to its
@@ -1080,7 +1085,11 @@ async fn drive_interactive_execution<S: EventSink>(
                                     &args,
                                     &mut seeded,
                                     pending_work,
-                                    (automatic_compaction_failed, &last.termination),
+                                    (
+                                        automatic_compaction_failed,
+                                        checkpoint_finished,
+                                        &last.termination,
+                                    ),
                                     idle,
                                     effective.compaction.threshold,
                                 )
@@ -1184,6 +1193,7 @@ async fn drive_interactive_execution<S: EventSink>(
                     }) || !state.unacknowledged_prompts().is_empty()
                     {
                         automatic_compaction_failed = false;
+                        checkpoint_finished = false;
                     }
                     let checkpoint_turn = matches!(asked, Some(InteractiveTurnInput::Checkpoint));
                     let owned_wake = matches!(asked, Some(InteractiveTurnInput::OwnedWake));
@@ -1289,7 +1299,7 @@ async fn drive_interactive_execution<S: EventSink>(
                     if checkpoint_turn
                         && !matches!(last.termination, RunTermination::ContextOverflow { .. })
                     {
-                        automatic_compaction_failed = true;
+                        checkpoint_finished = true;
                     }
                     let granted = match readmission {
                         Some(RootReadmission::Grant { resume }) => {
@@ -1439,6 +1449,7 @@ async fn drive_interactive_execution<S: EventSink>(
                 // source. A successor compacts again once it measured
                 // usage (1076-c308); /clear, /new and /fork start quiet.
                 automatic_compaction_failed = false;
+                checkpoint_finished = false;
                 last.termination = RunTermination::Done;
                 epoch_start = activate_session_transition(
                     transition,
@@ -1721,12 +1732,6 @@ fn finish_headless_execution(
     ended
 }
 
-fn register_context_tool(args: &Args, effective: &Effective, registry: &mut Vec<RegisteredTool>) {
-    if !args.no_context_tool && super::composition::selected_tools(args, effective).is_none() {
-        registry.push(RegisteredTool::Context);
-    }
-}
-
 fn epoch_child_bindings(
     elicitor: &Option<Arc<dyn Elicitor>>,
     gate: &SharedBudgetGate,
@@ -1881,11 +1886,11 @@ fn next_interactive_command(
     args: &Args,
     seeded: &mut Option<String>,
     pending_work: bool,
-    recovery: (bool, &RunTermination),
+    recovery: (bool, bool, &RunTermination),
     idle: Option<IdleCompactionWatch<'_>>,
     threshold: ego_core::compact::ContextPercent,
 ) -> (repl::Line, bool, Option<AutomaticCompaction>) {
-    let (automatic_compaction_failed, termination) = recovery;
+    let (automatic_compaction_failed, checkpoint_finished, termination) = recovery;
     // Reopened attempts are journaled interruptions, not live terminal work.
     seat.set_compaction_availability(compaction_availability(pending_work));
     // Background execs do not hold recovery: the compaction hands them to
@@ -1900,9 +1905,9 @@ fn next_interactive_command(
         && (state.context.used_tokens.is_some() || state.context_checkpoint_seq().is_none());
     let pressure = recoverable
         && !compaction_pending
-        && (model_compaction
-            || ego_core::turn::compaction_due(state.context, threshold)
-            || overflowed);
+        && (overflowed
+            || (!checkpoint_finished
+                && (model_compaction || ego_core::turn::compaction_due(state.context, threshold))));
     let compact =
         || repl::Line::HostCommand(repl::HostCommand::Action(repl::actions::ActionId::Compact));
     // Keep reads on the terminal owner and return output through its painter.
@@ -1933,7 +1938,8 @@ fn next_interactive_command(
         return (repl::Line::Submitted(first), model_compaction, None);
     }
     // A failed compaction stays idle until fresh operator work re-arms it.
-    let idle = idle.filter(|_| !automatic_compaction_failed && !compaction_pending);
+    let idle = idle
+        .filter(|_| !automatic_compaction_failed && !checkpoint_finished && !compaction_pending);
     match read_interactive_command(seat, status, idle) {
         Some(line) => (line, model_compaction, None),
         None => (
@@ -3238,7 +3244,7 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
     let target_skills = prepared_skills
         .as_ref()
         .map(crate::skill::PreparedSkillRescan::capture);
-    let mut target_registry = super::composition::tools_with_mode(
+    let target_registry = super::composition::tools_with_mode(
         super::composition::selected_tools(args, effective),
         target_skills
             .as_ref()
@@ -3257,9 +3263,6 @@ async fn prepare_interactive_compaction<'session: 'turn, 'turn>(
         super::composition::opt_in_tools(effective, args, root),
     )
     .map_err(|error| CompactionError::Internal(error.to_string()))?;
-    if !args.no_context_tool && super::composition::selected_tools(args, effective).is_none() {
-        target_registry.push(RegisteredTool::Context);
-    }
     let target_tools: Vec<ToolDescriptor> = target_registry
         .iter()
         .map(RegisteredTool::descriptor)
@@ -3465,7 +3468,7 @@ fn rescan_session_skills(
     let published = prepared.published();
     let prospective = prepared.capture();
     debug_assert_eq!(prospective.retained_last_good(), !published);
-    let next_registry = rescanned_skill_tools(
+    let registry = rescanned_skill_tools(
         &prospective,
         args,
         effective,
@@ -3481,8 +3484,6 @@ fn rescan_session_skills(
             });
         }
     };
-    let mut registry = next_registry;
-    register_context_tool(args, effective, &mut registry);
     if published {
         diagnostics.note(&format!(
             "skills: published generation {}",
@@ -4216,7 +4217,6 @@ async fn dispatch_session_input<'session: 'a, 'a, 'store: 'session>(
                 && matches!(
                     &last.termination,
                     RunTermination::Provider { .. }
-                        | RunTermination::ProviderUncertain { .. }
                         | RunTermination::UsageError { .. }
                         | RunTermination::ContextOverflow { .. }
                 )
@@ -5797,10 +5797,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
                 .map_err(|message| RunTermination::Failed { message })?,
             Some(RuntimeResume::Model(_)) | None => loop_,
         };
-    let previous_epoch = state
-        .prompt_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.epoch);
+    let previous_generations = state.generations.len();
     let loop_ = if *refresh_prompt {
         loop_.with_prompt_refresh()
     } else {
@@ -6190,12 +6187,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
             resume: root_resume,
         });
     report_settled_execs(state, &settled_before, diagnostics);
-    if state
-        .prompt_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.epoch)
-        != previous_epoch
-    {
+    if state.generations.len() != previous_generations {
         *refresh_prompt = false;
     }
     refresh_turn_status(status, policy_selection, selection, state, diagnostics);
@@ -6204,6 +6196,7 @@ async fn drive_interactive_turn_phase<'session: 'a, 'a, 'store: 'session>(
         return Ok((false, perimeter, granted));
     };
     if matches!(termination, RunTermination::Signalled(Signal::Int))
+        && turn_cancel.cause() != Some(CancelCause::Steer)
         && let Some(port) = mcp_task_ledger
     {
         port.stop_automatic_wakes(turn_started);

@@ -100,6 +100,7 @@ Run an agent, from one command line.
 - `-V, --version` — Print version
 - `--vim` — Use Vim normal/insert editing in the interactive composer Default: `false`.
 - `--worktree <BRANCH>` — Create a retained managed worktree on this explicitly approved new branch Conflicts: `--session`, `--session-id`.
+- `--write-scope <DIR>` — Limit source writes to DIR; requires an enforcing sandbox
 - `--yolo` — Shorthand for --mode yolo Default: `false`.
 - `<PROMPT>` — The prompt. `-` reads it from stdin
 
@@ -113,7 +114,7 @@ Run an agent from a prompt, headless.
 
 - `<PROMPT>` — The prompt. `-` reads it from stdin
 
-Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session`, `--session-dir`, `--session-id`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--worktree`, `--yolo`.
+Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session`, `--session-dir`, `--session-id`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--worktree`, `--write-scope`, `--yolo`.
 
 ## `ego resume`
 
@@ -126,15 +127,15 @@ Continue a stored session.
 - `--accept-authority-delta` — Accept the authority change shown for this resume, without a question. Applies to this resume only Default: `false`. Conflicts: `--name`, `--goal-operation`.
 - `--answer <QUESTION_ID=JSON>` — Settle a pending question. Repeat for multiple sibling questions Repeatable.
 - `--fork` — Fork this session and run the prompt in the fork. A busy source forks at the last successful turn Default: `false`. Conflicts: `--queue`, `--answer`, `--title`, `--name`, `--goal-operation`.
-- `--goal-operation <GOAL_OPERATION>` — Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON Conflicts: `--name`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
-- `--name <NAME>` — Read or change the session title without starting a turn: show, set=TEXT, clear Conflicts: `--goal-operation`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
+- `--goal-operation <GOAL_OPERATION>` — Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON Conflicts: `--name`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--write-scope`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
+- `--name <NAME>` — Read or change the session title without starting a turn: show, set=TEXT, clear Conflicts: `--goal-operation`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--write-scope`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
 - `--queue` — Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout Default: `false`. Conflicts: `--answer`.
 - `--rank <N>` — Select the Nth session in this workspace's `ego ls` order (1 = first) Conflicts: `--title`, `--name`, `--goal-operation`, `--fork`.
 - `--title <TITLE>` — Resume the session of this workspace whose title is exactly TITLE Conflicts: `--name`, `--goal-operation`.
 - `<ID>` — Session UUID; omit it for the terminal picker or headless latest in this workspace
 - `<PROMPT>` — The prompt. `-` reads it from stdin
 
-Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session-dir`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--vim`, `--yolo`.
+Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session-dir`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--vim`, `--write-scope`, `--yolo`.
 
 `ego continue` shares the saved-session admission and options of `ego resume`.
 In the terminal use `/resume [ID]` or `/continue`. Current execution authority
@@ -178,15 +179,15 @@ Continue a stored session.
 - `--accept-authority-delta` — Accept the authority change shown for this resume, without a question. Applies to this resume only Default: `false`. Conflicts: `--name`, `--goal-operation`.
 - `--answer <QUESTION_ID=JSON>` — Settle a pending question. Repeat for multiple sibling questions Repeatable.
 - `--fork` — Fork this session and run the prompt in the fork. A busy source forks at the last successful turn Default: `false`. Conflicts: `--queue`, `--answer`, `--title`, `--name`, `--goal-operation`.
-- `--goal-operation <GOAL_OPERATION>` — Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON Conflicts: `--name`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
-- `--name <NAME>` — Read or change the session title without starting a turn: show, set=TEXT, clear Conflicts: `--goal-operation`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
+- `--goal-operation <GOAL_OPERATION>` — Read or change goal metadata without starting a turn: show, stop, set=TEXT, achieve, resume, block=REASON Conflicts: `--name`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--write-scope`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
+- `--name <NAME>` — Read or change the session title without starting a turn: show, set=TEXT, clear Conflicts: `--goal-operation`, `<PROMPT>`, `--answer`, `--title`, `--rank`, `--queue`, `--fork`, `--input-format`, `--file`, `--var`, `--attach`, `--model`, `--account`, `--offline`, `--proxy`, `--proxy-ca`, `--sandbox`, `--thinking`, `--read-only-dir`, `--write-scope`, `--system`, `--bare`, `--append-system`, `--output-style`, `--instructions`, `--tools`, `--no-tools`, `--no-hooks`, `--no-skill-safety-check`, `--allow`, `--deny`, `--profile`, `--trust-workspace`, `--trust-development-programs`, `--artifact-dir`, `--schema`, `--schema-retries`, `--retry`, `--fallback`, `--budget`, `--max-output-tokens`, `--goal`, `--no-context-tool`, `--context-clear`, `--context-interval`, `--goal-turns`, `--max-turns`, `--timeout`, `--mcp`, `--mcp-only`, `--allow-dir`, `--mode`, `--plan`, `--yolo`, `--set`, `--quiet`, `--no-color`, `--plain`, `--vim`, `--memory`, `--no-session-compression`, `--no-checkpoints`.
 - `--queue` — Wait while another process owns the session, then run the prompt headless. Waiting counts toward --timeout Default: `false`. Conflicts: `--answer`.
 - `--rank <N>` — Select the Nth session in this workspace's `ego ls` order (1 = first) Conflicts: `--title`, `--name`, `--goal-operation`, `--fork`.
 - `--title <TITLE>` — Resume the session of this workspace whose title is exactly TITLE Conflicts: `--name`, `--goal-operation`.
 - `<ID>` — Session UUID; omit it for the terminal picker or headless latest in this workspace
 - `<PROMPT>` — The prompt. `-` reads it from stdin
 
-Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session-dir`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--vim`, `--yolo`.
+Options identical to those of `ego` (see its section for their help and constraints): `--account`, `--allow`, `--allow-dir`, `--append-system`, `--artifact-dir`, `--attach`, `--bare`, `--budget`, `--context-clear`, `--context-interval`, `--deny`, `-C`, `--fallback`, `--file`, `--goal`, `--goal-turns`, `--help`, `--input-format`, `--instructions`, `--max-output-tokens`, `--max-turns`, `--mcp`, `--mcp-only`, `--memory`, `--mode`, `--model`, `--no-checkpoints`, `--no-color`, `--no-context-tool`, `--no-hooks`, `--no-session-compression`, `--no-skill-safety-check`, `--no-tools`, `--offline`, `--output`, `--output-style`, `--plain`, `--plan`, `--profile`, `--proxy`, `--proxy-ca`, `--quiet`, `--read-only-dir`, `--retry`, `--sandbox`, `--schema`, `--schema-retries`, `--session-dir`, `--set`, `--system`, `--thinking`, `--timeout`, `--tools`, `--trust-development-programs`, `--trust-workspace`, `--var`, `--vim`, `--write-scope`, `--yolo`.
 
 `ego continue` is the same command as `ego resume`; the section of `ego resume` describes both.
 
@@ -200,7 +201,7 @@ Fork a session at its tip or after the completed turn containing a message.
 
 - `--at <ITEM_ID>` — Fork after the completed turn containing this message
 - `-C <DIR>` — Run as if started in DIR
-- `-h, --help` — Print help
+- `-h, --help` — Print help (see more with '--help')
 - `--output <OUTPUT>` — text|json|jsonl Values: `text`, `json`, `jsonl`.
 - `--session-dir <SESSION_DIR>` — Override the store location
 - `<SOURCE>` — Stored session ID to fork Required.
@@ -434,6 +435,7 @@ Usage: ego acp [OPTIONS]
 
 Serve the Agent Client Protocol on stdio or an endpoint.
 
+- `--allow-dir <PATH[:ro|rw]>` — Allow this process's sessions to reach PATH (read-only by default; :rw for writes). Repeatable; not stored Repeatable.
 - `--allow-public-bind` — Serve on an address reachable from outside this machine Default: `false`.
 - `--connection-lifetime <CONNECTION_LIFETIME>` — Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h)
 - `--env-allow <NAME>` — Keep this environment variable under --exclusive-read-only. Repeatable
@@ -444,7 +446,7 @@ Serve the Agent Client Protocol on stdio or an endpoint.
 - `--max-ingress-bytes <MAX_INGRESS_BYTES>` — Maximum cumulative bytes read from one listener connection (runtime default: 134217728 bytes)
 - `--sandbox <SANDBOX>` — The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included
 
-Options identical to those of `ego` (see its section for their help and constraints): `--allow`, `--append-system`, `--bare`, `--deny`, `-C`, `--instructions`, `--no-hooks`, `--no-skill-safety-check`, `--no-tools`, `--output-style`, `--profile`, `--read-only-dir`, `--session-dir`, `--system`, `--tools`.
+Options identical to those of `ego` (see its section for their help and constraints): `--allow`, `--append-system`, `--bare`, `--deny`, `-C`, `--instructions`, `--no-hooks`, `--no-skill-safety-check`, `--no-tools`, `--output-style`, `--profile`, `--read-only-dir`, `--session-dir`, `--system`, `--tools`, `--write-scope`.
 
 Prompt flags use the same composition as `ego run`. For example:
 
@@ -479,14 +481,30 @@ Usage: ego auth [OPTIONS] <COMMAND>
 
 Manage provider credentials.
 
+- `ego auth providers` — List built-in provider sign-in and import capabilities without account access
 - `ego auth usage` — Read subscription quota without generating a model response
 - `ego auth login` — Authenticate and store a provider credential
+- `ego auth import` — Import a key or static OAuth token from bounded piped stdin
+- `ego auth rename` — Change only the selected account's display label
+- `ego auth token` — Export the current credential for one explicitly selected account to a pipe
 - `ego auth logout` — Remove a stored provider credential
 - `ego auth remove` — Delete a saved account and its local credential without reusing its number
 - `ego auth status` — Show credential type and expiry, never token values
 
 - `--account <N>` — Select an account by its stable number within the provider
 - `-h, --help` — Print help
+
+## `ego auth providers`
+
+```text
+Usage: ego auth providers [OPTIONS] --json
+```
+
+List built-in provider sign-in and import capabilities without account access
+
+- `--account <N>` — Select an account by its stable number within the provider
+- `-h, --help` — Print help
+- `--json` — Emit the versioned supported-provider catalogue as JSON Required. Default: `false`.
 
 ## `ego auth usage`
 
@@ -512,9 +530,52 @@ Authenticate and store a provider credential
 - `--account <N>` — Select an account by its stable number within the provider
 - `--device` — Prefer device-code OAuth login when the provider offers it Default: `false`.
 - `-h, --help` — Print help
+- `--json` — Emit authorization progress and results as JSON lines Default: `false`.
 - `--method <METHOD>` — Choose API-key registration or OAuth for a provider offering both Values: `api-key`, `oauth`.
 - `--renew` — Renew a saved account instead of creating a new account Default: `false`.
 - `<PROVIDER>` — Provider to authenticate
+
+## `ego auth import`
+
+```text
+Usage: ego auth import [OPTIONS] --kind <KIND> <PROVIDER>
+```
+
+Import a key or static OAuth token from bounded piped stdin
+
+- `--account <N>` — Select an account by its stable number within the provider
+- `--expires-at <EXPIRES_AT>` — Known OAuth-token expiry, in Unix seconds
+- `-h, --help` — Print help
+- `--json` — Emit a secret-free credential import result Default: `false`.
+- `--kind <KIND>` — Credential kind supplied through piped stdin Required. Values: `api-key`, `oauth-token`.
+- `--name <NAME>` — Display label for the imported account
+- `<PROVIDER>` — Provider whose credential to import Required.
+
+## `ego auth rename`
+
+```text
+Usage: ego auth rename [OPTIONS] --name <NAME> <PROVIDER>
+```
+
+Change only the selected account's display label
+
+- `--account <N>` — Select an account by its stable number within the provider
+- `-h, --help` — Print help
+- `--json` — Emit a secret-free account rename result Default: `false`.
+- `--name <NAME>` — New display label for the selected account Required.
+- `<PROVIDER>` — Provider whose saved account to rename Required.
+
+## `ego auth token`
+
+```text
+Usage: ego auth token [OPTIONS] [PROVIDER]
+```
+
+Export the current credential for one explicitly selected account to a pipe
+
+- `--account <N>` — Select an account by its stable number within the provider
+- `-h, --help` — Print help
+- `<PROVIDER>` — Provider whose selected account to export
 
 ## `ego auth logout`
 
@@ -526,6 +587,7 @@ Remove a stored provider credential
 
 - `--account <N>` — Select an account by its stable number within the provider
 - `-h, --help` — Print help
+- `--json` — Emit a secret-free JSON result Default: `false`.
 - `<PROVIDER>` — Provider whose credential to remove
 
 ## `ego auth remove`
@@ -538,6 +600,7 @@ Delete a saved account and its local credential without reusing its number
 
 - `--account <N>` — Select an account by its stable number within the provider
 - `-h, --help` — Print help
+- `--json` — Emit a secret-free account deletion result Default: `false`.
 - `<PROVIDER>` — Provider whose saved account to delete Required.
 
 ## `ego auth status`

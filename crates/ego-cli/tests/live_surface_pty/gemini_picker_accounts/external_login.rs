@@ -72,7 +72,7 @@ fn model_picker_admits_external_gemini_login_and_routes_next_requests() {
         input.flush().unwrap();
         until_normalized(&reader, &mut output, start, "Select model");
         let start = output.len();
-        input.write_all(format!("{model}\r").as_bytes()).unwrap();
+        input.write_all(format!("{model}\t").as_bytes()).unwrap();
         input.flush().unwrap();
         until_normalized(
             &reader,

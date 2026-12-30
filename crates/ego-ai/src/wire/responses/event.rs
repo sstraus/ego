@@ -166,6 +166,8 @@ pub(super) struct OutputItem {
 #[derive(Default, Deserialize)]
 pub(super) struct Completed {
     #[serde(default)]
+    pub input_transformations: Value,
+    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub usage: Option<Box<RawValue>>,
@@ -246,6 +248,7 @@ impl Event {
                 arguments: string(&item["arguments"]),
             }),
             response: Some(Completed {
+                input_transformations: response["input_transformations"].clone(),
                 status: string(&response["status"]),
                 usage,
                 error: response_error

@@ -191,12 +191,13 @@ fn thinking(level: ThinkingLevel) -> Result<(&'static str, Option<&'static str>)
         ThinkingLevel::Low => Ok(("enabled", Some("low"))),
         ThinkingLevel::High => Ok(("enabled", Some("high"))),
         ThinkingLevel::Max => Ok(("enabled", Some("max"))),
-        ThinkingLevel::Minimal | ThinkingLevel::Medium | ThinkingLevel::XHigh => {
-            Err(RequestRefused::new(format!(
-                "DeepSeek has no `{}` reasoning effort; it serves off, low, high and max",
-                level.as_str()
-            )))
-        }
+        ThinkingLevel::Minimal
+        | ThinkingLevel::Medium
+        | ThinkingLevel::XHigh
+        | ThinkingLevel::ProviderDefault => Err(RequestRefused::new(format!(
+            "DeepSeek has no `{}` reasoning effort; it serves off, low, high and max",
+            level.as_str()
+        ))),
     }
 }
 

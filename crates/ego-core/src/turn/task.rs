@@ -575,21 +575,17 @@ impl<'s: 't, 't> TaskExecution<'s, 't> {
             sink.settle(crate::public::ChildOutcome::Failed);
             let outcome = outcome.map_err(|error| error.cause)?;
             let state = child.state();
-            let final_text = state
-                .items
-                .values()
-                .filter(|item| {
-                    item.kind == crate::state::ItemKind::Assistant && item.seq > inherited_seq
-                })
-                .max_by_key(|item| item.seq)
-                .map(|item| item.text.clone())
-                .unwrap_or_default();
+            let final_text = crate::state::last_assistant_response(
+                &state,
+                state.items.values().filter(|item| item.seq > inherited_seq),
+            );
             let (text, suffix) = if outcome.ok {
                 (final_text, String::new())
             } else {
                 let reason = match outcome.exit_reason {
                     ExitReason::Completed => "completed unsuccessfully",
                     ExitReason::Cancelled(CancelCause::User) => "cancelled by the user",
+                    ExitReason::Cancelled(CancelCause::Steer) => "interrupted for a message",
                     ExitReason::Cancelled(CancelCause::Timeout) => "timed out",
                     ExitReason::Cancelled(CancelCause::Host) => "cancelled by the host",
                     ExitReason::Paused => "paused",

@@ -1,12 +1,13 @@
 //! OpenRouter's current public model inventory and admission pricing policy.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ego_core::generator::capabilities::{
-    CacheRetention, CancelSemantics, ImageInputSupport, ModelCapabilities, ReasoningCarryover,
-    ReasoningEffortSupport, Transport,
+    CacheRetention, CancelSemantics, ImageInputSupport, ImageLimits, ModelCapabilities,
+    ReasoningCarryover, ReasoningEffortSupport, Transport,
 };
-use ego_core::generator::types::ThinkingLevel;
+use ego_core::generator::types::{ImageMediaType, ThinkingLevel};
 use ego_core::public::MeteringKind;
 use serde::Deserialize;
 
@@ -41,15 +42,58 @@ struct Model {
     #[serde(default)]
     name: Option<String>,
     context_length: Option<u64>,
+    architecture: Option<Architecture>,
     top_provider: Option<TopProvider>,
     #[serde(default)]
     supported_parameters: Vec<String>,
     reasoning: Option<Reasoning>,
 }
 #[derive(Deserialize)]
+struct Architecture {
+    input_modalities: Option<Vec<String>>,
+}
+
+/// The public listing states model modalities; the wire guide states media types.
+/// https://openrouter.ai/blog/tutorials/send-image-to-llm/ (read 2026-12-25).
+fn image_input(architecture: Option<&Architecture>) -> Result<ImageInputSupport, String> {
+    let Some(modalities) = architecture.and_then(|value| value.input_modalities.as_ref()) else {
+        return Ok(ImageInputSupport::Unknown);
+    };
+    if modalities.is_empty() {
+        return Ok(ImageInputSupport::Unknown);
+    }
+    if !modalities.iter().any(|modality| modality == "image") {
+        return Ok(ImageInputSupport::Unsupported);
+    }
+    ImageLimits::new(
+        BTreeSet::from([
+            ImageMediaType::Png,
+            ImageMediaType::Jpeg,
+            ImageMediaType::Webp,
+            ImageMediaType::Gif,
+        ]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .map(ImageInputSupport::Supported)
+}
+
+#[derive(Deserialize)]
 struct Reasoning {
-    supported_efforts: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "supported_efforts")]
+    supported_efforts: Option<Option<Vec<String>>>,
     default_effort: Option<String>,
+}
+
+// Missing means no effort selection; explicit null means all gateway efforts.
+fn supported_efforts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Option::<Vec<String>>::deserialize(deserializer).map(Some)
 }
 
 fn effort(value: &str) -> Option<ThinkingLevel> {
@@ -118,12 +162,13 @@ async fn inventory(
                     .reasoning
                     .as_ref()
                     .and_then(|reasoning| reasoning.supported_efforts.as_ref())
-                    .map(|levels| {
-                        ReasoningEffortSupport::Only(
+                    .map(|levels| match levels {
+                        None => ReasoningEffortSupport::Any,
+                        Some(levels) => ReasoningEffortSupport::Only(
                             levels.iter().filter_map(|level| effort(level)).collect(),
-                        )
+                        ),
                     })
-                    .unwrap_or(ReasoningEffortSupport::Unknown)
+                    .unwrap_or_else(|| ReasoningEffortSupport::Only(BTreeSet::new()))
             } else {
                 ReasoningEffortSupport::Only([ThinkingLevel::Off].into())
             };
@@ -153,6 +198,7 @@ async fn inventory(
                     supports_parallel_tool_calls: parameters
                         .iter()
                         .any(|parameter| parameter == "parallel_tool_calls"),
+                    supports_thinking_block_binding: false,
                     reasoning_carryover: if replays {
                         ReasoningCarryover::SameProviderOnly
                     } else {
@@ -165,7 +211,7 @@ async fn inventory(
                     cancel: CancelSemantics::Unsupported,
                     cache: CacheRetention::Short,
                     transport: Transport::Sse,
-                    image_input: ImageInputSupport::Unknown,
+                    image_input: image_input(model.architecture.as_ref())?,
                 },
                 metering: MeteringKind::Currency,
                 provenance: ModelFactProvenance::discovered(row.id().to_owned()),

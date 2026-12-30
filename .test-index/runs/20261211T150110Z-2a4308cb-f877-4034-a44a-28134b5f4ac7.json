@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "run_id": "20261211T150110Z-2a4308cb-f877-4034-a44a-28134b5f4ac7",
+  "mode": "ordinary",
+  "checkpoint": "f9f307277a17036f0c1479c16960ed189de9df58",
+  "production_fingerprint": "e4775a95884f980abb9030549b6241ab7b655de3",
+  "test_fingerprint": "150417fe4ff4cedffc005919451333833f28fd7beb7489396f6e2b5f1cdb41e6",
+  "lockfile_blob": "21558b6df40a8609db45201e7e6ba0701c01b0bd",
+  "tool": "cargo nextest",
+  "tool_version": null,
+  "command": [
+    "cargo",
+    "nextest",
+    "run",
+    "-p",
+    "ego-core",
+    "--test",
+    "it",
+    "-E",
+    "test(=turn::turn::a_refused_read_outside_the_workspace_does_not_end_the_turn)"
+  ],
+  "configuration_fingerprint": "b0abd96fbe1654153633dd4f9611dc49188bde4cf930d059e7fcd40aa886292b",
+  "target": "remote rb Linux",
+  "consumer_scope": [
+    "ego-core::it::turn::turn::a_refused_read_outside_the_workspace_does_not_end_the_turn"
+  ],
+  "complete": true,
+  "command_exit": 0,
+  "wrapper_exit": 75,
+  "wrapper_stale_reason": "Only the test-maintenance report was added during the run; all regular captured file hashes match. CLAUDE.md is an unchanged instruction symlink, excluded from byte-hash comparison.",
+  "test_count": 1,
+  "passed": 1,
+  "test_runtime_seconds": 0.01,
+  "run_runtime_seconds": 0.013,
+  "baseline_runtime_seconds": null,
+  "artifact": "rb/20261211T145604Z-48171/log",
+  "artifact_digest": "7d7016bbcf9c3a8120cc1eebfa994513799a8622d9e24e92e8c31f446988a4c9",
+  "acceptance_gaps": [
+    "Pre-change replay waived by assignment",
+    "Full wave belongs to coordinator",
+    "Mutation evidence N/A; protection unproven by mutations"
+  ],
+  "registry_pointer": null
+}

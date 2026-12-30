@@ -91,7 +91,7 @@ fn background_task_inherits_live_gemini_picker_account() {
             input.flush().unwrap();
             until_normalized(&reader, &mut output, start, "Select model");
             let start = output.len();
-            input.write_all(b"gemini-3.8-flash\r").unwrap();
+            input.write_all(b"gemini-3.8-flash\t").unwrap();
             input.flush().unwrap();
             if captured {
                 until_normalized(

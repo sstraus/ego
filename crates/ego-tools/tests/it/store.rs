@@ -36,6 +36,90 @@ use tempfile::tempdir;
 mod store {
     use super::*;
 
+    // Inputs: an admitted native writer, live staging, unpublished output,
+    // another store/session, overlapping turn borrows and final owner drop.
+    // Failure cases: broader lease admission or loss of background evidence.
+    #[test]
+    fn retained_session_owner_preserves_staging_and_exclusive_borrow() {
+        use ego_core::store::blob::BlobStore as _;
+        use ego_core::store::evidence::EvidenceStore;
+        use ego_tools::store::{LeaseError, OpenError};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo)));
+        let session = SessionId::new();
+        let mut initial = store.open_candidate(&session, evidence_lease()).unwrap();
+        initial
+            .writer
+            .append(
+                &session,
+                &ev(
+                    Seq::ZERO,
+                    TurnId::new(),
+                    EventKind::TurnCompleted {
+                        ok: true,
+                        exit_reason: ExitReason::Completed,
+                    },
+                ),
+            )
+            .unwrap();
+        let owner = initial.writer.retain(Arc::clone(&store), 4096).unwrap();
+        let evidence = initial.writer.evidence_store(4096).unwrap();
+        let mut pending = EvidenceStore::begin(&evidence).unwrap();
+        pending.append(b"before-").unwrap();
+        let mut completed = EvidenceStore::begin(&evidence).unwrap();
+        completed.append(b"unsettled").unwrap();
+        let completed = completed.commit().unwrap();
+        assert!(matches!(
+            store.open_retained(&owner, &session),
+            Err(OpenError::Lease(LeaseError::LeaseHeld { pid: 66066 }))
+        ));
+        drop(initial);
+
+        let other_store = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
+        assert_eq!(
+            other_store
+                .open_retained(&owner, &session)
+                .err()
+                .unwrap()
+                .to_string(),
+            "session recovery failed: session store I/O error: retained session owner does not authorize this store and session",
+        );
+        assert_eq!(
+            store
+                .open_retained(&owner, &SessionId::new())
+                .err()
+                .unwrap()
+                .to_string(),
+            "session recovery failed: session store I/O error: retained session owner does not authorize this store and session",
+        );
+        assert!(matches!(
+            store.open_candidate(&session, evidence_lease()),
+            Err(OpenError::Lease(LeaseError::LeaseHeld { pid: 66066 }))
+        ));
+        let reopened = store.open_retained(&owner, &session).unwrap();
+        assert!(matches!(
+            store.open_retained(&owner, &session),
+            Err(OpenError::Lease(LeaseError::LeaseHeld { pid: 66066 }))
+        ));
+        let reopened_evidence = reopened.writer.evidence_store(4096).unwrap();
+        pending.append(b"after").unwrap();
+        let pending = pending.commit().unwrap();
+        assert_eq!(
+            reopened_evidence.read(&pending.blob_ref()).unwrap(),
+            b"before-after"
+        );
+        assert_eq!(
+            reopened_evidence.read(&completed.blob_ref()).unwrap(),
+            b"unsettled"
+        );
+        drop(reopened);
+        drop(reopened_evidence);
+        drop(evidence);
+        drop(owner);
+        assert!(store.open_candidate(&session, evidence_lease()).is_ok());
+    }
+
     #[test]
     fn notice_delivery_survives_reopen_without_becoming_a_conversation_turn() {
         let dir = tempdir().unwrap();
@@ -2138,108 +2222,6 @@ mod store {
             "evidence admission read the whole log {} additional times",
             reads_after - reads_before
         );
-    }
-
-    // Catches: evidence publication or an idempotent retry discards the domain
-    // projection and makes the next non-boundary event replay the whole log.
-    #[test]
-    fn evidence_between_domain_appends_preserves_synopsis_without_log_replay() {
-        let dir = tempdir().unwrap();
-        let reads = Arc::new(Mutex::new(HashMap::new()));
-        let store = JsonlStore::new(
-            dir.path(),
-            "/ws",
-            Box::new(ReadCountingIo {
-                inner: OsIo,
-                reads: reads.clone(),
-            }),
-        );
-        let session = SessionId::new();
-        let opened = store.open_writer(&session, evidence_lease()).unwrap();
-        let log = log_path(dir.path(), &session);
-        let mut seq = Seq::ZERO;
-        let turn = TurnId::new();
-        let event = |seq, kind| {
-            let mut event = ev(seq, turn, kind);
-            event.env.item = Some(ego_core::event::id::ItemId::new());
-            event
-        };
-        opened
-            .writer
-            .append(
-                &session,
-                &event(
-                    seq.next(),
-                    EventKind::UserPrompt {
-                        audio: Vec::new(),
-                        text: "first question".into(),
-                        images: Vec::new(),
-                        queued_prompt: None,
-                    },
-                ),
-            )
-            .unwrap();
-        let before = *reads.lock().unwrap().get(&log).unwrap_or(&0);
-        let service = EvidenceAdmissionService::new();
-        for _ in 0..4 {
-            let invocation = RunInvocationId::new();
-            let context = RunContextEvidence::new(
-                session,
-                invocation,
-                RunId::new(session, invocation.uuid()),
-                ConfigProvenance::default(),
-            );
-            for expected in [
-                ego_core::evidence::EvidenceWrite::Published,
-                ego_core::evidence::EvidenceWrite::AlreadyRecorded,
-            ] {
-                assert_eq!(
-                    service
-                        .admit_run_context(&opened.writer, context.clone())
-                        .unwrap(),
-                    expected
-                );
-                opened
-                    .writer
-                    .append(
-                        &session,
-                        &event(
-                            seq.next(),
-                            EventKind::AssistantMessage {
-                                text: "first answer".into(),
-                            },
-                        ),
-                    )
-                    .unwrap();
-            }
-        }
-        opened
-            .writer
-            .append(
-                &session,
-                &event(
-                    seq.next(),
-                    EventKind::TurnCompleted {
-                        ok: true,
-                        exit_reason: ExitReason::Completed,
-                    },
-                ),
-            )
-            .unwrap();
-        assert_eq!(
-            *reads.lock().unwrap().get(&log).unwrap_or(&0),
-            before,
-            "evidence interleaving must not trigger whole-log replay"
-        );
-        let meta = store.list().unwrap().remove(0);
-        assert_eq!(meta.title.as_deref(), Some("first question"));
-        assert_eq!(
-            meta.summary.as_deref(),
-            Some("first question — first answer")
-        );
-        let entries = block_on(store.read(&session).unwrap().collect::<Vec<_>>());
-        assert_eq!(entries.len(), 14);
-        assert!(entries.iter().all(Result::is_ok));
     }
 
     // -- manifest / list -----------------------------------------------------

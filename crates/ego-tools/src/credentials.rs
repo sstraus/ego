@@ -139,35 +139,6 @@ impl CredentialBackend for SelectedCredentialBackend {
     }
 }
 
-#[cfg(test)]
-mod backend_selection_tests {
-    use super::*;
-
-    // Catches a default that silently uses the native store or accepts unknown selectors.
-    #[test]
-    fn file_is_default_and_native_requires_explicit_selection() {
-        assert!(matches!(
-            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), None),
-            Ok(SelectedCredentialBackend::File(_))
-        ));
-        assert!(matches!(
-            SelectedCredentialBackend::from_setting(None, Some("native")),
-            Ok(SelectedCredentialBackend::Native(_))
-        ));
-        assert!(
-            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), Some("other"))
-                .is_err()
-        );
-        // Catches a no-HOME process falling back to a cwd-relative `secrets` directory.
-        assert!(SelectedCredentialBackend::from_setting(None, None).is_err());
-        assert!(SelectedCredentialBackend::from_setting(None, Some("file")).is_err());
-        assert_eq!(
-            SelectedCredentialBackend::InvalidSelection.get("ego", "user"),
-            Err(CredentialBackendError::Invalid)
-        );
-    }
-}
-
 // This programmatic override is absent from release builds, even with all
 // features. Only a dedicated test process installs it before CLI composition.
 #[cfg(all(feature = "test-support", debug_assertions))]
@@ -808,4 +779,33 @@ fn take_bytes<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], Envelope
     let (taken, rest) = bytes.split_at(len);
     *bytes = rest;
     Ok(taken)
+}
+
+#[cfg(test)]
+mod backend_selection_tests {
+    use super::*;
+
+    // Catches a default that silently uses the native store or accepts unknown selectors.
+    #[test]
+    fn file_is_default_and_native_requires_explicit_selection() {
+        assert!(matches!(
+            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), None),
+            Ok(SelectedCredentialBackend::File(_))
+        ));
+        assert!(matches!(
+            SelectedCredentialBackend::from_setting(None, Some("native")),
+            Ok(SelectedCredentialBackend::Native(_))
+        ));
+        assert!(
+            SelectedCredentialBackend::from_setting(Some(Path::new("unused")), Some("other"))
+                .is_err()
+        );
+        // Catches a no-HOME process falling back to a cwd-relative `secrets` directory.
+        assert!(SelectedCredentialBackend::from_setting(None, None).is_err());
+        assert!(SelectedCredentialBackend::from_setting(None, Some("file")).is_err());
+        assert_eq!(
+            SelectedCredentialBackend::InvalidSelection.get("ego", "user"),
+            Err(CredentialBackendError::Invalid)
+        );
+    }
 }

@@ -121,6 +121,7 @@ fn generation_for(
                 max_output_tokens: Some(1024),
                 max_tools: Some(32),
                 supports_parallel_tool_calls: true,
+                supports_thinking_block_binding: false,
                 reasoning_carryover: ReasoningCarryover::Portable,
                 reasoning_efforts: ReasoningEffortSupport::Any,
                 reasoning_state_dialect: None,
@@ -960,6 +961,7 @@ fn exporter_redacts_goal_fallback_and_permission_material_but_keeps_decisions() 
             text: secret.into(),
         },
         EventKind::HostContextAppended {
+            instruction: false,
             text: secret.into(),
         },
         // Catches: the owned MCP provenance event leaks result prose through structural export.

@@ -198,14 +198,45 @@ pub(crate) struct V2Reply {
     ack: Arc<V2Ack>,
     connection: ConnectionTo<Client>,
     exit: Arc<Mutex<crate::project::TurnExit>>,
+    usage: Arc<Mutex<crate::project::ForegroundUsage>>,
     /// The command an unkeyed prompt names: fresh, so it never replays.
     fresh: String,
+    background: bool,
     ticket: super::sessions::QueuedV2Prompt,
     /// Held until this prompt has sent the `idle` it owes for `running`.
     completion: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl V2Reply {
+    /// Internal completion work has no wire prompt or human message to acknowledge.
+    pub(crate) fn background(
+        session: v1::SessionId,
+        turns: V2Turns,
+        connection: ConnectionTo<Client>,
+        ticket: super::sessions::QueuedV2Prompt,
+        fresh: String,
+    ) -> Self {
+        Self {
+            ack: Arc::new(V2Ack {
+                responder: Mutex::new(None),
+                key: None,
+                session,
+                turns,
+            }),
+            connection,
+            exit: Arc::default(),
+            usage: Arc::default(),
+            fresh,
+            background: true,
+            ticket,
+            completion: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        self.background
+    }
+
     pub(crate) fn new(
         responder: Responder<v2::PromptResponse>,
         key: Option<String>,
@@ -224,7 +255,9 @@ impl V2Reply {
             }),
             connection,
             exit: Arc::default(),
+            usage: Arc::default(),
             fresh,
+            background: false,
             ticket,
             completion: Mutex::new(None),
         }
@@ -340,6 +373,7 @@ impl V2Reply {
             self.session(),
             self.turns(),
             &self.exit,
+            &self.usage,
             root,
             rate_limits,
             Some(Arc::clone(&self.ack)),
@@ -352,14 +386,31 @@ impl V2Reply {
         self.report_running();
     }
 
-    /// A retry replayed the command this prompt names: it was inserted as
-    /// `message` and starts no turn.
-    pub(crate) fn replayed(&self, message: &str) -> Result<(), Error> {
-        let inserted = self.ack.inserted(message);
-        // The replayed command already ended; a `running` reported while the
-        // sandbox was measured still owes its `idle`.
-        self.end_unadmitted(v2::StopReason::EndTurn);
-        inserted
+    /// The prompt repeated a command that already ended. A client that lost the
+    /// first answer opened a turn for it, and only an `idle` ends that turn. It
+    /// names a stop reason because v2 gives no order between the answer and the
+    /// updates: a client that reads this `idle` first must not take it for a
+    /// snapshot from before the prompt. Another prompt that runs or waits reports
+    /// its own `idle`, and an earlier one would end its turn at the client.
+    pub(crate) fn end_repeat(&self, sessions: &super::sessions::Sessions) {
+        let running = self
+            .completion
+            .lock()
+            .expect("v2 completion lock poisoned")
+            .is_some();
+        // `running` was reported before the repeat was known: it gets its `idle`.
+        if running {
+            return self.end_unadmitted(v2::StopReason::EndTurn);
+        }
+        sessions.while_v2_idle(self.session(), Some(self.ticket()), || {
+            self.turns().send_state(
+                &self.connection,
+                self.session(),
+                v2::StateUpdate::Idle(
+                    v2::IdleStateUpdate::new().stop_reason(v2::StopReason::EndTurn),
+                ),
+            );
+        });
     }
 
     /// End the turn: the response first, if nothing journaled answered it,
@@ -385,11 +436,19 @@ impl V2Reply {
                 hold_info_v2(HoldState::Paused),
             );
         }
-        self.turns().send_state(
-            &self.connection,
-            self.session(),
-            idle_v2(snapshot.settlement(), exit, cancel_requested, message),
-        );
+        let mut idle = idle_v2(snapshot.settlement(), exit, cancel_requested, message);
+        if !self.background
+            && let v2::StateUpdate::Idle(state) = &mut idle
+        {
+            state.usage = self
+                .usage
+                .lock()
+                .expect("foreground usage lock poisoned")
+                .completed()
+                .map(Box::new);
+        }
+        self.turns()
+            .send_state(&self.connection, self.session(), idle);
         if let Some(completion) = self.take_completion() {
             completion.send_replace(true);
         }
@@ -407,6 +466,7 @@ pub(crate) fn bind_v2(
     session: &v1::SessionId,
     turns: &V2Turns,
     exit: &Arc<Mutex<crate::project::TurnExit>>,
+    usage: &Arc<Mutex<crate::project::ForegroundUsage>>,
     root: &RunRoot,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
     ack: Option<Arc<V2Ack>>,
@@ -418,6 +478,7 @@ pub(crate) fn bind_v2(
         session: session.clone(),
         turns: turns.clone(),
         exit: Arc::clone(exit),
+        usage: Arc::clone(usage),
         ack,
         rate_limits,
         lifecycle,
@@ -515,6 +576,7 @@ struct V2SinkFactory {
     session: v1::SessionId,
     turns: V2Turns,
     exit: Arc<Mutex<crate::project::TurnExit>>,
+    usage: Arc<Mutex<crate::project::ForegroundUsage>>,
     ack: Option<Arc<V2Ack>>,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
     lifecycle: Option<Arc<dyn LifecycleOperations>>,
@@ -527,6 +589,7 @@ impl EventSinkFactory for V2SinkFactory {
             session: self.session.clone(),
             turns: self.turns.clone(),
             exit: Arc::clone(&self.exit),
+            usage: Arc::clone(&self.usage),
             ack: self.ack.clone(),
             caps: capabilities.clone(),
             rate_limits: self.rate_limits.clone(),
@@ -552,6 +615,7 @@ struct V2Sink {
     session: v1::SessionId,
     turns: V2Turns,
     exit: Arc<Mutex<crate::project::TurnExit>>,
+    usage: Arc<Mutex<crate::project::ForegroundUsage>>,
     ack: Option<Arc<V2Ack>>,
     caps: ModelCapabilities,
     rate_limits: Option<Arc<dyn ego_core::quota::RateLimitsReader>>,
@@ -613,6 +677,10 @@ impl EventSink for V2Sink {
     }
 
     fn publish(&self, event: &PublicEvent, state: &ego_core::state::SessionState) {
+        self.usage
+            .lock()
+            .expect("foreground usage lock poisoned")
+            .observe(event, state);
         match event {
             PublicEvent::ItemCompleted {
                 item,

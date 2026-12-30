@@ -159,6 +159,10 @@ pty-termios = { package = "nix", version = "0.28.0", default-features = false, f
 # `raise(SIGTSTP)` for `Ctrl+Z`; the same version `ego-tools` resolves.
 nix = { version = "0.31.3", features = ["signal"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Exercise the same owned process barrier as the Windows exec adapter.
+process-wrap = { path = "../../vendor/process-wrap", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+
 [target.'cfg(windows)'.dependencies]
 arboard = "3.6.1"
 clipboard-win = { version = "5.4.1", features = ["std"] }

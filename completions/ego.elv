@@ -33,6 +33,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --sandbox 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included'
             cand --thinking 'off|minimal|low|medium|high|xhigh|max'
             cand --read-only-dir 'Grant reads of one existing canonical absolute upload directory'
+            cand --write-scope 'Limit source writes to DIR; requires an enforcing sandbox'
             cand --system 'Replace the system prompt. `@file` reads it from a file'
             cand --append-system 'Append to the system prompt. `@file` reads it from a file'
             cand --output-style 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md'
@@ -130,6 +131,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --sandbox 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included'
             cand --thinking 'off|minimal|low|medium|high|xhigh|max'
             cand --read-only-dir 'Grant reads of one existing canonical absolute upload directory'
+            cand --write-scope 'Limit source writes to DIR; requires an enforcing sandbox'
             cand --system 'Replace the system prompt. `@file` reads it from a file'
             cand --append-system 'Append to the system prompt. `@file` reads it from a file'
             cand --output-style 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md'
@@ -204,6 +206,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --sandbox 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included'
             cand --thinking 'off|minimal|low|medium|high|xhigh|max'
             cand --read-only-dir 'Grant reads of one existing canonical absolute upload directory'
+            cand --write-scope 'Limit source writes to DIR; requires an enforcing sandbox'
             cand --system 'Replace the system prompt. `@file` reads it from a file'
             cand --append-system 'Append to the system prompt. `@file` reads it from a file'
             cand --output-style 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md'
@@ -282,6 +285,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --sandbox 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included'
             cand --thinking 'off|minimal|low|medium|high|xhigh|max'
             cand --read-only-dir 'Grant reads of one existing canonical absolute upload directory'
+            cand --write-scope 'Limit source writes to DIR; requires an enforcing sandbox'
             cand --system 'Replace the system prompt. `@file` reads it from a file'
             cand --append-system 'Append to the system prompt. `@file` reads it from a file'
             cand --output-style 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md'
@@ -345,8 +349,8 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --session-dir 'Override the store location'
             cand -C 'Run as if started in DIR'
             cand --output 'text|json|jsonl'
-            cand -h 'Print help'
-            cand --help 'Print help'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
         }
         &'ego;rewind'= {
             cand --at 'A user or assistant message of the turn to return to'
@@ -469,6 +473,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand -C 'Run as if started in DIR'
             cand --sandbox 'The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included'
             cand --read-only-dir 'Grant reads of one existing canonical absolute upload directory'
+            cand --write-scope 'Limit source writes to DIR; requires an enforcing sandbox'
             cand --system 'Replace the system prompt. `@file` reads it from a file'
             cand --append-system 'Append to the system prompt. `@file` reads it from a file'
             cand --output-style 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md'
@@ -478,6 +483,7 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --deny 'Deny rule, e.g. ''write(**)''. Repeatable'
             cand --profile 'Layer [profile.NAME] from config'
             cand --env-allow 'Keep this environment variable under --exclusive-read-only. Repeatable'
+            cand --allow-dir 'Allow this process''s sessions to reach PATH (read-only by default; :rw for writes). Repeatable; not stored'
             cand --listen 'Serve on a socket path or address instead of stdio'
             cand --max-connections 'Maximum simultaneous listener connections (runtime default: 32)'
             cand --connection-lifetime 'Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h)'
@@ -504,11 +510,22 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --account 'Select an account by its stable number within the provider'
             cand -h 'Print help'
             cand --help 'Print help'
+            cand providers 'List built-in provider sign-in and import capabilities without account access'
             cand usage 'Read subscription quota without generating a model response'
             cand login 'Authenticate and store a provider credential'
+            cand import 'Import a key or static OAuth token from bounded piped stdin'
+            cand rename 'Change only the selected account''s display label'
+            cand token 'Export the current credential for one explicitly selected account to a pipe'
             cand logout 'Remove a stored provider credential'
             cand remove 'Delete a saved account and its local credential without reusing its number'
             cand status 'Show credential type and expiry, never token values'
+        }
+        &'ego;auth;providers'= {
+            cand --connection 'Internal identity override for maintenance'
+            cand --account 'Select an account by its stable number within the provider'
+            cand --json 'Emit the versioned supported-provider catalogue as JSON'
+            cand -h 'Print help'
+            cand --help 'Print help'
         }
         &'ego;auth;usage'= {
             cand --connection 'Internal identity override for maintenance'
@@ -523,18 +540,45 @@ set edit:completion:arg-completer[ego] = {|@words|
             cand --account 'Select an account by its stable number within the provider'
             cand --renew 'Renew a saved account instead of creating a new account'
             cand --device 'Prefer device-code OAuth login when the provider offers it'
+            cand --json 'Emit authorization progress and results as JSON lines'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'ego;auth;import'= {
+            cand --kind 'Credential kind supplied through piped stdin'
+            cand --name 'Display label for the imported account'
+            cand --expires-at 'Known OAuth-token expiry, in Unix seconds'
+            cand --connection 'Internal identity override for maintenance'
+            cand --account 'Select an account by its stable number within the provider'
+            cand --json 'Emit a secret-free credential import result'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'ego;auth;rename'= {
+            cand --name 'New display label for the selected account'
+            cand --connection 'Internal identity override for maintenance'
+            cand --account 'Select an account by its stable number within the provider'
+            cand --json 'Emit a secret-free account rename result'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'ego;auth;token'= {
+            cand --connection 'Internal identity override for maintenance'
+            cand --account 'Select an account by its stable number within the provider'
             cand -h 'Print help'
             cand --help 'Print help'
         }
         &'ego;auth;logout'= {
             cand --connection 'Internal identity override for maintenance'
             cand --account 'Select an account by its stable number within the provider'
+            cand --json 'Emit a secret-free JSON result'
             cand -h 'Print help'
             cand --help 'Print help'
         }
         &'ego;auth;remove'= {
             cand --connection 'Internal identity override for maintenance'
             cand --account 'Select an account by its stable number within the provider'
+            cand --json 'Emit a secret-free account deletion result'
             cand -h 'Print help'
             cand --help 'Print help'
         }

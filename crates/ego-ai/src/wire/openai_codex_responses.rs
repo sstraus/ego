@@ -8,9 +8,7 @@
 use std::sync::Arc;
 
 use ego_core::generator::port::AiEvent;
-use ego_core::generator::types::{
-    ContentBlock, GenRequest, HostedSearch, Message, Role, ThinkingLevel,
-};
+use ego_core::generator::types::{ContentBlock, GenRequest, Message, Role, ThinkingLevel};
 use futures::stream::BoxStream;
 use serde::Serialize;
 use serde_json::Value;
@@ -63,25 +61,9 @@ impl WireFormat for OpenAiCodexResponses {
     fn decode(
         &self,
         response: Result<HttpResponse, HttpError>,
-        cost: Option<Arc<dyn ProviderCost>>,
-    ) -> BoxStream<'static, AiEvent> {
-        self.decode_generation(response, cost, None)
-    }
-
-    fn decode_generation(
-        &self,
-        response: Result<HttpResponse, HttpError>,
         _cost: Option<Arc<dyn ProviderCost>>,
-        search: Option<HostedSearch>,
     ) -> BoxStream<'static, AiEvent> {
-        super::responses::decode(
-            response,
-            None,
-            super::responses::Dialect::Codex,
-            // The cutoff bounds one response. The turn gate stops offering
-            // search once the turn has spent its budget.
-            search.map(|search| search.max_requests),
-        )
+        super::responses::decode(response, None, super::responses::Dialect::Codex)
     }
 }
 
@@ -136,7 +118,8 @@ struct WireRequest<'a> {
 
 #[derive(Debug, Serialize)]
 struct WireReasoning {
-    effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,15 +144,11 @@ enum WireTool<'a> {
     },
 }
 
-fn reasoning_effort(level: ThinkingLevel) -> &'static str {
+fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
-        ThinkingLevel::Off => "none",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
+        ThinkingLevel::ProviderDefault => None,
+        ThinkingLevel::Off => Some("none"),
+        level => Some(level.as_str()),
     }
 }
 
@@ -232,6 +211,11 @@ fn input_items(messages: &[Message]) -> Result<Vec<Value>, Inexpressible> {
                     }],
                 })),
                 ContentBlock::Text { text } => match message.role {
+                    Role::HostInstruction => items.push(serde_json::json!({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{ "type": "input_text", "text": text }],
+                    })),
                     Role::User => items.push(serde_json::json!({
                         "role": "user",
                         "content": text,
