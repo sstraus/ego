@@ -20,8 +20,6 @@ const BASE: &[&str] = &[
     "HOME",
     "EGO_HOME",
     "TMPDIR",
-    "TEMP",
-    "TMP",
     "LANG",
     "TZ",
     "SSL_CERT_FILE",
@@ -34,13 +32,7 @@ const BASE: &[&str] = &[
     "http_proxy",
     "no_proxy",
     "all_proxy",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
     "PATHEXT",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
     "PROGRAMDATA",
     // macOS adds this variable to every process it starts, so a restart finds it again.
     "__CF_USER_TEXT_ENCODING",
@@ -70,6 +62,7 @@ impl Keep {
         Self(
             BASE.iter()
                 .copied()
+                .chain(ego_core::environment::WINDOWS_PLATFORM_ENV.iter().copied())
                 .chain(extra)
                 .map(|name| normal(OsStr::new(name)))
                 .collect(),

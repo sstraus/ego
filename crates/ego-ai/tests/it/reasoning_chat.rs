@@ -84,6 +84,7 @@ fn profile_caps(dialect: &str) -> ModelCapabilities {
         max_output_tokens: Some(4096),
         max_tools: Some(8),
         supports_parallel_tool_calls: false,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::SameProviderOnly,
         reasoning_efforts: ReasoningEffortSupport::Only(
             [ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::Max].into(),
@@ -353,7 +354,6 @@ fn configured_reasoning_instances_bind_exact_static_and_runtime_profiles() {
             if responses || mistral {
                 req.web_search = Some(ego_core::generator::types::HostedSearch {
                     max_requests: std::num::NonZeroU32::new(5).unwrap(),
-                    used_in_turn: 0,
                     allow_live_access: true,
                 });
             }
@@ -599,7 +599,6 @@ fn unimplemented_parallel_search_and_cache_controls_refuse_before_dispatch() {
 fn hosted_search() -> ego_core::generator::types::HostedSearch {
     ego_core::generator::types::HostedSearch {
         max_requests: std::num::NonZeroU32::new(1).unwrap(),
-        used_in_turn: 0,
         allow_live_access: false,
     }
 }

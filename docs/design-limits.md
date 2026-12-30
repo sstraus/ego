@@ -2,6 +2,23 @@
 
 Check this record before filing an ego bug. Add an entry when a reported behavior is verified as part of the design, not a defect. State what was observed, why it is intentional, a practical workaround if one exists, the source location or commit, and the date. Update an entry if the design changes.
 
+## Provider-selected reasoning sessions require a current reader
+
+- **Observed:** ego 0.5.9 refuses a copied session that contains `provider_default`, with an unknown-variant error at the physical record. It does not silently select another effort or send a generation request.
+- **Why by design:** This internal value records provider-selected reasoning when the model offers no selectable effort. Older sessions remain readable by current ego. The session codec and event versions do not change.
+- **Workaround:** Open these sessions with a version that supports provider-selected reasoning.
+- **Source:** Story #1566-1a84; native 0.5.9 evidence in `~/Gits/.tmp/1566/older-reader-refusal.json`.
+- **Date:** 2026-12-26.
+
+## Session image replay uses a product budget, not a measured provider limit
+
+- **Boundary:** Replayed image payloads use a conservative 4 MiB decoded-byte product budget. At each chronological budget crossing, oldest images become text markers until retained bytes fall to half the budget, keeping earlier projected blocks stable as subsequent images consume that headroom. The newest image is retained even when it alone exceeds the budget. Stored evidence is not erased. Native attachments and tool images share the budget. Per-image support checks run before this replay, then model-specific count and total-byte limits apply to its survivors; the historical image count cannot shift the replay starting point. Native attachments still reserve the model budget.
+- **Evidence:** The first investigation recorded a successful full request with 18 images and 4,866,529 raw image bytes. A later history with 7,090,901 raw image bytes failed on 2026-12-23 (#1539-8097). The failed transport mode and its exact wire size were not established.
+- **Open limit:** The conservative 4 MiB product budget leaves margin below the successful image load; it is not a threshold measured between the successful and failed loads. It is not a measured provider limit. The budget does not bound the newest image or non-image history and does not establish provider acceptance. On 2026-12-25, nine live samples on the Responses WebSocket binding bracketed size-associated send failure: 6,171,040 raw bytes answered, while 6,361,817 raw bytes was the smallest failed sample (broken pipe during send). Its per-image product ceiling is the largest passing source, 6,171,040 raw bytes; this is not a claimed exact backend or protocol maximum and does not identify the failing server/network layer (#1551-f2d7).
+- **Per-image byte ceiling:** The shared replay ceiling is the smallest of the model’s declared raw limit, its base64-byte limit converted to raw bytes with `(limit / 4) * 3`, and the transport’s raw-image allowance, when present. A live Messages response on 2026-12-25 refused 11,078,740 base64 bytes for an 8,309,055-byte source against a 10,485,760-byte maximum; the next text-only turn repeated that refusal on unchanged ego (#1551-f2d7). New native attachments above it receive a source-named refusal; old native attachments and tool evidence become source-named receipts. This covers byte limits, not every unsupported format or dimension after a model switch (#1553-d728).
+- **Source:** `crates/ego-core/src/generator/capabilities.rs`.
+- **Date:** 2026-12-25.
+
 ## Owned completions do not renew an exhausted goal allowance
 
 - **Observed (2026-12-10):** A background process settled after its goal reached
@@ -13,9 +30,18 @@ Check this record before filing an ego bug. Add an entry when a reported behavio
   admission guard `85492acf7`). A new operator request or allowance is needed
   for further work. The native host sees owned work as busy and the stopped goal
   as awaiting the operator, not plain idle or a failure (#1474-b86c, #1483-0394);
-  direct coordinator mail remains model-owned.
+  direct coordinator mail remains model-owned. A Blocked goal remains terminal,
+  but does not veto a new owned-result turn; consuming that result does not resume
+  the goal or renew its allowance (#1563-95c6).
 - **Evidence:** a maintainer investigation distinguishes the completed wake from
   the missing host error signal.
+
+## Offline measurement requires a working unconfined host control
+
+- **Observed (2026-12-24, #1546-7db4):** Three MCP-reporting tests could not start their offline turn because the non-loopback TCP control timed out. Native socket samples and Application Firewall logs showed queued inbound flows for the actual probe-listener executable. `socketfilterfw --getappblocked` reported permitted before those flows could complete, including when queried with the resolved binary path.
+- **Boundary:** Offline admission requires an acknowledged unconfined TCP/UDP exchange on loopback and a usable non-loopback address before measuring isolation. An unavailable control means the guarantee is not verifiable on that host; it is not evidence that the backend permits networking. Ego does not admit an unverified offline run, even with `--sandbox off`.
+- **Host precondition and remedy:** An unanswered macOS Application Firewall prompt for a new worktree binary can hold its incoming probe traffic. The worktree binary was allowed at 16:18:54 on December 24, 2026, and the three tests then passed. Answer that firewall prompt, then resume validation from the same worktree so the retry uses the same binary path. Check the actual listener process, its resolved executable, and its control exchange, not just a permission query. Changing sandbox level cannot repair an unconfined control; do not silently skip the MCP-reporting assertions.
+- **Source:** `crates/ego-tools/src/exec/probe.rs` (`OfflineProbe::controls`, `select_nonloopback`); `crates/ego-cli/src/run/port_adapters.rs` (`unmet_confinement`); native investigation and retained host logs for #1546-7db4.
 
 ## Windows has no confined execution backend
 
@@ -249,3 +275,17 @@ own handling; this contract covers perimeter roots only.
 - **Why by design:** The durable question grammar uses `deny_unknown_fields`. New binaries retain read compatibility with shipped sessions, but older binaries cannot understand the new intervention field (#3422-1dd8).
 - **Workaround:** Continue that session with an intervention-capable binary; do not downgrade a binary that must open it. Sessions without interventions omit the field and are unaffected by this addition.
 - **Source:** `crates/ego-core/src/question.rs` (`QuestionRequest`); recorded 2026-12-09.
+
+## Side questions on the OpenAI Codex Responses WebSocket route
+
+- **Observed:** Named side lanes returned `Unsupported parameter: stream_id` on
+  the subscription route. A serialized unnamed side continuation on the Platform
+  Responses WebSocket probe evicted its parent; the next main request returned
+  `previous_response_not_found`. These are distinct recorded route observations,
+  not proof that all OpenAI endpoints reject branching.
+- **Why by design:** `/side` reports `not available here` on the Codex Responses
+  WebSocket mapping before any side request. The main conversation is untouched;
+  Ego does not substitute full-context replay, retries, or `store=true`. Other
+  mappings retain their existing side behavior.
+- **Source:** Recorded route probes for #1480, on 2026-12-20 and 2026-12-24.
+- **Date:** 2026-12-24.

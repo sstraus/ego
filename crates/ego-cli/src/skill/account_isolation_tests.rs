@@ -114,11 +114,11 @@ async fn shared_skill_aliases_preserve_account_and_root_authority() {
     let captured = catalogue.capture().unwrap();
     assert_eq!(
         captured.descriptor("sonnet").unwrap().model(),
-        Some("anthropic/claude-sonnet-5-5")
+        Some("anthropic/claude-sonnet-5-6")
     );
     assert_eq!(
         captured.descriptor("opus").unwrap().model(),
-        Some("anthropic/claude-opus-5-5")
+        Some("anthropic/claude-opus-5-6")
     );
     assert_eq!(captured.descriptor("inherited").unwrap().model(), None);
     assert_eq!(
@@ -207,7 +207,7 @@ async fn shared_skill_aliases_preserve_account_and_root_authority() {
         .selection()
         .install(caller.clone(), ThinkingLevel::Low)
         .unwrap();
-    for (name, expected) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5")] {
+    for (name, expected) in [("sonnet", "claude-sonnet-5-6"), ("opus", "claude-opus-5-6")] {
         let request = GenerationModelRequest::new(GenerationRole::Main).with_skill_scope(
             Some(ModelRef(
                 captured.descriptor(name).unwrap().model().unwrap().into(),

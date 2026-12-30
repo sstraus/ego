@@ -256,6 +256,7 @@ fn managed_config_documentation_matches_the_closed_key_scopes() {
     keys.extend([
         ManagedConfigKey::AuthHeaders("PROVIDER".into()),
         ManagedConfigKey::AuthCredentialCommand("PROVIDER".into()),
+        ManagedConfigKey::AuthOAuthLoginEnabled("PROVIDER".into()),
     ]);
     let expected = keys
         .into_iter()

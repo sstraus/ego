@@ -119,7 +119,6 @@ fn first_turn() -> Vec<Message> {
 fn search() -> Option<HostedSearch> {
     Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(3).unwrap(),
-        used_in_turn: 0,
         allow_live_access: true,
     })
 }
@@ -522,7 +521,7 @@ fn function_call_fragments_assemble_into_one_call_and_end_as_tool_use() {
     );
     let content = events
         .iter()
-        .position(|event| matches!(event, AiEvent::ProviderContent { .. }))
+        .position(|event| matches!(event, AiEvent::ProviderMessage { .. }))
         .expect("the answer text is kept for replay");
     let call = events
         .iter()

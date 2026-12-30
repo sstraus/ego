@@ -140,6 +140,7 @@ pub struct PreparedCompaction {
     pub(crate) owner_sandbox_grants: Vec<crate::permit::SandboxGrant>,
     pub(crate) session_roots: Vec<crate::permit::ProfileRoot>,
     pub(crate) connection: Option<String>,
+    pub(crate) write_scope: Option<std::path::PathBuf>,
     pub(crate) baseline: GenRequest,
     pub(crate) title: Option<String>,
     pub(crate) goal: Option<GoalRecord>,
@@ -180,6 +181,7 @@ impl PreparedCompaction {
             at,
         )
         .with_connection(self.connection.as_deref())
+        .with_write_scope(self.write_scope.as_deref())
         .with_user_requests(
             self.latest_user_request.clone(),
             self.earlier_user_requests.clone(),
@@ -315,6 +317,15 @@ pub trait CompactionCommand: Send + Sync {
         &'a self,
         request: CompactionTransitionRequest,
     ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>>;
+
+    /// A live host retains the existing writer and detached process owner.
+    fn compact_bound<'a>(
+        &'a self,
+        request: CompactionTransitionRequest,
+        _tasks: Option<std::sync::Arc<crate::subagent::SessionBackgroundTasks>>,
+    ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>> {
+        self.compact(request)
+    }
 }
 
 /// The source-owned effect that prepares one canonical checkpoint seed.

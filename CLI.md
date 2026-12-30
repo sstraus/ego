@@ -59,6 +59,16 @@ are cumulative session totals, as in `--output json`; cache counts come from
 the provider and do not guarantee a cache hit or a cache lifetime. A fork can
 use the same input mode: `ego resume ID --fork --input-format jsonl --output jsonl`.
 
+## Supported authentication capabilities
+
+`ego auth providers --json` emits the versioned static provider-family catalogue
+with display names and offered method IDs, resulting credential kinds and exact
+command routes. Catalogue offers exclude non-renewable pasted OpenAI subscription
+tokens; direct token import remains supported. It does not read accounts, secrets or user policy and makes no provider
+requests. This is separate from saved-account `auth list/status --json` and model
+inventory `models --json`. A supported method is not an entitlement or policy
+opt-in. See [the v1 schema and transport mapping](docs/integrations/host-auth.md#supported-provider-catalogue--1603-b519).
+
 <!-- ego-cli-command-set:start -->
 ## 2. Command set
 
@@ -392,6 +402,7 @@ is checked against `ManagedConfigKey`; it is not a separate runtime allowlist.
 | `artifact_dir` | no | no | yes |
 | `auth.PROVIDER.headers` | yes | no | no |
 | `auth.PROVIDER.credential_command` | yes | no | no |
+| `auth.PROVIDER.oauth_login_enabled` | yes | no | no |
 <!-- ego-managed-config-keys:end -->
 
 Permission arrays, interactive authentication login, MCP, and hooks retain their
@@ -1153,7 +1164,7 @@ them; the flags with none are waiting on a subsystem that table does not place.
 
 ```json
 {
-  "v": 22,
+  "v": 23,
   "session": "s_9f2k…",
   "result": "…final assistant text or --schema-validated object…",
   "exit_reason": "done|budget|max_turns|timeout|permission|question|paused|error",
@@ -1795,7 +1806,7 @@ before confirmation. It creates `CLAUDE.md` only as the relative sibling symlink
 refused. No model call is required. This explicit operator control-file workflow
 does not grant general directory-write authority to tools or setup. Partial I/O
 failures are reported and existing files are never overwritten. Use `/refresh`
-after initialization to request the normal trust admission in a new prompt epoch.
+after initialization to request normal trust admission and append changed instructions.
 Both commands are refused while a turn is running; a non-human seat cannot
 confirm a mutation.
 
@@ -1818,7 +1829,11 @@ restart, or complete the active turn.
 
 Slash-command names are highlighted in light blue while typing; their arguments keep the ordinary text color.
 
-`/side QUESTION` asks a side question while a turn runs. Its terminal notices
+`/side QUESTION` asks a side question while a turn runs. On the OpenAI Codex
+Responses WebSocket route it reports `not available here` without sending a
+side request or changing the main conversation. This route cannot safely retain
+the main parent for a side branch; no full-context replay or retry substitutes
+for the refused question. Other routes keep their existing side behavior. Its terminal notices
 (question, answer and usage, or a failure) are yellow, distinct from the main answer;
 plain-output adapters and terminals without color retain unstyled text. The model answers from
 the turn's newest request and its context. The request keeps the tool list,
@@ -1828,7 +1843,7 @@ local function tools for `/side`: a function call fails the question. The
 question and the answer are a notice only. They do not enter the
 session history, a later request, or the turn that runs. The answer is followed
 by a usage line (uncached input, cached input, nonzero cache writes, output tokens).
-These are that answer's additional tokens, not cumulative session totals. The
+These are that answer's additional tokens, not cumulative session totals. On supported routes, the
 current implementation sends the conversation again on a fresh side request;
 it is not yet a provider-side fork and can incur substantial uncached input.
 Subscription USD amounts are equivalent-price estimates, not invoices. `/usage` counts
@@ -2161,7 +2176,7 @@ bounded channels.
 | Surface | Current | Note |
 |---|---|---|
 | Input line, history, multiline | **yes** | reedline. Active `Ctrl+C` requests cancellation and reports it immediately. Idle `Ctrl+C` abandons the line; a second idle `Ctrl+C` within 500 ms exits. `Ctrl+D` ends it |
-| Enter and newline | **yes** | In the terminal composer, Enter (`CR`) submits once. `LF` (`Ctrl+J`), CSI-u `Ctrl+Enter` (`ESC[13;5u`), and CSI-u `Shift+Enter` (`ESC[13;2u`) insert a newline. Non-terminal scripted input keeps LF as its line terminator |
+| Enter and newline | **yes** | In the terminal composer, Enter (`CR`) submits once. CSI-u `Ctrl+Enter` (`ESC[13;5u`) also submits, and does nothing in an empty idle composer. `LF` (`Ctrl+J`) and CSI-u `Shift+Enter` (`ESC[13;2u`) insert a newline. Non-terminal scripted input keeps LF as its line terminator |
 | Bracketed paste | **yes** | on for every read, off on exit. A pasted stack trace is one prompt, not its first line |
 | Ctrl+B, `/tasks` | **yes** | Ctrl+B retains the running admitted exec as a session-owned detached command without restarting it. `/tasks` lists bounded output and status; `/tasks ID` inspects one task, `/tasks cancel ID` requests cancellation. Settlements are announced once at the next generation boundary; restart reports unsettled tasks as Interrupted |
 | Ctrl+V | **yes** | reads the OS pasteboard; an image stages a removable chip and submits with the next turn through the `--attach` path, text inserts at the cursor |
@@ -2252,6 +2267,12 @@ terminal; the composer receives its committed Unicode characters.
 
 ### 6.3 Live composer, drafts, queue, and steering
 
+While a turn runs, the composer shows up to three recent queued messages, each
+on one line. Multiline previews show the line count; Up on an empty draft
+recalls the full message. After 30 seconds without generation output, the
+status row shows the quiet interval, the queue count and the interrupt key.
+This notice does not cancel or replay a request.
+
 The composer remains editable while a provider streams, a tool runs, or the
 harness waits at an interactive boundary. Renderer output enters a seat-owned
 output pump; only that pump may block on reedline's bounded external-printer
@@ -2328,18 +2349,22 @@ settlement, usage, cost, or tool-result accounting.
 open the same action as `/model`. On macOS, a terminal that emits the composed
 `π` character for Option-P opens that action too. `/model` remains the exact
 keyboard-independent equivalent. `/model QUERY` selects a model for this
-session when exactly one available chat-model slug contains the query,
-ignoring case; ambiguous or absent matches are refused. The shortcut uses
+session when an available slug matches exactly or a search of slugs and display names has one available match. The search ignores case. Multiple available matches open the filtered picker; absent matches are refused. The shortcut uses
 the target's stated default reasoning effort, or keeps the current effort if
 the target supports it. Otherwise use the picker to choose an effort explicitly. The picker shows provider,
 model, context capability, and reasoning effort. The cursor starts on the
 current model, which carries a `✓ current` marker; the reasoning step marks the
 current effort the same way. Arrow keys navigate, a digit selects by number
 while no filter is typed, and typing narrows the list by substring (`Backspace`
-edits; no match shows an empty state and `Enter` does nothing). `Enter` at the
-reasoning step sets the default for new sessions, `s` there applies only to this
-session, and `Esc` cancels. Interactive startup with a selected model whose
-reasoning default is unknown opens the reasoning step directly. The operator
+edits; no match shows an empty state and `Enter` does nothing). In a session,
+`Enter` on a model switches this session only, using the model's stated
+default effort; when the model states none, `Enter` opens the reasoning step.
+`Tab` on a model always opens the reasoning step, where `Enter` saves the
+model and effort as the default for new sessions, `s` applies them to this
+session only, and `Esc` cancels. Nothing is saved unless that step's `Enter`
+is pressed. When the vendor has several saved accounts, the account step comes
+first and both keys honour it. Startup has no session to scope to, so its
+selection always passes the reasoning step and is saved. At interactive startup, if a model rejects an inherited reasoning level, Ego explains the mismatch and uses the model's declared default for this session only. An explicit `--thinking` is never substituted. If no valid default is available and a choice is needed, startup opens the reasoning step directly. The operator
 must choose a supported effort; `Enter` saves the model and effort, and `Esc`
 cancels startup. Headless runs still require an explicit `--thinking` value.
 A same-provider change writes `Model: <slug>` to the transcript. A selection
@@ -2355,7 +2380,7 @@ conversation text and tool results. Private provider reasoning, prompt cache
 state, and session-only grants stay with the source. A successful switch runs
 the `PostModelSwitch` hook.
 
-The picker owns no rows. Story 046-e52a brings the final shared catalogue into
+When the interactive picker opens, it also checks the local model list for a missing provider with one eligible saved key account. It does not fetch models from the network. To populate an empty list, run `ego models --provider PROVIDER --refresh` and reopen `/model`. Story 046-e52a brings the final shared catalogue into
 M1: supplied hosted rows and authoritative live provider/local discovery form
 one ordered projection consumed by generation-time resolution, `ego models`,
 `/model`, and `Meta-P`. `ego models --json` is its versioned non-interactive
@@ -2507,8 +2532,11 @@ interactive terminal, manual, pressure and idle compaction hand the live process
 to the successor session: its id stays valid for `exec_status`, `exec_monitor`
 and `exec_cancel`, and its completion is journaled in the successor and wakes it.
 A command the operator stopped is not carried. A full-output reference of a
-carried command points to the source session's evidence store. Headless and ACP
-compaction keep their existing refusal while a background command runs.
+carried command points to the source session's evidence store. ACP v2 manual
+and automatic pressure compaction retain the same session-owned processes and
+writer; command ids, evidence and completion wakes remain valid across the
+checkpoint. ACP v1 and one-shot headless compaction still refuse live background
+commands.
 
 The source session remains complete and resumable. The target records the
 source session and source sequence. Event parents stay within their session:
@@ -2662,7 +2690,10 @@ turns, and compaction checkpoints are refused without creating a target. Message
 hidden behind a compaction checkpoint cannot be selected. An inherited message
 branches its owning ancestor at that ancestor's completion sequence. Title and
 active goal come from the selected boundary. An explicit completed boundary can
-be read while the source writer runs; a tip fork requires an inactive source.
+be read while the source writer runs. Without `--at`, `ego fork ID` and ACP v2
+fork an inactive source at its tip, or an open source through its last
+successfully completed turn. They never copy incomplete work or wait for it; an
+open source with no successfully completed turn is refused.
 
 `ego rewind ID --at ITEM_ID` returns the conversation and the files to the same
 turn. It selects the turn as `ego fork --at` does, takes the session's lease
@@ -2693,11 +2724,17 @@ lineage metadata and inherited-message replay are also implemented. See
 [ACP history metadata](docs/integrations/acp-extensions.md#session-and-history-metadata)
 and the source owners `crates/ego-acp-durable/src/serve/` and
 `crates/ego-acp-durable/src/project/`. The accepted cache design snapshots only the system prompt
-per epoch; resume/fork inherit it, and compaction or explicit refresh replaces
-it. Tool admission remains current. The snapshot is captured on the first admitted generation. `/refresh` reloads
-instructions and opens a new epoch on the next admitted generation; it refuses
-while source work is pending. Live runtime and host facts are transient data
-before current user intent. Provider cache usage and subscription continuation are separate observations; see
+per epoch. Resume and fork inherit it, except that the first resumed generation
+in a new ACP process applies changed system text. A fork with no turns of its
+own keeps its inherited epoch. Compaction replaces the snapshot with current
+instructions and memory. Explicit refresh appends changed instructions as a user
+context record without replacing the system prefix or earlier conversation. Launch role text remains the
+text supplied to the running process; restart it to change that role. Tool
+admission remains current. The snapshot is captured on the first admitted generation. `/refresh` reloads
+instructions and appends changed text at the end of the next admitted generation
+request; unchanged text appends nothing. The old text remains until the next
+compaction, which uses the latest instructions. Refresh refuses while source work
+is pending. Live runtime and host facts are appended context records. Provider cache usage and subscription continuation are separate observations; see
 [subscription transport](docs/guides/providers.md#subscription-transport), with decisions in
 the engineering decision “conversation fork cache prefix”.
 
@@ -3151,6 +3188,9 @@ explicit `--offline` invocation.
 
 `--read-only-dir DIR` grants reads of one session upload directory at launch.
 It is available to interactive runs, `run`, `resume`, and served protocols.
+On Windows, launch directory grants accept the exact ordinary drive or UNC
+spelling of the canonical directory as well as its verbatim spelling; the
+stored root remains canonical. Casing and short-name aliases are not accepted.
 DIR must be an existing canonical absolute directory: relative paths, `..`,
 symlink aliases and home/administrator ancestors are refused. Nested directories
 beneath a writable workspace or root follow the platform rules below. This launch grant does not make
@@ -3160,6 +3200,18 @@ nor executable uploads. It does not change the selected sandbox level. On Linux,
 require Landlock, since read-only bind mounts alone permit execution.
 The session perimeter lists the read root, and startup reports the read-only
 launch directory. ACP also reports `_meta["it.straus.ego/readOnlyDirectory"]` on creation.
+
+`ego acp --allow-dir PATH[:ro|rw]` adds a launch-only directory grant to every
+session served by that process, including new, load, resume and fork. It uses
+`ego run` admission: PATH must be an existing canonical absolute directory,
+without `..`, symlink aliases or home/administrator ancestors. Repeat the flag
+for multiple directories; omitted access or `:ro` grants reads, `:rw` grants
+reads and writes. Built-in tools and sandboxed exec share the same perimeter;
+siblings remain outside it. Existing read-only roots and host ceilings still
+bind. The grant is not saved as session authority: restarting the process
+requires the flag again. No ACP request field can add writable authority.
+A saved session whose last run did not have this grant asks the host to approve
+the wider authority on its next prompt; the prompt fails if the host declines.
 
 ACP `additionalDirectories` accepts at most one directory with the same read-only
 contract on `session/new`, `session/load`, `session/resume`, and `session/fork`.
@@ -3363,7 +3415,7 @@ provider, independently of capability rows:
 ```toml
 [default_model]
 openai = "openai/gpt-6.1-sol"
-anthropic = "anthropic/claude-opus-5-5"
+anthropic = "anthropic/claude-opus-5-6"
 ```
 
 The builtin choices above are ego policy. A stronger layer replaces only the
@@ -3439,6 +3491,7 @@ max_context_tokens = 1050000       # omit if the vendor does not state it
 max_output_tokens = 128000
 # max_tools = 128                  # most tools accepted in one request
 supports_parallel_tool_calls = true
+supports_thinking_block_binding = false # optional; absent does not enable the beta
 reasoning_carryover = "unsupported"   # | "same_provider_only" | "portable"
 # reasoning_state_dialect = "anthropic-messages"   # with same_provider_only
 reasoning_efforts = { only = ["off", "low", "medium", "high", "xhigh", "max"] }
@@ -3506,8 +3559,9 @@ single-line `- ` entry by its exact text, refuses a change that passes the limit
 and is refused in plan mode. Every other mode applies the call without a prompt;
 the call is visible in the transcript.
 
-The file is read at session start and at `/refresh` and appended to the system
-prompt after the instruction files. A file over the limit is not sent and a note
+The file is read at session start, at `/refresh` and after compaction. It follows
+the instruction files in the initial system prompt; a refresh appends changed
+instruction and memory text to the conversation without replacing that prefix. A file over the limit is not sent and a note
 says so. `--bare`, `--system` and a replacing session prompt send no memory.
 `session.started` lists the file with source `memory`, its path, digest and size,
 never its text. `/context` shows the system prompt sources, the memory state and
@@ -3842,9 +3896,10 @@ The `ci` profile keeps explicit recovery: its sanitized bundle covers one
 session. A session with session roots compacts like any other: the successor
 journals the same session roots in its seed, so it needs no new approval.
 
-ACP keeps explicit recovery because it has no standard session-transition
-contract: the client would keep prompting the source. Ephemeral sources cannot
-compact.
+ACP v2 compacts in place at the pressure threshold and continues under the
+same client session id. Manual `_it.straus.ego/compact` uses that live writer
+when the session is registered, and ordinary candidate admission otherwise.
+ACP v1 keeps explicit recovery. Ephemeral sources cannot compact.
 Human terminal sessions use the same automatic policy as managed terminals, so
 recovery does not depend on detecting a terminal's operator.
 
@@ -4502,3 +4557,10 @@ workflows still require an idle owner; receiving a command is not evidence that 
 mutation has completed. Backgrounding foreground exec, interrupt, draft stash/recall,
 image admission and accepted prompt submission use their separate native owner paths.
 Shell escapes require an idle terminal.
+
+### Opt-in source-folder write ceiling
+
+`--write-scope DIR` pins a default-off source-folder write ceiling for native tools
+and sandboxed commands, inherited by resume, fork and child runs. See
+[the scope contract and ACP negotiation](docs/write-scope.md) for admission, Git,
+runtime and external-MCP boundaries.

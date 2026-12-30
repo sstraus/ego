@@ -193,6 +193,7 @@ impl AcpPermissionAdapter {
         session: &v2::SessionId,
         item: ItemId,
         title: String,
+        ops: &[Op],
         rememberable: bool,
         explicit_answer: bool,
     ) -> v2::RequestPermissionRequest {
@@ -208,8 +209,12 @@ impl AcpPermissionAdapter {
                 v2::PermissionOption::new(v2::PermissionOptionId::new(id), name, kind)
             })
             .collect();
-        let call =
+        let mut call =
             v2::ToolCallUpdate::new(v2::ToolCallId::new(item.to_string())).title(title.clone());
+        // An absent key, not `null`: on a v2 patch `null` clears the metadata.
+        if let Some(meta) = mcp_tool_meta(ops) {
+            call = call.meta(meta);
+        }
         v2::RequestPermissionRequest::new(session.clone(), title, options).subject(
             v2::RequestPermissionSubject::from(v2::ToolCallPermissionSubject::new(call)),
         )
@@ -295,6 +300,7 @@ impl AcpPermissionAdapter {
                 &v2::SessionId::new(self.session.0.clone()),
                 item,
                 title,
+                request.ops(),
                 rememberable,
                 explicit,
             );
@@ -380,6 +386,23 @@ impl AcpPermissionAdapter {
             }
         }
     }
+}
+
+/// The MCP server and tool a permission is for, as `_meta["it.straus.ego/mcpTool"]`.
+///
+/// The first foreign operation is the tool the call names, the one its
+/// `rawInput` belongs to. A collapsed dispatch adds its inner tool after it.
+fn mcp_tool_meta(ops: &[Op]) -> Option<ego_acp::ns::Meta> {
+    let tool = ops.iter().find_map(|op| match op {
+        Op::Opaque { tool, .. } => Some(tool),
+        _ => None,
+    })?;
+    let identity = serde_json::json!({"server": tool.server(), "tool": tool.name()});
+    Some(
+        [(ego_acp::ns::key("mcpTool"), identity)]
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// Permission requests a host has not answered yet, by wire session id.

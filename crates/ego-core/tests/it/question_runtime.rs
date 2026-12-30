@@ -352,6 +352,7 @@ impl GenerationModelSource for FixedSource {
                 max_output_tokens: Some(1_000),
                 max_tools: Some(16),
                 supports_parallel_tool_calls: false,
+                supports_thinking_block_binding: false,
                 reasoning_carryover: ReasoningCarryover::Unsupported,
                 reasoning_efforts: ReasoningEffortSupport::Any,
                 reasoning_state_dialect: None,

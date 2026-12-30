@@ -1609,6 +1609,16 @@ impl AdmittedToolSource for RegistryToolSource {
             })
             .collect()
     }
+
+    fn has_unconnected_server(&self) -> bool {
+        self.state.read().is_ok_and(|state| {
+            state
+                .status
+                .servers()
+                .iter()
+                .any(|server| server.generation().is_none() && server.diagnostic().is_some())
+        })
+    }
 }
 
 #[derive(Clone)]

@@ -226,6 +226,7 @@ fn profile_ceiling_creation_authority_survives_missing_manifest() {
     let profiles = ego_core::store::session_store::SessionProfiles {
         profile: Some("repo".to_owned()),
         ceiling_profile: Some("machine".to_owned()),
+        write_scope: None,
         prompt_options: Some(ego_core::config::SessionPromptOptions {
             bare: Some(true),
             ..Default::default()
@@ -544,20 +545,29 @@ fn lifecycle_title_postpublication_uncertainty_is_visible_once_after_restart() {
 fn lifecycle_delete_prepublication_failure_preserves_authority_after_restart() {
     let dir = tempdir().unwrap();
     let control = Arc::new(CutControl::default());
-    let store = cut_store(dir.path(), Arc::clone(&control));
+    let store = Arc::new(cut_store(dir.path(), Arc::clone(&control)));
     let id = SessionId::new();
     store
         .publish_empty_session(id, Path::new("/workspace"), Timestamp::from_millis(1))
         .unwrap();
+    let mut opened = store.open_writer(&id, lease()).unwrap();
+    let owner = opened
+        .writer
+        .retain(Arc::clone(&store), 1024 * 1024)
+        .unwrap();
+    drop(opened);
+    let lifecycle =
+        SessionLifecycle::new(Arc::clone(&store), Arc::new(InactiveRuns), Arc::new(CLOCK));
     control.set(PublicationCut::BeforeRename);
 
-    let result = append_lifecycle(
-        &store,
-        id,
-        Seq::ZERO,
-        lifecycle_event(1, EventKind::SessionDeleted),
-    );
-    assert!(matches!(result, Err(LifecycleAppendError::Store(_))));
+    let result = futures::executor::block_on(lifecycle.delete(id));
+    assert!(matches!(
+        result,
+        Err(ego_core::session_lifecycle::LifecycleError::Store(_))
+    ));
+    // A refused publication must not strand the retained registration's turn guard.
+    let usable = store.open_retained(&owner, &id).unwrap();
+    drop(usable);
     assert_eq!(store.list().unwrap().len(), 1);
     assert_eq!(control.publication_calls(), 2);
 
@@ -2055,4 +2065,214 @@ fn catalogue_upgrade_removes_legacy_transcript_bytes_without_losing_sessions() {
         [id]
     );
     assert!(!contains_old_text(&std::fs::read(&path).unwrap()));
+}
+
+// Catches: a native lease retained by another runtime is mistaken for local
+// registration authority, even when both stores name the same directory.
+#[test]
+fn lifecycle_refuses_a_foreign_retained_owner() {
+    let dir = tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let owner_store = Arc::new(store(dir.path(), Arc::clone(&calls)));
+    let id = SessionId::new();
+    owner_store
+        .publish_empty_session(id, Path::new("/workspace"), Timestamp::from_millis(1_000))
+        .unwrap();
+    let mut opened = owner_store.open_writer(&id, lease()).unwrap();
+    let _owner = opened
+        .writer
+        .retain(Arc::clone(&owner_store), 1024 * 1024)
+        .unwrap();
+    drop(opened);
+    let foreign = Arc::new(store(dir.path(), calls));
+    let lifecycle = SessionLifecycle::new(foreign, Arc::new(InactiveRuns), Arc::new(CLOCK));
+    let outcome = futures::executor::block_on(
+        lifecycle.pause(id, RequestId::from_uuid(uuid::Uuid::now_v7())),
+    );
+    assert_eq!(outcome.unwrap_err().to_string(), "session has a live lease");
+    for force in [false, true] {
+        let deleted = futures::executor::block_on(lifecycle.delete_with_force(id, force));
+        assert_eq!(deleted.unwrap_err().to_string(), "session has a live lease");
+    }
+    assert_eq!(session_entries(&owner_store, &id).len(), 0);
+}
+
+// Catches: lifecycle metadata and a new turn write concurrently through the
+// same retained owner. Each order holds the real exclusive turn capability.
+#[test]
+fn retained_lifecycle_append_excludes_a_competing_turn_in_both_orders() {
+    let dir = tempdir().unwrap();
+    let owner_store = Arc::new(store(dir.path(), Arc::new(Mutex::new(Vec::new()))));
+    let id = SessionId::new();
+    owner_store
+        .publish_empty_session(id, Path::new("/workspace"), Timestamp::from_millis(1_000))
+        .unwrap();
+    let mut opened = owner_store.open_writer(&id, lease()).unwrap();
+    let owner = opened
+        .writer
+        .retain(Arc::clone(&owner_store), 1024 * 1024)
+        .unwrap();
+    drop(opened);
+    let lifecycle = SessionLifecycle::new(
+        Arc::clone(&owner_store),
+        Arc::new(InactiveRuns),
+        Arc::new(CLOCK),
+    );
+
+    let turn = owner_store.open_retained(&owner, &id).unwrap();
+    let blocked = futures::executor::block_on(
+        lifecycle.pause(id, RequestId::from_uuid(uuid::Uuid::now_v7())),
+    );
+    assert_eq!(blocked.unwrap_err().to_string(), "session has a live lease");
+    for force in [false, true] {
+        let deleted = futures::executor::block_on(lifecycle.delete_with_force(id, force));
+        assert_eq!(deleted.unwrap_err().to_string(), "session has a live lease");
+    }
+    assert_eq!(session_entries(&owner_store, &id).len(), 0);
+    drop(turn);
+
+    let metadata = owner_store.borrow_retained_lease(id).unwrap().unwrap();
+    assert!(matches!(
+        owner_store.open_retained(&owner, &id),
+        Err(ego_tools::store::OpenError::Lease(
+            ego_tools::store::LeaseError::LeaseHeld { .. }
+        ))
+    ));
+    drop(metadata);
+    assert_eq!(
+        futures::executor::block_on(
+            lifecycle.pause(id, RequestId::from_uuid(uuid::Uuid::now_v7()))
+        )
+        .unwrap(),
+        HoldState::Paused
+    );
+    assert_eq!(
+        futures::executor::block_on(
+            lifecycle.release(id, RequestId::from_uuid(uuid::Uuid::now_v7()))
+        )
+        .unwrap(),
+        HoldState::Running
+    );
+    futures::executor::block_on(lifecycle.delete(id)).unwrap();
+    let kinds: Vec<_> = session_entries(&owner_store, &id)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Event(event) => Some(match event.kind {
+                EventKind::SessionPauseRequested { .. } => "requested",
+                EventKind::SessionPaused { .. } => "paused",
+                EventKind::SessionResumed { .. } => "resumed",
+                EventKind::SessionDeleted => "deleted",
+                kind => panic!("unexpected lifecycle event: {kind:?}"),
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["requested", "paused", "resumed", "deleted"]);
+}
+
+// Catches cloning an unvalidated length/tail instead of publishing the validated image.
+#[test]
+fn lifecycle_clone_mismatch_falls_back_to_validated_bytes() {
+    for actual in [b"header\nwrong-tail\n".as_slice(), b"short\n".as_slice()] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::fs::write(&path, actual).unwrap();
+        let publication = OsIo
+            .replace_atomic_append_publication(&path, b"header\nknown-tail\n", b"next\n")
+            .unwrap();
+        assert_eq!(
+            publication,
+            ego_tools::store::AtomicReplacePublication::PublishedDurably
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"header\nknown-tail\nnext\n");
+        assert!(!ego_tools::store::tmp_path_for(&path).exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_written_bytes() -> u64 {
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-c", "import ctypes,struct,sys; b=ctypes.create_string_buffer(4096); p=ctypes.CDLL('/usr/lib/libproc.dylib'); r=p.proc_pid_rusage(int(sys.argv[1]),2,ctypes.byref(b)); assert r==0; print(struct.unpack_from('Q',b.raw,152)[0])"])
+        .arg(std::process::id().to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+// Catches a small lifecycle append submitting the entire large transcript again.
+// This native byte bound is specific to the APFS test volume; other filesystems
+// retain a correct full-copy fallback, covered by the byte-exact assertions.
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_small_append_has_bounded_native_writes() {
+    const CHILD: &str = "EGO_LIFECYCLE_BYTES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::reexec::run_child(crate::reexec::child_test!(), |command| {
+            command.env(CHILD, "1");
+        });
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let store = JsonlStore::new(dir.path(), "/workspace", Box::new(OsIo));
+    let id = SessionId::new();
+    store
+        .publish_empty_session(id, Path::new("/workspace"), Timestamp::from_millis(1))
+        .unwrap();
+    let opened = store.open_writer(&id, lease()).unwrap();
+    opened
+        .writer
+        .append(
+            &id,
+            &lifecycle_event(
+                1,
+                EventKind::UserPrompt {
+                    text: "a".repeat(8 * 1024 * 1024),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                    queued_prompt: None,
+                },
+            ),
+        )
+        .unwrap();
+    let path = dir.path().join(id.to_string()).join("events.jsonl");
+    OsIo.fsync(&path).unwrap();
+    drop(opened);
+    let opened = store.open_writer(&id, lease()).unwrap();
+    let prefix = std::fs::read(&path).unwrap();
+    let before = native_written_bytes();
+    let publication = opened
+        .writer
+        .compare_and_append_lifecycle(
+            serde_json::from_value(serde_json::json!(1)).unwrap(),
+            lifecycle_event(
+                2,
+                EventKind::SessionTitleChanged {
+                    title: Some("x".into()),
+                },
+            ),
+        )
+        .unwrap();
+    let written = native_written_bytes() - before;
+    assert_eq!(
+        publication,
+        ego_core::session_lifecycle::LifecyclePublication::Published
+    );
+    assert!(
+        written < 1024 * 1024,
+        "small append wrote {written} bytes for an 8 MiB prefix"
+    );
+    let image = std::fs::read(&path).unwrap();
+    assert_eq!(&image[..prefix.len()], prefix.as_slice());
+    let events = session_entries(&store, &id);
+    assert!(matches!(&events.last().unwrap(), SessionEntry::Event(event)
+        if matches!(&event.kind, EventKind::SessionTitleChanged { title: Some(title) } if title == "x")));
 }

@@ -38,11 +38,10 @@ impl JudgeTaskContext {
                 .or(latest)
                 .map_or(String::new(), |item| item.text.clone())
         };
-        let agent_reason = items
-            .iter()
-            .rev()
-            .find(|item| item.turn == turn && item.kind == ItemKind::Assistant)
-            .map_or(String::new(), |item| item.text.clone());
+        let agent_reason = crate::state::last_assistant_response(
+            state,
+            state.items.values().filter(|item| item.turn == turn),
+        );
         let recent_calls = items
             .iter()
             .rev()

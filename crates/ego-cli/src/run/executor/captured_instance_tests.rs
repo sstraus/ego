@@ -29,6 +29,7 @@ fn instance() -> ProviderInstance {
                             max_output_tokens: Some(2048),
                             max_tools: Some(8),
                             supports_parallel_tool_calls: false,
+                            supports_thinking_block_binding: false,
                             reasoning_carryover: ReasoningCarryover::Unsupported,
                             reasoning_efforts: ReasoningEffortSupport::Only(
                                 [ThinkingLevel::Low, ThinkingLevel::High].into(),

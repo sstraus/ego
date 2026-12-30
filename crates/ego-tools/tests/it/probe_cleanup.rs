@@ -199,7 +199,10 @@ fn hold_public_probe_fixture() {
                 Poll::Pending
             })
             .await;
-            std::fs::write(ready, fixture.to_str().expect("fixture UTF-8")).expect("publish ready");
+            let pending_ready = ready.with_extension("tmp");
+            std::fs::write(&pending_ready, fixture.to_str().expect("fixture UTF-8"))
+                .expect("prepare ready");
+            std::fs::rename(pending_ready, ready).expect("publish ready");
             std::future::pending::<()>().await;
             drop(measurement);
         });

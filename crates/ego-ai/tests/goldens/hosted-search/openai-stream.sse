@@ -1,0 +1,60 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_02320bad7424b3db016b3141b351f487d286edd56edad0536f","object":"response","created_at":1798390195,"status":"in_progress","access_programs":{"cyber":"standard"},"background":false,"completed_at":null,"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":2000,"max_tool_calls":1,"model":"gpt-6.2-sol","moderation":null,"output":[],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"auto","store":false,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"type":"web_search","return_token_budget":"default","search_content_types":["text"],"search_context_size":"medium","user_location":{"type":"approximate","city":null,"country":"US","region":null,"timezone":null}}],"top_logprobs":0,"top_p":1.0,"truncation":"disabled","usage":null,"user":null,"metadata":{}},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_02320bad7424b3db016b3141b351f487d286edd56edad0536f","object":"response","created_at":1798390195,"status":"in_progress","access_programs":{"cyber":"standard"},"background":false,"completed_at":null,"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":2000,"max_tool_calls":1,"model":"gpt-6.2-sol","moderation":null,"output":[],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"auto","store":false,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"type":"web_search","return_token_budget":"default","search_content_types":["text"],"search_context_size":"medium","user_location":{"type":"approximate","city":null,"country":"US","region":null,"timezone":null}}],"top_logprobs":0,"top_p":1.0,"truncation":"disabled","usage":null,"user":null,"metadata":{}},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","type":"web_search_call","status":"in_progress"},"output_index":0,"sequence_number":2}
+
+event: response.web_search_call.in_progress
+data: {"type":"response.web_search_call.in_progress","item_id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","output_index":0,"sequence_number":3}
+
+event: response.web_search_call.searching
+data: {"type":"response.web_search_call.searching","item_id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","output_index":0,"sequence_number":4}
+
+event: response.web_search_call.completed
+data: {"type":"response.web_search_call.completed","item_id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","output_index":0,"sequence_number":5}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","type":"web_search_call","status":"completed","action":{"type":"search","queries":["site:blog.rust-lang.org 2026 December Rust 1.100 1.101 release stable December 2026","latest stable Rust release rust-lang December 27 2026"],"query":"site:blog.rust-lang.org 2026 December Rust 1.100 1.101 release stable December 2026"}},"output_index":0,"sequence_number":6}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","type":"message","status":"in_progress","content":[],"phase":"final_answer","role":"assistant"},"output_index":1,"sequence_number":7}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","content_index":0,"item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","output_index":1,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":""},"sequence_number":8}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"The latest stable release is **Rust","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"Uan3uFpO1YKuh","output_index":1,"sequence_number":9}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" 1.101.0","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"Qf4soItg","output_index":1,"sequence_number":10}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"**, released December 24,","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"T0JlgsR","output_index":1,"sequence_number":11}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" 2026.","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"WtH8i6jTxD","output_index":1,"sequence_number":12}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" ","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"XWfCL0Vq45GPYqA","output_index":1,"sequence_number":13}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"([blog.rust-lang.org](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai))","item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"obfuscation":"QZ8","output_index":1,"sequence_number":14}
+
+event: response.output_text.annotation.added
+data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","end_index":168,"start_index":75,"title":"Announcing Rust 1.101.0 | Rust Blog","url":"https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai"},"annotation_index":0,"content_index":0,"item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","output_index":1,"sequence_number":15}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","content_index":0,"item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","logprobs":[],"output_index":1,"sequence_number":16,"text":"The latest stable release is **Rust 1.101.0**, released December 24, 2026. ([blog.rust-lang.org](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai))"}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","content_index":0,"item_id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","output_index":1,"part":{"type":"output_text","annotations":[{"type":"url_citation","end_index":168,"start_index":75,"title":"Announcing Rust 1.101.0 | Rust Blog","url":"https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai"}],"logprobs":[],"text":"The latest stable release is **Rust 1.101.0**, released December 24, 2026. ([blog.rust-lang.org](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai))"},"sequence_number":17}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","type":"message","status":"completed","content":[{"type":"output_text","annotations":[{"type":"url_citation","end_index":168,"start_index":75,"title":"Announcing Rust 1.101.0 | Rust Blog","url":"https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai"}],"logprobs":[],"text":"The latest stable release is **Rust 1.101.0**, released December 24, 2026. ([blog.rust-lang.org](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai))"}],"phase":"final_answer","role":"assistant"},"output_index":1,"sequence_number":18}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_02320bad7424b3db016b3141b351f487d286edd56edad0536f","object":"response","created_at":1798390195,"status":"completed","access_programs":{"cyber":"standard"},"background":false,"completed_at":1798390199,"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":2000,"max_tool_calls":1,"model":"gpt-6.2-sol","moderation":null,"output":[{"id":"ws_02320bad7424b3db016b3141b4abec87d290308520b878b02d","type":"web_search_call","status":"completed","action":{"type":"search","queries":["site:blog.rust-lang.org 2026 December Rust 1.100 1.101 release stable December 2026","latest stable Rust release rust-lang December 27 2026"],"query":"site:blog.rust-lang.org 2026 December Rust 1.100 1.101 release stable December 2026"}},{"id":"msg_02320bad7424b3db016b3141b6c29487d2b343837fb84b6fb3","type":"message","status":"completed","content":[{"type":"output_text","annotations":[{"type":"url_citation","end_index":168,"start_index":75,"title":"Announcing Rust 1.101.0 | Rust Blog","url":"https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai"}],"logprobs":[],"text":"The latest stable release is **Rust 1.101.0**, released December 24, 2026. ([blog.rust-lang.org](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/?utm_source=openai))"}],"phase":"final_answer","role":"assistant"}],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"default","store":false,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":1}},"tools":[{"type":"web_search","return_token_budget":"default","search_content_types":["text"],"search_context_size":"medium","user_location":{"type":"approximate","city":null,"country":"US","region":null,"timezone":null}}],"top_logprobs":0,"top_p":1.0,"truncation":"disabled","usage":{"input_tokens":8568,"input_tokens_details":{"cache_write_tokens":4463,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":4463},"cached_tokens":0},"output_tokens":106,"output_tokens_details":{"reasoning_tokens":64},"total_tokens":8674},"user":null,"metadata":{}},"sequence_number":19}
+

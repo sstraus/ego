@@ -48,3 +48,24 @@ pub(crate) fn terminal_exited_v2(item: ItemId) -> v2::SessionUpdate {
         v2::TerminalUpdate::new(item_id_string(item)).exit_status(v2::TerminalExitStatus::new()),
     )
 }
+
+/// A detached terminal ends when its owned process settles, not when exec returns.
+pub(crate) fn terminal_settled_v2(
+    item: ItemId,
+    snapshot: &ego_core::permit::DetachedExecSnapshot,
+) -> v2::SessionUpdate {
+    use ego_core::permit::DetachedExecOutcome;
+    let mut status = v2::TerminalExitStatus::new();
+    match &snapshot.outcome {
+        Some(DetachedExecOutcome::Exited { code, .. }) => {
+            status.exit_code = Some(i64::from(*code));
+        }
+        Some(DetachedExecOutcome::Signalled { signal, .. }) => {
+            status.signal = signal.map(|signal| signal.to_string());
+        }
+        _ => {}
+    }
+    v2::SessionUpdate::TerminalUpdate(
+        v2::TerminalUpdate::new(item_id_string(item)).exit_status(status),
+    )
+}

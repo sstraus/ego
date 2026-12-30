@@ -335,3 +335,73 @@ fn creation_prompt_selections_survive_restart_before_first_prompt() {
         prefixes[3]
     );
 }
+
+/// Catches the launch text pinned at process start surviving a compaction,
+/// which must open a new prompt epoch with the current instructions.
+#[test]
+fn compaction_in_the_same_process_adopts_current_system_text() {
+    let places = Places::new();
+    places.file("role.txt", "role before compaction");
+    let checkpoint = "# Objective\nContinue.\n# Binding constraints and preferences\nNone.\n# Completed work and evidence\nGreeted.\n# Work in progress\nNone.\n# Decisions and rationale\nNone.\n# Blockers and uncertainty\nNone.\n# Ordered next steps\nAnswer.\n# Critical references\nNone.";
+    let stub = Stub::start(Plan {
+        context_length: Some(32_768),
+        completions: vec![
+            Reply::Sse(text("Hello")),
+            Reply::Sse(text(checkpoint)),
+            Reply::Sse(text("Hello again")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub, ["--append-system", "@role.txt"]);
+    let id = session(&mut host, &places, json!({}));
+    prompt(&mut host, &id);
+    places.file("role.txt", "role after compaction");
+    let compacted = host.request(
+        "_it.straus.ego/compact",
+        json!({"v": 1, "sessionId": id, "requestId": "0193a7d0-0000-7000-8000-000000001565"}),
+    );
+    assert_eq!(compacted["result"]["targetSessionId"], id, "{compacted}");
+    prompt(&mut host, &id);
+    host.finish();
+    let requests = stub.generations();
+    assert_eq!(requests.len(), 3, "prompt, checkpoint, prompt");
+    let after = serde_json::to_string(&systems(&requests[2])).unwrap();
+    assert!(after.contains("role after compaction"), "{after}");
+    assert!(!after.contains("role before compaction"), "{after}");
+}
+
+/// Catches a fork in the same process replacing its inherited prompt epoch
+/// after an instruction file edit, which drops the source cache and reasoning.
+#[test]
+fn fork_in_the_same_process_keeps_the_inherited_system_text() {
+    let places = Places::new();
+    places.file("role.txt", "source role");
+    let stub = Stub::start(Plan {
+        completions: (0..2).map(|_| Reply::Sse(text("Hello"))).collect(),
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub, ["--append-system", "@role.txt"]);
+    let source = session(&mut host, &places, json!({}));
+    prompt(&mut host, &source);
+    places.file("role.txt", "edited role");
+    let forked = host.request(
+        "session/fork",
+        json!({"sessionId": source, "cwd": places.workspace_path(), "mcpServers": []}),
+    );
+    let child = forked["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("fork refused: {forked}"))
+        .to_owned();
+    prompt(&mut host, &child);
+    host.finish();
+    let requests = stub.generations();
+    assert_eq!(requests.len(), 2);
+    let inherited = systems(&requests[1]);
+    assert!(
+        serde_json::to_string(&inherited)
+            .unwrap()
+            .contains("source role"),
+        "{inherited:?}"
+    );
+    assert_eq!(systems(&requests[0]), inherited, "fork prefix changed");
+}

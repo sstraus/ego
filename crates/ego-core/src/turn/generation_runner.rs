@@ -262,6 +262,18 @@ impl GenerationObservation {
                     }
                     FilterStateScope::Isolated(state) => state.exchange(exchange),
                 },
+                AiEvent::ReasoningDropped { count, reason } => {
+                    if let Ok(session) = journal.session_id() {
+                        tracing::warn!(%session, count, %reason, "provider removed reasoning blocks");
+                    }
+                    if let Err(error) = journal.publish(&PublicEvent::ReasoningDropped {
+                        turn,
+                        count,
+                        reason,
+                    }) {
+                        return Controlled::Failed(error.into());
+                    }
+                }
                 AiEvent::FilterNotice { text } => {
                     if let Err(error) = journal.publish(&PublicEvent::FilterNotice { turn, text }) {
                         return Controlled::Failed(error.into());

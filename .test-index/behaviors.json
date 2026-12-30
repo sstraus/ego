@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "behaviors": [
+    {
+      "id": "refused-read-turn",
+      "contract": "An outside-workspace read returns a failed, path-naming result without file contents, completes the turn, and records one denied boundary decision without a question.",
+      "importance": "CRITICAL",
+      "source_paths": [
+        "crates/ego-core/src/turn/tool_execution.rs",
+        "crates/ego-core/src/permit/grant.rs"
+      ],
+      "regression_evidence": "265-d371: outside read incorrectly ended the turn with PermissionRequired; original named regression retained.",
+      "reviewed_at_snapshot": "f9f307277a17036f0c1479c16960ed189de9df58"
+    },
+    {
+      "id": "guarded-edit-file-and-summary",
+      "contract": "An admitted exact edit preserves surrounding file bytes and returns measured line metadata.",
+      "importance": "CRITICAL",
+      "source_paths": [
+        "crates/ego-tools/src/tools/edit.rs"
+      ],
+      "regression_evidence": "Retained guarded_edit_result_carries_the_lines_it_changed names dropped receipt line metadata as its bug condition.",
+      "reviewed_at_snapshot": "cbbfa5f9b1303a920ad951b9915138d6057f01ac"
+    }
+  ]
+}

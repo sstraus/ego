@@ -15,7 +15,7 @@ the proposed changes. Existing instruction content is preserved. An independent
 
 Initialization still needs write authority. It does not grant trust or widen
 confinement. After an accepted change, use `/refresh` when idle to request ordinary
-instruction admission in a new prompt epoch. Do not assume an already-sent
+instruction admission and append changed instructions to the conversation. Do not assume an already-sent
 provider request sees edited files.
 
 ## Workspace memory
@@ -27,8 +27,13 @@ configuration and the command line can set it.
 When on, each workspace has one Markdown file under `$EGO_HOME/memory/`, limited
 to 16 KiB, outside every workspace write scope. Only you and the model's `memory`
 tool change it: the tool adds, replaces or removes one single-line `- ` entry and
-is refused in plan mode. The file is read at session start and at `/refresh` and
-appended to the system prompt after the instruction files. `/context` shows the
+is refused in plan mode. Instruction files and memory are read at session start,
+at `/refresh`, and after compaction. A resumed session in a new ACP process also
+appends changed text on its first generation; unchanged text keeps its stored
+prefix and appends nothing. At session start and after compaction, memory follows
+the instruction files in the system prompt. `/refresh` appends the re-read
+instruction and memory text without rewriting that prefix; compaction uses the
+latest text. `/context` shows the
 memory state. The full contract is [CLI.md §7.3](../../CLI.md).
 
 ## External memory tools

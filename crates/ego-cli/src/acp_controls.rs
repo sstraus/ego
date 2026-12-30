@@ -72,6 +72,7 @@ struct SessionSeat {
     account_numbers: ego_core::config::AccountNumbers,
     catalogue: Option<ModelCatalogueSnapshot>,
     read_only_dir: Option<std::path::PathBuf>,
+    write_scope: Option<std::path::PathBuf>,
     chosen: Chosen,
     confinement: Option<ConfinementMeasurements>,
     profile: Option<ProfileSeat>,
@@ -97,7 +98,7 @@ pub struct AcpSessionControls {
     effort: Option<ThinkingLevel>,
     mode: Mode,
     max_mode: Option<Mode>,
-    judge: bool,
+    judge_enabled: bool,
     /// The weakest confinement this connection may run at, and the value a
     /// session starts on.
     ///
@@ -142,7 +143,11 @@ impl AcpSessionControls {
             effective.model.clone(),
             effective.thinking,
             effective.mode.unwrap_or(Mode::Default),
-            effective.judge.is_some(),
+            crate::model::permission_judge_model(
+                effective.judge.as_ref(),
+                effective.model.as_ref(),
+            )
+            .is_ok(),
             ceiling,
             catalogue,
         );
@@ -150,14 +155,15 @@ impl AcpSessionControls {
         controls
     }
 
-    /// The resolved values and whether a judge exists, without the rest of
-    /// the configuration. This is the whole of what the seat needs, and
+    /// The resolved values and whether the permission judge is enabled, including
+    /// the main-model fallback, without the rest of the configuration.
+    /// This is the whole of what the seat needs, and
     /// saying so is what lets it be tested without building a workspace.
     pub fn seeded(
         model: Option<ModelRef>,
         effort: Option<ThinkingLevel>,
         mode: Mode,
-        judge: bool,
+        judge_enabled: bool,
         sandbox_ceiling: Confinement,
         catalogue: Option<ModelCatalogueSnapshot>,
     ) -> Self {
@@ -167,7 +173,7 @@ impl AcpSessionControls {
             effort,
             mode,
             max_mode: None,
-            judge,
+            judge_enabled,
             sandbox_ceiling,
             catalogue,
             sessions: Mutex::new(HashMap::new()),
@@ -421,6 +427,23 @@ impl AcpSessionControls {
         Ok(())
     }
 
+    pub(crate) fn seed_write_scope(
+        &self,
+        session: SessionId,
+        path: std::path::PathBuf,
+    ) -> Result<(), ControlError> {
+        let mut sessions = self.lock_sessions()?;
+        let seat = sessions.entry(session).or_default();
+        if seat.write_scope.as_ref().is_some_and(|old| old != &path) {
+            return Err(ControlError::Refused {
+                control: "writeScope",
+                why: "the session write scope is immutable".into(),
+            });
+        }
+        seat.write_scope = Some(path);
+        Ok(())
+    }
+
     pub(crate) fn seed_read_only_dir(
         &self,
         session: SessionId,
@@ -483,6 +506,12 @@ impl AcpSessionControls {
             .and_then(|seat| seat.read_only_dir.as_ref())
         {
             selections = selections.with_read_only_dir(path.clone());
+        }
+        if let Some(path) = sessions
+            .get(&session)
+            .and_then(|seat| seat.write_scope.as_ref())
+        {
+            selections = selections.with_write_scope(path.clone());
         }
         if let Some(prompt) = sessions.get(&session).and_then(|seat| seat.prompt.as_ref()) {
             selections = selections.with_prompt_options(prompt.clone());
@@ -720,6 +749,7 @@ impl AcpSessionControls {
         current: Option<ThinkingLevel>,
         catalogue: Option<&ModelCatalogueSnapshot>,
     ) -> Vec<ThinkingLevel> {
+        let current = current.filter(|level| *level != ThinkingLevel::ProviderDefault);
         let Some(model) = model else {
             return Vec::new();
         };
@@ -735,7 +765,90 @@ impl AcpSessionControls {
         efforts
     }
 
-    fn compose(&self, seat: &SessionSeat) -> Result<SessionControlState, ControlError> {
+    fn selected_connection(&self, session: SessionId) -> Result<Option<String>, ControlError> {
+        self.store
+            .as_ref()
+            .map(|store| store.selected_connection(&session))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|error| ControlError::Internal(error.to_string()))
+    }
+
+    fn current_model<'a>(&'a self, seat: &'a SessionSeat) -> Option<&'a ModelRef> {
+        seat.chosen.model.as_ref().or_else(|| {
+            seat.profile
+                .as_ref()
+                .map_or(self.model.as_ref(), |profile| {
+                    profile.effective.model.as_ref()
+                })
+        })
+    }
+
+    /// One model-selection policy for both the offer and its admission.
+    fn model_change(
+        &self,
+        seat: &SessionSeat,
+        model: &ModelRef,
+        ran: Option<&str>,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        // Keeping the current model changes neither account nor effort. It must
+        // remain selectable even when discovery cannot establish its support.
+        if self.current_model(seat) == Some(model) {
+            return Ok(None);
+        }
+        let profile = seat.profile.as_ref().map(|profile| &profile.effective);
+        let default_effort = profile.map_or(self.effort, |effective| effective.thinking);
+        let catalogue = seat.catalogue.as_ref().or(if seat.connection.is_none() {
+            self.catalogue.as_ref()
+        } else {
+            None
+        });
+        // Re-validating here is not distrust of the adapter: the seat
+        // is the only thing that knows the catalogue, and a model
+        // change can leave the effort behind on a model that does not
+        // accept it.
+        let explicit_effort = seat.chosen.effort.or(default_effort);
+        if explicit_effort.is_some()
+            && self
+                .resolved_effort(model, explicit_effort, catalogue)
+                .is_none()
+        {
+            return Err(ControlError::Refused {
+                control: "model",
+                why: format!("`{model}` does not accept the explicit reasoning effort in force"),
+            });
+        }
+        let account = rebinding(
+            &seat.connections,
+            &seat.account_numbers,
+            seat.connection.as_deref(),
+            model,
+        )?;
+        // A protocol session admits its account once, with its run.
+        // After that, a pick on another provider could only fail at
+        // the next generation, so it is refused while it can be.
+        if account.is_some()
+            && let Some(ran) = ran
+        {
+            let account = seat.connections.get(ran).map_or_else(
+                || ran.to_owned(),
+                |account| format!("{} ({ran})", account.name),
+            );
+            return Err(ControlError::Refused {
+                control: "model",
+                why: format!(
+                    "this session already runs on account {account}, and `{model}` needs another provider's account; start a new session with that model"
+                ),
+            });
+        }
+        Ok(account)
+    }
+
+    fn compose(
+        &self,
+        session: SessionId,
+        seat: &SessionSeat,
+    ) -> Result<SessionControlState, ControlError> {
         let catalogue = seat.catalogue.as_ref().or(if seat.connection.is_none() {
             self.catalogue.as_ref()
         } else {
@@ -744,12 +857,11 @@ impl AcpSessionControls {
         let measured = seat.confinement.as_ref().ok_or_else(Self::uninitialized)?;
         let chosen = &seat.chosen;
         let profile = seat.profile.as_ref().map(|profile| &profile.effective);
-        let model = chosen.model.clone().or_else(|| {
-            profile.map_or_else(|| self.model.clone(), |effective| effective.model.clone())
-        });
+        let model = self.current_model(seat).cloned();
         let explicit_effort = chosen
             .effort
-            .or_else(|| profile.map_or(self.effort, |effective| effective.thinking));
+            .or_else(|| profile.map_or(self.effort, |effective| effective.thinking))
+            .filter(|level| *level != ThinkingLevel::ProviderDefault);
         let effort = model.as_ref().and_then(|model| {
             explicit_effort.or_else(|| self.resolved_effort(model, None, catalogue))
         });
@@ -758,8 +870,14 @@ impl AcpSessionControls {
                 effective.mode.unwrap_or(Mode::Default)
             })
         });
-        let available = self.models(model.as_ref(), catalogue);
+        let ran = self.selected_connection(session)?;
+        let available: Vec<ModelRef> = self
+            .models(model.as_ref(), catalogue)
+            .into_iter()
+            .filter(|model| self.model_change(seat, model, ran.as_deref()).is_ok())
+            .collect();
         Ok(SessionControlState {
+            auto_unavailable_reason: self.auto_unavailable_reason(seat),
             model_labels: model_labels(&available, catalogue),
             model: ControlSelect {
                 available,
@@ -768,12 +886,14 @@ impl AcpSessionControls {
             },
             effort: ControlSelect {
                 available: self.efforts(model.as_ref(), effort, catalogue),
-                current: effort,
-                chosen: chosen.effort,
+                current: effort.filter(|level| *level != ThinkingLevel::ProviderDefault),
+                chosen: chosen
+                    .effort
+                    .filter(|level| *level != ThinkingLevel::ProviderDefault),
             },
             mode: ControlSelect {
                 available: self
-                    .modes(profile.map_or(self.judge, |effective| effective.judge.is_some()))
+                    .modes(self.permission_judge_enabled(seat))
                     .into_iter()
                     .filter(|mode| {
                         self.session_max_mode(seat)
@@ -810,12 +930,31 @@ impl AcpSessionControls {
             .collect()
     }
 
-    /// Auto is offered only where it can work: it delegates to a judge model,
-    /// and without one the run refuses at startup rather than mid-turn.
-    fn modes(&self, judge: bool) -> Vec<Mode> {
+    fn permission_judge_enabled(&self, seat: &SessionSeat) -> bool {
+        seat.profile.as_ref().map_or(self.judge_enabled, |profile| {
+            crate::model::permission_judge_model(
+                profile.effective.judge.as_ref(),
+                profile.effective.model.as_ref(),
+            )
+            .is_ok()
+        })
+    }
+
+    fn auto_unavailable_reason(&self, seat: &SessionSeat) -> Option<String> {
+        if let Some(maximum) = self.session_max_mode(seat)
+            && !Mode::Auto.within(maximum)
+        {
+            return Some(format!("mode auto exceeds session max_mode {maximum}"));
+        }
+        (!self.permission_judge_enabled(seat))
+            .then(|| crate::model::PERMISSION_JUDGE_DISABLED.to_owned())
+    }
+
+    /// An unset judge uses the main model; only explicit disablement removes auto.
+    fn modes(&self, judge_enabled: bool) -> Vec<Mode> {
         Mode::SELECTABLE
             .into_iter()
-            .filter(|mode| judge || *mode != Mode::Auto)
+            .filter(|mode| judge_enabled || *mode != Mode::Auto)
             .collect()
     }
 }
@@ -872,7 +1011,7 @@ impl SessionControls for AcpSessionControls {
             None
         });
         let Some(model) = self
-            .compose(seat)
+            .compose(session, seat)
             .ok()
             .and_then(|state| state.model.current)
         else {
@@ -888,7 +1027,7 @@ impl SessionControls for AcpSessionControls {
     fn state(&self, session: SessionId) -> Result<SessionControlState, ControlError> {
         let sessions = self.lock_sessions()?;
         let seat = sessions.get(&session).ok_or_else(Self::uninitialized)?;
-        self.compose(seat)
+        self.compose(session, seat)
     }
 
     fn stage(
@@ -904,59 +1043,19 @@ impl SessionControls for AcpSessionControls {
         let profile = seat.profile.as_ref().map(|profile| &profile.effective);
         let default_model =
             profile.map_or(self.model.as_ref(), |effective| effective.model.as_ref());
-        let default_effort = profile.map_or(self.effort, |effective| effective.thinking);
         let catalogue = seat.catalogue.as_ref().or(if seat.connection.is_none() {
             self.catalogue.as_ref()
         } else {
             None
         });
-        let judge = profile.map_or(self.judge, |effective| effective.judge.is_some());
-        let chosen = &mut seat.chosen;
+        let judge_enabled = self.permission_judge_enabled(seat);
         match change {
             SessionControlChange::Model(model) => {
-                // Re-validating here is not distrust of the adapter: the seat
-                // is the only thing that knows the catalogue, and a model
-                // change can leave the effort behind on a model that does not
-                // accept it.
-                let explicit_effort = chosen.effort.or(default_effort);
-                if explicit_effort.is_some()
-                    && self
-                        .resolved_effort(&model, explicit_effort, catalogue)
-                        .is_none()
-                {
-                    return Err(ControlError::Refused {
-                        control: "model",
-                        why: format!(
-                            "`{model}` does not accept the explicit reasoning effort in force"
-                        ),
-                    });
+                if self.current_model(seat) == Some(&model) {
+                    return self.compose(session, seat);
                 }
-                let account = rebinding(
-                    &seat.connections,
-                    &seat.account_numbers,
-                    seat.connection.as_deref(),
-                    &model,
-                )?;
-                // A protocol session admits its account once, with its run.
-                // After that, a pick on another provider could only fail at
-                // the next generation, so it is refused while it can be.
-                if account.is_some()
-                    && let Some(store) = &self.store
-                    && let Some(ran) = store
-                        .selected_connection(&session)
-                        .map_err(|error| ControlError::Internal(error.to_string()))?
-                {
-                    let account = seat.connections.get(&ran).map_or_else(
-                        || ran.clone(),
-                        |account| format!("{} ({ran})", account.name),
-                    );
-                    return Err(ControlError::Refused {
-                        control: "model",
-                        why: format!(
-                            "this session already runs on account {account}, and `{model}` needs another provider's account; start a new session with that model"
-                        ),
-                    });
-                }
+                let ran = self.selected_connection(session)?;
+                let account = self.model_change(seat, &model, ran.as_deref())?;
                 if let Some(store) = &self.store {
                     store
                         .record_model_selection(&session, model.clone())
@@ -965,20 +1064,21 @@ impl SessionControls for AcpSessionControls {
                 if let Some(account) = account {
                     seat.connection = account;
                 }
-                chosen.model = Some(model);
+                seat.chosen.model = Some(model);
             }
             SessionControlChange::Effort(effort) => {
-                let model = chosen.model.as_ref().or(default_model);
-                if model
-                    .and_then(|model| self.resolved_effort(model, Some(effort), catalogue))
-                    .is_none()
+                let model = seat.chosen.model.as_ref().or(default_model);
+                if effort == ThinkingLevel::ProviderDefault
+                    || model
+                        .and_then(|model| self.resolved_effort(model, Some(effort), catalogue))
+                        .is_none()
                 {
                     return Err(ControlError::Unavailable {
                         control: "effort",
                         value: effort.as_str().to_owned(),
                     });
                 }
-                chosen.effort = Some(effort);
+                seat.chosen.effort = Some(effort);
             }
             SessionControlChange::Mode(mode) => {
                 if let Some(maximum) = max_mode
@@ -989,18 +1089,16 @@ impl SessionControls for AcpSessionControls {
                         why: format!("mode {mode} exceeds session max_mode {maximum}"),
                     });
                 }
-                if !self.modes(judge).contains(&mode) {
+                if !self.modes(judge_enabled).contains(&mode) {
                     return Err(ControlError::Refused {
                         control: "mode",
                         why: match mode {
-                            Mode::Auto => {
-                                "`auto` needs a configured `[permissions] judge`".to_owned()
-                            }
+                            Mode::Auto => crate::model::PERMISSION_JUDGE_DISABLED.to_owned(),
                             other => format!("`{other}` is not offered on this connection"),
                         },
                     });
                 }
-                chosen.mode = Some(mode);
+                seat.chosen.mode = Some(mode);
             }
             SessionControlChange::Sandbox(confinement) => {
                 // `Refused`, not `Unavailable`. A weaker confinement is a real
@@ -1023,10 +1121,10 @@ impl SessionControls for AcpSessionControls {
                         value: confinement.as_str().to_owned(),
                     });
                 }
-                chosen.sandbox = Some(confinement);
+                seat.chosen.sandbox = Some(confinement);
             }
         }
-        self.compose(seat)
+        self.compose(session, seat)
     }
 }
 

@@ -216,6 +216,8 @@ pub(super) fn build_turn_loop<'session: 'turn, 'turn>(
         loop_ = loop_
             .with_context_policy(policy.context_clear, policy.context_interval)
             .with_detached_exec_handover(true);
+    } else {
+        loop_ = loop_.without_context_changes();
     }
     if let Some(replayed) = active.replayed() {
         loop_ = loop_.with_replayed_context(replayed);

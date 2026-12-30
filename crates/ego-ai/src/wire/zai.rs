@@ -403,6 +403,10 @@ fn valid_choice(choice: &Value) -> bool {
 }
 
 impl StreamSink for ZaiStream {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        self.inner.visit_tool_arguments(visit);
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         let mut events = Vec::new();
         // Bound a single uncompleted frame without rejecting a large HTTP

@@ -104,7 +104,6 @@ fn unsupported_controls_and_state_refuse_before_dispatch() {
     let mut search = request();
     search.web_search = Some(HostedSearch {
         max_requests: std::num::NonZeroU32::new(1).unwrap(),
-        used_in_turn: 0,
         allow_live_access: false,
     });
     cases.push(("hosted search".into(), search));
@@ -246,6 +245,7 @@ fn binding(contract: ProviderModelContract) -> ProviderInstanceModel {
             max_output_tokens: Some(1024),
             max_tools: Some(8),
             supports_parallel_tool_calls: false,
+            supports_thinking_block_binding: false,
             reasoning_carryover: ReasoningCarryover::Unsupported,
             reasoning_efforts: ReasoningEffortSupport::Only([ThinkingLevel::Off].into()),
             default_reasoning_effort: Some(ThinkingLevel::Off),

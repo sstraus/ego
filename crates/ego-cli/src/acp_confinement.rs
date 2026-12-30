@@ -5,6 +5,7 @@
 //! and the durable observation events that make the probe evidence reachable.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use ego_acp_durable::serve::{SessionConfinementAdmission, SessionConfinementFuture};
@@ -101,9 +102,13 @@ impl CliSessionConfinementAdmission {
         let ceiling = self.controls.confinement_ceiling(session)?;
         let mut policies = Vec::new();
         for level in offered(ceiling).filter(|level| level.within(self.ceiling)) {
+            if selected.write_scope().is_some() && level == Confinement::Off {
+                continue;
+            }
             let policy = {
                 let mut shape = self.shape.clone();
                 shape.read_only_dir = selected.read_only_dir().map(std::path::Path::to_path_buf);
+                shape.write_scope = selected.write_scope().map(std::path::Path::to_path_buf);
                 if let Some(profile) = selected.profile() {
                     shape.profile = Some(profile.to_owned());
                     shape.profile_source = Some(ego_core::config::Source::Flags);
@@ -145,6 +150,41 @@ impl CliSessionConfinementAdmission {
 }
 
 impl SessionConfinementAdmission for CliSessionConfinementAdmission {
+    fn supports_write_scope(&self) -> bool {
+        true
+    }
+
+    fn configure_write_scope(
+        &self,
+        session: SessionId,
+        root: &RunRoot,
+        scope: Option<&Path>,
+    ) -> Result<Option<std::path::PathBuf>, ControlError> {
+        let refused = |why| ControlError::Refused {
+            control: "writeScope",
+            why,
+        };
+        let scope = ego_tools::exec::intersect_write_scopes(
+            root.as_path(),
+            self.shape.write_scope.as_deref(),
+            scope,
+        )
+        .map_err(refused)?;
+        let policy = ego_core::permit::RunConfinement::new(
+            self.ceiling,
+            false,
+            ego_core::permit::CanonPath::new(root.as_path()),
+        )
+        .map_err(|error| refused(error.to_string()))?;
+        let policy =
+            ego_tools::exec::scoped_confinement(policy, scope.as_deref()).map_err(refused)?;
+        if let Some(scope) = policy.write_scope() {
+            self.controls
+                .seed_write_scope(session, scope.root().as_path().to_path_buf())?;
+        }
+        Ok(scope)
+    }
+
     fn admit_read_directory(
         &self,
         root: &RunRoot,

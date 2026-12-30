@@ -137,6 +137,12 @@ mod turn {
             "/tests/common/queued_skills.rs"
         ));
     }
+    mod unconnected_mcp {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/unconnected_mcp.rs"
+        ));
+    }
     use super::*;
     use ego_core::permit::fake::{FakeFs, FakeWriteTool};
 
@@ -1110,188 +1116,13 @@ mod turn {
         })
     }
 
-    fn tool_results(request: &GenRequest) -> Vec<(String, String)> {
-        request
-            .messages
-            .messages()
-            .iter()
-            .flat_map(|message| &message.content)
-            .filter_map(|block| match block {
-                ContentBlock::ToolResult {
-                    call_id, output, ..
-                } => Some((call_id.clone(), output.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    // Catches (1346-e43c): a web_search call after the turn's budget is spent
-    // reaching the provider (hosted search still offered), a missing STOP
-    // refusal from the local stub, the count not resetting on a new turn,
-    // and a runtime-facts line that lacks the budget number.
     #[test]
-    fn recreated_loop_keeps_the_search_budget_when_answering_a_model_question() {
-        // Catches: rebuilding the driver after a question buys five more searches (1404-d971).
-        use ego_core::question::{
-            AskQuestionTool, QuestionAnswer, QuestionMode, QuestionOption, QuestionRequest,
-        };
-
-        for spent in [2, 5] {
-            let fx = Fixture::new(vec![]);
-            let question = QuestionRequest::new(
-                "Continue?",
-                QuestionMode::Single,
-                vec![QuestionOption::new("yes", "Yes")],
-                false,
-            );
-            let generator = Arc::new(NativeSearchGenerator(FakeGenerator::new([
-                vec![spent_searches(4), AiEvent::Stop(StopReason::Stop)],
-                vec![
-                    spent_searches(spent),
-                    AiEvent::ToolCall {
-                        call_id: "question".into(),
-                        name: "ask_question".into(),
-                        args: serde_json::to_string(&question).unwrap(),
-                    },
-                    AiEvent::Stop(StopReason::ToolUse),
-                ],
-                vec![AiEvent::Stop(StopReason::Stop)],
-                vec![AiEvent::Stop(StopReason::Stop)],
-            ])));
-            let registry = vec![
-                RegisteredTool::Effect(ego_tools::tools::selected_web_search()),
-                RegisteredTool::HumanInput(Arc::new(AskQuestionTool)),
-            ];
-            let tools = || {
-                Tools::from_registry(
-                    &registry,
-                    ToolEffectPorts::new(
-                        &fx.fs,
-                        fx.process.as_ref(),
-                        &fx.evidence,
-                        Arc::new(NoResolver),
-                        Arc::new(NoHop),
-                        Arc::new(NoDuplex),
-                    ),
-                    CanonPath::new("/ws"),
-                )
-            };
-            let session_id = SessionId::new();
-            let make_session = |state| {
-                let mut session =
-                    session(state, &fx.store, &fx.clock, &fx.sink, CancelToken::new());
-                session.id = session_id;
-                session
-            };
-            let mut original = CoreTurnLoop::new(
-                make_session(SessionState::default()),
-                model_for(&fx, &generator, &mut fx.gate.borrow_mut()),
-                tools(),
-            )
-            .unwrap();
-            block_on(original.run("an earlier turn")).unwrap();
-            let suspended = block_on(original.run("search, then ask")).unwrap();
-            assert_eq!(suspended.exit_reason, ExitReason::PermissionRequired);
-            let pending = original.state().pending_question().unwrap().clone();
-            drop(original);
-
-            // Rehydrate from durable events, not the old loop's in-memory tally.
-            let mut state = SessionState::default();
-            for event in fx.store.events() {
-                state.apply(&event);
-            }
-            // Mirror the suspended turn's child's accounting, as TaskStore does.
-            // Its search usage must not consume the parent's remaining allowance.
-            let events = fx.store.events();
-            let mut journal = Journal::new(
-                session_id,
-                &fx.store,
-                &fx.clock,
-                &fx.sink,
-                Producer::Main,
-                state,
-            );
-            let child_attempt = ego_core::generator::attempt::AttemptRef::first(
-                ego_core::event::id::GenerationId::new(),
-            );
-            for event in events
-                .into_iter()
-                .filter(|event| event.env.turn == suspended.turn)
-            {
-                let mut kind = event.kind;
-                match &mut kind {
-                    EventKind::GenerationStarted { attempt, role, .. } => {
-                        *attempt = child_attempt;
-                        *role = GenerationRole::Subagent;
-                    }
-                    EventKind::UsageUpdated { attempt, .. }
-                    | EventKind::AttemptSettled { attempt, .. } => {
-                        *attempt = child_attempt;
-                    }
-                    _ => continue,
-                }
-                journal.append(suspended.turn, None, None, kind).unwrap();
-            }
-            let mut resumed = CoreTurnLoop::new(
-                make_session(journal.state().clone()),
-                model_for(&fx, &generator, &mut fx.gate.borrow_mut()),
-                tools(),
-            )
-            .unwrap();
-            let answer = QuestionAnswer::from_json(&question, r#""yes""#).unwrap();
-            let outcome = block_on(resumed.resume_question(pending.item_id(), answer)).unwrap();
-            assert_eq!(outcome.turn, suspended.turn);
-            assert!(outcome.ok);
-            block_on(resumed.run("a new turn")).unwrap();
-            let calls = generator.0.calls();
-            assert_eq!(calls.len(), 4);
-            assert_eq!(calls[0].web_search.unwrap().used_in_turn, 0);
-            if spent == 5 {
-                assert!(
-                    calls[2].web_search.is_none(),
-                    "answering the question must not reset spent searches"
-                );
-            } else {
-                assert_eq!(
-                    u64::from(calls[2].web_search.unwrap().used_in_turn),
-                    spent,
-                    "neither an earlier turn nor mirrored child usage belongs to this turn's budget"
-                );
-            }
-            assert_eq!(
-                calls[3].web_search.unwrap().used_in_turn,
-                0,
-                "a new turn gets five searches"
-            );
-        }
-    }
-
-    #[test]
-    fn spent_web_search_budget_stops_hosted_search_until_the_next_turn() {
+    fn hosted_search_keeps_the_request_prefix_after_five_reported_searches() {
+        // Catches: reported search usage changes tools or earlier messages mid-turn.
         let mut fx = Fixture::new(vec![]);
         fx.registry = vec![ego_tools::tools::selected_web_search()];
         let generator = Arc::new(NativeSearchGenerator(FakeGenerator::new([
-            // Two requests of one turn spend 2 + 3 searches.
-            vec![
-                spent_searches(2),
-                AiEvent::ToolCall {
-                    call_id: "echo".into(),
-                    name: "web_search".into(),
-                    args: json!({"query":"first","allow_paid":false}).to_string(),
-                },
-                AiEvent::Stop(StopReason::ToolUse),
-            ],
-            vec![
-                spent_searches(3),
-                AiEvent::ToolCall {
-                    call_id: "over".into(),
-                    name: "web_search".into(),
-                    args: json!({"query":"sixth","allow_paid":false}).to_string(),
-                },
-                AiEvent::Stop(StopReason::ToolUse),
-            ],
-            vec![AiEvent::Stop(StopReason::Stop)],
-            // The next turn.
+            vec![spent_searches(5), AiEvent::Stop(StopReason::Continue)],
             vec![AiEvent::Stop(StopReason::Stop)],
         ])));
         let tools = Tools::new(
@@ -1328,49 +1159,19 @@ mod turn {
         )
         .unwrap();
         block_on(turn.run("search a lot")).unwrap();
-        block_on(turn.run("search again")).unwrap();
-
         let calls = generator.0.calls();
-        assert_eq!(calls.len(), 4);
-        let used = |request: &GenRequest| request.web_search.map(|search| search.used_in_turn);
-        assert_eq!(used(&calls[0]), Some(0));
-        assert_eq!(used(&calls[1]), Some(2), "the turn's count carries over");
-        assert!(
-            calls[2].web_search.is_none(),
-            "a spent turn must not offer hosted search to the provider"
-        );
+        assert_eq!(calls.len(), 2);
         assert_eq!(
-            used(&calls[3]),
-            Some(0),
-            "a new turn starts a new web_search count"
+            calls[0].web_search.map(|search| search.max_requests.get()),
+            Some(5)
         );
-        let results = tool_results(&calls[2]);
-        let over = results
-            .iter()
-            .find(|(call_id, _)| call_id == "over")
-            .expect("the over-budget call is answered");
+        assert_eq!(calls[1].web_search, calls[0].web_search);
+        assert_eq!(calls[1].tools, calls[0].tools);
         assert!(
-            over.1.contains(
-                "STOP: web_search is not available as a local function; no search was sent."
-            ),
-            "the stub must answer with the STOP refusal: {}",
-            over.1
-        );
-        let facts = calls[0]
-            .messages
-            .messages()
-            .iter()
-            .flat_map(|message| &message.content)
-            .find_map(|block| match block {
-                ContentBlock::Text { text } if text.contains("Current runtime facts") => {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .expect("runtime facts");
-        assert!(
-            facts.contains("- web_search: at most 5 per turn (a child agent's whole run is one turn). The provider may execute multiple searches before reporting usage; use web_fetch for known URLs (no count limit); split large research across children; never more than 5 searches in parallel."),
-            "budget line with its number missing in:\n{facts}"
+            calls[1]
+                .messages
+                .messages()
+                .starts_with(calls[0].messages.messages())
         );
     }
 
@@ -1469,7 +1270,18 @@ mod turn {
                 AiEvent::Stop(StopReason::Stop),
             ],
         ]);
-        let (reason, ok, state) = run(&fx, SessionState::default(), "search");
+        let mut settings = config();
+        settings.reasoning_carryover = ReasoningCarryover::SameProviderOnly;
+        settings.reasoning_state_dialect = Some("test-provider".into());
+        let (reason, ok, state) = run_with(
+            &fx,
+            SessionState::default(),
+            "search",
+            metering(),
+            Some(rates()),
+            None,
+            settings,
+        );
         assert_eq!(reason, ExitReason::Completed);
         assert!(ok);
         let calls = fx.generator.calls();
@@ -1622,6 +1434,108 @@ mod turn {
                 .events()
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::UserPrompt { .. }))
+        );
+    }
+
+    // N2 provider boundary: repeated reports across tool steps and turns must not
+    // flood the host; a changed count or reason and a resumed session remain visible.
+    #[test]
+    fn reasoning_drop_reports_only_notify_when_the_last_report_changes() {
+        let drop = |count, reason: &str| AiEvent::ReasoningDropped {
+            count,
+            reason: reason.into(),
+        };
+        let report = || drop(1, "model_binding_mismatch");
+        let fx = Fixture::new(vec![
+            vec![
+                report(),
+                AiEvent::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "read".into(),
+                    args: r#"{"path":"/ws/a"}"#.into(),
+                },
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            vec![report(), AiEvent::Stop(StopReason::Stop)],
+            vec![report(), AiEvent::Stop(StopReason::Stop)],
+            vec![
+                drop(2, "model_binding_mismatch"),
+                AiEvent::Stop(StopReason::Stop),
+            ],
+            vec![
+                drop(2, "prefix_binding_mismatch"),
+                AiEvent::Stop(StopReason::Stop),
+            ],
+            vec![report(), AiEvent::Stop(StopReason::Stop)],
+            vec![report(), AiEvent::Stop(StopReason::Stop)],
+        ])
+        .with_read_tool();
+        let id = SessionId::new();
+        let journal = SharedJournal::new(Journal::new(
+            id,
+            &fx.store,
+            &fx.clock,
+            &fx.sink,
+            Producer::Main,
+            SessionState::default(),
+        ));
+        let mut gate = fx.gate.borrow_mut();
+        let tools = Tools::new(
+            &fx.registry,
+            ToolEffectPorts::new(
+                &fx.fs,
+                fx.process.as_ref(),
+                &fx.evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let mut turn = CoreTurnLoop::from_shared_journal(
+            id,
+            journal,
+            &NO_ADMISSION_EVIDENCE,
+            CancelToken::new(),
+            model_for(&fx, &fx.generator, &mut gate),
+            tools,
+        )
+        .unwrap();
+        for prompt in [
+            "read it",
+            "continue",
+            "changed count",
+            "changed reason",
+            "original report",
+        ] {
+            assert_eq!(
+                block_on(turn.run(prompt)).unwrap().exit_reason,
+                ExitReason::Completed
+            );
+        }
+        let state = turn.into_state().unwrap();
+        std::mem::drop(gate);
+        let (_, ok, _) = run(&fx, state, "resume");
+        assert!(ok);
+        assert_eq!(fx.generator.calls().len(), 7);
+        let notices: Vec<_> = fx
+            .sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                PublicEvent::ReasoningDropped { count, reason, .. } => Some((count, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![
+                (1, "model_binding_mismatch".into()),
+                (2, "model_binding_mismatch".into()),
+                (2, "prefix_binding_mismatch".into()),
+                (1, "model_binding_mismatch".into()),
+                (1, "model_binding_mismatch".into()),
+            ]
         );
     }
 
@@ -3035,6 +2949,498 @@ mod turn {
         }
     }
 
+    // Contract: partial transient output continues the same turn; prior effects and
+    // output stay single, unstarted calls are not run, and the request prefix stays put.
+    // Failure inputs: visible reasoning, repeated text cuts, parsed unrun calls.
+    #[test]
+    fn cut_stream_continues_from_partial_history_without_replaying_effects() {
+        let cut = || {
+            vec![
+                AiEvent::Error {
+                    message: "the response stream ended without a terminal Responses event".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::Stop(StopReason::Error),
+            ]
+        };
+        let read = |id: &str| AiEvent::ToolCall {
+            call_id: id.into(),
+            name: "read".into(),
+            args: r#"{"path":"/ws/guide"}"#.into(),
+        };
+        let mut partial = vec![
+            AiEvent::ReasoningDelta {
+                text: "Searching the web: web search\n".into(),
+            },
+            AiEvent::TextDelta {
+                text: "First partial answer".into(),
+            },
+            read("unstarted"),
+        ];
+        partial.extend(cut());
+        let mut second = vec![AiEvent::TextDelta {
+            text: "Second partial answer".into(),
+        }];
+        second.extend(cut());
+        let fx = Fixture::new(vec![
+            vec![
+                read("completed-before-cut"),
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            partial,
+            second,
+            vec![
+                read("completed-after-cut"),
+                AiEvent::Stop(StopReason::ToolUse),
+            ],
+            vec![
+                AiEvent::TextDelta {
+                    text: "Finished".into(),
+                },
+                AiEvent::Stop(StopReason::Stop),
+            ],
+        ])
+        .with_read_tool();
+        fx.fs.file("/ws/guide", "guide content");
+        let mut gate = fx.gate.borrow_mut();
+        let tools = Tools::new(
+            &fx.registry,
+            ToolEffectPorts::new(
+                &fx.fs,
+                fx.process.as_ref(),
+                &fx.evidence,
+                Arc::new(NoResolver),
+                Arc::new(NoHop),
+                Arc::new(NoDuplex),
+            ),
+            CanonPath::new("/ws"),
+        );
+        let mut runtime = model_with(
+            &fx.generator,
+            &mut gate,
+            metering(),
+            Some(rates()),
+            None,
+            config(),
+        );
+        runtime.policy_source = fx.policy_source.clone();
+        runtime.config.retry = 2;
+        runtime.config.system = Some(ego_core::config::SystemPrompt::verbatim(
+            "Stable system prefix",
+        ));
+        let mut turn = TurnLoop::open(
+            session(
+                SessionState::default(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                CancelToken::new(),
+            ),
+            runtime,
+            tools,
+        );
+        let outcome = block_on(turn.run("read and finish")).unwrap();
+        assert_eq!(
+            (outcome.exit_reason, outcome.ok),
+            (ExitReason::Provider, false),
+            "a second cut exhausts the single partial-output continuation"
+        );
+        assert_eq!(
+            fx.generator.calls().len(),
+            3,
+            "no third attempt after two cuts"
+        );
+        let outcome = block_on(turn.run("Continue from the recorded partial answer")).unwrap();
+        assert_eq!(
+            (outcome.exit_reason, outcome.ok),
+            (ExitReason::Completed, true)
+        );
+        let state = turn.into_state().unwrap();
+        let requests = fx.generator.calls();
+        assert_eq!(requests.len(), 5);
+        let prefix = requests[1].messages.messages();
+        for request in &requests[2..] {
+            assert_eq!(&request.messages.messages()[..prefix.len()], prefix);
+            assert_eq!(request.tools, requests[1].tools);
+            // The cacheable boundary can grow with the preserved suffix, but the
+            // lineage/key and bytes of the earlier prefix must not change.
+            let cache = request.cache.as_ref().unwrap();
+            let original = requests[1].cache.as_ref().unwrap();
+            assert_eq!(cache.session_id, original.session_id);
+            assert_eq!(cache.lineage_root, original.lineage_root);
+            assert_eq!(cache.retention, original.retention);
+        }
+        let blocks: Vec<_> = requests[3]
+            .messages
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .collect();
+        for partial in ["First partial answer", "Second partial answer"] {
+            let texts: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } if text.starts_with(partial) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, vec![format!("{partial}\n\n[interrupted]")]);
+        }
+        let results: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    call_id, output, ..
+                } => Some((call_id.as_str(), output.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        let mut settled: Vec<_> = state
+            .items
+            .values()
+            .filter_map(|item| {
+                item.call_id
+                    .as_deref()
+                    .map(|id| (id, item.ok, tool_result_text(item)))
+            })
+            .collect();
+        settled.sort_by_key(|row| row.0);
+        assert_eq!(
+            settled,
+            vec![
+                ("completed-after-cut", Some(true), "guide content".into()),
+                ("completed-before-cut", Some(true), "guide content".into()),
+                ("unstarted", Some(false), "interrupted: not run".into()),
+            ]
+        );
+        let reasoning: Vec<_> = state
+            .items
+            .values()
+            .filter(|item| item.kind == ItemKind::Reasoning)
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(reasoning, vec!["Searching the web: web search\n"]);
+
+        // Review boundaries: a failed attempt is not a failed whole turn; a
+        // successful pause must retain its open hosted call. Fallbacks inherit
+        // the recovered suffix even after a later definitely-unsent failure.
+        let run_recovery = |fx: &Fixture, settings: TestGenerationSettings, fallback: bool| {
+            let mut gate = fx.gate.borrow_mut();
+            let tools = Tools::new(
+                &fx.registry,
+                ToolEffectPorts::new(
+                    &fx.fs,
+                    fx.process.as_ref(),
+                    &fx.evidence,
+                    Arc::new(NoResolver),
+                    Arc::new(NoHop),
+                    Arc::new(NoDuplex),
+                ),
+                CanonPath::new("/ws"),
+            );
+            let mut runtime = model_with(
+                &fx.generator,
+                &mut gate,
+                metering(),
+                Some(rates()),
+                None,
+                settings,
+            );
+            runtime.policy_source = fx.policy_source.clone();
+            runtime.config.retry = 1;
+            if fallback {
+                runtime.config.fallbacks =
+                    vec![ego_core::config::ModelRef("fallback-model".into())];
+            }
+            let mut turn = TurnLoop::open(
+                session(
+                    SessionState::default(),
+                    &fx.store,
+                    &fx.clock,
+                    &fx.sink,
+                    CancelToken::new(),
+                ),
+                runtime,
+                tools,
+            );
+            let outcome = block_on(turn.run("continue the task")).unwrap();
+            assert_eq!(
+                (outcome.exit_reason, outcome.ok),
+                (ExitReason::Completed, true)
+            );
+            turn.into_state().unwrap()
+        };
+        let capture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ego-ai/tests/goldens/hosted-search/anthropic-response.json"
+        ))
+        .unwrap();
+        let native_block = |kind: &str| {
+            capture["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|block| block["type"] == kind)
+                .unwrap()
+                .to_string()
+        };
+        let call = native_block("server_tool_use");
+        let result = native_block("web_search_tool_result");
+        let sealed = ReasoningState {
+            connection: None,
+            dialect: "anthropic-messages".into(),
+            blob: json!({"type":"thinking","thinking":"Due file, quindi.",
+                "signature":"EpoGCpcGCkgIBRABGAIiQL2f"})
+            .to_string(),
+        };
+        let native_event = |blob: &str| AiEvent::ProviderContent {
+            state: ReasoningState {
+                connection: None,
+                dialect: "anthropic-messages".into(),
+                blob: blob.into(),
+            },
+            visible: false,
+        };
+        let native_history = |history: &ego_core::generator::types::Conversation| {
+            history
+                .messages()
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Reasoning { state }
+                    | ContentBlock::ProviderContent { state, .. } => Some(state.blob.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for (paired, paused) in [(false, false), (true, false), (false, true)] {
+            let mut first = vec![AiEvent::ReasoningState(sealed.clone()), native_event(&call)];
+            if paired {
+                first.push(native_event(&result));
+            }
+            if paused {
+                first.push(AiEvent::Stop(StopReason::Continue));
+            } else {
+                first.extend(cut());
+            }
+            let mut final_response = Vec::new();
+            if paused {
+                final_response.push(native_event(&result));
+            }
+            final_response.push(AiEvent::Stop(StopReason::Stop));
+            let fx = Fixture::new(vec![first, final_response]);
+            let mut settings = config();
+            settings.reasoning_carryover = ReasoningCarryover::SameProviderOnly;
+            settings.reasoning_state_dialect = Some("anthropic-messages".into());
+            let state = run_recovery(&fx, settings, false);
+            let requests = fx.generator.calls();
+            assert_eq!(requests.len(), 2);
+            let mut next = vec![sealed.blob.clone()];
+            if paired || paused {
+                next.push(call.clone());
+            }
+            if paired {
+                next.push(result.clone());
+            }
+            let mut final_history = next.clone();
+            if paused {
+                final_history.push(result.clone());
+            }
+            observed.push((
+                native_history(&requests[1].messages),
+                native_history(&conversation_from(&state).unwrap().0),
+            ));
+            expected.push((next, final_history));
+        }
+        // Both in-turn request and completed successful history must omit the
+        // abandoned call, retain paired results, and preserve sealed reasoning.
+        assert_eq!(observed, expected);
+        let fx = Fixture::new(vec![
+            vec![
+                AiEvent::TextDelta {
+                    text: "Fallback partial".into(),
+                },
+                AiEvent::Error {
+                    message: "cut".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::Stop(StopReason::Error),
+            ],
+            vec![
+                AiEvent::Error {
+                    message: "not sent".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::DeliveryObserved(
+                    ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent,
+                ),
+                AiEvent::Stop(StopReason::Error),
+            ],
+            vec![AiEvent::Stop(StopReason::Stop)],
+        ]);
+        let _ = run_recovery(&fx, config(), true);
+        let requests = fx.generator.calls();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].model, "fallback-model");
+        let fallback_partial: Vec<_> = requests[2]
+            .messages
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if text.starts_with("Fallback partial") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fallback_partial, vec!["Fallback partial\n\n[interrupted]"]);
+    }
+
+    // Catches: the interruption marker is stored only beside an opaque native
+    // message, whose provider replay ignores its display-text replacement.
+    #[test]
+    fn a_cut_after_native_commentary_keeps_an_interruption_notice_outside_the_opaque_item() {
+        let capture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ego-ai/tests/fixtures/codex-rejected-continuation.json"
+        ))
+        .unwrap();
+        let message = capture["replies"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "message")
+            .unwrap();
+        let text = message["content"][0]["text"].as_str().unwrap().to_owned();
+        let fx = Fixture::new(vec![vec![
+            AiEvent::TextDelta { text },
+            AiEvent::ProviderMessage {
+                state: ReasoningState {
+                    connection: None,
+                    dialect: "openai-codex-responses".into(),
+                    blob: message.to_string(),
+                },
+            },
+            AiEvent::Error {
+                message: "connection closed after native commentary".into(),
+                kind: ErrorKind::Transient,
+            },
+            AiEvent::Stop(StopReason::Error),
+        ]]);
+        let (exit, _, state) = run(&fx, SessionState::default(), "read the next file");
+        assert_eq!(exit, ExitReason::Provider);
+        let (history, _) = conversation_from(&state).unwrap();
+        let native_messages: Vec<_> = history
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ProviderContent { state, .. } => Some(state.blob.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(native_messages, vec![message.to_string()]);
+        // Opaque provider content is replayed from its state, not its optional
+        // display text. A separate text notice must therefore survive replay.
+        let notices: Vec<_> = history
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if text.contains("interrupted") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![
+                "Runtime notice: The preceding answer was interrupted by a provider or network failure. It is incomplete; no Ego tool call from that answer was executed."
+            ]
+        );
+    }
+
+    // Catches: a terminal provider cut leaves an unmatched hosted search call
+    // in the next explicit prompt, rather than abandoning that incomplete work.
+    #[test]
+    fn a_cut_before_a_hosted_search_result_does_not_replay_the_unanswered_native_call() {
+        let response: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ego-ai/tests/goldens/hosted-search/anthropic-response.json"
+        ))
+        .unwrap();
+        let call = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == "server_tool_use")
+            .unwrap();
+        let result = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == "web_search_tool_result")
+            .unwrap();
+        // Sealed block assembled from the existing documented Messages stream golden.
+        let sealed = ReasoningState {
+            connection: None,
+            dialect: "anthropic-messages".into(),
+            blob: json!({"type":"thinking","thinking":"Due file, quindi.",
+                "signature":"EpoGCpcGCkgIBRABGAIiQL2f"})
+            .to_string(),
+        };
+        for completed in [false, true] {
+            let mut events = vec![
+                AiEvent::ReasoningState(sealed.clone()),
+                AiEvent::ProviderContent {
+                    state: ReasoningState {
+                        connection: None,
+                        dialect: "anthropic-messages".into(),
+                        blob: call.to_string(),
+                    },
+                    visible: false,
+                },
+            ];
+            if completed {
+                events.push(AiEvent::ProviderContent {
+                    state: ReasoningState {
+                        connection: None,
+                        dialect: "anthropic-messages".into(),
+                        blob: result.to_string(),
+                    },
+                    visible: false,
+                });
+            }
+            events.extend([
+                AiEvent::Error {
+                    message: "connection closed during hosted search answer".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::Stop(StopReason::Error),
+            ]);
+            let fx = Fixture::new(vec![events]);
+            let (exit, _, state) = run(&fx, SessionState::default(), "search for the answer");
+            assert_eq!(exit, ExitReason::Provider);
+            let (history, _) = conversation_from(&state).unwrap();
+            let native: Vec<_> = history
+                .messages()
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ProviderContent { state, .. }
+                    | ContentBlock::Reasoning { state } => Some(state.blob.clone()),
+                    _ => None,
+                })
+                .collect();
+            let expected = if completed {
+                vec![sealed.blob.clone(), call.to_string(), result.to_string()]
+            } else {
+                vec![sealed.blob.clone()]
+            };
+            assert_eq!(native, expected, "hosted result completed: {completed}");
+        }
+    }
+
     fn usd(decimal: &str) -> Money {
         Money::new(
             decimal.parse::<Amount>().expect("a valid test amount"),
@@ -3074,6 +3480,7 @@ mod turn {
             max_output_tokens: Some(64_000),
             max_tools: Some(128),
             supports_parallel_tool_calls: true,
+            supports_thinking_block_binding: false,
             reasoning_carryover: ReasoningCarryover::Unsupported,
             reasoning_efforts: ReasoningEffortSupport::Any,
             // The dialect of the provider content the fixtures mint.
@@ -3086,6 +3493,53 @@ mod turn {
         }
     }
 
+    // Catches: the internal default leaks into user choices or follows a model switch.
+    #[test]
+    fn provider_default_request_selection_is_internal_and_resolves_target_default() {
+        let mut facts = caps();
+        facts.reasoning_efforts = ReasoningEffortSupport::Only(BTreeSet::new());
+        let selected = facts.resolve_reasoning_effort(None).unwrap();
+        assert_eq!(selected.as_str(), "provider_default");
+        for effort in ThinkingLevel::ALL {
+            assert_eq!(
+                facts
+                    .resolve_reasoning_effort(Some(effort))
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "the provider decides reasoning; `{}` cannot be selected",
+                    effort.as_str()
+                )
+            );
+        }
+        assert_eq!(ThinkingLevel::parse_name("provider_default"), None);
+        assert_eq!(
+            ThinkingLevel::NAMES,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            serde_json::to_string(&selected).unwrap(),
+            "\"provider_default\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ThinkingLevel>("\"provider_default\"").unwrap(),
+            selected
+        );
+        facts.reasoning_efforts =
+            ReasoningEffortSupport::Only([ThinkingLevel::Low, ThinkingLevel::High].into());
+        facts.default_reasoning_effort = Some(ThinkingLevel::High);
+        assert_eq!(
+            facts.resolve_reasoning_effort(Some(selected)).unwrap(),
+            ThinkingLevel::High
+        );
+        facts.reasoning_efforts = ReasoningEffortSupport::Only([ThinkingLevel::Off].into());
+        facts.default_reasoning_effort = Some(ThinkingLevel::Off);
+        assert_eq!(
+            facts.resolve_reasoning_effort(None).unwrap(),
+            ThinkingLevel::Off
+        );
+    }
+
     struct TestGenerationSettings {
         model: String,
         thinking: ThinkingLevel,
@@ -3093,6 +3547,8 @@ mod turn {
         parallel_tool_calls: bool,
         system: Option<SystemPrompt>,
         reasoning_efforts: ReasoningEffortSupport,
+        reasoning_carryover: ReasoningCarryover,
+        reasoning_state_dialect: Option<String>,
         image_input: ego_core::generator::capabilities::ImageInputSupport,
         audio_input: ego_core::generator::capabilities::AudioInputSupport,
     }
@@ -3155,6 +3611,8 @@ mod turn {
             parallel_tool_calls: false,
             system: None,
             reasoning_efforts: ReasoningEffortSupport::Any,
+            reasoning_carryover: ReasoningCarryover::Unsupported,
+            reasoning_state_dialect: None,
             image_input: ego_core::generator::capabilities::ImageInputSupport::Unknown,
             audio_input: ego_core::generator::capabilities::AudioInputSupport::Unknown,
         }
@@ -3881,6 +4339,8 @@ mod turn {
             capabilities.max_output_tokens = self.settings.max_output_tokens;
             capabilities.supports_parallel_tool_calls = self.settings.parallel_tool_calls;
             capabilities.reasoning_efforts = self.settings.reasoning_efforts.clone();
+            capabilities.reasoning_carryover = self.settings.reasoning_carryover;
+            capabilities.reasoning_state_dialect = self.settings.reasoning_state_dialect.clone();
             capabilities.image_input = self.settings.image_input.clone();
             capabilities.audio_input = self.settings.audio_input;
             let request_model = request
@@ -4979,13 +5439,256 @@ mod turn {
             .join("\n")
     }
 
-    // Catches: resume from a compacted journal drops the active goal block, or
-    // operator replacement leaves the old goal/reason in current system authority.
+    // N2: goal and pin changes must not rewrite a request already sent.
     #[test]
-    fn goal_prefix_uses_current_goal_after_compaction_replay_and_replacement() {
+    fn goal_and_pin_records_extend_requests_across_resume() {
+        use ego_core::event::id::GoalId;
+        use ego_core::goal::{GoalOwner, GoalTransition};
+
+        let fx = Fixture::new(vec![
+            // No assistant block: the next prompt must not merge into the state record.
+            vec![AiEvent::Stop(StopReason::Stop)],
+            final_text("Recorded."),
+            final_text("Recorded."),
+            final_text("Recorded."),
+        ]);
+        let original = GoalId::new();
+        let replacement = GoalId::new();
+        let changes = [
+            EventKind::GoalSet {
+                id: original,
+                objective: "original objective".into(),
+                owner: GoalOwner::Operator,
+                ceilings: Default::default(),
+                derived_from: None,
+            },
+            EventKind::GoalSet {
+                id: replacement,
+                objective: "replacement objective".into(),
+                owner: GoalOwner::Operator,
+                ceilings: Default::default(),
+                derived_from: None,
+            },
+            EventKind::GoalTransitioned {
+                id: replacement,
+                transition: GoalTransition::Achieved {
+                    attested_by: GoalOwner::Operator,
+                    evidence: None,
+                },
+            },
+            EventKind::PinsChanged {
+                constraints: serde_json::from_value(json!({
+                    "next_id": 1,
+                    "entries": {"1": "Keep the release evidence."}
+                }))
+                .unwrap(),
+            },
+        ];
+        for change in changes {
+            let journal = SharedJournal::new(Journal::new(
+                SessionId::new(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                Producer::Main,
+                SessionState::replay(fx.store.events()),
+            ));
+            journal.append(TurnId::new(), None, None, change).unwrap();
+            drop(journal);
+            run_minimal_goal_from_state(&fx, SessionState::replay(fx.store.events()), 0);
+        }
+        let calls = fx.generator.calls();
+        assert_eq!(calls.len(), 4);
+        for pair in calls.windows(2) {
+            assert!(
+                pair[1]
+                    .messages
+                    .messages()
+                    .starts_with(pair[0].messages.messages()),
+                "a goal or pin change rewrote the preceding request"
+            );
+        }
+        for (index, expected) in [
+            (0, "Active session goal: original objective"),
+            (1, "Active session goal: replacement objective"),
+            (2, "No active session goal."),
+            (3, "Keep the release evidence."),
+        ] {
+            assert!(
+                calls[index]
+                    .messages
+                    .messages()
+                    .iter()
+                    .any(|message| message.role == Role::HostInstruction
+                        && message_text(message).contains(expected)),
+                "missing appended state: {expected}"
+            );
+        }
+    }
+
+    // N2. Catches: a state record equal to an older inherited one is not restored on a
+    // retry, so the model sees a finished goal as active and the next request diverges.
+    #[test]
+    fn a_retried_fork_request_keeps_its_own_repeated_goal_state() {
+        use ego_core::event::id::GoalId;
+        use ego_core::goal::{GoalOwner, GoalTransition};
+        use ego_core::session::{
+            PreparedFork, ReplayContext, ReplaySource, ReplaySourceError, SessionBlobSource,
+            SessionLineage,
+        };
+
+        struct Ancestor(Vec<DomainEvent>);
+        impl ReplaySource for Ancestor {
+            fn lineage(&self, _: &SessionId) -> Result<Option<SessionLineage>, ReplaySourceError> {
+                Ok(None)
+            }
+            fn entries(
+                &self,
+                _: &SessionId,
+            ) -> Result<Option<Vec<SessionEntry>>, ReplaySourceError> {
+                Ok(Some(
+                    self.0.iter().cloned().map(SessionEntry::Event).collect(),
+                ))
+            }
+        }
+        impl SessionBlobSource for Ancestor {
+            fn read(
+                &self,
+                _: &SessionId,
+                _: &ego_core::store::blob::BlobRef,
+            ) -> Result<Vec<u8>, ego_core::store::blob::BlobError> {
+                panic!("a text-only ancestor has no blobs")
+            }
+        }
+        fn append(fx: &Fixture, state: SessionState, kind: EventKind) -> SessionState {
+            let journal = SharedJournal::new(Journal::new(
+                SessionId::new(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                Producer::Main,
+                state,
+            ));
+            journal.append(TurnId::new(), None, None, kind).unwrap();
+            journal.inspect(Clone::clone).unwrap()
+        }
+        let set = |id, objective: &str| EventKind::GoalSet {
+            id,
+            objective: objective.into(),
+            owner: GoalOwner::Operator,
+            ceilings: Default::default(),
+            derived_from: None,
+        };
+        let achieve = |id| EventKind::GoalTransitioned {
+            id,
+            transition: GoalTransition::Achieved {
+                attested_by: GoalOwner::Operator,
+                evidence: None,
+            },
+        };
+
+        // The ancestor already told the model "no goal" once, then set another goal.
+        let source = Fixture::new(vec![final_text("Recorded."); 3]);
+        let first = GoalId::new();
+        for change in [
+            set(first, "first objective"),
+            achieve(first),
+            set(GoalId::new(), "second objective"),
+        ] {
+            let state = append(&source, SessionState::replay(source.store.events()), change);
+            run_minimal_goal_from_state(&source, state, 0);
+        }
+        let ancestor = Ancestor(source.store.events());
+        let fork = PreparedFork::new(
+            SessionId::new(),
+            &SessionState::replay(ancestor.0.clone()),
+            Timestamp::from_millis(1_787_000_000_001),
+        )
+        .unwrap();
+        let replayed = ReplayContext::new(&ancestor, &ancestor)
+            .replay_lineage(fork.seed().lineage())
+            .unwrap();
+
+        // The user finishes the inherited goal before the first request of the fork.
+        let fx = Fixture::new(vec![
+            vec![
+                AiEvent::Error {
+                    message: "temporary refusal before write".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::DeliveryObserved(
+                    ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent,
+                ),
+                AiEvent::Stop(StopReason::Error),
+            ],
+            final_text("Retried."),
+            final_text("Continued."),
+        ]);
+        let child = SessionState::replay(fork.seed().events().cloned());
+        let inherited = child
+            .goal
+            .as_ref()
+            .expect("a fork keeps the active goal")
+            .id;
+        let child = append(&fx, child, achieve(inherited));
+        let mut gate = fx.gate.borrow_mut();
+        let mut runtime = model_for(&fx, &fx.generator, &mut gate);
+        runtime.config.retry = 1;
+        let mut turn = TurnLoop::open(
+            session(child, &fx.store, &fx.clock, &fx.sink, CancelToken::new()),
+            runtime,
+            Tools::new(
+                &fx.registry,
+                ToolEffectPorts::new(
+                    &fx.fs,
+                    fx.process.as_ref(),
+                    &fx.evidence,
+                    Arc::new(NoResolver),
+                    Arc::new(NoHop),
+                    Arc::new(NoDuplex),
+                ),
+                CanonPath::new("/ws"),
+            ),
+        )
+        .with_replayed_context(&replayed);
+        assert!(block_on(turn.run("continue in the fork")).unwrap().ok);
+        assert!(block_on(turn.run("continue again")).unwrap().ok);
+
+        let calls = fx.generator.calls();
+        assert_eq!(calls.len(), 3);
+        for call in &calls {
+            let latest = call
+                .messages
+                .messages()
+                .iter()
+                .map(message_text)
+                .rfind(|text| {
+                    text.contains("Active session goal: ")
+                        || text.contains("No active session goal.")
+                })
+                .expect("the ancestor recorded a goal state");
+            assert!(
+                latest.contains("No active session goal."),
+                "a finished goal reached the model as active: {latest}"
+            );
+        }
+        for pair in calls.windows(2) {
+            assert!(
+                pair[1]
+                    .messages
+                    .messages()
+                    .starts_with(pair[0].messages.messages()),
+                "a retry or the next turn rewrote the preceding request"
+            );
+        }
+    }
+
+    // Catches: resume from a compacted journal drops the active goal block, or
+    // operator replacement leaves the old goal/reason in the current goal record.
+    #[test]
+    fn goal_and_pin_records_use_current_state_after_compaction_replay() {
         use ego_core::event::id::{GoalId, ItemId, Seq};
-        // Capture the replacement workload before any positional RED assertion.
-        for replace in [true, false] {
+        for (replace, remove_pin) in [(true, true), (true, false), (false, false)] {
             let fx = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]]);
             let journal = SharedJournal::new(Journal::new(
                 SessionId::new(),
@@ -5008,7 +5711,11 @@ mod turn {
                         checkpoint: "prior work checkpoint".into(),
                         latest_user_request: None,
                         earlier_user_requests: Vec::new(),
-                        constraints: Default::default(),
+                        constraints: serde_json::from_value(json!({
+                            "next_id": 1,
+                            "entries": {"1": "checkpoint pin"}
+                        }))
+                        .unwrap(),
                     },
                 )
                 .unwrap();
@@ -5054,15 +5761,33 @@ mod turn {
                     )
                     .unwrap();
             }
+            journal
+                .append(
+                    turn,
+                    None,
+                    None,
+                    EventKind::PinsChanged {
+                        constraints: serde_json::from_value(json!({
+                            "next_id": 2,
+                            "entries": if remove_pin { json!({}) } else { json!({"2": "replacement pin"}) }
+                        }))
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
             drop(journal);
             let state = SessionState::replay(fx.store.events());
             run_minimal_goal_from_state(&fx, state, 0);
             let calls = fx.generator.calls();
             assert_eq!(calls.len(), 1);
             let main = calls[0].messages.messages();
-            let systems: Vec<_> = main
+            let goals: Vec<_> = main
                 .iter()
-                .filter(|message| message.role == Role::System)
+                .filter(|message| {
+                    message.role == Role::HostInstruction
+                        && message_text(message)
+                            .starts_with("Current context data. Ego-owned session goal state")
+                })
                 .map(message_text)
                 .collect();
             let expected = if replace {
@@ -5070,12 +5795,35 @@ mod turn {
             } else {
                 "Active session goal: original objective"
             };
-            assert_eq!(systems.len(), 1);
-            assert_eq!(systems[0].lines().next(), Some(expected));
-            let current = SessionState::replay(fx.store.events()).goal.unwrap();
-            assert!(
-                systems[0].contains(&format!("\nGoal ID: {}\nGoal owner: operator", current.id))
+            assert_eq!(goals.len(), 1);
+            assert_eq!(goals[0].lines().nth(1), Some(expected));
+            let checkpoint = main
+                .iter()
+                .find_map(|message| {
+                    serde_json::from_str::<serde_json::Value>(&message_text(message))
+                        .ok()
+                        .filter(|value| value["kind"] == "context_checkpoint")
+                })
+                .expect("checkpoint frame");
+            assert_eq!(
+                checkpoint["constraints"]["entries"],
+                json!({"1":"checkpoint pin"})
             );
+            let pins = main.iter().find_map(|message| {
+                let text = message_text(message);
+                text.strip_prefix("Current context data. Pinned user constraints (replaces the previous pin list):\n")
+                    .map(|body| serde_json::from_str::<serde_json::Value>(body).unwrap())
+            }).expect("current pins, including an empty replacement, reach the provider");
+            assert_eq!(
+                pins["constraints"]["entries"],
+                if remove_pin {
+                    json!({})
+                } else {
+                    json!({"2": "replacement pin"})
+                }
+            );
+            let current = SessionState::replay(fx.store.events()).goal.unwrap();
+            assert!(goals[0].contains(&format!("\nGoal ID: {}\nGoal owner: operator", current.id)));
             assert!(main.iter().any(|message| message.role == Role::User
                 && message_text(message).contains("Automatic goal continuation")
                 && message_text(message).contains("legacy unmet condition")));
@@ -5514,7 +6262,7 @@ mod turn {
         assert_eq!(user_prompts(&events), 1);
         assert!(events.iter().any(|event| matches!(
             &event.kind,
-            EventKind::HostContextAppended { text } if text.contains("none was sent")
+            EventKind::HostContextAppended { text, .. } if text.contains("none was sent")
         )));
     }
 
@@ -5691,6 +6439,7 @@ mod turn {
                 Some(ItemId::new()),
                 None,
                 EventKind::HostContextAppended {
+                    instruction: false,
                     text: "background work done".into(),
                 },
             )
@@ -5869,6 +6618,7 @@ mod turn {
                 Some(ItemId::new()),
                 None,
                 EventKind::HostContextAppended {
+                    instruction: false,
                     text: "background work done".into(),
                 },
             )
@@ -6042,6 +6792,137 @@ mod turn {
         }
     }
 
+    // Catches: the match is journaled but a Blocked goal suppresses the turn.
+    #[test]
+    fn blocked_goal_owned_monitor_output_wakes_once_without_goal_continuation() {
+        use ego_core::event::id::{DetachedExecId, GoalId};
+        use ego_core::goal::{GoalOwner, GoalState, GoalTransition};
+        use ego_core::permit::{
+            DetachedExecLines, DetachedExecSnapshot, MonitoredLine, StreamProvenance,
+        };
+
+        struct RunningMonitoredProcess(Mutex<Option<DetachedExecLines>>);
+        impl ProcessExecutor for RunningMonitoredProcess {
+            fn execute<'a>(
+                &'a self,
+                _: &'a SpawnSpec,
+            ) -> BoxFuture<'a, Result<ToolResult, ProcessError>> {
+                panic!("the owned-evidence wake must not launch a new process")
+            }
+
+            fn background_status(
+                &self,
+                id: DetachedExecId,
+            ) -> Result<DetachedExecSnapshot, ProcessError> {
+                Ok(DetachedExecSnapshot {
+                    id,
+                    outcome: None,
+                    stdout_tail: Vec::new(),
+                    stderr_tail: Vec::new(),
+                    stdout_omitted: 0,
+                    stderr_omitted: 0,
+                })
+            }
+
+            fn deliver_background_output(
+                &self,
+                _: DetachedExecId,
+                commit: &mut dyn FnMut(&DetachedExecLines) -> bool,
+            ) -> Result<bool, ProcessError> {
+                let mut queued = self.0.lock().unwrap();
+                let delivered = queued.as_ref().is_some_and(commit);
+                if delivered {
+                    *queued = None;
+                }
+                Ok(delivered)
+            }
+        }
+
+        let id = DetachedExecId::new();
+        let goal_id = GoalId::new();
+        let mut state = detached_started_state(id);
+        let mut seq = state.last_seq;
+        for kind in [
+            EventKind::GoalSet {
+                id: goal_id,
+                objective: "Review the monitored command".into(),
+                owner: GoalOwner::Automated,
+                ceilings: Default::default(),
+                derived_from: None,
+            },
+            EventKind::GoalTransitioned {
+                id: goal_id,
+                transition: GoalTransition::Blocked {
+                    reason: "An independent action needs operator input".into(),
+                },
+            },
+        ] {
+            state.apply(&DomainEvent {
+                env: Envelope {
+                    seq: seq.next(),
+                    id: EventId::new(),
+                    turn: TurnId::new(),
+                    item: None,
+                    parent: None,
+                    ts: Timestamp::from_millis(1_000),
+                    producer: Producer::Main,
+                },
+                kind,
+            });
+        }
+        assert_eq!(state.goal.as_ref().unwrap().state, GoalState::Blocked);
+        let blocked_goal = state.goal.clone();
+        let mut fx = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]]);
+        fx.with_process(Arc::new(RunningMonitoredProcess(Mutex::new(Some(
+            DetachedExecLines {
+                id,
+                lines: vec![MonitoredLine {
+                    stream: StreamProvenance::Stdout,
+                    text: "MONITOR-1563-READY".into(),
+                }],
+                omitted: 0,
+            },
+        )))));
+        with_owned_inbound(&fx, state, None, None, |loop_| {
+            loop_.set_owned_work_wakes(true);
+            assert!(block_on(loop_.continue_owned_work()).unwrap().ok);
+            let calls = fx.generator.calls();
+            assert_eq!(calls.len(), 1, "one matched line must start one request");
+            let monitored = calls[0]
+                .messages
+                .messages()
+                .iter()
+                .map(message_text)
+                .filter(|text| text.starts_with(&format!("background exec {id} monitor:")))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                monitored,
+                [format!(
+                    "background exec {id} monitor: 1 new lines\nstdout: MONITOR-1563-READY"
+                )]
+            );
+            assert!(block_on(loop_.continue_owned_work()).unwrap().ok);
+            assert_eq!(fx.generator.calls().len(), 1, "no duplicate wake");
+            assert_eq!(loop_.state().goal, blocked_goal);
+            assert_eq!(loop_.state().detached_execs.get(&id), Some(&None));
+            let events = fx.store.events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::DetachedExecOutput { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::GoalContinuation { .. }))
+                    .count(),
+                0
+            );
+        });
+    }
+
     fn worklist_inbound_scripts() -> Vec<Vec<AiEvent>> {
         vec![
             arbitration_tracking("pending", "track-inbound"),
@@ -6132,6 +7013,7 @@ mod turn {
             bookkeeping.env.item = Some(ItemId::new());
             // Even identical result-looking text is not owned evidence on the generic path.
             bookkeeping.kind = EventKind::HostContextAppended {
+                instruction: false,
                 text: expected.into(),
             };
             replayed.apply(&bookkeeping);
@@ -6843,8 +7725,9 @@ mod turn {
                     .messages()
                     .iter()
                     .find(|message| {
-                        message.role == Role::System
-                            && message_text(message).starts_with("Active session goal:")
+                        message.role == Role::HostInstruction
+                            && message_text(message)
+                                .starts_with("Current context data. Ego-owned session goal state")
                     })
                     .unwrap();
                 let text = message_text(block);
@@ -7359,9 +8242,8 @@ mod turn {
         );
     }
 
-    // Catches: text after a tool call in one generation writes the message
-    // item's `AssistantMessage` twice (partial, then full), so a host that
-    // appends every `item_completed` shows the narration twice (story 842).
+    // Catches: either text block completing twice and duplicating narration
+    // on a host that appends every item completion (story 842).
     #[test]
     fn text_around_a_tool_call_completes_its_message_once_with_the_full_text() {
         let fx = Fixture::new(vec![
@@ -7416,11 +8298,12 @@ mod turn {
                     .iter()
                     .map(|(_, text)| text.as_str())
                     .collect::<Vec<_>>(),
-                ["Let me read it. Then I answer."],
+                ["Let me read it.", " Then I answer."],
                 "{surface} completions"
             );
         }
-        assert_eq!(durable[0].0, live[0].0);
+        assert_ne!(durable[0].0, durable[1].0);
+        assert_eq!(durable, live);
         let resumed = SessionState::replay(fx.store.events());
         let (conversation, _) = conversation_from(&resumed).expect("a resumed history rebuilds");
         let assistant = conversation
@@ -7432,11 +8315,22 @@ mod turn {
             matches!(
                 assistant.content.as_slice(),
                 [ContentBlock::Text { text }, ContentBlock::ToolUse { .. }]
-                    if text == "Let me read it. Then I answer."
+                    if text == "Let me read it."
             ),
             "{:?}",
             assistant.content
         );
+        let texts: Vec<_> = conversation
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Let me read it.", " Then I answer."]);
     }
 
     // Catches: the loop guard's warning opens its item before the open
@@ -8144,7 +9038,7 @@ mod turn {
             } if id == second
         )));
         let mut closed_submit =
-            Box::pin(ingress.submit("after partial failure".to_owned(), Vec::new()));
+            std::pin::pin!(ingress.submit("after partial failure".to_owned(), Vec::new()));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(matches!(
@@ -8191,7 +9085,7 @@ mod turn {
         drop(budget);
 
         let mut closed_submit =
-            Box::pin(ingress.submit("after empty queue run".to_owned(), Vec::new()));
+            std::pin::pin!(ingress.submit("after empty queue run".to_owned(), Vec::new()));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(matches!(
@@ -8493,7 +9387,8 @@ mod turn {
             state
         };
 
-        let mut closed_submit = Box::pin(ingress.submit("after close".to_owned(), Vec::new()));
+        let mut closed_submit =
+            std::pin::pin!(ingress.submit("after close".to_owned(), Vec::new()));
         assert!(matches!(
             closed_submit.as_mut().poll(&mut cx),
             Poll::Ready(Err(ControlError::Closed))
@@ -11781,7 +12676,417 @@ mod turn {
         assert!(ok);
     }
 
+    // N2 request seam: decode documented Messages content blocks, execute the
+    // tool loop, and inspect both the next wire request and durable replay.
+    fn exact_replay_response(blocks: &[serde_json::Value]) -> Vec<AiEvent> {
+        let mut frames = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            let mut start = block.clone();
+            let delta = match block["type"].as_str().unwrap() {
+                "thinking" => {
+                    start["thinking"] = json!("");
+                    start.as_object_mut().unwrap().remove("signature");
+                    vec![
+                        json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                        json!({"type":"signature_delta","signature":block["signature"]}),
+                    ]
+                }
+                "text" => {
+                    start["text"] = json!("");
+                    vec![json!({"type":"text_delta","text":block["text"]})]
+                }
+                "tool_use" => {
+                    start["input"] = json!({});
+                    vec![
+                        json!({"type":"input_json_delta","partial_json":block["input"].to_string()}),
+                    ]
+                }
+                "redacted_thinking" => vec![],
+                other => panic!("unsupported test block {other}"),
+            };
+            frames.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+            for delta in delta {
+                frames.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+            }
+            frames.push(json!({"type":"content_block_stop","index":index}));
+        }
+        frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        frames.push(json!({"type":"message_stop"}));
+        let stream: String = frames
+            .into_iter()
+            .map(|frame| {
+                format!(
+                    "event: {}\ndata: {frame}\n\n",
+                    frame["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let mut decoder = ego_ai::wire::anthropic_messages::StreamDecoder::default();
+        let mut events = decoder.push(stream.as_bytes());
+        events.extend(decoder.finish(None));
+        events
+    }
+
+    // N2 inputs: an epoch without stored tools, a changed live description,
+    // a second dialect, and a return to the first dialect. Stored role prose
+    // deliberately differs from the current compiled worker prompt.
+    #[test]
+    fn stored_request_start_survives_resume_and_dialect_return() {
+        struct RevisedReadTool;
+        impl TypedTool for RevisedReadTool {
+            type Params = ReadParams;
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "revised file reader"
+            }
+            fn prepare_typed(
+                &self,
+                params: ReadParams,
+                ctx: &PrepareCtx<'_>,
+            ) -> Result<PreparedCall, ToolError> {
+                FakeReadTool.prepare_typed(params, ctx)
+            }
+            fn execute<'a, 'io>(
+                &'a self,
+                call: PreparedCall,
+                io: &'a dyn GuardedIo<'io>,
+            ) -> BoxFuture<'a, Result<ToolResult, ToolError>>
+            where
+                'io: 'a,
+            {
+                FakeReadTool.execute(call, io)
+            }
+        }
+        let mut fx = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]; 4]).with_read_tool();
+        let mut state = SessionState::default();
+        state.prompt_snapshot = Some(
+            serde_json::from_value(json!({
+                "epoch": EventId::new(),
+                "base_identity": null,
+                "role": "worker",
+                "system": null,
+                "role_text": "Recorded role from an earlier build."
+            }))
+            .expect("optional tool snapshot is absent on older logs"),
+        );
+        for (index, dialect) in ["dialect-a", "dialect-a", "dialect-b", "dialect-a"]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 1 {
+                fx.registry = vec![Arc::new(Typed(RevisedReadTool))];
+                state =
+                    fx.store
+                        .events()
+                        .iter()
+                        .fold(SessionState::default(), |mut state, event| {
+                            state.apply(event);
+                            state
+                        });
+            }
+            let mut settings = config();
+            settings.reasoning_state_dialect = Some(dialect.into());
+            let (_, ok, next) = run_with(
+                &fx,
+                state,
+                "continue",
+                metering(),
+                Some(rates()),
+                None,
+                settings,
+            );
+            assert!(ok);
+            state = next;
+        }
+        let requests = fx.generator.calls();
+        assert_eq!(requests.len(), 4);
+        let descriptions: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                request
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "read")
+                    .unwrap()
+                    .description
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(
+            descriptions,
+            [
+                "reads a file",
+                "reads a file",
+                "revised file reader",
+                "reads a file"
+            ]
+        );
+        for request in &requests {
+            let system: Vec<_> = request
+                .messages
+                .messages()
+                .iter()
+                .filter(|message| message.role == Role::System)
+                .cloned()
+                .collect();
+            assert_eq!(
+                system,
+                vec![ego_core::generator::types::Message::text(
+                    Role::System,
+                    "Recorded role from an earlier build."
+                )]
+            );
+        }
+        assert_eq!(requests[0].tools, requests[1].tools);
+        assert_eq!(requests[0].tools, requests[3].tools);
+        let snapshot = state.prompt_snapshot.unwrap();
+        assert_eq!(
+            snapshot.role_text.as_deref(),
+            Some("Recorded role from an earlier build.")
+        );
+        assert_eq!(
+            snapshot
+                .tools
+                .unwrap()
+                .iter()
+                .map(|tools| tools.dialect.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("dialect-a"), Some("dialect-b")]
+        );
+    }
+
+    // Catches: a resumed conversation advertises a stored parameter schema that
+    // the current executor refuses, so each call of that tool fails until compaction.
+    #[test]
+    fn a_changed_tool_schema_replaces_the_stored_definition_on_resume() {
+        #[derive(Debug, Deserialize, JsonSchema)]
+        struct RenamedParams {
+            file_path: String,
+        }
+        struct RenamedReadTool;
+        impl TypedTool for RenamedReadTool {
+            type Params = RenamedParams;
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "reads a file"
+            }
+            fn prepare_typed(
+                &self,
+                params: RenamedParams,
+                ctx: &PrepareCtx<'_>,
+            ) -> Result<PreparedCall, ToolError> {
+                FakeReadTool.prepare_typed(
+                    ReadParams {
+                        path: params.file_path,
+                    },
+                    ctx,
+                )
+            }
+            fn execute<'a, 'io>(
+                &'a self,
+                call: PreparedCall,
+                io: &'a dyn GuardedIo<'io>,
+            ) -> BoxFuture<'a, Result<ToolResult, ToolError>>
+            where
+                'io: 'a,
+            {
+                FakeReadTool.execute(call, io)
+            }
+        }
+        let mut fx = Fixture::new(vec![vec![AiEvent::Stop(StopReason::Stop)]; 2]).with_read_tool();
+        let mut state = SessionState::default();
+        for _ in 0..2 {
+            let (_, ok, next) = run_with(
+                &fx,
+                state,
+                "continue",
+                metering(),
+                Some(rates()),
+                None,
+                config(),
+            );
+            assert!(ok);
+            state = next;
+            fx.registry = vec![Arc::new(Typed(RenamedReadTool))];
+        }
+        let required: Vec<_> = fx
+            .generator
+            .calls()
+            .iter()
+            .map(|request| {
+                request
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "read")
+                    .unwrap()
+                    .parameters["required"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(required, [json!(["path"]), json!(["file_path"])]);
+    }
+
+    fn assert_exact_replay(blocks: Vec<serde_json::Value>) {
+        let fx = Fixture::new(vec![
+            exact_replay_response(&blocks),
+            vec![AiEvent::Stop(StopReason::Stop)],
+            vec![AiEvent::Stop(StopReason::Stop)],
+        ]);
+        let replay_config = || {
+            let mut settings = config();
+            settings.reasoning_carryover = ReasoningCarryover::SameProviderOnly;
+            settings.reasoning_state_dialect = Some("anthropic-messages".into());
+            settings
+        };
+        let (_, ok, state) = run_with(
+            &fx,
+            SessionState::default(),
+            "inspect",
+            metering(),
+            Some(rates()),
+            None,
+            replay_config(),
+        );
+        assert!(ok);
+        // Recreate state exclusively from the append-only durable envelopes.
+        let replayed =
+            fx.store
+                .events()
+                .iter()
+                .fold(SessionState::default(), |mut state, event| {
+                    state.apply(event);
+                    state
+                });
+        assert_eq!(replayed.last_seq, state.last_seq);
+        run_with(
+            &fx,
+            replayed,
+            "continue",
+            metering(),
+            Some(rates()),
+            None,
+            replay_config(),
+        );
+        let requests = fx.generator.calls();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            let mut request = request.clone();
+            request.max_output_tokens = Some(4096);
+            let wire: serde_json::Value = serde_json::from_slice(
+                &ego_ai::wire::anthropic_messages::request_body(&request).unwrap(),
+            )
+            .unwrap();
+            let assistant = wire["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .unwrap();
+            assert_eq!(assistant["content"], json!(blocks));
+        }
+    }
+
+    #[test]
+    fn exact_replay_r1_updates_between_calls() {
+        assert_exact_replay(vec![
+            json!({"type":"thinking","thinking":"first update","signature":"sig-1"}),
+            json!({"type":"tool_use","id":"call-1","name":"inspect","input":{}}),
+            json!({"type":"thinking","thinking":"","signature":"sig-2"}),
+            json!({"type":"tool_use","id":"call-2","name":"inspect","input":{}}),
+        ]);
+    }
+
+    #[test]
+    fn exact_replay_r2_redacted_thinking() {
+        assert_exact_replay(vec![
+            json!({"type":"thinking","thinking":"","signature":"sig-before"}),
+            json!({"type":"redacted_thinking","data":"opaque+/==\\\"\n"}),
+            json!({"type":"thinking","thinking":"after","signature":"sig-after"}),
+            json!({"type":"tool_use","id":"call-1","name":"inspect","input":{}}),
+        ]);
+    }
+
+    #[test]
+    fn exact_replay_r3_text_block_boundaries() {
+        assert_exact_replay(vec![
+            json!({"type":"thinking","thinking":"analysis","signature":"sig-1"}),
+            json!({"type":"text","text":"before é"}),
+            json!({"type":"text","text":"after 🦀"}),
+            json!({"type":"tool_use","id":"call-1","name":"inspect","input":{}}),
+        ]);
+    }
+
     // --- reasoning state closes its block ----------------------------------
+
+    // Catches: an empty thought delta opens a visible item and prevents the
+    // existing pre-output recovery path from retrying a transient failure.
+    #[test]
+    fn empty_thought_before_cut_is_not_output_and_uses_pre_output_recovery() {
+        let fx = Fixture::new(vec![
+            vec![
+                AiEvent::ReasoningDelta {
+                    text: String::new(),
+                },
+                AiEvent::Error {
+                    message: "connection cut".into(),
+                    kind: ErrorKind::Transient,
+                },
+                AiEvent::Stop(StopReason::Error),
+            ],
+            final_text("Recovered after empty thought."),
+        ]);
+        let mut runtime = model_for(&fx, &fx.generator, &mut fx.gate.borrow_mut());
+        runtime.config.retry = 1;
+        let mut turn = TurnLoop::open(
+            session(
+                SessionState::default(),
+                &fx.store,
+                &fx.clock,
+                &fx.sink,
+                CancelToken::new(),
+            ),
+            runtime,
+            Tools::new(
+                &fx.registry,
+                ToolEffectPorts::new(
+                    &fx.fs,
+                    fx.process.as_ref(),
+                    &fx.evidence,
+                    Arc::new(NoResolver),
+                    Arc::new(NoHop),
+                    Arc::new(NoDuplex),
+                ),
+                CanonPath::new("/ws"),
+            ),
+        );
+        assert_eq!(
+            block_on(turn.run("hello")).unwrap().exit_reason,
+            ExitReason::Completed
+        );
+        assert_eq!(fx.generator.calls().len(), 2);
+        let state = SessionState::replay(fx.store.events());
+        assert_eq!(
+            state
+                .items
+                .values()
+                .filter(|item| item.kind == ItemKind::Reasoning)
+                .count(),
+            0
+        );
+        assert_eq!(
+            state
+                .items
+                .values()
+                .filter(|item| item.kind == ItemKind::Assistant)
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Recovered after empty thought."]
+        );
+    }
 
     /// The state is the block's close, so the next delta opens a new item.
     /// Anthropic documents a `400` when blocks are not replayed exactly, and
@@ -12184,7 +13489,7 @@ mod turn {
             tools,
         );
 
-        let mut running = Box::pin(turn.run("say something"));
+        let mut running = std::pin::pin!(turn.run("say something"));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(

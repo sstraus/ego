@@ -427,6 +427,9 @@ pub struct ItemState {
     pub kind: ItemKind,
     #[serde(default)]
     pub context_command: bool,
+    /// Explicit provenance from a host instruction record, never inferred from text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_instruction: bool,
     /// A local preprocessing effect whose receipt is omitted from provider history.
     pub command_capture: bool,
     /// A member of an `mcp_batch` call: a real effect call that no provider
@@ -453,6 +456,12 @@ pub struct ItemState {
     /// Message and reasoning text, plus any still-streaming tool delta. A
     /// completed tool's semantic result lives in [`Self::tool_result`].
     pub text: String,
+    /// Pins at checkpoint creation; later pin edits must not rewrite this frame.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::compact::ConstraintLedger::is_default"
+    )]
+    pub checkpoint_constraints: crate::compact::ConstraintLedger,
     /// Verbatim source request carried only by a context checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_user_request: Option<String>,
@@ -503,6 +512,77 @@ pub struct ItemState {
 
 pub(crate) const USER_INTERRUPTION_NOTICE: &str = "Runtime notice: The user interrupted the preceding turn. A tool call without a result may have run partially. Verify its state before relying on it.";
 
+pub(crate) const INTERRUPTED_RESPONSE_MARKER: &str = "\n\n[interrupted]";
+
+/// A runtime receipt emitted only after settling a failed provider attempt.
+pub(crate) const PROVIDER_INTERRUPTION_NOTICE: &str = "Runtime notice: The preceding provider response was interrupted. Continue from the partial output already in this history without repeating it. Calls marked interrupted: not run were not executed; retain other recorded tool results. Provider-hosted work may have run; verify uncertain outcomes before repeating actions.";
+
+/// Read the latest assistant text span in durable item order.
+///
+/// Reasoning and hosted provider blocks do not split the visible answer.
+/// A prompt, tool call, host item, turn boundary or interrupted attempt does.
+/// A reached Stop hook also bounds its response, even without feedback text.
+/// Text that a response wrote after its own tool call is not part of the
+/// response that follows the result.
+/// Callers can exclude an inherited child prefix or restrict the turn before
+/// this read; no missing text or response attribution is reconstructed.
+pub fn last_assistant_response<'a>(
+    state: &SessionState,
+    items: impl IntoIterator<Item = &'a ItemState>,
+) -> String {
+    let mut items: Vec<_> = items.into_iter().collect();
+    items.sort_unstable_by_key(|item| item.seq);
+    let Some(end) = items
+        .iter()
+        .rposition(|item| item.kind == ItemKind::Assistant)
+    else {
+        return String::new();
+    };
+    let stopped_generations: HashSet<_> = state
+        .hook_occurrences()
+        .iter()
+        .filter(|occurrence| {
+            occurrence.turn() == items[end].turn
+                && occurrence.key().lifecycle() == HookLifecycle::Stop
+        })
+        .filter_map(|occurrence| match occurrence.key().owner() {
+            HookOccurrenceOwner::Generation { generation } => Some(*generation),
+            _ => None,
+        })
+        .collect();
+    let mut start = end;
+    while start > 0 {
+        let item = items[start - 1];
+        if item.turn != items[end].turn
+            || !matches!(item.kind, ItemKind::Assistant | ItemKind::Reasoning)
+            || (item.generation != items[end].generation
+                && item
+                    .generation
+                    .is_some_and(|attempt| stopped_generations.contains(&attempt.generation())))
+            || (item.kind == ItemKind::Assistant
+                && item.text.ends_with(INTERRUPTED_RESPONSE_MARKER))
+        {
+            break;
+        }
+        start -= 1;
+    }
+    if let Some(call) = start.checked_sub(1).map(|index| items[index])
+        && call.kind == ItemKind::ToolCall
+        && call.generation.is_some()
+        && call.generation != items[end].generation
+        && let Some(trailing) = items[start..end]
+            .iter()
+            .rposition(|item| item.generation == call.generation)
+    {
+        start += trailing + 1;
+    }
+    items[start..=end]
+        .iter()
+        .filter(|item| item.kind == ItemKind::Assistant)
+        .map(|item| item.text.as_str())
+        .collect()
+}
+
 impl ItemState {
     pub(crate) fn interruption_notice(turn: TurnId, seq: Seq) -> Self {
         let mut item = Self::new(turn, seq, ItemKind::HostContext);
@@ -516,6 +596,7 @@ impl ItemState {
             seq,
             kind,
             context_command: false,
+            host_instruction: false,
             command_capture: false,
             batch_member: None,
             tool_call_started: None,
@@ -523,6 +604,7 @@ impl ItemState {
             tool_name: None,
             args: String::new(),
             text: String::new(),
+            checkpoint_constraints: Default::default(),
             latest_user_request: None,
             earlier_user_requests: Vec::new(),
             images: Vec::new(),
@@ -1553,13 +1635,9 @@ impl SessionState {
             .min_by_key(|item| item.seq)
             .map(|item| item.text.as_str())
             .filter(|text| !text.trim().is_empty());
-        let answer = self
-            .items
-            .values()
-            .filter(|item| item.turn == turn && item.kind == ItemKind::Assistant)
-            .max_by_key(|item| item.seq)
-            .map(|item| item.text.as_str())
-            .filter(|text| !text.trim().is_empty());
+        let answer_text =
+            last_assistant_response(self, self.items.values().filter(|item| item.turn == turn));
+        let answer = (!answer_text.trim().is_empty()).then_some(answer_text.as_str());
         let (Some(prompt), Some(answer)) = (prompt, answer) else {
             self.summary_failures = self.summary_failures.saturating_add(1);
             return;
@@ -2466,6 +2544,11 @@ impl SessionState {
             }
             EventKind::AssistantMessage { text } => {
                 if let Some(item) = self.item_mut(ev, ItemKind::Assistant) {
+                    // A corrected text replaces the provider's item: an interrupted
+                    // reply is replayed with its marker.
+                    if item.text != *text {
+                        item.provider_content = None;
+                    }
                     item.text = text.clone();
                 }
             }
@@ -2607,9 +2690,10 @@ impl SessionState {
                     }
                 }
             }
-            EventKind::HostContextAppended { text } => {
+            EventKind::HostContextAppended { text, instruction } => {
                 if let Some(item) = self.item_mut(ev, ItemKind::HostContext) {
                     item.text = text.clone();
+                    item.host_instruction = *instruction;
                 }
             }
             EventKind::DetachedExecStarted { id } => {
@@ -2869,7 +2953,9 @@ impl SessionState {
                     source_seq: *source_seq,
                     prompt_revision: *prompt_revision,
                 });
+                let checkpoint_constraints = self.constraints.clone();
                 if let Some(item) = self.item_mut(ev, ItemKind::ContextCheckpoint) {
+                    item.checkpoint_constraints = checkpoint_constraints;
                     item.text = checkpoint.clone();
                     item.latest_user_request = latest_user_request.clone();
                     item.earlier_user_requests = earlier_user_requests.clone();
@@ -2896,7 +2982,9 @@ impl SessionState {
                 if let Some(turns) = cooldown {
                     self.context_cooldown = *turns;
                 }
+                let checkpoint_constraints = self.constraints.clone();
                 if let Some(item) = self.item_mut(ev, ItemKind::ContextCheckpoint) {
+                    item.checkpoint_constraints = checkpoint_constraints;
                     item.text = checkpoint.clone();
                     item.latest_user_request = latest_user_request.clone();
                     item.earlier_user_requests = earlier_user_requests.clone();

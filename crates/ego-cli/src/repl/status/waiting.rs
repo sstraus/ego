@@ -124,19 +124,7 @@ impl Prompt for Waiting {
             PromptEditMode::Vi(reedline::PromptViMode::Insert) => "[INSERT] ",
             _ => "",
         };
-        let queued = status
-            .queued_previews
-            .iter()
-            .filter(|preview| preview.admitted)
-            .map(|preview| {
-                let mut text = format!("> {}\n", preview.text.replace('\n', "\n… "));
-                if let Some(label) = crate::render::attachments::label(preview.images) {
-                    text.push_str(&label);
-                    text.push('\n');
-                }
-                text
-            })
-            .collect::<String>();
+        let queued = queued_rows(&status, plan.lines().count() + row.lines().count());
         Cow::Owned(format!(
             "{plan}{queued}{row}{}{mode}> ",
             status_prefix(&status)
@@ -152,4 +140,49 @@ impl Prompt for Waiting {
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
         Cow::Owned(format!("(search: {}) ", search.term))
     }
+}
+
+/// Queue receipts retain the full input. Live previews must leave room for the editor.
+fn queued_rows(status: &SurfaceStatus, occupied: usize) -> String {
+    let admitted = status
+        .queued_previews
+        .iter()
+        .filter(|preview| preview.admitted);
+    let count = admitted.clone().count();
+    if count == 0 {
+        return String::new();
+    }
+    let fallback_width = if status.width == 0 { 80 } else { status.width };
+    let (width, height) = crossterm::terminal::size()
+        .ok()
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map(|(w, h)| (usize::from(w), usize::from(h)))
+        .unwrap_or((fallback_width, 24));
+    let budget = (height / 4).min(height.saturating_sub(occupied + 4)).min(3);
+    let mut rows = String::new();
+    for (index, preview) in admitted.skip(count.saturating_sub(budget)).enumerate() {
+        let mut line = if index == 0 && count > budget {
+            format!("+{} earlier · > ", count - budget)
+        } else {
+            String::from("> ")
+        };
+        if let Some(label) = crate::render::attachments::label(preview.images) {
+            line.push_str(&label);
+            line.push(' ');
+        }
+        if let Some((first, _)) = preview.text.split_once('\n') {
+            line.push_str(&format!(
+                "[{} lines] {first}…",
+                preview.text.lines().count()
+            ));
+        } else {
+            line.push_str(&preview.text);
+        }
+        rows.push_str(&picker_surface::truncate_cells(
+            &line,
+            width.saturating_sub(1),
+        ));
+        rows.push('\n');
+    }
+    rows
 }

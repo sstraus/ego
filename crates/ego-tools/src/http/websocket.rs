@@ -1,10 +1,13 @@
 //! A pinned socket owned by the run, never by a provider wire mapping.
 use super::*;
 use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use ego_core::generator::exchange::{
+    ExchangeError, ExchangeErrorClass, ExchangePhase, ExchangeTransport, TransportDiagnostic,
+};
 use ego_core::permit::{PreparedConnect, WebSocketSession};
 use tokio::sync::{mpsc, oneshot};
 
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+use ego_core::generator::exchange::WEBSOCKET_MAX_MESSAGE_BYTES as MAX_MESSAGE;
 
 enum Command {
     Send(
@@ -25,6 +28,7 @@ struct Session {
     cancel: CancelToken,
     run_deadline: Option<Instant>,
     sender: mpsc::Sender<Command>,
+    close_code: Arc<std::sync::Mutex<Option<u16>>>,
     _task: AbortOnDrop<()>,
 }
 
@@ -71,7 +75,7 @@ pub(super) fn open(
         // Connect only to the admitted address; TLS still authenticates the logical host.
         let opening = async {
             let tcp = tokio::net::TcpStream::connect(SocketAddr::new(connect.selected(), target.port()))
-                .await.map_err(|_| definitely_unsent(TransportFailure::Connect("WebSocket connection failed".into())))?;
+                .await.map_err(|error| definitely_unsent(TransportFailure::Connect("WebSocket connection failed".into())).with_diagnostic(TransportDiagnostic { transport: ExchangeTransport::WebSocket, phase: ExchangePhase::Connect, error: ExchangeError::io(&error) }))?;
             let config = async_tungstenite::tungstenite::protocol::WebSocketConfig::default()
                 .max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
             async_tungstenite::tokio::client_async_tls_with_config(handshake, tcp, Some(config))
@@ -87,7 +91,7 @@ pub(super) fn open(
                     // Never emit the error itself: it can carry response headers and bodies.
                     let detail = handshake_io_detail(&error);
                     tracing::debug!(failure_class, status, io_kind = ?detail.io_kind, raw_os_error = ?detail.raw_os_error, rustls_variant = detail.rustls_variant, certificate_variant = detail.certificate_variant, "WebSocket handshake refused");
-                    definitely_unsent(TransportFailure::Connect("WebSocket handshake failed".into()))
+                    definitely_unsent(TransportFailure::Connect("WebSocket handshake failed".into())).with_diagnostic(socket_diagnostic(&error, ExchangePhase::Handshake))
                 })
         };
         let (mut socket, _) = tokio::select! {
@@ -96,6 +100,8 @@ pub(super) fn open(
         };
         tracing::debug!("WebSocket handshake accepted on fresh TCP/TLS connection");
         let (sender, mut receiver) = mpsc::channel(1);
+        let close_code = Arc::new(std::sync::Mutex::new(None));
+        let observed_close = close_code.clone();
         let lifetime_cancel = cancel.clone();
         let owner = AbortOnDrop(runtime_handle().spawn(async move {
             let mut idle_deadline = tokio::time::Instant::now() + idle_limit;
@@ -108,7 +114,7 @@ pub(super) fn open(
                                 return;
                             }
                             let result = tokio::select! {
-                                result = socket.send(Message::Text(String::from_utf8(bytes).expect("validated UTF-8").into())) => result.map_err(|_| possibly_sent(TransportFailure::Exchange("WebSocket send failed".into()))),
+                                result = socket.send(Message::Text(String::from_utf8(bytes).expect("validated UTF-8").into())) => result.map_err(|error| possibly_sent(TransportFailure::Exchange("WebSocket send failed".into())).with_diagnostic(socket_diagnostic(&error, ExchangePhase::Send))),
                                 _ = deadline_elapsed(deadline) => Err(possibly_sent(TransportFailure::TimedOut)),
                             };
                             let failed = result.is_err();
@@ -126,8 +132,13 @@ pub(super) fn open(
                                         }
                                         match next {
                                             Some(Ok(Message::Text(text))) => return Ok(Some(text.as_bytes().to_vec())),
-                                            Some(Ok(Message::Close(_))) | None => return Ok(None),
+                                            Some(Ok(Message::Close(frame))) => {
+                                                *observed_close.lock().expect("close code lock") = frame.map(|frame| u16::from(frame.code));
+                                                return Ok(None);
+                                            }
+                                            None => return Ok(None),
                                             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                                            Some(Err(error)) => return Err(possibly_sent(TransportFailure::ResponseBody("invalid WebSocket message".into())).with_diagnostic(socket_diagnostic(&error, ExchangePhase::Receive))),
                                             _ => return Err(possibly_sent(TransportFailure::ResponseBody("invalid WebSocket message".into()))),
                                         }
                                     }
@@ -149,7 +160,7 @@ pub(super) fn open(
         }));
         Ok(Box::new(Session {
             target, path: request.path().to_owned(), headers: request.headers().to_vec(),
-            cancel, run_deadline, sender, _task: owner,
+            cancel, run_deadline, sender, close_code, _task: owner,
         }) as Box<dyn WebSocketSession>)
     }));
     Box::pin(async move {
@@ -157,6 +168,36 @@ pub(super) fn open(
             definitely_unsent(TransportFailure::Connect("WebSocket task failed".into()))
         })?
     })
+}
+
+fn socket_diagnostic(
+    error: &async_tungstenite::tungstenite::Error,
+    phase: ExchangePhase,
+) -> TransportDiagnostic {
+    use async_tungstenite::tungstenite::Error;
+    let error = match error {
+        Error::Io(error) => ExchangeError::io(error),
+        Error::Tls(_) => ExchangeError::new(ExchangeErrorClass::Tls),
+        Error::Http(response) => {
+            let mut error = ExchangeError::new(ExchangeErrorClass::Http);
+            error.http_status = Some(response.status().as_u16());
+            error
+        }
+        Error::Protocol(_) => ExchangeError::new(ExchangeErrorClass::Protocol),
+        Error::Capacity(_) | Error::WriteBufferFull(_) => {
+            ExchangeError::new(ExchangeErrorClass::Capacity)
+        }
+        Error::Utf8(_) => ExchangeError::new(ExchangeErrorClass::Utf8),
+        Error::ConnectionClosed | Error::AlreadyClosed => {
+            ExchangeError::new(ExchangeErrorClass::Closed)
+        }
+        _ => ExchangeError::new(ExchangeErrorClass::Other),
+    };
+    TransportDiagnostic {
+        transport: ExchangeTransport::WebSocket,
+        phase,
+        error,
+    }
 }
 
 fn check_scope(
@@ -197,6 +238,9 @@ async fn scope_end(
 }
 
 impl WebSocketSession for Session {
+    fn close_code(&self) -> Option<u16> {
+        *self.close_code.lock().expect("close code lock")
+    }
     fn send(
         &mut self,
         connect: PreparedConnect,

@@ -433,7 +433,7 @@ status and that diagnostic prefix. A filter failure, including one after the
 retained prefix, is reported as a local failure. Validation stops with a local
 failure if the total input or total output exceeds 16 MiB.
 
-An intentional consumer cutoff, such as the Codex hosted-search limit, aborts
+An intentional consumer cutoff aborts
 the stream and cancels the filter. The filter receives no EOF frame at that
 cutoff and must release its resources on cancellation.
 

@@ -219,7 +219,7 @@ fn no_price_enters_the_catalogue_through_the_snapshot() {
 #[test]
 fn rows_dropped_by_the_current_generation_rule_are_tombstoned() {
     for (old, replacement) in [
-        ("anthropic/claude-sonnet-5", "anthropic/claude-sonnet-5-5"),
+        ("anthropic/claude-sonnet-5", "anthropic/claude-sonnet-5-6"),
         ("anthropic/claude-haiku-4-5", "anthropic/claude-haiku-5-5"),
     ] {
         let refusal = retirement(old)

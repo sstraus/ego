@@ -25,7 +25,6 @@ fn request(messages: Vec<Message>) -> GenRequest {
     GenRequest {
         web_search: Some(HostedSearch {
             max_requests: NonZeroU32::new(5).unwrap(),
-            used_in_turn: 0,
             allow_live_access: true,
         }),
         cache: None,
