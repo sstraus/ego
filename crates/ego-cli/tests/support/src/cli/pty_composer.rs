@@ -65,8 +65,7 @@ fn framed_prompt_count(output: &[u8], (rows, cols): (u16, u16), allow_draft: boo
                     || [b"Esc to interrupt".as_slice(), WORKING, CANCELLING]
                         .iter()
                         .any(|needle| native.windows(needle.len()).any(|bytes| bytes == *needle));
-                if allow_draft
-                    && !busy
+                if !busy
                     && native.iter().enumerate().any(|(position, byte)| {
                         *byte == b'>' && windows_empty_repaint(&native[position..], (rows, cols))
                     })
@@ -84,12 +83,11 @@ fn framed_prompt_count(output: &[u8], (rows, cols): (u16, u16), allow_draft: boo
 
 #[cfg(windows)]
 fn prompt_count(output: &[u8], size: (u16, u16), allow_draft: bool) -> usize {
-    if allow_draft
-        && output
-            .windows(HIDE_CURSOR.len())
-            .any(|bytes| bytes == HIDE_CURSOR)
+    if output
+        .windows(HIDE_CURSOR.len())
+        .any(|bytes| bytes == HIDE_CURSOR)
     {
-        return framed_prompt_count(output, size, true);
+        return framed_prompt_count(output, size, allow_draft);
     }
     let is_busy = |position: usize| {
         let line_start = output[..position]
@@ -173,8 +171,7 @@ fn windows_empty_repaint(tail: &[u8], (rows, cols): (u16, u16)) -> bool {
             };
             remainder = next;
         }
-        // ConPTY can flush a window-title OSC after restoring the cursor.
-        let Some(position) = without_trailing_osc(remainder)
+        let Some(position) = remainder
             .strip_prefix(b"\x1b[")
             .and_then(|bytes| bytes.strip_suffix(b"H"))
         else {
@@ -203,20 +200,21 @@ fn windows_empty_repaint(tail: &[u8], (rows, cols): (u16, u16)) -> bool {
     parser.screen().contents().trim_end() == ">"
 }
 
-#[cfg(any(windows, test))]
-fn without_trailing_osc(mut bytes: &[u8]) -> &[u8] {
-    while let Some(body) = bytes.strip_suffix(b"\x07") {
-        let Some(start) = body.windows(2).rposition(|w| w == b"\x1b]") else {
-            break;
-        };
-        bytes = &body[..start];
-    }
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: the empty row below a busy ConPTY footer authorizes the next
+    // input before settlement, or authorizes /quit while work is still active.
+    #[cfg(windows)]
+    #[test]
+    fn conpty_busy_repaint_does_not_authorize_input() {
+        // Final redraw from public gate 51314752954, Windows PTY job 158522812882.
+        let busy = "\x1b[?25l\x1b[100C\r\n\x1b[100C\x1b[?2026l\r\n\x1b[22;1H◐ Working 0s · ↓ ~6 tokens \x1b[2m· Esc to interrupt\x1b[22m                                                       \r\n>                                                                                                   \r\n\x1b[23;3H\x1b[?25h";
+        assert_eq!(ready_prompt_count_at(busy.as_bytes(), (24, 100)), 0);
+        let idle = b"\x1b[?25l\x1b[22;1H\x1b[K\r\n>\x1b[K\r\n\x1b[K\x1b[23;3H\x1b[?25h";
+        assert_eq!(ready_prompt_count_at(idle, (24, 100)), 1);
+    }
 
     #[test]
     fn prompt_oracle_keeps_distinct_rows_and_rejects_a_conpty_draft() {

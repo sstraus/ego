@@ -16,7 +16,11 @@ fn png_bytes() -> Vec<u8> {
 }
 
 fn run_agent_file(contents: &str) -> (Finished, Stub) {
-    let stub = Stub::start(Plan::default());
+    // Fit the full 1 MiB body so this helper tests parser admission, not context refusal.
+    let stub = Stub::start(Plan {
+        context_length: Some(1_000_000),
+        ..Plan::default()
+    });
     let ego = Ego::against(&stub);
     let file = ego.file("agent.md", contents);
     let finished = ego

@@ -46,8 +46,8 @@ Removal verbs differ by command: `roots rm`, `rules revoke ID`, `mcp rm`,
 
 | Mechanism | Who writes it | When it is read |
 | --- | --- | --- |
-| Instruction files (`AGENTS.md`) | You | At session start and at `/refresh`, only in a trusted workspace |
-| Workspace memory (`memory` tool) | You and the model; opt-in | At session start and at `/refresh`, appended after the instruction files |
+| Instruction files (`AGENTS.md`) | You | At session start, at `/refresh`, after compaction, and on resume in a new ACP process; only in a trusted workspace |
+| Workspace memory (`memory` tool) | You and the model; opt-in | At session start, at `/refresh`, after compaction, and on resume in a new ACP process; appended after the instruction files |
 | `/pin TEXT` | You | Kept as a standing constraint outside the compaction summary |
 | `/goal` and the `goal` tool | You, or the model when no goal is active | Persistent objective for the session |
 

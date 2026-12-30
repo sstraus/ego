@@ -372,6 +372,32 @@ fn root_within_ceiling(
     access_allowed && !covers_read_only
 }
 
+/// Immutable source-write ceiling, independent of grants and permission mode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteScope {
+    root: CanonPath,
+    common_git: Option<CanonPath>,
+}
+
+impl WriteScope {
+    pub fn new(root: CanonPath, common_git: Option<CanonPath>) -> Self {
+        Self { root, common_git }
+    }
+
+    pub fn root(&self) -> &CanonPath {
+        &self.root
+    }
+
+    pub fn write_roots(&self) -> impl Iterator<Item = &CanonPath> {
+        std::iter::once(&self.root).chain(self.common_git.iter())
+    }
+
+    pub fn allows(&self, path: &CanonPath) -> bool {
+        self.write_roots().any(|root| path.is_or_under(root))
+    }
+}
+
 /// Refuse extra canonical roots outside any independently declared system bound.
 pub fn check_root_ceilings(
     roots: &[ProfileRoot],

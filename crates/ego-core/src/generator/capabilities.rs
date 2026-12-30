@@ -43,9 +43,37 @@ fn images_in(messages: &[Message]) -> Vec<&Image> {
         .collect()
 }
 
-/// Project external tool evidence for one captured model, without changing the
-/// canonical history. Native attachments reserve their budget and remain strict.
-/// Walking backwards admits the newest fitting images; replacing in place keeps
+/// This is a conservative product budget, not a measured provider limit.
+/// The first investigation recorded a successful full request with 18 images
+/// and 4,866,529 raw image bytes; a later 7,090,901-byte image history failed.
+/// Four MiB leaves margin below the successful load, not a measured threshold
+/// between success and failure. The newest image survives even above budget;
+/// this bounds image accumulation, not one image or non-image history.
+const SESSION_IMAGE_BYTE_BUDGET: u64 = 4 * 1024 * 1024;
+
+/// Leave room for session text, tools and the wire envelope before base64.
+/// This is a per-image ceiling, not a bound on arbitrary request content.
+const IMAGE_MESSAGE_TEXT_RESERVE: u64 = 2 * 1024 * 1024;
+
+fn oversized_image_reference(image: &Image, capabilities: &ModelCapabilities) -> Option<String> {
+    capabilities
+        .replay_image_byte_limit()
+        .filter(|limit| image.bytes().len() as u64 > *limit)
+        .map(|_| {
+            format!(
+                "{}:{}",
+                crate::digest::sha256_hex(image.bytes()),
+                image.bytes().len()
+            )
+        })
+}
+
+/// Project external tool evidence for one captured model, then bound session image
+/// payloads, without changing canonical history. Native attachments reserve the
+/// model budget. Images above the binding's replay byte limit become receipts;
+/// native attachments remain strict against format and dimension limits.
+/// After the chronological session cut, walking backwards admits the newest
+/// fitting images within the model count and total limits. Replacing in place keeps
 /// the surviving images and their host-authored source labels in display order.
 pub(crate) fn project_tool_images(
     conversation: super::types::Conversation,
@@ -53,6 +81,102 @@ pub(crate) fn project_tool_images(
 ) -> super::types::Conversation {
     use super::types::Conversation;
     let mut messages = Vec::<Message>::from(conversation);
+    // Never let one source above the replay ceiling survive the newest-image
+    // exception. Native attachments, tool evidence and inherited context all
+    // use this projection; canonical history and its blobs remain unchanged.
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        if let ContentBlock::Image { image } = block
+            && let Some(reference) = oversized_image_reference(image, capabilities)
+        {
+            *block = ContentBlock::Text {
+                text: format!("[Image {reference} omitted: replay byte limit exceeded.]"),
+            };
+        }
+    }
+    // Reject intrinsically unsupported tool payloads before they can evict
+    // accepted images from the shared session budget. Native limits stay strict.
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        let ContentBlock::Image { image } = block else {
+            continue;
+        };
+        if !image.is_tool_result() {
+            continue;
+        }
+        let receipt = match &capabilities.image_input {
+            ImageInputSupport::Unknown | ImageInputSupport::Unsupported => {
+                Some("[Tool image unavailable: this model has no supported image input.]")
+            }
+            ImageInputSupport::Supported(limits) => {
+                if !limits.image_gaps(image, 1).is_empty() {
+                    Some(
+                        "[Tool image unavailable: its format or per-image limits are not supported by this model.]",
+                    )
+                } else if image.bytes().len() as u64
+                    > limits
+                        .max_total_bytes
+                        .map_or(MAX_TOTAL_IMAGE_BYTES, NonZeroU64::get)
+                {
+                    Some(
+                        "[Tool image unavailable: this request's image budget is reserved for native attachments and newer fitting tool images.]",
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(text) = receipt {
+            *block = ContentBlock::Text { text: text.into() };
+        }
+    }
+    // Native attachments and tool evidence share the session budget. Drop a
+    // chronological prefix of payloads, not a best-fit set, so newest evidence
+    // survives in display order. The durable history and blobs stay intact.
+    // Runs after per-image checks but before aggregate model limits, so the
+    // chronological replay always starts from the same accepted image prefix.
+    let images = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(message_index, message)| {
+            message.content.iter().filter_map(move |block| match block {
+                ContentBlock::Image { image } => Some((message_index, image)),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>();
+    // Replay budget crossings chronologically, rather than trimming the final
+    // total on every request. Free half the budget from earlier messages, but
+    // let images delivered together use the full budget. Appending within the
+    // resulting headroom leaves all earlier projected blocks intact.
+    let mut omitted_count = 0;
+    let mut retained_bytes = 0_u64;
+    for (index, (message_index, image)) in images.iter().enumerate() {
+        retained_bytes = retained_bytes.saturating_add(image.bytes().len() as u64);
+        if retained_bytes > SESSION_IMAGE_BYTE_BUDGET {
+            while omitted_count < index
+                && (retained_bytes > SESSION_IMAGE_BYTE_BUDGET
+                    || (retained_bytes > SESSION_IMAGE_BYTE_BUDGET / 2
+                        && images[omitted_count].0 != *message_index))
+            {
+                retained_bytes =
+                    retained_bytes.saturating_sub(images[omitted_count].1.bytes().len() as u64);
+                omitted_count += 1;
+            }
+        }
+    }
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        if omitted_count == 0 {
+            break;
+        }
+        if matches!(block, ContentBlock::Image { .. }) {
+            omitted_count -= 1;
+            *block = ContentBlock::Text {
+                text: "[Older image omitted: session image byte budget exceeded.]".into(),
+            };
+        }
+    }
+    // Reserve native attachments and admit newer fitting tool images only
+    // after the session cut. Applying these limits first would slide that cut
+    // and rewrite earlier receipts on every turn above the model image count.
     let native = images_in(&messages)
         .into_iter()
         .filter(|image| !image.is_tool_result())
@@ -72,32 +196,26 @@ pub(crate) fn project_tool_images(
         if !image.is_tool_result() {
             continue;
         }
-        let receipt = match &capabilities.image_input {
-            ImageInputSupport::Unknown | ImageInputSupport::Unsupported => {
-                Some("[Tool image unavailable: this model has no supported image input.]")
-            }
-            ImageInputSupport::Supported(limits) => {
-                let max_count = limits
-                    .max_images
-                    .map_or(MAX_IMAGES_PER_PROMPT as u32, NonZeroU32::get)
-                    as usize;
-                let max_bytes = limits
-                    .max_total_bytes
-                    .map_or(MAX_TOTAL_IMAGE_BYTES, NonZeroU64::get);
-                let image_bytes = image.bytes().len() as u64;
-                if !limits.image_gaps(image, 1).is_empty() {
-                    Some(
-                        "[Tool image unavailable: its format or per-image limits are not supported by this model.]",
-                    )
-                } else if count >= max_count || bytes.saturating_add(image_bytes) > max_bytes {
-                    Some(
-                        "[Tool image unavailable: this request's image budget is reserved for native attachments and newer fitting tool images.]",
-                    )
-                } else {
-                    count += 1;
-                    bytes = bytes.saturating_add(image_bytes);
-                    None
-                }
+        let ImageInputSupport::Supported(limits) = &capabilities.image_input else {
+            continue;
+        };
+        let receipt = {
+            let max_count = limits
+                .max_images
+                .map_or(MAX_IMAGES_PER_PROMPT as u32, NonZeroU32::get)
+                as usize;
+            let max_bytes = limits
+                .max_total_bytes
+                .map_or(MAX_TOTAL_IMAGE_BYTES, NonZeroU64::get);
+            let image_bytes = image.bytes().len() as u64;
+            if count >= max_count || bytes.saturating_add(image_bytes) > max_bytes {
+                Some(
+                    "[Tool image unavailable: this request's image budget is reserved for native attachments and newer fitting tool images.]",
+                )
+            } else {
+                count += 1;
+                bytes = bytes.saturating_add(image_bytes);
+                None
             }
         };
         if let Some(text) = receipt {
@@ -113,6 +231,7 @@ pub struct ImageLimits {
     accepted_media_types: BTreeSet<ImageMediaType>,
     max_images: Option<NonZeroU32>,
     max_bytes_per_image: Option<NonZeroU64>,
+    max_base64_bytes_per_image: Option<NonZeroU64>,
     max_total_bytes: Option<NonZeroU64>,
     max_width: Option<NonZeroU32>,
     max_height: Option<NonZeroU32>,
@@ -167,11 +286,26 @@ impl ImageLimits {
             accepted_media_types,
             max_images,
             max_bytes_per_image,
+            max_base64_bytes_per_image: None,
             max_total_bytes,
             max_width,
             max_height,
             max_pixels,
         })
+    }
+
+    /// Convert a base64 ceiling before comparing raw evidence bytes. Each
+    /// complete four-byte base64 group carries at most three source bytes;
+    /// flooring first accounts for padding, including non-multiple-of-four caps.
+    fn raw_byte_limit(&self) -> Option<u64> {
+        self.max_bytes_per_image
+            .map(NonZeroU64::get)
+            .into_iter()
+            .chain(
+                self.max_base64_bytes_per_image
+                    .map(|limit| limit.get() / 4 * 3),
+            )
+            .min()
     }
 
     /// The existing strict per-image policy, shared with transient tool projection.
@@ -184,9 +318,7 @@ impl ImageLimits {
             });
         }
         let bytes = image.bytes().len() as u64;
-        let max = self
-            .max_bytes_per_image
-            .map_or(MAX_IMAGE_BYTES, NonZeroU64::get);
+        let max = self.raw_byte_limit().unwrap_or(MAX_IMAGE_BYTES);
         if bytes > max {
             gaps.push(CapabilityGap::ImageTooLarge { index, bytes, max });
         }
@@ -267,6 +399,7 @@ struct SupportedImageInputWire {
     accepted_media_types: BTreeSet<ImageMediaType>,
     max_images: Option<NonZeroU32>,
     max_bytes_per_image: Option<NonZeroU64>,
+    max_base64_bytes_per_image: Option<NonZeroU64>,
     max_total_bytes: Option<NonZeroU64>,
     max_width: Option<NonZeroU32>,
     max_height: Option<NonZeroU32>,
@@ -300,12 +433,13 @@ impl<'de> Deserialize<'de> for ImageInputSupport {
                     accepted_media_types,
                     max_images,
                     max_bytes_per_image,
+                    max_base64_bytes_per_image,
                     max_total_bytes,
                     max_width,
                     max_height,
                     max_pixels,
                 } = wire;
-                ImageLimits::new(
+                let mut limits = ImageLimits::new(
                     accepted_media_types,
                     max_images,
                     max_bytes_per_image,
@@ -314,8 +448,15 @@ impl<'de> Deserialize<'de> for ImageInputSupport {
                     max_height,
                     max_pixels,
                 )
-                .map(Self::Supported)
-                .map_err(serde::de::Error::custom)
+                .map_err(serde::de::Error::custom)?;
+                validate_limit(
+                    max_base64_bytes_per_image.map(NonZeroU64::get),
+                    4 * MAX_IMAGE_BYTES.div_ceil(3),
+                    "max_base64_bytes_per_image",
+                )
+                .map_err(serde::de::Error::custom)?;
+                limits.max_base64_bytes_per_image = max_base64_bytes_per_image;
+                Ok(Self::Supported(limits))
             }
         }
     }
@@ -338,6 +479,9 @@ impl Serialize for ImageInputSupport {
                 }
                 if let Some(value) = limits.max_bytes_per_image {
                     map.serialize_entry("max_bytes_per_image", &value)?;
+                }
+                if let Some(value) = limits.max_base64_bytes_per_image {
+                    map.serialize_entry("max_base64_bytes_per_image", &value)?;
                 }
                 if let Some(value) = limits.max_total_bytes {
                     map.serialize_entry("max_total_bytes", &value)?;
@@ -447,10 +591,10 @@ pub enum ReasoningEffortSupport {
     /// is what `serde` reaches for when the field is absent.
     #[default]
     Unknown,
-    /// Measured, not assumed: every level [`ThinkingLevel`] can produce is
+    /// Measured, not assumed: every selectable [`ThinkingLevel`] is
     /// accepted. A claim a row may only make from something it observed.
     Any,
-    /// Exactly these. Anything else is refused naming both sides.
+    /// Exactly these. Empty means the provider decides; no effort can be selected.
     Only(BTreeSet<ThinkingLevel>),
 }
 
@@ -473,6 +617,16 @@ pub enum Transport {
     AmazonEventStream,
 }
 
+impl Transport {
+    /// A transport without a bounded message imposes no image-message ceiling.
+    pub const fn max_message_bytes(self) -> Option<u64> {
+        match self {
+            Self::WebSocket => Some(super::exchange::WEBSOCKET_MAX_MESSAGE_BYTES as u64),
+            Self::Sse | Self::AmazonEventStream => None,
+        }
+    }
+}
+
 /// A versioned snapshot of what a model can do in conversation, resolved per
 /// generation and persisted in the run manifest (ARCH §3.1, I5). Every field
 /// here is one the I5 gap explicitly names: tool/schema limits, parallel
@@ -481,14 +635,18 @@ pub enum Transport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCapabilities {
-    /// Bumped whenever the field set or its meaning changes, so a persisted
-    /// record can be told apart from a stale shape.
+    /// Bumped when existing records cannot retain their meaning. An optional
+    /// field with a safe absent value does not require a version bump.
     pub schema_version: u32,
     pub max_context_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     /// Tool/schema limit: the most tools this model accepts in one request.
     pub max_tools: Option<u32>,
     pub supports_parallel_tool_calls: bool,
+    /// Accepts explicit controls for thinking blocks bound to an earlier prefix.
+    /// Missing facts do not enable a provider beta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_thinking_block_binding: bool,
     pub reasoning_carryover: ReasoningCarryover,
     /// The reasoning efforts this model accepts. Supplied for hosted models,
     /// discovered for local ones, and [`Unknown`] for anything that predates
@@ -529,6 +687,26 @@ pub struct ModelCapabilities {
     pub image_input: ImageInputSupport,
     #[serde(default)]
     pub audio_input: AudioInputSupport,
+}
+
+impl ModelCapabilities {
+    /// Raw image bytes accepted by the model's raw/base64 limits and the transport.
+    /// Current attachments are refused once; replay uses the same ceiling to
+    /// replace older payloads with source-named receipts after a model switch.
+    pub(crate) fn replay_image_byte_limit(&self) -> Option<u64> {
+        let transport = self
+            .transport
+            .max_message_bytes()
+            .map(|limit| limit.saturating_sub(IMAGE_MESSAGE_TEXT_RESERVE) / 4 * 3);
+        let model = match &self.image_input {
+            ImageInputSupport::Supported(limits) => limits.raw_byte_limit(),
+            ImageInputSupport::Unknown | ImageInputSupport::Unsupported => None,
+        };
+        match (transport, model) {
+            (Some(transport), Some(model)) => Some(transport.min(model)),
+            (transport, model) => transport.or(model),
+        }
+    }
 }
 
 /// One way a `GenRequest` does not fit a model's capabilities.
@@ -678,6 +856,14 @@ impl fmt::Display for ReasoningSelectionError {
             Self::EffortUnstated { requested } => write!(
                 f,
                 "nobody stated whether the model accepts `{}` reasoning",
+                requested.as_str()
+            ),
+            Self::EffortUnsupported {
+                requested,
+                accepted,
+            } if accepted.is_empty() => write!(
+                f,
+                "the provider decides reasoning; `{}` cannot be selected",
                 requested.as_str()
             ),
             Self::EffortUnsupported {
@@ -839,7 +1025,10 @@ impl ModelCapabilities {
             });
         }
         let selected = requested
+            .filter(|level| *level != ThinkingLevel::ProviderDefault)
             .or(self.default_reasoning_effort)
+            .or_else(|| matches!(&self.reasoning_efforts, ReasoningEffortSupport::Only(levels) if levels.is_empty())
+                .then_some(ThinkingLevel::ProviderDefault))
             .ok_or(ReasoningSelectionError::DefaultUnstated)?;
         self.validate_reasoning_effort(selected)?;
         Ok(selected)
@@ -854,7 +1043,12 @@ impl ModelCapabilities {
                 Err(ReasoningSelectionError::EffortUnstated { requested })
             }
             ReasoningEffortSupport::Any => Ok(()),
-            ReasoningEffortSupport::Only(accepted) if accepted.contains(&requested) => Ok(()),
+            ReasoningEffortSupport::Only(accepted)
+                if accepted.contains(&requested)
+                    || (accepted.is_empty() && requested == ThinkingLevel::ProviderDefault) =>
+            {
+                Ok(())
+            }
             ReasoningEffortSupport::Only(accepted) => {
                 Err(ReasoningSelectionError::EffortUnsupported {
                     requested,

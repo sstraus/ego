@@ -221,7 +221,9 @@ pub(super) fn perimeter(
         .map(|root| {
             let mount = if !workspace {
                 Mount::Read
-            } else if root.access() == RootAccess::ReadWrite {
+            } else if root.access() == RootAccess::ReadWrite
+                && policy.allows_source_write(root.path())
+            {
                 Mount::Write
             } else if root.restricts_writes(policy.workspace(), policy.roots()) {
                 Mount::RestrictWrite
@@ -230,11 +232,28 @@ pub(super) fn perimeter(
             };
             (root.path().as_path().to_path_buf(), mount)
         })
+        .chain(
+            policy
+                .write_scope()
+                .into_iter()
+                .flat_map(|scope| scope.write_roots())
+                .map(|path| (path.as_path().to_path_buf(), directory)),
+        )
         .chain(dev.read.iter().map(|path| (path.clone(), Mount::Read)))
         .chain(dev.write.iter().map(|path| (path.clone(), Mount::Write)))
         .chain(
-            [policy.workspace().as_path(), scratch.as_path()]
-                .map(|path| (path.to_path_buf(), directory)),
+            [
+                (
+                    policy.workspace().as_path(),
+                    if policy.write_scope().is_some() {
+                        Mount::Read
+                    } else {
+                        directory
+                    },
+                ),
+                (scratch.as_path(), directory),
+            ]
+            .map(|(path, access)| (path.to_path_buf(), access)),
         )
         .collect();
     mount_order(binds)

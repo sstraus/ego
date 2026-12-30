@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
+use ego_core::credentials::OPENAI_CODEX_ACCESS_TOKEN_ENV;
 use ego_core::permit::{
     BackendIdentity, CanonPath, EnvName, EnvPolicy, ExecCaps, ProcessError, RunConfinement,
     SandboxGrant, SpawnSpec,
@@ -171,6 +172,8 @@ pub(super) fn environment(spec: &SpawnSpec) -> Result<Vec<(OsString, OsString)>,
             })
             .collect::<Result<Vec<_>, _>>()?,
         policy => std::env::vars_os()
+            // This provider credential belongs to ego, not inherited commands.
+            .filter(|(name, _)| !env_name_eq(name, OsStr::new(OPENAI_CODEX_ACCESS_TOKEN_ENV)))
             // Windows exposes pseudo-variables such as `=C:` for per-drive
             // working directories. Rust cannot install them through
             // `Command::env`, and the spawn contract carries an explicit cwd,
@@ -268,6 +271,69 @@ impl Backend for super::seatbelt::SeatbeltBackend {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    // Catches: task commands inherit the host-only credential, or filtering
+    // changes unrelated inherited bindings or removes the parent's credential.
+    #[tokio::test]
+    async fn inherited_environment_excludes_external_codex_token() {
+        const TOKEN_NAME: &str = OPENAI_CODEX_ACCESS_TOKEN_ENV;
+        const TOKEN: &str = "synthetic-child-isolation-token";
+        const CHILD: &str = "EGO_TEST_CODEX_TOKEN_ISOLATION";
+        const TEST: &str =
+            "exec::backend::tests::inherited_environment_excludes_external_codex_token";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env(TOKEN_NAME, TOKEN)
+                .env("EGO_TEST_OTHER_TOKEN", "synthetic-unrelated-token")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let spec = SpawnSpec::new(
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '%s\\n' \"${OPENAI_CODEX_ACCESS_TOKEN+present}\" \"$EGO_TEST_OTHER_TOKEN\""
+                    .into(),
+            ],
+            None,
+            None,
+            EnvPolicy::Inherited,
+        )
+        .unwrap();
+        let captured = super::super::identity::capture(&spec).unwrap();
+        super::super::identity::revalidate(&captured).unwrap();
+        let output = prefixed_command(
+            LaunchPrefix {
+                program: None,
+                args_before_target: vec![],
+            },
+            &captured,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"\nsynthetic-unrelated-token\n");
+        assert_eq!(output.stderr, b"");
+        let mut expected = std::env::vars_os()
+            .filter(|(name, _)| name != TOKEN_NAME)
+            .collect::<Vec<_>>();
+        expected.sort();
+        let mut actual = environment(&spec).unwrap();
+        actual.sort();
+        assert!(actual == expected, "unrelated inherited bindings changed");
+        assert_eq!(std::env::var(TOKEN_NAME).unwrap(), TOKEN);
+    }
 
     // Catches: re-resolving a mutable alias runs a different file after validation;
     // hard-link dispatch names and exact arguments must survive canonical launch.

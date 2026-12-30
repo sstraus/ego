@@ -32,6 +32,7 @@ fn capabilities() -> ModelCapabilities {
         max_output_tokens: Some(16_000),
         max_tools: Some(128),
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -353,30 +354,6 @@ fn model_fragment_requires_an_established_reasoning_default() {
 }
 
 #[test]
-fn reasoning_modal_starts_on_the_model_default_when_one_is_known() {
-    let store = RecordingUserConfigStore::new(Ok(UserConfigPublication::PublishedDurably));
-    let selection = selection();
-    let mut picker = ModelPicker::for_selection(
-        catalogue_with_default(Some(ThinkingLevel::Medium)),
-        Arc::clone(&selection),
-        Arc::new(store),
-    );
-    open_model_picker(&mut picker);
-    picker
-        .input(PickerInput::Number(2))
-        .expect("select the OpenAI row");
-    assert_eq!(
-        picker.input(PickerInput::Enter).unwrap(),
-        PickerInputOutcome::FocusChanged(PickerFocus::Reasoning)
-    );
-    assert_eq!(
-        picker.view().current_id.as_deref(),
-        Some("medium"),
-        "a known model default is the initial reasoning highlight"
-    );
-}
-
-#[test]
 fn unknown_reasoning_default_requires_a_real_arrow_or_number_before_enter() {
     let store = RecordingUserConfigStore::new(Ok(UserConfigPublication::PublishedDurably));
     let selection = selection();
@@ -405,34 +382,6 @@ fn unknown_reasoning_default_requires_a_real_arrow_or_number_before_enter() {
         PickerInputOutcome::Consumed
     );
     assert_eq!(picker.view().current_id.as_deref(), Some("high"));
-}
-
-#[test]
-fn a_human_picker_choice_of_off_remains_explicit() {
-    let store = RecordingUserConfigStore::new(Ok(UserConfigPublication::PublishedDurably));
-    let selection = selection();
-    let mut picker = ModelPicker::for_selection(
-        catalogue_with_default(Some(ThinkingLevel::Medium)),
-        Arc::clone(&selection),
-        Arc::new(store),
-    );
-    open_model_picker(&mut picker);
-    picker
-        .input(PickerInput::Number(2))
-        .expect("select the OpenAI row");
-    picker
-        .input(PickerInput::Enter)
-        .expect("open the reasoning selector");
-    picker
-        .input(PickerInput::Number(1))
-        .expect("select explicit Off");
-    let PickerInputOutcome::Closed(PickerOutcome::ModelSwitch(request)) = picker
-        .input(PickerInput::SessionOnly)
-        .expect("session-only Off selection")
-    else {
-        panic!("the picker must return a typed model switch");
-    };
-    assert_eq!(request.thinking(), ThinkingLevel::Off);
 }
 
 fn catalogue_with_openai(

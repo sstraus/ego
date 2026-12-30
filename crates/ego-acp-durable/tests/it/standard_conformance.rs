@@ -299,3 +299,194 @@ async fn session_cancel_sends_cancel_request_for_a_pending_permission() {
     assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
     connection.abort().await;
 }
+
+// Catches: a diagnostic reasoning drop becomes a conversation notice or loses its details.
+#[test]
+fn reasoning_drop_stays_diagnostic_in_both_protocols() {
+    use ego_acp_durable::project::{project_v1, project_v2};
+    use ego_core::event::id::TurnId;
+    use ego_core::public::PublicEvent;
+
+    for (count, reason) in [
+        (1, "reason not reported"),
+        (2, "model_mismatch, prefix_mismatch"),
+    ] {
+        let event = PublicEvent::ReasoningDropped {
+            turn: TurnId::new(),
+            count,
+            reason: reason.into(),
+        };
+        assert!(project_v1(&event).is_none());
+        assert!(project_v2(&event).is_none());
+        let diagnostic = serde_json::to_value(&event).unwrap();
+        assert_eq!(diagnostic["type"], "reasoning_dropped");
+        assert_eq!(diagnostic["count"], count);
+        assert_eq!(diagnostic["reason"], reason);
+    }
+}
+
+// Catches: requested compaction stays silent until completion, or leaves its
+// start unmatched on service failure, cancellation, or no publication.
+#[tokio::test]
+async fn requested_v2_compaction_has_an_early_start_and_one_typed_terminal_update() {
+    use ego_core::compact::{
+        CompactionCommand, CompactionError, CompactionFuture, CompactionReceipt,
+        CompactionTransitionError, CompactionTransitionRequest,
+    };
+    use ego_core::event::domain::CancelCause;
+    use ego_core::event::id::Seq;
+    use ego_core::run::RequestId;
+    use ego_core::session::TargetPublication;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Published,
+        Failed,
+        Cancelled,
+        Unneeded,
+    }
+
+    struct DeferredCompaction {
+        outcome: Outcome,
+        release: tokio::sync::Notify,
+    }
+
+    impl CompactionCommand for DeferredCompaction {
+        fn compact<'a>(
+            &'a self,
+            request: CompactionTransitionRequest,
+        ) -> CompactionFuture<'a, Result<CompactionReceipt, CompactionTransitionError>> {
+            Box::pin(async move {
+                self.release.notified().await;
+                let publication = match self.outcome {
+                    Outcome::Failed => {
+                        return Err(CompactionTransitionError::Preparation(
+                            CompactionError::Internal("fixture failure".to_owned()),
+                        ));
+                    }
+                    Outcome::Cancelled => {
+                        return Err(CompactionTransitionError::Preparation(
+                            CompactionError::Cancelled(CancelCause::User),
+                        ));
+                    }
+                    Outcome::Unneeded => TargetPublication::NotPublished {
+                        diagnostic: "no compaction needed".to_owned(),
+                    },
+                    Outcome::Published => TargetPublication::PublishedDurably { diagnostic: None },
+                };
+                Ok(CompactionReceipt {
+                    source: request.source,
+                    source_seq: Seq::ZERO,
+                    target: RequestId::session_id(request.request_id),
+                    publication,
+                    successor_start_request_id: request.request_id,
+                })
+            })
+        }
+    }
+
+    const REQUEST: &str = "00000000-0000-7000-8000-000000001595";
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (outcome, status, error, answer_kind) in [
+        (Outcome::Published, "completed", None, "result"),
+        (
+            Outcome::Failed,
+            "failed",
+            Some("compaction preparation failed: fixture failure"),
+            "error",
+        ),
+        (
+            Outcome::Cancelled,
+            "cancelled",
+            Some("compaction preparation failed: compaction was cancelled by User"),
+            "error",
+        ),
+        (
+            Outcome::Unneeded,
+            "failed",
+            Some("no compaction needed"),
+            "result",
+        ),
+    ] {
+        let service = Arc::new(DeferredCompaction {
+            outcome,
+            release: tokio::sync::Notify::new(),
+        });
+        let router = support::agent_with_compaction(
+            Arc::new(support::Store::default()),
+            Arc::new(support::Executor::default()),
+            Arc::new(support::TEST_CLOCK),
+            Arc::new(support::TestIds::default()),
+            service.clone(),
+            None,
+        );
+        let mut connection = support::Connected::new(router);
+        let (initialized, _) = connection.request("initialize", json!({
+            "protocolVersion": 2, "info": {"name": "compaction-progress-test", "version": "0"},
+            "capabilities": {}
+        })).await;
+        assert_eq!(initialized["result"]["protocolVersion"], 2, "{initialized}");
+        let opened = connection.new_session(ROOT).await;
+        let session = opened["result"]["sessionId"]
+            .as_str()
+            .expect("opened session");
+        let request = connection
+            .send_request(
+                "_it.straus.ego/compact",
+                json!({
+                    "v": 1, "sessionId": session, "requestId": REQUEST
+                }),
+            )
+            .await;
+        let mut frames = Vec::new();
+        // The service cannot finish until this host has observed the start.
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), connection.frame())
+                .await
+                .expect("compaction start must arrive while the service is pending");
+            let started = frame["params"]["update"]["sessionUpdate"] == "compaction_update";
+            frames.push(frame);
+            if started {
+                break;
+            }
+        }
+        service.release.notify_one();
+        let (answer, terminal) = connection.response(request).await;
+        frames.extend(terminal);
+        // Fence the stream so an accidental duplicate after the reply is visible.
+        frames.extend(connection.announced(ROOT).await);
+        let updates: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "compaction_update")
+            .map(|frame| {
+                json!({
+                    "sessionId": frame["params"]["sessionId"],
+                    "compactionId": frame["params"]["update"]["compactionId"],
+                    "status": frame["params"]["update"]["status"],
+                    "error": frame["params"]["update"]["error"],
+                })
+            })
+            .collect();
+        observed.push(json!({
+            "updates": updates,
+            "answerKind": if answer.get("error").is_some() { "error" } else { "result" },
+            "answerCompactionId": answer["result"]["compactionId"],
+            "answerSessionId": answer["result"]["sessionId"],
+            "targetSessionId": answer["result"]["targetSessionId"],
+        }));
+        expected.push(json!({
+            "updates": [
+                {"sessionId": session, "compactionId": REQUEST, "status": "in_progress", "error": null},
+                {"sessionId": session, "compactionId": REQUEST, "status": status, "error": error},
+            ],
+            "answerKind": answer_kind,
+            "answerCompactionId": if answer_kind == "result" { json!(REQUEST) } else { Value::Null },
+            "answerSessionId": if answer_kind == "result" { json!(session) } else { Value::Null },
+            "targetSessionId": null,
+        }));
+        connection.abort().await;
+    }
+    assert_eq!(observed, expected);
+}

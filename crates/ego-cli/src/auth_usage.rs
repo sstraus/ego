@@ -692,6 +692,7 @@ mod tests {
             .push_str("[connections.openai_key]\nname='API key'\nvendor='openai'\naccess='key'\n");
         std::fs::write(home.join("config.toml"), config).unwrap();
         let args = crate::cli::AuthArgs {
+            name: None,
             account: None,
             renew: false,
             action: crate::cli::AuthAction::StatusJson,

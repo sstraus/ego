@@ -76,8 +76,10 @@ retained last-tool output. `/export` prints to this transcript, not a file, and
 reports its disclosure and format. Its default differs from the `ego export`
 command: `/export` is sanitized, while `ego export` is local (unsanitized) unless
 you pass `--sanitize`, and writes to stdout or to `--file`. The default is sanitized Markdown containing a fenced JSON evidence bundle;
-explicit `json` selects the JSON bytes without that wrapper. `/refresh` applies current instructions through a
-new prompt epoch when source work is idle.
+explicit `json` selects the JSON bytes without that wrapper. `/refresh` re-reads instructions when source work is idle. Changed text is appended
+at the end of the next conversation request, without rewriting the system prefix
+or earlier messages. Unchanged text appends nothing. Earlier instructions remain
+until compaction, which starts with the current instructions.
 
 `/name [show|set TEXT|clear]` reads or changes display metadata.
 `/goal [TEXT|show|set TEXT|achieve|resume|block REASON]` inspects or changes the
@@ -142,9 +144,13 @@ Withdrawal is durable, so resume does not deliver the old prompt.
 
 Ctrl+Enter while busy steers all queued prompts in order, followed by any text
 and images in the composer. An empty composer does not add a blank prompt.
-This uses the same durable interrupt and delivery path as Escape: delivery
-occurs at the next safe boundary, not by interrupting an effect mid-flight.
-Idle Ctrl+Enter with no queued prompts still inserts a newline. Local inspection and model-picker actions
+Delivery occurs at the next safe boundary, not by interrupting an effect
+mid-flight. This message interruption preserves background exec, task, and MCP
+task wakes. Bare Escape and Ctrl+C remain explicit stops and revoke the stopped
+turn's wakes, including an Escape accepted after a steer.
+Idle Ctrl+Enter submits the composer exactly once; an empty composer is a no-op.
+Shift+Enter and the other newline keys still insert newlines. Ctrl+Enter does
+not submit an open question or permission selector. Local inspection and model-picker actions
 can remain responsive during streaming; model changes take effect at a generation
 boundary, never by mutating an already-sent request. `/help` answers during a turn.
 Local commands that need the coordinator show a persistent pending receipt and

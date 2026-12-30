@@ -45,7 +45,7 @@ impl WireFormat for KimiOpenAi {
 
 fn effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
-        ThinkingLevel::Off => None,
+        ThinkingLevel::Off | ThinkingLevel::ProviderDefault => None,
         ThinkingLevel::Minimal => Some("minimal"),
         ThinkingLevel::Low => Some("low"),
         ThinkingLevel::Medium => Some("medium"),

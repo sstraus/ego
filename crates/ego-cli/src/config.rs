@@ -1746,6 +1746,47 @@ mod tests {
         *args
     }
 
+    // Catches a model pick restored through args_layer rejecting its internal effort.
+    #[test]
+    fn resume_after_model_pick_restores_provider_selected_reasoning() {
+        use crate::model::GenerationSelection;
+        use ego_core::generator::types::ThinkingLevel;
+        use ego_core::run::RunSelections;
+
+        let mut args = run_args("default");
+        args.profile = None;
+        let frozen = FrozenRunConfig::from_layers(vec![], &args, Trust::Untrusted);
+        let selection =
+            GenerationSelection::new(ModelRef("openai/gpt-5.6".into()), ThinkingLevel::High);
+        selection
+            .install(
+                ModelRef("openrouter/default-only".into()),
+                ThinkingLevel::ProviderDefault,
+            )
+            .unwrap();
+        let picked = selection.snapshot().unwrap();
+        let recorded = RunSelections::new(
+            Some(picked.identity),
+            picked.explicit_thinking,
+            None,
+            None,
+            None,
+        );
+        let restored: RunSelections =
+            serde_json::from_slice(&serde_json::to_vec(&recorded).unwrap()).unwrap();
+        // The resume startup path restores these durable selections into Args.
+        args.model = restored.model().map(|model| model.0.clone());
+        args.thinking = restored.thinking();
+        let effective = frozen
+            .resolve(&args)
+            .expect("resume admits the picked model default");
+        assert_eq!(
+            effective.model,
+            Some(ModelRef("openrouter/default-only".into()))
+        );
+        assert_eq!(effective.thinking, Some(ThinkingLevel::ProviderDefault));
+    }
+
     // Catches the user file being parsed a second time as a project file when
     // the workspace is HOME, rejecting otherwise valid read-write roots.
     #[test]

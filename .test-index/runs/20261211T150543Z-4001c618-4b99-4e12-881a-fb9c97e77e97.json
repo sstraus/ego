@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "run_id": "20261211T150543Z-4001c618-4b99-4e12-881a-fb9c97e77e97",
+  "mode": "ordinary",
+  "checkpoint": "cbbfa5f9b1303a920ad951b9915138d6057f01ac",
+  "production_fingerprint": "5172f11be6b7d16f67016ea0457ccb2f3bc94121",
+  "test_fingerprint": "e87a4bee0826d18c6a654b40314ce8256779f48a6b585578f972e849068acf86",
+  "lockfile_blob": "21558b6df40a8609db45201e7e6ba0701c01b0bd",
+  "tool": "cargo nextest",
+  "tool_version": null,
+  "command": [
+    "cargo",
+    "nextest",
+    "run",
+    "-p",
+    "ego-tools",
+    "--test",
+    "it",
+    "-E",
+    "test(=tools::edit::guarded_edit_result_carries_the_lines_it_changed)"
+  ],
+  "configuration_fingerprint": "b0abd96fbe1654153633dd4f9611dc49188bde4cf930d059e7fcd40aa886292b",
+  "target": "remote rb Linux",
+  "consumer_scope": [
+    "ego-tools::it::tools::edit::guarded_edit_result_carries_the_lines_it_changed"
+  ],
+  "complete": true,
+  "command_exit": 0,
+  "wrapper_exit": 0,
+  "test_count": 1,
+  "passed": 1,
+  "test_runtime_seconds": 0.014,
+  "run_runtime_seconds": 0.015,
+  "baseline_runtime_seconds": null,
+  "artifact": "rb/20261211T150246Z-96665/log",
+  "artifact_digest": "e310d22d3130bdc8653925d99f9bfdcfe0f794cb9d6d42977cec89575779c115",
+  "acceptance_gaps": [
+    "Pre-change replay waived by assignment",
+    "Full wave belongs to coordinator",
+    "Mutation evidence N/A; protection unproven by mutations"
+  ],
+  "registry_pointer": null
+}

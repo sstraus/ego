@@ -151,17 +151,13 @@ pub enum RunTermination {
     PermissionRequired { action: String, by: DeniedBy },
     /// A durable question awaits an answer from the invoking human.
     QuestionRequired { question: Box<QuestionReport> },
-    /// The provider or the network failed, and the turn's effect is known:
-    /// the failed attempt showed nothing, or the provider itself reported the
-    /// failure. The run is settled and the session takes the next prompt.
+    /// The provider or the network failed. An incomplete answer is lost
+    /// output, not an open Ego tool effect. The run is settled and the session
+    /// takes the next explicit prompt.
     /// `message` names the cause once, in words a host may show.
     Provider { message: String },
     /// A local generation guard stopped the run; no automatic retry is safe.
     Guard { message: String },
-    /// The exchange was lost after the turn had already shown output, so
-    /// nobody can say what the provider did with the rest. The only provider
-    /// failure that leaves the run uncertain.
-    ProviderUncertain { message: String },
     /// The provider explicitly reported that the model context window was
     /// exhausted. The run is settled; a host may offer explicit compaction.
     ContextOverflow { message: String },
@@ -212,7 +208,7 @@ impl RunTermination {
             RunTermination::UsageError { .. } => 2,
             RunTermination::PermissionRequired { .. } => 3,
             RunTermination::QuestionRequired { .. } => 3,
-            RunTermination::Provider { .. } | RunTermination::ProviderUncertain { .. } => 4,
+            RunTermination::Provider { .. } => 4,
             RunTermination::ContextOverflow { .. } => 4,
             RunTermination::BudgetExceeded => 5,
             RunTermination::MaxTurns => 5,
@@ -251,7 +247,6 @@ impl RunTermination {
             RunTermination::TaskFailed
             | RunTermination::UsageError { .. }
             | RunTermination::Provider { .. }
-            | RunTermination::ProviderUncertain { .. }
             | RunTermination::ContextOverflow { .. }
             | RunTermination::Failed { .. }
             | RunTermination::Signalled(_) => "error",
@@ -299,8 +294,8 @@ impl RunTermination {
     /// arrive without an authority beside it.
     /// [`after_turn`](Self::after_turn) for a whole turn outcome.
     ///
-    /// A provider failure carries what the turn learned about it: the cause a
-    /// host may be shown, and whether the turn's effect is known.
+    /// A provider failure carries its host-safe cause. A lost provider answer
+    /// is not evidence of an open Ego tool effect.
     /// Usage failures carry the current turn's journal diagnostic. Other
     /// outcomes are decided by the exit reason alone.
     pub fn after_outcome(outcome: &crate::turn::TurnOutcome) -> Option<Self> {
@@ -322,16 +317,8 @@ impl RunTermination {
             });
         }
         match (&outcome.exit_reason, &outcome.provider_failure) {
-            (ExitReason::Provider, Some(failure)) if failure.effect_known => {
-                Some(RunTermination::Provider {
-                    message: failure.cause.clone(),
-                })
-            }
-            (ExitReason::Provider, Some(failure)) => Some(RunTermination::ProviderUncertain {
-                message: format!(
-                    "{}; the response ended after partial output; automatic retry was suppressed to avoid duplicate output or tool calls; the run is uncertain",
-                    failure.cause
-                ),
+            (ExitReason::Provider, Some(failure)) => Some(RunTermination::Provider {
+                message: failure.cause.clone(),
             }),
             _ => Self::after_turn(outcome.exit_reason, outcome.denied.clone()),
         }
@@ -352,7 +339,7 @@ impl RunTermination {
                 },
             }),
             ExitReason::Cancelled(CancelCause::Timeout) => Some(RunTermination::TimedOut),
-            ExitReason::Cancelled(CancelCause::User) => {
+            ExitReason::Cancelled(CancelCause::User | CancelCause::Steer) => {
                 Some(RunTermination::Signalled(Signal::Int))
             }
             ExitReason::Cancelled(CancelCause::Host) => {
@@ -613,6 +600,8 @@ pub struct RunSelections {
     /// One launch-owned canonical read directory, retained across durable runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_only_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_scope: Option<PathBuf>,
     model: Option<ModelRef>,
     thinking: Option<crate::generator::types::ThinkingLevel>,
     mode: Option<Mode>,
@@ -681,6 +670,7 @@ impl RunSelections {
     ) -> Self {
         Self {
             read_only_dir: None,
+            write_scope: None,
             connection: None,
             connection_binding: None,
             tools: None,
@@ -724,6 +714,7 @@ impl RunSelections {
     pub const fn empty() -> Self {
         Self {
             read_only_dir: None,
+            write_scope: None,
             connection: None,
             connection_binding: None,
             tools: None,
@@ -812,6 +803,16 @@ impl RunSelections {
         self.budget.as_ref()
     }
 
+    /// Retain the immutable launch write ceiling across durable runs.
+    pub fn with_write_scope(mut self, path: PathBuf) -> Self {
+        self.write_scope = Some(path);
+        self
+    }
+
+    pub fn write_scope(&self) -> Option<&Path> {
+        self.write_scope.as_deref()
+    }
+
     /// Pin a read directory already admitted at the launch boundary.
     pub fn with_read_only_dir(mut self, path: PathBuf) -> Self {
         self.read_only_dir = Some(path);
@@ -872,6 +873,7 @@ impl RunSelections {
         Self {
             connection: self.connection.clone(),
             tools: self.tools.clone(),
+            write_scope: self.write_scope.clone(),
             model: self.model.clone(),
             thinking: self.thinking,
             ..Self::empty()
@@ -1449,9 +1451,32 @@ pub struct RunExecutionBindings {
     controls: Option<Arc<dyn crate::control::SessionControls>>,
     host: Option<crate::turn::HostClient>,
     interactive_control: Option<Arc<Mutex<Option<crate::turn::InteractiveControl>>>>,
+    session_tasks: Option<Arc<crate::subagent::SessionBackgroundTasks>>,
+    owned_wake: bool,
 }
 
 impl RunExecutionBindings {
+    pub fn with_session_tasks(
+        mut self,
+        tasks: Arc<crate::subagent::SessionBackgroundTasks>,
+    ) -> Self {
+        self.session_tasks = Some(tasks);
+        self
+    }
+
+    pub fn session_tasks(&self) -> Option<Arc<crate::subagent::SessionBackgroundTasks>> {
+        self.session_tasks.clone()
+    }
+
+    pub fn with_owned_wake(mut self) -> Self {
+        self.owned_wake = true;
+        self
+    }
+
+    pub fn is_owned_wake(&self) -> bool {
+        self.owned_wake
+    }
+
     pub fn new(
         sink_factory: Arc<dyn EventSinkFactory>,
         elicitor: Option<Arc<dyn Elicitor>>,
@@ -1474,6 +1499,8 @@ impl RunExecutionBindings {
             controls: None,
             host: None,
             interactive_control: None,
+            session_tasks: None,
+            owned_wake: false,
         }
     }
 
@@ -1704,6 +1731,14 @@ pub trait RunExecutor: Send + Sync {
         &'a self,
         prepared: &'a Self::Prepared,
     ) -> RunFuture<'a, Result<EvidenceWrite, EvidenceError>>;
+
+    fn admit_bound_run_context<'a>(
+        &'a self,
+        prepared: &'a Self::Prepared,
+        _bindings: &'a RunExecutionBindings,
+    ) -> RunFuture<'a, Result<EvidenceWrite, EvidenceError>> {
+        self.admit_run_context(prepared)
+    }
 
     fn attach<'a>(
         &'a self,
@@ -2273,7 +2308,11 @@ where
                         message: "initial run commit returned a non-initial revision".to_owned(),
                     });
                 }
-                match self.executor.admit_run_context(&prepared).await {
+                match self
+                    .executor
+                    .admit_bound_run_context(&prepared, &bindings)
+                    .await
+                {
                     Ok(EvidenceWrite::PublishedWithProjectionWarning { diagnostic }) => {
                         tracing::warn!(%diagnostic, "run evidence manifest projection failed");
                     }
@@ -2323,9 +2362,20 @@ where
         if let Some(outcome) = self.continuation_guard(&request, &folded).await? {
             return Ok(outcome);
         }
-        let writer = self
-            .store
-            .open_writer_lease(&request.run_id.session_id, self.clock.now())?;
+        let processes = bindings
+            .session_tasks()
+            .and_then(|tasks| tasks.processes.lock().expect("session processes").clone());
+        let retained = processes
+            .as_ref()
+            .map(|owner| owner.session_writer_lease(&request.run_id.session_id))
+            .transpose()?
+            .flatten();
+        let writer = match retained {
+            Some(writer) => writer,
+            None => self
+                .store
+                .open_writer_lease(&request.run_id.session_id, self.clock.now())?,
+        };
         let folded =
             Self::read_folded_from(writer.writer.as_ref(), request.run_id.session_id).await?;
         if folded.snapshot.run_id != request.run_id {
@@ -2408,7 +2458,11 @@ where
             RunAppend::Committed {
                 revision: committed,
             } => {
-                match self.executor.admit_run_context(&prepared).await {
+                match self
+                    .executor
+                    .admit_bound_run_context(&prepared, &bindings)
+                    .await
+                {
                     Ok(EvidenceWrite::PublishedWithProjectionWarning { diagnostic }) => {
                         tracing::warn!(%diagnostic, "run evidence manifest projection failed");
                     }
@@ -2709,6 +2763,21 @@ where
     pub async fn status_by_request(&self, request_id: RequestId) -> Result<RunSnapshot, RunError> {
         self.status_by_session(RequestId::session_id(request_id))
             .await
+    }
+
+    /// Recheck conversation authority before admitting host-owned completion work.
+    pub async fn session_state(
+        &self,
+        session: SessionId,
+    ) -> Result<crate::state::SessionState, RunError> {
+        let mut entries = self.store.read(&session)?;
+        let mut events = Vec::new();
+        while let Some(entry) = entries.next().await {
+            if let SessionEntry::Event(event) = entry? {
+                events.push(event);
+            }
+        }
+        Ok(crate::state::SessionState::replay(events))
     }
 
     /// Resolve the one run stream owned by a durable session.

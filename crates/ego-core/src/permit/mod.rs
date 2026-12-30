@@ -62,7 +62,7 @@ pub use prepared_call::{
 };
 pub use roots::{
     DerivedRoot, PermanentRootConsent, ProfileRoot, RootAccess, RootCeilings, RootCfg, RootConsent,
-    RootsError, admit_roots, check_root_ceilings, expand_root_path, resolve_root,
+    RootsError, WriteScope, admit_roots, check_root_ceilings, expand_root_path, resolve_root,
 };
 pub use sandbox_grant::{RefusalAnswer, SandboxAccess, SandboxGrant, SandboxGrantPort};
 pub use scan::{Entry, EntryKind, Found, LineMatcher, Match, Scan, ScanLimits, ScanRequest};

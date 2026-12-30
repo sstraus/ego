@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroU32;
 
 use ego_core::generator::port::AiEvent;
 use ego_core::generator::types::ReasoningState;
@@ -18,6 +17,8 @@ pub(super) struct ProviderItems {
     search: SearchItems,
     openai_items: BTreeSet<String>,
     openai_searches: u64,
+    /// Searches the provider announced and has not completed, by item id.
+    open_searches: BTreeSet<String>,
 }
 
 impl ProviderItems {
@@ -34,10 +35,19 @@ impl ProviderItems {
         frame: &str,
         event: &mut Event,
         dialect: Dialect,
-        limit: Option<NonZeroU32>,
         out: &mut Vec<AiEvent>,
-    ) -> bool {
+    ) {
         let done = event.kind == "response.output_item.done";
+        if let Some(item) = &event.item
+            && item.kind.as_deref() == Some("web_search_call")
+        {
+            let id = item.id.clone().unwrap_or_default();
+            if done {
+                self.open_searches.remove(&id);
+            } else if event.kind == "response.output_item.added" {
+                self.open_searches.insert(id);
+            }
+        }
         match dialect {
             Dialect::OpenAi if done => {
                 if let Ok(raw) = serde_json::from_str::<Value>(frame) {
@@ -46,16 +56,14 @@ impl ProviderItems {
             }
             Dialect::OpenAi => {}
             Dialect::Codex => {
-                if self.search.capture(frame, CODEX, out, limit) {
-                    return true;
-                }
+                self.search.capture(frame, CODEX, out);
                 if let Some(item) = event.codex_reasoning.take() {
                     out.push(AiEvent::ReasoningState(state(CODEX, &item)));
                 }
             }
             Dialect::Xai | Dialect::Kimi => {
                 let name = if dialect == Dialect::Xai { XAI } else { KIMI };
-                self.search.capture(frame, name, out, None);
+                self.search.capture(frame, name, out);
                 if done && let Ok(raw) = serde_json::from_str::<Value>(frame) {
                     let item = &raw["item"];
                     match item["type"].as_str() {
@@ -83,7 +91,19 @@ impl ProviderItems {
                 }
             }
         }
-        false
+    }
+
+    /// A started search is provider activity even when the response failed
+    /// before its item completed. The query is known only from that item.
+    pub(super) fn observe_open_searches(&mut self, out: &mut Vec<AiEvent>) {
+        out.extend(
+            std::mem::take(&mut self.open_searches)
+                .into_iter()
+                .map(|call_id| AiEvent::WebSearch {
+                    call_id,
+                    query: "web search".to_owned(),
+                }),
+        );
     }
 
     fn openai_done(&mut self, item: &Value, out: &mut Vec<AiEvent>) {

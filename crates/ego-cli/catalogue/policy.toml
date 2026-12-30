@@ -22,7 +22,8 @@
 #
 # ## What may be written here
 #
-# Only facts a vendor published, each cited. Nothing here states a price. The
+# Published facts are cited; measured product admission ceilings are labeled as
+# such, not claimed vendor maxima. Nothing here states a price. The
 # per-row limits, effort sets and modalities come from the snapshot; `wire` is the
 # provider-level contract the snapshot does not carry. Where a provider's wire
 # facts were not read from a vendor page, `wire` takes the fail-closed value
@@ -135,10 +136,14 @@ transport = "web_socket"
 [provider.openai-codex.wire.image_input]
 accepted_media_types = ["png", "jpeg", "webp", "gif"]
 max_images = 100
+# Measured product ceiling, not a claimed backend maximum (#1551-f2d7).
+# 2026-12-25 Terra bisection: 6,171,040 raw bytes answered; 6,361,817 and
+# larger samples failed during WebSocket send. Keep the largest passing size.
+max_bytes_per_image = 6171040
 
 # ---------------------------------------------------------------------------
-# anthropic. Current generation: the newest model of each tier, released from
-# Fable 5.1 (2026-09-01) on: fable-5-1, opus-5-5, sonnet-5-5, haiku-5-5.
+# anthropic. Current generation: non-deprecated tool/text models released from
+# Fable 5.1 (2026-09-01) on; later tier refreshes coexist above that floor.
 # Wire facts read 2026-09-26 from https://platform.claude.com/docs/en/models/overview,
 # .../build-with-claude/effort and .../build-with-claude/vision:
 # - `reasoning_carryover = "same_provider_only"` with dialect "anthropic-messages":
@@ -155,12 +160,20 @@ max_images = 100
 [provider.anthropic]
 models_dev = "anthropic"
 floor = "2026-09-01"
+# Preserved-thinking prefix checks, read 2026-12-25:
+# https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+thinking_block_binding = ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-haiku-5-5"]
 
 [provider.anthropic.default_effort]
-"claude-fable-5-1" = "high"
-"claude-fable-5-2" = "high"
 "claude-opus-5-5" = "medium"
 "claude-sonnet-5-5" = "high"
+# Default effort medium, read 2026-12-23:
+# https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+# https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
+"claude-opus-5-6" = "medium"
+"claude-sonnet-5-6" = "medium"
+"claude-fable-5-1" = "high"
+"claude-fable-5-2" = "high"
 
 [provider.anthropic.wire]
 supports_parallel_tool_calls = true
@@ -170,10 +183,11 @@ cancel = "cooperative"
 cache = "long"
 transport = "sse"
 
+# Live HTTP 400 on 2026-12-25 counts base64 bytes: 11,078,740 > 10,485,760.
 [provider.anthropic.wire.image_input]
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -195,12 +209,20 @@ max_height = 8000
 models_dev = "anthropic"
 floor = "2026-09-01"
 id_prefix = "anthropic."
+# Models listed for preserved thinking on mantle, read 2026-12-25:
+# https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 
 [provider.bedrock.default_effort]
 "claude-fable-5-1" = "high"
 "claude-fable-5-2" = "high"
 "claude-opus-5-5" = "medium"
 "claude-sonnet-5-5" = "high"
+
+# 5.6 ids are bedrock-runtime inference profiles, not mantle Messages ids.
+# Read 2026-12-23 from the two model migration guides above.
+[provider.bedrock.exclude]
+"claude-opus-5-6" = "Only bedrock-runtime is documented; ego bedrock uses bedrock-mantle"
+"claude-sonnet-5-6" = "Only bedrock-runtime is documented; ego bedrock uses bedrock-mantle"
 
 [provider.bedrock.wire]
 supports_parallel_tool_calls = true
@@ -213,7 +235,7 @@ transport = "sse"
 [provider.bedrock.wire.image_input]
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -229,12 +251,20 @@ max_height = 8000
 [provider.vertex]
 models_dev = "anthropic"
 floor = "2026-09-01"
+# Preserved-thinking prefix checks, read 2026-12-25:
+# https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+thinking_block_binding = ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-haiku-5-5"]
 
 [provider.vertex.default_effort]
-"claude-fable-5-1" = "high"
-"claude-fable-5-2" = "high"
 "claude-opus-5-5" = "medium"
 "claude-sonnet-5-5" = "high"
+# Default effort medium, read 2026-12-23:
+# https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+# https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
+"claude-opus-5-6" = "medium"
+"claude-sonnet-5-6" = "medium"
+"claude-fable-5-1" = "high"
+"claude-fable-5-2" = "high"
 
 [provider.vertex.wire]
 supports_parallel_tool_calls = true
@@ -247,7 +277,7 @@ transport = "sse"
 [provider.vertex.wire.image_input]
 accepted_media_types = ["jpeg", "png", "gif", "webp"]
 max_images = 100
-max_bytes_per_image = 10485760
+max_base64_bytes_per_image = 10485760
 max_width = 8000
 max_height = 8000
 
@@ -258,8 +288,10 @@ max_height = 8000
 # thinking and Interactions documentation
 # (docs/guides/providers.md): parallel function calls,
 # signed thought blocks replayed within the provider, short caching, cooperative
-# cancel. Exact image admission limits stay unknown. Preview and live ids are not
-# verified against the `/v1` Interactions surface.
+# cancel. Image formats read 2026-12-25 from
+# https://ai.google.dev/gemini-api/docs/image-understanding: PNG, JPEG, WEBP
+# (HEIC and HEIF are outside ego's media types). Exact image ceilings stay unknown.
+# Preview and live ids are not verified against the `/v1` Interactions surface.
 [provider.gemini]
 models_dev = "google"
 floor = "2026-09-02"
@@ -278,6 +310,9 @@ reasoning_state_dialect = "gemini-interactions"
 cancel = "cooperative"
 cache = "short"
 transport = "sse"
+
+[provider.gemini.wire.image_input]
+accepted_media_types = ["png", "jpeg", "webp"]
 
 # ---------------------------------------------------------------------------
 # github-copilot. Subscription row serving other vendors' models. Current

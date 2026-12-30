@@ -9,7 +9,9 @@
 
 pub mod attempt;
 pub mod audio;
+pub mod call_args;
 pub mod capabilities;
+pub mod exchange;
 pub mod fake;
 pub mod filter_state;
 pub mod history;

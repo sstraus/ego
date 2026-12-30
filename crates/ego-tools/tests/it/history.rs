@@ -692,3 +692,348 @@ fn history_unreadable_sources_are_cached_until_revision_changes() {
     fs::write(&path, source).unwrap();
     assert_eq!(history.matches("userneedle").unwrap().hits[0].id, id);
 }
+
+// Catches: a spilling writer excludes search readers, and WAL retains deleted text.
+#[test]
+fn history_wal_concurrent_search_and_lifecycle() {
+    use rusqlite::Connection;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Re-exec gives the writer a genuinely independent process and file lock.
+    if let Some(root) = std::env::var_os("EGO_HISTORY_WAL_WRITER") {
+        let root = std::path::PathBuf::from(root);
+        let mut lock = fd_lock::RwLock::new(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.join("search.lock"))
+                .unwrap(),
+        );
+        let _guard = lock.write().unwrap();
+        let db = Connection::open(root.join("search.sqlite")).unwrap();
+        db.execute_batch(
+            "PRAGMA cache_size=5; BEGIN;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+            INSERT INTO episodes(text) SELECT 'uncommittedneedle ' || hex(zeroblob(2048)) FROM n;",
+        )
+        .unwrap();
+        fs::write(root.join("writer-ready"), b"ready").unwrap();
+        let _ = std::io::stdin().read(&mut [0]);
+        db.execute_batch("ROLLBACK").unwrap();
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let id = fixture.seed("Committed title");
+    let root = fixture.dir.path().join("sessions");
+    let path = root.join("search.sqlite");
+    let history = fixture.store.history();
+    let expected = history.search("userneedle").unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "history::history_wal_concurrent_search_and_lifecycle",
+        ])
+        .env("EGO_HISTORY_WAL_WRITER", &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !root.join("writer-ready").exists() {
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "writer exited before readiness"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "writer readiness timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    let result: serde_json::Value =
+        serde_json::from_str(&history.search("userneedle").unwrap()).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "search waited for writer"
+    );
+    assert_eq!(result["hits"][0]["id"], id.to_string());
+    assert_eq!(result["indexing"], 1);
+    assert!(
+        history
+            .matches("userneedle")
+            .unwrap()
+            .notice
+            .unwrap()
+            .contains("catching up")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&history.search("uncommittedneedle").unwrap())
+            .unwrap()["hits"],
+        serde_json::json!([])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["search.sqlite", "search.sqlite-wal", "search.sqlite-shm"] {
+            assert_eq!(
+                fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    // The writer process has exited. Read-only fallback must work without
+    // relying on a living writer to maintain shared memory.
+    let mut lock = fd_lock::RwLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("search.lock"))
+            .unwrap(),
+    );
+    let guard = lock.write().unwrap();
+    let result: serde_json::Value =
+        serde_json::from_str(&history.search("userneedle").unwrap()).unwrap();
+    assert_eq!(result["hits"][0]["id"], id.to_string());
+    drop(guard);
+
+    // An old rollback index migrates without changing committed search results.
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    drop(db);
+    assert_eq!(history.search("userneedle").unwrap(), expected);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    // Keep a connection alive so retention cannot pass by last-close cleanup.
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint=0; CREATE TABLE retention_probe(value TEXT);
+        INSERT INTO retention_probe VALUES('retention-sentinel'); DROP TABLE retention_probe;",
+    )
+    .unwrap();
+    fixture
+        .store
+        .prune_expired_sessions(Duration::ZERO, Timestamp::from_millis(1_000), false)
+        .unwrap();
+    let report = fixture
+        .store
+        .prune_expired_sessions(Duration::ZERO, Timestamp::from_millis(20_000), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.deleted, [id]);
+    for name in ["search.sqlite", "search.sqlite-wal", "search.sqlite-shm"] {
+        if let Ok(bytes) = fs::read(root.join(name)) {
+            for needle in [b"userneedle".as_slice(), b"assistantneedle".as_slice()] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|part| part == needle),
+                    "retained conversation in {name}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM erasure_pending", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
+
+    // Missing file and missing schema both report indexing, not an SQL error.
+    fs::remove_file(&path).unwrap();
+    let guard = lock.write().unwrap();
+    assert!(
+        history
+            .search("userneedle")
+            .unwrap()
+            .contains("indexing in progress, results may be incomplete")
+    );
+    drop(Connection::open(&path).unwrap());
+    assert!(
+        history
+            .search("userneedle")
+            .unwrap()
+            .contains("indexing in progress, results may be incomplete")
+    );
+    drop(guard);
+    let mut erasure = fd_lock::RwLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("search.erasure.lock"))
+            .unwrap(),
+    );
+    let guard = erasure.write().unwrap();
+    assert!(
+        history
+            .search("userneedle")
+            .unwrap()
+            .contains("indexing in progress, results may be incomplete")
+    );
+    drop(guard);
+    // Corruption recovery also discards both side files.
+    fs::write(&path, b"not a sqlite database").unwrap();
+    fs::write(root.join("search.sqlite-wal"), b"stale-side-file-sentinel").unwrap();
+    fs::write(root.join("search.sqlite-shm"), b"stale-side-file-sentinel").unwrap();
+    assert_eq!(
+        history.search("userneedle").unwrap(),
+        r#"{"hits":[],"unreadable":[],"omitted_unreadable":0}"#
+    );
+    for name in ["search.sqlite-wal", "search.sqlite-shm"] {
+        if let Ok(bytes) = fs::read(root.join(name)) {
+            assert!(
+                !bytes
+                    .windows(b"stale-side-file-sentinel".len())
+                    .any(|part| part == b"stale-side-file-sentinel")
+            );
+        }
+    }
+}
+
+// Catches: transient migration locks requiring another user/model search, or leaking SQLITE_BUSY.
+#[test]
+fn history_busy_retry_recovers_and_bounds_status() {
+    use rusqlite::Connection;
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let id = fixture.seed("Retry title");
+    let history = fixture.store.history();
+    history.search("userneedle").unwrap();
+    let path = fixture.dir.path().join("sessions/search.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    let started = Instant::now();
+    let result: serde_json::Value =
+        serde_json::from_str(&history.search("userneedle").unwrap()).unwrap();
+    assert_eq!(result["hits"][0]["id"], id.to_string());
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    release.join().unwrap();
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let started = Instant::now();
+    let result: serde_json::Value =
+        serde_json::from_str(&history.search("userneedle").unwrap()).unwrap();
+    assert_eq!(result["hits"], serde_json::json!([]));
+    assert_eq!(result["indexing"], 1);
+    assert_eq!(
+        result["notice"],
+        "indexing in progress, results may be incomplete"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(1800));
+    assert!(started.elapsed() < Duration::from_millis(2500));
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+
+    // Non-lock SQL errors are not retried or rewritten as incomplete results.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE episodes; CREATE TABLE episodes(session TEXT, anchor TEXT, text TEXT, title TEXT, updated TEXT)").unwrap();
+    let mut lock = fd_lock::RwLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap(),
+    );
+    let _guard = lock.write().unwrap();
+    let started = Instant::now();
+    assert!(
+        history
+            .search("userneedle")
+            .unwrap_err()
+            .to_string()
+            .contains("no such column: episodes")
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+// Catches: a pinned reader leaving deleted transcript bytes in WAL with no later erasure attempt.
+#[test]
+fn history_retention_retries_truncation_after_pinned_reader_closes() {
+    use rusqlite::Connection;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let id = fixture.seed("Pinned retention title");
+    let root = fixture.dir.path().join("sessions");
+    let path = root.join("search.sqlite");
+    let history = fixture.store.history();
+    history.search("userneedle").unwrap();
+    fixture
+        .store
+        .prune_expired_sessions(Duration::ZERO, Timestamp::from_millis(1_000), false)
+        .unwrap();
+    let keeper = Connection::open(&path).unwrap();
+    keeper
+        .execute(
+            "UPDATE records SET text=text||' wal-retention-marker' WHERE kind='user'",
+            [],
+        )
+        .unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM records;")
+        .unwrap();
+    let report = fixture
+        .store
+        .prune_expired_sessions(Duration::ZERO, Timestamp::from_millis(20_000), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.deleted, [id]);
+    assert_eq!(
+        keeper
+            .query_row("SELECT count(*) FROM erasure_pending", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let contains = |name: &str| {
+        fs::read(root.join(name))
+            .unwrap_or_default()
+            .windows(b"userneedle".len())
+            .any(|part| part == b"userneedle")
+    };
+    assert!(
+        contains("search.sqlite-wal"),
+        "pinned reader did not preserve the old WAL frame"
+    );
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    assert!(
+        contains("search.sqlite-wal"),
+        "last-close cleanup must not supply the erasure evidence"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&history.search("userneedle").unwrap()).unwrap()
+            ["hits"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        keeper
+            .query_row("SELECT count(*) FROM erasure_pending", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    for name in ["search.sqlite", "search.sqlite-wal", "search.sqlite-shm"] {
+        assert!(
+            !contains(name),
+            "retained conversation after recovery in {name}"
+        );
+    }
+}

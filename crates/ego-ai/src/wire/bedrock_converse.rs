@@ -211,7 +211,7 @@ pub fn request_body(req: &GenRequest) -> Result<Vec<u8>, RequestRefused> {
             }
             system.extend(content);
         } else {
-            messages.push(json!({ "role": if message.role == Role::User { "user" } else { "assistant" }, "content": content }));
+            messages.push(json!({ "role": if matches!(message.role, Role::User | Role::HostInstruction) { "user" } else { "assistant" }, "content": content }));
         }
     }
     if messages.is_empty() {

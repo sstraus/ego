@@ -485,7 +485,7 @@ impl ActionRegistry {
             enabled(
                 Refresh,
                 "refresh",
-                "Apply current instructions in a new prompt epoch",
+                "Append changed instructions without replacing the conversation prefix",
             ),
             enabled(New, "new", "Start a new saved session"),
             enabled(Name, "name", NAME_GRAMMAR),
@@ -542,7 +542,7 @@ impl ActionRegistry {
         .with_binding(KeyBinding::new(
             "Ctrl+Enter",
             "steers",
-            "While busy, steer all queued prompts in order, then the composer; interrupt and deliver now",
+            "Deliver now: submit the idle composer, or steer queued prompts and the busy composer; retain background wakes",
         ))
         .with_binding(KeyBinding::new(
             "Ctrl+S",

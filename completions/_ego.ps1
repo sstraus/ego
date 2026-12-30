@@ -36,6 +36,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--sandbox', '--sandbox', [CompletionResultType]::ParameterName, 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included')
             [CompletionResult]::new('--thinking', '--thinking', [CompletionResultType]::ParameterName, 'off|minimal|low|medium|high|xhigh|max')
             [CompletionResult]::new('--read-only-dir', '--read-only-dir', [CompletionResultType]::ParameterName, 'Grant reads of one existing canonical absolute upload directory')
+            [CompletionResult]::new('--write-scope', '--write-scope', [CompletionResultType]::ParameterName, 'Limit source writes to DIR; requires an enforcing sandbox')
             [CompletionResult]::new('--system', '--system', [CompletionResultType]::ParameterName, 'Replace the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--append-system', '--append-system', [CompletionResultType]::ParameterName, 'Append to the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--output-style', '--output-style', [CompletionResultType]::ParameterName, 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md')
@@ -134,6 +135,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--sandbox', '--sandbox', [CompletionResultType]::ParameterName, 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included')
             [CompletionResult]::new('--thinking', '--thinking', [CompletionResultType]::ParameterName, 'off|minimal|low|medium|high|xhigh|max')
             [CompletionResult]::new('--read-only-dir', '--read-only-dir', [CompletionResultType]::ParameterName, 'Grant reads of one existing canonical absolute upload directory')
+            [CompletionResult]::new('--write-scope', '--write-scope', [CompletionResultType]::ParameterName, 'Limit source writes to DIR; requires an enforcing sandbox')
             [CompletionResult]::new('--system', '--system', [CompletionResultType]::ParameterName, 'Replace the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--append-system', '--append-system', [CompletionResultType]::ParameterName, 'Append to the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--output-style', '--output-style', [CompletionResultType]::ParameterName, 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md')
@@ -209,6 +211,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--sandbox', '--sandbox', [CompletionResultType]::ParameterName, 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included')
             [CompletionResult]::new('--thinking', '--thinking', [CompletionResultType]::ParameterName, 'off|minimal|low|medium|high|xhigh|max')
             [CompletionResult]::new('--read-only-dir', '--read-only-dir', [CompletionResultType]::ParameterName, 'Grant reads of one existing canonical absolute upload directory')
+            [CompletionResult]::new('--write-scope', '--write-scope', [CompletionResultType]::ParameterName, 'Limit source writes to DIR; requires an enforcing sandbox')
             [CompletionResult]::new('--system', '--system', [CompletionResultType]::ParameterName, 'Replace the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--append-system', '--append-system', [CompletionResultType]::ParameterName, 'Append to the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--output-style', '--output-style', [CompletionResultType]::ParameterName, 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md')
@@ -288,6 +291,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--sandbox', '--sandbox', [CompletionResultType]::ParameterName, 'Filesystem confinement: ro|workspace|adaptive|off; off = no confinement, credentials included')
             [CompletionResult]::new('--thinking', '--thinking', [CompletionResultType]::ParameterName, 'off|minimal|low|medium|high|xhigh|max')
             [CompletionResult]::new('--read-only-dir', '--read-only-dir', [CompletionResultType]::ParameterName, 'Grant reads of one existing canonical absolute upload directory')
+            [CompletionResult]::new('--write-scope', '--write-scope', [CompletionResultType]::ParameterName, 'Limit source writes to DIR; requires an enforcing sandbox')
             [CompletionResult]::new('--system', '--system', [CompletionResultType]::ParameterName, 'Replace the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--append-system', '--append-system', [CompletionResultType]::ParameterName, 'Append to the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--output-style', '--output-style', [CompletionResultType]::ParameterName, 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md')
@@ -352,8 +356,8 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--session-dir', '--session-dir', [CompletionResultType]::ParameterName, 'Override the store location')
             [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if started in DIR')
             [CompletionResult]::new('--output', '--output', [CompletionResultType]::ParameterName, 'text|json|jsonl')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             break
         }
         'ego;rewind' {
@@ -493,6 +497,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if started in DIR')
             [CompletionResult]::new('--sandbox', '--sandbox', [CompletionResultType]::ParameterName, 'The weakest confinement a session may select: ro|workspace|adaptive|off; off = no confinement, credentials included')
             [CompletionResult]::new('--read-only-dir', '--read-only-dir', [CompletionResultType]::ParameterName, 'Grant reads of one existing canonical absolute upload directory')
+            [CompletionResult]::new('--write-scope', '--write-scope', [CompletionResultType]::ParameterName, 'Limit source writes to DIR; requires an enforcing sandbox')
             [CompletionResult]::new('--system', '--system', [CompletionResultType]::ParameterName, 'Replace the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--append-system', '--append-system', [CompletionResultType]::ParameterName, 'Append to the system prompt. `@file` reads it from a file')
             [CompletionResult]::new('--output-style', '--output-style', [CompletionResultType]::ParameterName, 'Select a trusted prompt-only style: concise, explanatory, or NAME from EGO_HOME/output-styles/NAME.md')
@@ -502,6 +507,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--deny', '--deny', [CompletionResultType]::ParameterName, 'Deny rule, e.g. ''write(**)''. Repeatable')
             [CompletionResult]::new('--profile', '--profile', [CompletionResultType]::ParameterName, 'Layer [profile.NAME] from config')
             [CompletionResult]::new('--env-allow', '--env-allow', [CompletionResultType]::ParameterName, 'Keep this environment variable under --exclusive-read-only. Repeatable')
+            [CompletionResult]::new('--allow-dir', '--allow-dir', [CompletionResultType]::ParameterName, 'Allow this process''s sessions to reach PATH (read-only by default; :rw for writes). Repeatable; not stored')
             [CompletionResult]::new('--listen', '--listen', [CompletionResultType]::ParameterName, 'Serve on a socket path or address instead of stdio')
             [CompletionResult]::new('--max-connections', '--max-connections', [CompletionResultType]::ParameterName, 'Maximum simultaneous listener connections (runtime default: 32)')
             [CompletionResult]::new('--connection-lifetime', '--connection-lifetime', [CompletionResultType]::ParameterName, 'Maximum lifetime of one listener connection: 90s, 10m or 2h (runtime default: 24h)')
@@ -530,11 +536,23 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('providers', 'providers', [CompletionResultType]::ParameterValue, 'List built-in provider sign-in and import capabilities without account access')
             [CompletionResult]::new('usage', 'usage', [CompletionResultType]::ParameterValue, 'Read subscription quota without generating a model response')
             [CompletionResult]::new('login', 'login', [CompletionResultType]::ParameterValue, 'Authenticate and store a provider credential')
+            [CompletionResult]::new('import', 'import', [CompletionResultType]::ParameterValue, 'Import a key or static OAuth token from bounded piped stdin')
+            [CompletionResult]::new('rename', 'rename', [CompletionResultType]::ParameterValue, 'Change only the selected account''s display label')
+            [CompletionResult]::new('token', 'token', [CompletionResultType]::ParameterValue, 'Export the current credential for one explicitly selected account to a pipe')
             [CompletionResult]::new('logout', 'logout', [CompletionResultType]::ParameterValue, 'Remove a stored provider credential')
             [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Delete a saved account and its local credential without reusing its number')
             [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Show credential type and expiry, never token values')
+            break
+        }
+        'ego;auth;providers' {
+            [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
+            [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit the versioned supported-provider catalogue as JSON')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'ego;auth;usage' {
@@ -551,6 +569,34 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
             [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
             [CompletionResult]::new('--renew', '--renew', [CompletionResultType]::ParameterName, 'Renew a saved account instead of creating a new account')
             [CompletionResult]::new('--device', '--device', [CompletionResultType]::ParameterName, 'Prefer device-code OAuth login when the provider offers it')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit authorization progress and results as JSON lines')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'ego;auth;import' {
+            [CompletionResult]::new('--kind', '--kind', [CompletionResultType]::ParameterName, 'Credential kind supplied through piped stdin')
+            [CompletionResult]::new('--name', '--name', [CompletionResultType]::ParameterName, 'Display label for the imported account')
+            [CompletionResult]::new('--expires-at', '--expires-at', [CompletionResultType]::ParameterName, 'Known OAuth-token expiry, in Unix seconds')
+            [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
+            [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit a secret-free credential import result')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'ego;auth;rename' {
+            [CompletionResult]::new('--name', '--name', [CompletionResultType]::ParameterName, 'New display label for the selected account')
+            [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
+            [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit a secret-free account rename result')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'ego;auth;token' {
+            [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
+            [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
@@ -558,6 +604,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
         'ego;auth;logout' {
             [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
             [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit a secret-free JSON result')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
@@ -565,6 +612,7 @@ Register-ArgumentCompleter -Native -CommandName 'ego' -ScriptBlock {
         'ego;auth;remove' {
             [CompletionResult]::new('--connection', '--connection', [CompletionResultType]::ParameterName, 'Internal identity override for maintenance')
             [CompletionResult]::new('--account', '--account', [CompletionResultType]::ParameterName, 'Select an account by its stable number within the provider')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit a secret-free account deletion result')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break

@@ -5,6 +5,7 @@ macro_rules! control_vocabulary {
         $(#[$enum_attr:meta])*
         pub enum $name:ident {
             $( $(#[$variant_attr:meta])* $variant:ident => $spelling:literal $(| $alias:literal)* ),+ $(,)?
+            $(; internal $internal:ident => $internal_spelling:literal)?
         }
     ) => {
         $(#[$enum_attr])*
@@ -14,6 +15,7 @@ macro_rules! control_vocabulary {
                 #[serde(rename = $spelling $(, alias = $alias)*)]
                 $variant,
             )+
+            $(#[serde(rename = $internal_spelling)] $internal,)?
         }
 
         impl $name {
@@ -29,7 +31,8 @@ macro_rules! control_vocabulary {
             /// The canonical name used for display and serialization.
             pub const fn as_str(self) -> &'static str {
                 match self {
-                    $(Self::$variant => $spelling),+
+                    $(Self::$variant => $spelling,)+
+                    $(Self::$internal => $internal_spelling,)?
                 }
             }
 

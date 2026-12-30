@@ -171,6 +171,8 @@ pub enum CancelCause {
     /// The embedding host withdrew the turn (an ACP client cancelling a
     /// prompt, a supervisor shutting down).
     Host,
+    /// Interrupt only to deliver accepted input, retaining owned background wakes.
+    Steer,
 }
 
 /// How a turn ended. Deliberately one field (paired with `ok` on
@@ -571,6 +573,10 @@ pub enum EventKind {
     /// Ego-owned append-only provider context; never an operator prompt.
     HostContextAppended {
         text: String,
+        /// True only for host-authored instruction, goal and pin updates.
+        /// Old records remain unprivileged; rendered text never grants authority.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        instruction: bool,
     },
     /// An owned MCP task result accepted at the existing evidence publication boundary.
     McpTaskResultDelivered {

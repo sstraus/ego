@@ -71,6 +71,9 @@ pub enum PickerInput {
     Down,
     Number(usize),
     Enter,
+    /// Choose the effort explicitly, then save it as the default. Where
+    /// `Enter` would apply the model's own default to this session.
+    ChooseEffort,
     SessionOnly,
     Escape,
     /// A printable key. Filters the model list; at the reasoning step only
@@ -142,6 +145,7 @@ pub enum PickerError {
         matches: Vec<String>,
     },
     MissingReasoningDefault(String),
+    ReasoningUnavailable(String),
     NoSession,
     PersistenceRequired,
     SelectionRead(String),
@@ -160,6 +164,7 @@ impl std::fmt::Display for PickerError {
                 cause,
                 message,
             } => write!(f, "model `{slug}` is unavailable ({cause:?}): {message}"),
+            Self::ReasoningUnavailable(slug) => write!(f, "model `{slug}`: the provider decides reasoning; no effort can be selected"),
             Self::UnknownReasoningSupport { slug } => {
                 write!(f, "model `{slug}` has no current reasoning-effort facts")
             }
@@ -223,6 +228,9 @@ enum ModalState {
         model: String,
         selector: Selector,
         numbers: Vec<u32>,
+        /// The operator asked to choose the effort, so the model's default
+        /// must not be applied once the account is known.
+        choose_effort: bool,
     },
 }
 
@@ -316,12 +324,22 @@ impl ModelPicker {
         }
     }
 
-    /// Refresh the live display without admitting a credential. Startup and
-    /// an already bound session cannot adopt another connection here.
+    /// Rebuild from the original rows on every open so signing out also
+    /// removes models contributed by a newly connected account.
     pub(crate) fn set_live_accounts(&mut self, accounts: Vec<crate::auth::SavedKeyAccount>) {
         self.live_accounts = accounts;
         let mut snapshot = self.base_snapshot.as_ref().clone();
         if self.selection.is_some() && !self.startup {
+            for account in &self.live_accounts {
+                if matches!(self.eligible_keys(&account.route).as_slice(), [only] if only.id == account.id)
+                    && !snapshot
+                        .models
+                        .iter()
+                        .any(|row| row.slug.provider == account.route)
+                {
+                    crate::models::append_cached_route(&mut snapshot, account);
+                }
+            }
             for row in &mut snapshot.models {
                 if matches!(
                     row.availability,
@@ -428,7 +446,13 @@ impl ModelPicker {
             .and_then(|selection| selection.snapshot().ok().map(|current| current.thinking));
         let thinking = row
             .capabilities
-            .resolve_reasoning_effort(row.capabilities.default_reasoning_effort.or(current_effort))
+            .resolve_reasoning_effort(None)
+            .or_else(|error| match error {
+                ReasoningSelectionError::DefaultUnstated => {
+                    row.capabilities.resolve_reasoning_effort(current_effort)
+                }
+                error => Err(error),
+            })
             .map_err(|error| match error {
                 ReasoningSelectionError::DefaultUnstated => {
                     PickerError::MissingReasoningDefault(slug.clone())
@@ -472,6 +496,7 @@ impl ModelPicker {
                 model,
                 selector,
                 numbers,
+                ..
             }) => (
                 PickerFocus::Account,
                 Some(selector),
@@ -532,7 +557,10 @@ impl ModelPicker {
             (PickerInput::Char('s' | 'S'), Some(ModalState::Reasoning { .. })) => {
                 PickerInput::SessionOnly
             }
-            (PickerInput::Char(_) | PickerInput::Backspace, Some(ModalState::Reasoning { .. })) => {
+            (
+                PickerInput::Char(_) | PickerInput::Backspace | PickerInput::ChooseEffort,
+                Some(ModalState::Reasoning { .. }),
+            ) => {
                 return Ok(PickerInputOutcome::Consumed);
             }
             (PickerInput::Char(_) | PickerInput::Backspace, Some(ModalState::Account { .. })) => {
@@ -571,7 +599,7 @@ impl ModelPicker {
                 }
                 let key = selector_key(input).ok_or(PickerError::NoSelection)?;
                 selector.key(key);
-                if input != PickerInput::Enter {
+                if !matches!(input, PickerInput::Enter | PickerInput::ChooseEffort) {
                     self.modal = Some(ModalState::Model(selector));
                     return Ok(PickerInputOutcome::Consumed);
                 }
@@ -579,6 +607,7 @@ impl ModelPicker {
                     self.modal = Some(ModalState::Model(selector));
                     return Err(PickerError::NoSelection);
                 };
+                let choose_effort = input == PickerInput::ChooseEffort;
                 let vendor = model
                     .split_once('/')
                     .map_or(model.as_str(), |(vendor, _)| vendor);
@@ -597,44 +626,41 @@ impl ModelPicker {
                         model,
                         selector: account_selector(&numbers),
                         numbers,
+                        choose_effort,
                     });
                     return Ok(PickerInputOutcome::FocusChanged(PickerFocus::Account));
                 }
                 self.chosen_account = accounts.first().map(|account| account.id.clone());
-                let (reasoning, default) = match reasoning_configuration(&self.snapshot, &model) {
-                    Ok(configuration) => configuration,
-                    Err(error) => {
-                        self.modal = Some(ModalState::Model(selector));
-                        return Err(error);
-                    }
-                };
-                self.modal = Some(ModalState::Reasoning {
-                    model,
-                    selector: reasoning_selector(&reasoning, default),
-                });
-                Ok(PickerInputOutcome::FocusChanged(PickerFocus::Reasoning))
+                self.apply_default_or_ask(model, choose_effort, ModalState::Model(selector))
             }
             ModalState::Account {
                 model,
                 mut selector,
                 numbers,
+                choose_effort,
             } => {
                 let key = selector_key(input).ok_or(PickerError::NoSelection)?;
                 selector.key(key);
-                if !matches!(input, PickerInput::Enter | PickerInput::SessionOnly) {
+                if !matches!(
+                    input,
+                    PickerInput::Enter | PickerInput::SessionOnly | PickerInput::ChooseEffort
+                ) {
                     self.modal = Some(ModalState::Account {
                         model,
                         selector,
                         numbers,
+                        choose_effort,
                     });
                     return Ok(PickerInputOutcome::Consumed);
                 }
+                let choose_effort = choose_effort || input == PickerInput::ChooseEffort;
                 let Some(number) = selected_id(&selector).and_then(|id| id.parse::<u32>().ok())
                 else {
                     self.modal = Some(ModalState::Account {
                         model,
                         selector,
                         numbers,
+                        choose_effort,
                     });
                     return Err(PickerError::NoSelection);
                 };
@@ -650,26 +676,18 @@ impl ModelPicker {
                         model,
                         selector,
                         numbers,
+                        choose_effort,
                     });
                     return Err(PickerError::AccountChoiceRequired);
                 };
-                let (reasoning, default) = match reasoning_configuration(&self.snapshot, &model) {
-                    Ok(configuration) => configuration,
-                    Err(error) => {
-                        self.modal = Some(ModalState::Account {
-                            model,
-                            selector,
-                            numbers,
-                        });
-                        return Err(error);
-                    }
-                };
                 self.chosen_account = Some(id);
-                self.modal = Some(ModalState::Reasoning {
-                    model,
-                    selector: reasoning_selector(&reasoning, default),
-                });
-                Ok(PickerInputOutcome::FocusChanged(PickerFocus::Reasoning))
+                let restore = ModalState::Account {
+                    model: model.clone(),
+                    selector,
+                    numbers,
+                    choose_effort,
+                };
+                self.apply_default_or_ask(model, choose_effort, restore)
             }
             ModalState::Reasoning {
                 model,
@@ -703,6 +721,45 @@ impl ModelPicker {
                 }
                 self.modal = Some(ModalState::Reasoning { model, selector });
                 Ok(PickerInputOutcome::Consumed)
+            }
+        }
+    }
+
+    /// `Enter` in a session applies the model's stated default to this session
+    /// only. Without a usable default, or when the operator chose to pick the
+    /// effort, ask for it; nothing is saved until that step says so. Startup
+    /// has no session to scope to and always asks.
+    fn apply_default_or_ask(
+        &mut self,
+        model: String,
+        choose_effort: bool,
+        restore: ModalState,
+    ) -> Result<PickerInputOutcome, PickerError> {
+        let (levels, default) = match reasoning_configuration(&self.snapshot, &model) {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                self.modal = Some(restore);
+                return Err(error);
+            }
+        };
+        let direct = default.filter(|default| {
+            levels.is_empty() || !self.startup && !choose_effort && levels.contains(default)
+        });
+        let Some(thinking) = direct else {
+            self.modal = Some(ModalState::Reasoning {
+                model,
+                selector: reasoning_selector(&levels, default),
+            });
+            return Ok(PickerInputOutcome::FocusChanged(PickerFocus::Reasoning));
+        };
+        let outcome = self
+            .stage_choice(&model, thinking)
+            .and_then(|()| self.commit(self.startup));
+        match outcome {
+            Ok(outcome) => Ok(PickerInputOutcome::Closed(outcome)),
+            Err(error) => {
+                self.modal = Some(restore);
+                Err(error)
             }
         }
     }
@@ -765,6 +822,11 @@ impl ModelPicker {
         self.diagnostic = None;
     }
 
+    pub(crate) fn filter_models(&mut self, query: &str) {
+        self.filter = query.trim().to_owned();
+        self.modal = Some(ModalState::Model(self.model_selector()));
+    }
+
     fn model_selector(&self) -> Selector {
         model_selector(
             &self.snapshot,
@@ -780,6 +842,9 @@ impl ModelPicker {
             .map_err(|error| PickerError::SelectionRead(error.to_string()))?;
         let model = current.identity.0;
         let reasoning = self.reasoning_levels(&model)?;
+        if reasoning.is_empty() {
+            return Err(PickerError::ReasoningUnavailable(model));
+        }
         let selector = reasoning_selector(&reasoning, Some(current.thinking));
         self.current = Some(CurrentSelection {
             model: model.clone(),
@@ -799,7 +864,9 @@ impl ModelPicker {
 
     fn validate_choice(&self, slug: &str, thinking: ThinkingLevel) -> Result<(), PickerError> {
         let levels = self.reasoning_levels(slug)?;
-        if !levels.contains(&thinking) {
+        if !levels.contains(&thinking)
+            && !(levels.is_empty() && thinking == ThinkingLevel::ProviderDefault)
+        {
             return Err(PickerError::UnsupportedReasoning {
                 slug: slug.to_string(),
                 thinking,
@@ -893,7 +960,7 @@ fn reasoning_configuration(
         ReasoningEffortSupport::Any => Ok(ThinkingLevel::ALL.to_vec()),
         ReasoningEffortSupport::Only(levels) => Ok(levels.iter().copied().collect()),
     }?;
-    Ok((levels, row.capabilities.default_reasoning_effort))
+    Ok((levels, row.capabilities.resolve_reasoning_effort(None).ok()))
 }
 
 /// The rows whose slug or visible name contains every whitespace-separated
@@ -994,7 +1061,9 @@ fn selector_key(input: PickerInput) -> Option<SelectorKey> {
         PickerInput::Up => Some(SelectorKey::Up),
         PickerInput::Down => Some(SelectorKey::Down),
         PickerInput::Number(number) => Some(SelectorKey::Number(number)),
-        PickerInput::Enter | PickerInput::SessionOnly => Some(SelectorKey::Enter),
+        PickerInput::Enter | PickerInput::ChooseEffort | PickerInput::SessionOnly => {
+            Some(SelectorKey::Enter)
+        }
         PickerInput::Escape | PickerInput::Char(_) | PickerInput::Backspace => None,
     }
 }

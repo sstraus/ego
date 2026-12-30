@@ -55,7 +55,14 @@ use crate::state::Usage;
 // Version 20 adds the headless compaction lineage event.
 // Version 21 adds worklist suspension causes and host-owned seed history.
 // Version 22 adds the live expired-login event and the `AuthExpired` exit.
-pub const PUBLIC_EVENT_VERSION: u32 = 22;
+// Version 23 adds the transient provider reasoning-drop notice.
+pub const PUBLIC_EVENT_VERSION: u32 = 23;
+
+/// Shared diagnostic for interactive and headless surfaces.
+pub fn reasoning_dropped_message(count: usize, reason: &str) -> String {
+    let blocks = if count == 1 { "block" } else { "blocks" };
+    format!("Provider dropped {count} reasoning {blocks} ({reason}).")
+}
 
 /// Shared warning text for terminal and ACP projections of the same notice.
 pub fn cost_anomaly_message(
@@ -265,6 +272,12 @@ pub enum SkillSafetyStatus {
 pub enum PublicEvent {
     /// Transient local policy diagnostic, separate from every conversation item.
     FilterNotice { turn: TurnId, text: String },
+    /// Transient provider diagnostic, not journaled or replayed as context.
+    ReasoningDropped {
+        turn: TurnId,
+        count: usize,
+        reason: String,
+    },
     SkillSafety {
         turn: TurnId,
         status: SkillSafetyStatus,

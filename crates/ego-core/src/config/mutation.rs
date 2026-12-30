@@ -25,6 +25,12 @@ pub enum UserConfigMutation {
         id: String,
         connection: super::ConnectionConfig,
     },
+    /// Change a display label only if the selected identity is unchanged.
+    RenameConnection {
+        id: String,
+        expected: super::ConnectionConfig,
+        name: String,
+    },
     /// Assign stable numbers to existing accounts under the user-config lock.
     NumberAccounts,
     /// Remember a saved connection for future interactive launches.
@@ -108,6 +114,11 @@ impl UserConfigMutation {
                     instance.validate().map_err(UserConfigError::new)?;
                 }
                 Ok(())
+            }
+            Self::RenameConnection { id, expected, name } => {
+                let mut replacement = expected.clone();
+                replacement.name = name.clone();
+                replacement.validate(id).map_err(UserConfigError::new)
             }
             Self::RemoveConnection {
                 id,
@@ -200,6 +211,7 @@ impl UserConfigMutation {
             | Self::RevokeRule { target, .. } => target.clone(),
             Self::ProviderInstance { .. }
             | Self::InsertConnection { .. }
+            | Self::RenameConnection { .. }
             | Self::NumberAccounts
             | Self::RememberAccount { .. }
             | Self::RemoveConnection { .. }
@@ -224,6 +236,10 @@ impl UserConfigMutation {
                     connection: connection.clone(),
                 }
             }
+            Self::RenameConnection { id, name, .. } => UserConfigMutationFacts::ConnectionRenamed {
+                id: id.clone(),
+                name: name.clone(),
+            },
             Self::RemoveConnection { id, .. } => {
                 UserConfigMutationFacts::ConnectionRemoved { id: id.clone() }
             }
@@ -307,6 +323,10 @@ fn managed_value_matches_key(key: ManagedConfigKey, value: &ManagedConfigValue) 
             | (
                 ManagedConfigKey::AuthCredentialCommand(_),
                 ManagedConfigValue::AuthCredentialCommand(_)
+            )
+            | (
+                ManagedConfigKey::AuthOAuthLoginEnabled(_),
+                ManagedConfigValue::AuthOAuthLoginEnabled(_)
             )
             | (ManagedConfigKey::Model, ManagedConfigValue::Model(_))
             | (ManagedConfigKey::Thinking, ManagedConfigValue::Thinking(_))
@@ -399,6 +419,10 @@ pub enum UserConfigMutationFacts {
     AccountsNumbered,
     AccountRemembered {
         id: String,
+    },
+    ConnectionRenamed {
+        id: String,
+        name: String,
     },
     ConnectionRemoved {
         id: String,

@@ -33,6 +33,34 @@ lifetime, and 128 MiB cumulative ingress per connection. `--max-connections`,
 `--connection-lifetime`, and `--max-ingress-bytes` tighten these explicit bounds.
 Source: [listener limits](../../crates/ego-listen/src/limits.rs).
 
+## Background agent tasks in ACP v2
+
+A background `task` belongs to the open session, not to the prompt that launched
+it. The parent can report `state_update: idle` while its child is still running,
+and the host may immediately submit another prompt. When eligible child work
+settles, ego queues one result-consuming continuation through the session's
+ordinary FIFO admission and reports `running`, then `idle`. The continuation
+is not a human message and needs no additional protocol method. Completions
+already consumed by another turn do not buy a second model generation.
+
+Queued human prompts retain FIFO priority. Cancelling a turn revokes that turn's
+completion wakes, not work started by an earlier completed turn. A paused session
+retains results without generating; releasing its hold checks them again. Closing
+the session revokes admission, cancels and joins its retained child executions.
+Resume uses the existing durable child recovery path rather than repeating an
+admitted child effect; uncertain recovery remains explicit.
+
+The runtime identity advertises background completion wakes for interactive
+sessions and ACP v2. One-shot `ego run` retains its final background drain, and
+ACP v1 retains its frozen behavior. Idle compaction remains suppressed while a
+background task is undelivered. Forced context compaction replaces the context
+in place: the same session retains the task's original request, authority and
+execution, without launching a replacement child.
+
+A background command (`exec` with `background=true`) does not have this lifetime: ego
+stops it when the turn ends. The runtime facts tell the model so when the client
+names itself in `initialize`.
+
 ## Headless multi-turn stdio
 
 ACP is the only headless machine conversation protocol. Launch `ego acp` on
@@ -146,7 +174,9 @@ still have returned `end_turn`. For a cancelled run, agent → host:
   workspace cwd; a non-filesystem store reports `null`. Keep these diagnostics
   when reporting a failure. Do not recreate the session implicitly or treat an
   optional catalogue failure as proof that another attached chat is missing.
-- EOF closes the ACP connection; it does not submit another prompt. For an
+- EOF closes the ACP connection; it does not submit another prompt. ego then
+  cancels the running turns, stops their commands and settles the sessions, as
+  for `SIGTERM`, and exits with code 0. For an
   orderly shutdown, cancel pending work when needed, answer pending host
   requests, drain the prompt settlement, then close stdin and reap the process.
   Do not use EOF as a substitute for a correlated cancellation response.
@@ -185,6 +215,40 @@ is USD 0.
 
 On v2, `session/prompt` acknowledges insertion with `messageId`. The final
 idle `state_update` reports completion, cancellation, failure, or a pause.
+Its optional `usage` uses schema 1.22.0's `unstable_end_turn_token_usage` field:
+completed foreground work, not the cumulative session total. It sums the new
+local ledger attempts across every generation and billed retry of this command,
+including local helper/compaction roles; child sessions' token ledgers remain
+separate. Cache reads and both cache-write retention categories are included in
+input tokens; the two write categories share `cachedWriteTokens`. Reported
+reasoning is `thoughtTokens`, already included in output, not added twice.
+Cancel, error and pause report the same known work already billed at settlement.
+A missing attempt report or an ambiguous zero bookkeeping row omits the entire
+usage field rather than claiming zero; definitely-unsent entries are known zero.
+Overflow in required token totals also omits usage; an unknown or overflowing
+reasoning breakdown omits only `thoughtTokens`. Internal background commands,
+unadmitted prompts,
+idempotency repeats and load/resume snapshots report no new usage, so replay
+cannot add another charge. V1 is unchanged.
+
+`usage_update` remains context occupancy (`used`/`size`), not billed tokens.
+It is absent unless both occupancy and context size are known. Its optional
+`cost` is the known cumulative session money, and is omitted when pricing or
+provider cost is unknown, or currencies cannot be settled; no price is invented.
+Cost omission retains the host's last reported value under ACP's patch rules;
+it does not assert a new zero charge or make an unknown estimate authoritative.
+
+V2 `session/delete` settles foreground work and keeps the registration until
+its deletion is durably published. An idle registration can borrow only its own
+retained writer under the exclusive turn guard; foreign or busy writers remain
+excluded. Explicit force acknowledges uncertain effects, not active writers or
+a session hold. Failed publication does not release the registration. Successful
+deletion releases its retained writer; later resume is refused as deleted.
+
+A `session/cancel` that finds nothing in flight reports the current idle state,
+without a stop reason. A prompt that repeats an `idempotencyKey` starts no turn:
+it gets the original `messageId`, and an idle state with `end_turn` when nothing
+is in flight.
 On v1, the `session/prompt` response settles the turn. It returns `end_turn`,
 `cancelled`, or a correlated JSON-RPC error.
 
@@ -290,3 +354,16 @@ also conflicts with launch-wide `--instructions`. These selections belong only
 to the created session and remain in its stable system prefix across turns;
 they do not become user messages. Run selections retain them for a later load
 or fork after the session has started its run.
+
+On the first prompt for a resumed session in a new agent process, Ego compares
+its newly assembled system text with the stored text. Changed text starts a new
+system prefix immediately; unchanged text keeps the stored prefix byte for byte.
+The conversation's messages and durable history remain. A changed prefix can
+cause the provider to discard earlier retained reasoning once; it also renews
+the frozen tool and skill prefix. Ordinary later prompts in the same process
+keep the stored system text. Compaction adopts current instruction files and
+memory, including current launch `@file` contents, as before. Literal launch role
+text stays fixed in the process arguments; restart the agent process to change
+it. A fork with no turns of its own keeps its inherited prefix. Session
+replacement and bare selections still control which launch instructions
+contribute to the assembled text.

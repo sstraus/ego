@@ -324,6 +324,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
                 .as_ref()
                 .and_then(|selections| selections.connection())
                 .map(str::to_owned),
+            write_scope: self
+                .state()
+                .session_selections
+                .as_ref()
+                .and_then(|s| s.write_scope())
+                .map(std::path::Path::to_path_buf),
             baseline,
             title,
             goal,
@@ -515,6 +521,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
         self
     }
 
+    /// Refuse every `context` call: this host has no idle owner to serve one.
+    pub fn without_context_changes(mut self) -> Self {
+        self.context_changes_refused = true;
+        self
+    }
+
     pub(super) fn run_context_request(
         &mut self,
         turn: TurnId,
@@ -525,6 +537,12 @@ impl<'session: 'turn, 'turn> TurnLoop<'session, 'turn> {
             result: ToolResult::builtin(text),
         };
 
+        if self.context_changes_refused {
+            return Ok(answered(
+                false,
+                "context is not available in this run: only an interactive session can compact or clear on request. Nothing changed. Do not retry; continue the task with the current context.".into(),
+            ));
+        }
         let state = self.state();
         if !self.automatic_compaction
             || state.context_request.is_some()

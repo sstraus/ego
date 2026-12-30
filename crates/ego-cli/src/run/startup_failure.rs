@@ -96,7 +96,6 @@ impl<'a> StartupFailure<'a> {
                     | RunTermination::UsageError { message }
                     | RunTermination::Guard { message }
                     | RunTermination::Provider { message }
-                    | RunTermination::ProviderUncertain { message }
                     | RunTermination::ContextOverflow { message } => message.as_str(),
                     _ => error.exit_reason(),
                 };

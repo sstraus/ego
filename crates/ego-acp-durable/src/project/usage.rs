@@ -57,3 +57,142 @@ pub fn rate_limits_v1(limits: &[ego_core::quota::RateLimits]) -> v1::SessionUpda
             .meta(ego_acp::ns::one("rateLimits", serde_json::json!(limits))),
     )
 }
+
+/// One live foreground command's ledger rows, shared across its sink instances.
+/// Replay never creates this owner or feeds it historical events.
+#[derive(Default)]
+pub(crate) struct ForegroundUsage {
+    previous: Option<std::collections::HashSet<ego_core::event::id::AttemptId>>,
+    rows: std::collections::HashMap<ego_core::event::id::AttemptId, Option<ego_core::state::Usage>>,
+}
+
+impl ForegroundUsage {
+    pub(crate) fn observe(&mut self, event: &PublicEvent, state: &SessionState) {
+        use ego_core::cost::{CostAttribution, CostDelta};
+        use ego_core::state::{ChargeAttribution, Usage};
+
+        if !matches!(
+            event,
+            PublicEvent::TurnStarted { .. }
+                | PublicEvent::UsageUpdated { .. }
+                | PublicEvent::TurnCompleted { .. }
+        ) {
+            return;
+        }
+        if self.previous.is_none() {
+            if !matches!(event, PublicEvent::TurnStarted { .. }) {
+                return;
+            }
+            self.previous = Some(
+                state
+                    .settled_attempts
+                    .keys()
+                    .chain(state.live_attempts.keys())
+                    .copied()
+                    .collect(),
+            );
+        }
+        let previous = self
+            .previous
+            .as_ref()
+            .expect("foreground boundary observed");
+        for attempt in state
+            .settled_attempts
+            .keys()
+            .chain(state.live_attempts.keys())
+        {
+            if !previous.contains(attempt) {
+                self.rows.entry(*attempt).or_insert(None);
+            }
+        }
+        let mut current = std::collections::HashMap::new();
+        for charge in &state.charges {
+            let ChargeAttribution::Generation { attempt, .. } = charge.attribution;
+            if previous.contains(&attempt.attempt()) {
+                continue;
+            }
+            let row = current
+                .entry(attempt.attempt())
+                .or_insert(Some(Usage::IDENTITY));
+            // Missing reports can have a zero bookkeeping row, even on free
+            // models. That row cannot prove a measured zero. Definitely-unsent
+            // delivery is the one explicit zero-token exception.
+            let known = charge.usage != Usage::IDENTITY
+                || matches!(
+                    charge.cost,
+                    CostDelta::Known {
+                        attribution: CostAttribution::DefinitelyUnsent,
+                        ..
+                    }
+                );
+            if !known {
+                *row = None;
+            } else if let Some(usage) = row {
+                *row = Self::checked_add(*usage, charge.usage);
+            }
+        }
+        // Replace, do not add: multiple reports/corrections for one attempt
+        // must agree with the reduced ledger, not count callbacks. Keep rows
+        // from the source when compaction starts a new session's ledger.
+        self.rows.extend(current);
+    }
+
+    fn checked_add(
+        left: ego_core::state::Usage,
+        right: ego_core::state::Usage,
+    ) -> Option<ego_core::state::Usage> {
+        use ego_core::state::Usage;
+        Some(Usage {
+            uncached_input_tokens: left
+                .uncached_input_tokens
+                .checked_add(right.uncached_input_tokens)?,
+            cache_read_tokens: left
+                .cache_read_tokens
+                .checked_add(right.cache_read_tokens)?,
+            cache_write_tokens: left
+                .cache_write_tokens
+                .checked_add(right.cache_write_tokens)?,
+            cache_write_extended_tokens: left
+                .cache_write_extended_tokens
+                .checked_add(right.cache_write_extended_tokens)?,
+            output_tokens: left.output_tokens.checked_add(right.output_tokens)?,
+            reasoning_tokens: left
+                .reasoning_tokens
+                .zip(right.reasoning_tokens)
+                .and_then(|(left, right)| left.checked_add(right)),
+            web_search_requests: left
+                .web_search_requests
+                .saturating_add(right.web_search_requests),
+        })
+    }
+
+    pub(crate) fn completed(&self) -> Option<v2::Usage> {
+        use ego_core::state::Usage;
+        if self.rows.is_empty() {
+            return None;
+        }
+        let mut total = Usage::IDENTITY;
+        for row in self.rows.values() {
+            total = Self::checked_add(total, (*row)?)?;
+        }
+        let input = total
+            .uncached_input_tokens
+            .checked_add(total.cache_read_tokens)?
+            .checked_add(total.cache_write_tokens)?
+            .checked_add(total.cache_write_extended_tokens)?;
+        Some(
+            v2::Usage::new(
+                input.checked_add(total.output_tokens)?,
+                input,
+                total.output_tokens,
+            )
+            .thought_tokens(total.reasoning_tokens)
+            .cached_read_tokens(total.cache_read_tokens)
+            .cached_write_tokens(
+                total
+                    .cache_write_tokens
+                    .checked_add(total.cache_write_extended_tokens)?,
+            ),
+        )
+    }
+}
