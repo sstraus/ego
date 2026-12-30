@@ -227,7 +227,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
  "x11rb",
 ]
 
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "ego-a2a"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "a2a-lf",
  "ego-core",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "ego-acp"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "ego-acp-durable"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -1418,8 +1418,9 @@ dependencies = [
 
 [[package]]
 name = "ego-ai"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
+ "async-tungstenite",
  "aws-credential-types",
  "aws-sigv4",
  "base64 0.22.1",
@@ -1442,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "ego-cli"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1504,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "ego-cli-test-support"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "portable-pty",
  "serde_json",
@@ -1514,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "ego-core"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1533,6 +1534,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "shell-words",
+ "tokio",
  "toml",
  "tracing",
  "tree-sitter",
@@ -1547,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "ego-listen"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "ego-core",
  "fd-lock",
@@ -1562,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "ego-mcp"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "ego-core",
@@ -1585,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "ego-test-support"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "ego-ai",
  "ego-core",
@@ -1595,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "ego-tools"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "async-tungstenite",
  "base64 0.22.1",
@@ -1713,7 +1715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2185,9 +2187,9 @@ dependencies = [
 
 [[package]]
 name = "html2text"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e981cc9b710410461bf2e474b54da9ccb2fa3212936295bc5c02cb09f3d3f2"
+checksum = "0f3163dcfdfbd94689e3f46467161393278c669ee346dc395ef289b4d0e6147b"
 dependencies = [
  "html5ever",
  "tendril",
@@ -3028,7 +3030,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3550,7 +3552,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3869,7 +3871,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3926,7 +3928,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4536,7 +4538,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4564,7 +4566,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5358,7 +5360,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5746,9 +5748,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -5792,9 +5794,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5962,9 +5964,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.1"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -5990,9 +5992,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

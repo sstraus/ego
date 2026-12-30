@@ -4,7 +4,6 @@ mod items;
 mod usage;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ego_core::cost::Money;
@@ -27,19 +26,16 @@ pub(super) fn decode(
     response: Result<HttpResponse, HttpError>,
     cost: Option<Arc<dyn ProviderCost>>,
     dialect: Dialect,
-    search_limit: Option<NonZeroU32>,
 ) -> BoxStream<'static, AiEvent> {
     super::decode_response(
         response,
         Box::new(Decoder {
             dialect,
             cost,
-            search_limit,
             sse: SseDecoder::default(),
             items: ProviderItems::default(),
             calls: BTreeMap::new(),
             stop: None,
-            search_cutoff: false,
             failure: None,
             usage: None,
             usage_incoherent: false,
@@ -61,8 +57,6 @@ struct Decoder {
     items: ProviderItems,
     calls: BTreeMap<String, PartialCall>,
     stop: Option<StopReason>,
-    search_limit: Option<NonZeroU32>,
-    search_cutoff: bool,
     failure: Option<(String, FailureClass)>,
     usage: Option<Usage>,
     usage_incoherent: bool,
@@ -71,29 +65,31 @@ struct Decoder {
 }
 
 impl StreamSink for Decoder {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        for (key, call) in &self.calls {
+            visit(key, call.name.as_deref().unwrap_or_default(), &call.args);
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         let mut out = Vec::new();
         for frame in self.sse.push(chunk) {
             self.consume(&frame, &mut out);
-            if self.search_cutoff {
-                break;
-            }
         }
         out
-    }
-
-    fn stop_reading(&self) -> bool {
-        self.search_cutoff
     }
 
     fn usage_incoherent(&self) -> bool {
         self.usage_incoherent
     }
 
-    fn finish(self: Box<Self>, transport: Option<HttpError>) -> Vec<AiEvent> {
+    fn finish(mut self: Box<Self>, transport: Option<HttpError>) -> Vec<AiEvent> {
         let mut out = Vec::new();
         if let Some(error) = &transport {
             out.push(AiEvent::DeliveryObserved(error.delivery()));
+        }
+        if self.stop.is_none() {
+            self.items.observe_open_searches(&mut out);
         }
         if let Some((message, class)) = self.failure {
             out.extend(streamed_failure(message, class));
@@ -142,13 +138,7 @@ impl Decoder {
         let Some(mut event) = Event::parse(frame, self.dialect) else {
             return;
         };
-        if self
-            .items
-            .capture(frame, &mut event, self.dialect, self.search_limit, out)
-        {
-            self.search_cutoff = true;
-            return;
-        }
+        self.items.capture(frame, &mut event, self.dialect, out);
         match event.kind.as_str() {
             "response.output_text.delta" => {
                 if let Some(text) = event.delta.filter(|text| !text.is_empty()) {
@@ -219,6 +209,16 @@ impl Decoder {
 
     fn terminal(&mut self, event: Event, out: &mut Vec<AiEvent>) {
         let response = event.response.unwrap_or_default();
+        if let Some(notice) = super::reasoning_dropped(
+            response
+                .input_transformations
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["type"] == "reasoning" && entry["action"] == "removed"),
+        ) {
+            out.push(notice);
+        }
         if let Some(raw) = response.usage.as_deref() {
             if let Some(cost) = self.cost.as_ref().and_then(|decoder| decoder.read(raw)) {
                 self.stated_cost = Some(cost);
@@ -264,6 +264,7 @@ impl Decoder {
     }
 
     fn fail(&mut self, message: String, class: FailureClass, out: &mut Vec<AiEvent>) {
+        self.items.observe_open_searches(out);
         // Deferred streams can report the same refusal more than once.
         if self.dialect.rules().deferred_failure {
             match &mut self.failure {

@@ -1723,9 +1723,14 @@ fn vim_composer_preserves_unicode_ime_paste_and_explicit_newlines() {
             mode.parse_event(keyboard_event(KeyCode::Char('j'), KeyModifiers::CONTROL)),
             ReedlineEvent::Edit(vec![EditCommand::InsertNewline])
         );
+        let expected_ctrl_enter = if cfg!(windows) {
+            ReedlineEvent::Edit(vec![EditCommand::InsertNewline])
+        } else {
+            ReedlineEvent::ExecuteHostCommand(BUSY_STEER_COMMAND.to_string())
+        };
         assert_eq!(
             mode.parse_event(keyboard_event(KeyCode::Enter, KeyModifiers::CONTROL)),
-            ReedlineEvent::Edit(vec![EditCommand::InsertNewline])
+            expected_ctrl_enter
         );
         for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
             assert_eq!(

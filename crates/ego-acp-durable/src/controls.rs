@@ -34,6 +34,12 @@ const CHOOSE: &str = "Choose a value";
 
 /// Every control, in the order a host should render them.
 pub fn options(state: &SessionControlState) -> Vec<v1::SessionConfigOption> {
+    let mode_description = match state.auto_unavailable_reason.as_deref() {
+        Some(reason) => format!(
+            "The permission mode the next generation is judged under. auto is unavailable: {reason}."
+        ),
+        None => "The permission mode the next generation is judged under.".to_owned(),
+    };
     vec![
         select(
             MODEL,
@@ -59,15 +65,7 @@ pub fn options(state: &SessionControlState) -> Vec<v1::SessionConfigOption> {
         select(
             MODE,
             "Mode",
-            if state.mode.available.contains(&Mode::Auto) {
-                "The permission mode the next generation is judged under."
-            } else {
-                "The permission mode the next generation is judged under. \
-                 auto is unavailable in this session. It needs a configured \
-                 [permissions] judge: ego config set 'permissions.judge=\"openai-codex/gpt-6.1-sol\"'. \
-                 If this session uses a profile, add --profile <name> to that command. \
-                 Start a new session after configuration. The session max_mode can also restrict auto."
-            },
+            &mode_description,
             v1::SessionConfigOptionCategory::Mode,
             &state.mode,
             false,
@@ -140,8 +138,10 @@ pub fn change(
     .map_err(|_| {
         if config == MODE && value == "auto" {
             refuse(
-                "`auto` needs a configured `[permissions] judge` and must be allowed by the session max_mode"
-                    .to_owned(),
+                state
+                    .auto_unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| "`auto` is not offered by this session".to_owned()),
             )
         } else {
             refuse(format!("`{value}` is not an available `{config}`"))
@@ -202,7 +202,11 @@ fn select<T>(
                 0,
                 v1::SessionConfigSelectOption::new(
                     v1::SessionConfigValueId::new(UNSELECTED),
-                    CHOOSE,
+                    if id == EFFORT && control.available.is_empty() {
+                        "Provider decides; effort unavailable"
+                    } else {
+                        CHOOSE
+                    },
                 ),
             );
             UNSELECTED.to_owned()

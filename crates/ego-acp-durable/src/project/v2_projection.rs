@@ -112,6 +112,8 @@ pub(super) fn project_v2_with_history(
     state: Option<&SessionState>,
 ) -> Option<v2::SessionUpdate> {
     match event {
+        PublicEvent::ReasoningDropped { .. } => None,
+
         PublicEvent::CostAnomaly {
             turn,
             model,

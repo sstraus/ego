@@ -693,6 +693,7 @@ fn a_golden_transcript_decodes_to_an_exact_event_sequence() {
             AiEvent::TextDelta {
                 text: "file — perché no? 😀".to_string()
             },
+            AiEvent::TextBlockEnd,
             AiEvent::Usage(Usage {
                 // Anthropic's partition runs the other way from OpenAI's:
                 // `input_tokens` is *already* the uncached figure, so it is

@@ -131,7 +131,7 @@ envelope and have a body, or it is refused.
 | `arguments` | Optional ordered names as a whitespace-separated string or list |
 | `allowed-tools` | Optional string (spaces or commas) or list of canonical selectors; intersects authority |
 | `disallowed-tools` | Optional string or list; maps reference tool names; ignores unknown names and pattern rules |
-| `model`, `effort` | Optional scoped selection, under current capabilities/ceilings; `model: inherit` means no override. `opus`, `sonnet`, and `haiku` select the unique native Anthropic family entry in the bundled catalogue, not the caller's provider. Explicit `provider/model` slugs remain supported |
+| `model`, `effort` | Optional scoped selection, under current capabilities/ceilings; `model: inherit` means no override. `opus`, `sonnet`, and `haiku` select the newest native Anthropic version of that family in the bundled catalogue, not the caller's provider. Explicit `provider/model` slugs remain supported |
 | `paths` | Optional comma-separated string or list of globs saying when the skill applies. The model sees them as a hint appended to `when_to_use`; they never restrict anything |
 | `resource-paths` | Optional list of admitted relative resource paths a model may read. ego-only |
 | `user-invocable` | True by default |
@@ -143,7 +143,7 @@ envelope and have a body, or it is refused.
 | `hooks` | Optional invocation-scoped hook entries |
 | `shell` | Inert metadata: exact `bash` or `powershell` |
 
-A family alias is refused if the bundled catalogue has no unique entry. Unknown
+A family alias is refused if the bundled catalogue has no native entry. Unknown
 aliases are refused with a correction; `--model` still requires `provider/model`.
 A model override must resolve with the current account and credentials before a
 non-fork skill becomes active or reports success. An incompatible account or

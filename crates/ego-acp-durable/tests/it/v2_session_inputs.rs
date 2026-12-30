@@ -87,6 +87,7 @@ fn tool_permission_names_the_streamed_tool_call_as_its_subject() {
         &v2::SessionId::new("s-1"),
         item,
         "exec(ls)".to_owned(),
+        &[],
         false,
         false,
     );
@@ -97,6 +98,7 @@ fn tool_permission_names_the_streamed_tool_call_as_its_subject() {
         item.to_string(),
         "{wire}"
     );
+    assert_eq!(wire["subject"]["toolCall"].get("_meta"), None, "{wire}");
     let session = wire["options"]
         .as_array()
         .expect("options")

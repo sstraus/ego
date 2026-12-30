@@ -551,3 +551,146 @@ fn allow_dir_admits_exactly_the_named_directory_for_one_run() {
     let (_, again) = read_outside(&[], &outside);
     assert!(!again.contains("ALLOW-DIR-CONTENT"), "{again}");
 }
+
+// Story 1559-818b. Launch authority reaches every ACP opening and exec, but
+// neither a sibling, an upload request nor a fresh process inherits writes.
+#[test]
+fn acp_allow_dir_is_process_scoped_for_new_load_resume_and_fork() {
+    // Boundary refusals offer the ACP owner a root grant. Decline that separate
+    // authority rather than leaving the turn waiting for an unanswered request.
+    fn prompt_without_new_authority(host: &mut AcpHost, session: &str) -> serde_json::Value {
+        let id = host.send_request("session/prompt", json!({"sessionId":session, "prompt":[{"type":"text", "text":"Check directory authority without granting anything else"}]}));
+        loop {
+            let frame = host.read_frame();
+            if frame["method"] == "session/request_permission" {
+                host.write_frame(json!({"jsonrpc":"2.0", "id":frame["id"],
+                    "result":{"outcome":{"outcome":"cancelled"}}}));
+            }
+            if frame["id"].as_u64() == Some(id) && frame.get("method").is_none() {
+                return frame;
+            }
+        }
+    }
+    for method in [
+        "session/new",
+        "session/load",
+        "session/resume",
+        "session/fork",
+    ] {
+        let external = tempfile::tempdir().unwrap();
+        let external = external.path().canonicalize().unwrap();
+        let notes = external.join("notes");
+        let uploads = external.join("uploads");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::create_dir(&uploads).unwrap();
+        let builtin = notes.join("builtin.txt");
+        let executed = notes.join("exec.txt");
+        let sibling = external.join("outside.txt");
+        let upload = uploads.join("upload.txt");
+        let restarted = notes.join("restarted.txt");
+        let places = Places::new();
+        configure(&places);
+        let stub = Stub::start(Plan {
+            completions: vec![
+                call(
+                    "write_notes",
+                    "write",
+                    json!({"files":[{"path": builtin, "contents":"BUILTIN-NOTES"}]}),
+                ),
+                call(
+                    "exec_notes",
+                    "exec",
+                    json!({"argv":["/bin/sh", "-c", format!("printf EXEC-NOTES > '{}'", executed.display())]}),
+                ),
+                call(
+                    "write_sibling",
+                    "write",
+                    json!({"files":[{"path": sibling, "contents":"FORBIDDEN"}]}),
+                ),
+                call(
+                    "write_upload",
+                    "write",
+                    json!({"files":[{"path": upload, "contents":"FORBIDDEN"}]}),
+                ),
+                Reply::Sse(text("Finished.")),
+                call(
+                    "write_after_restart",
+                    "write",
+                    json!({"files":[{"path": restarted, "contents":"FORBIDDEN"}]}),
+                ),
+                Reply::Sse(text("Finished without launch grant.")),
+            ],
+            ..Plan::default()
+        });
+        let flag = format!("{}:rw", notes.display());
+        let mut host = AcpHost::spawn_initialized(&places, Some(&stub), ["--allow-dir", &flag]);
+        let source = (method != "session/new").then(|| {
+            let response = host.request(
+                "session/new",
+                json!({"cwd":places.workspace_path(), "mcpServers":[], "additionalDirectories":[uploads]}),
+            );
+            response["result"]["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{response}"))
+                .to_owned()
+        });
+        let mut params = json!({"cwd":places.workspace_path(), "mcpServers":[], "additionalDirectories":[uploads]});
+        if let Some(source) = &source {
+            params["sessionId"] = json!(source);
+        }
+        let response = host.request(method, params);
+        assert!(response["result"].is_object(), "{method}: {response}");
+        let session = response["result"]["sessionId"]
+            .as_str()
+            .or(source.as_deref())
+            .unwrap()
+            .to_owned();
+        let response = prompt_without_new_authority(&mut host, &session);
+        assert!(response["result"].is_object(), "{method}: {response}");
+        host.finish();
+        assert_eq!(
+            std::fs::read_to_string(&builtin).unwrap(),
+            "BUILTIN-NOTES",
+            "{method}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&executed).unwrap(),
+            "EXEC-NOTES",
+            "{method}"
+        );
+        assert!(
+            !sibling.exists(),
+            "{method}: sibling write escaped the grant"
+        );
+        assert!(
+            !upload.exists(),
+            "{method}: additionalDirectories gained writes"
+        );
+        assert!(
+            stub.generations()[4]
+                .to_string()
+                .contains("inside a read-only root")
+        );
+
+        let mut host = AcpHost::spawn_initialized(&places, Some(&stub), []);
+        let response = host.request(
+            "session/resume",
+            json!({"sessionId":session, "cwd":places.workspace_path(), "mcpServers":[]}),
+        );
+        assert!(
+            response["result"].is_object(),
+            "restart {method}: {response}"
+        );
+        let response = prompt_without_new_authority(&mut host, &session);
+        assert!(
+            response["result"].is_object(),
+            "restart {method}: {response}"
+        );
+        host.finish();
+        assert!(
+            !restarted.exists(),
+            "{method}: launch write authority survived process restart"
+        );
+        assert_eq!(stub.generations().len(), 7, "{method}");
+    }
+}

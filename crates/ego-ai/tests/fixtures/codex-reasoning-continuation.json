@@ -1,0 +1,631 @@
+{
+  "provenance": {
+    "kind": "Recorded",
+    "date": "2026-12-29",
+    "endpoint": "provider WebSocket responses",
+    "story": "1581-fcae",
+    "sources": [
+      "fresh-search-wire.jsonl",
+      "search-without-citation-wire.jsonl"
+    ],
+    "redactions": "IDs, sealed blobs, tool arguments/results and visible text replaced; event/item shape and annotation kinds retained.",
+    "safety_case": "The last cited suffix restores its recorded newly emitted reasoning item, omitted by the original driver after removal, to independently test the explicit safety net with an otherwise matching prefix."
+  },
+  "cited": [
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-1",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+              "type": "search",
+              "queries": [
+                "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+              ],
+              "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+            }
+          },
+          "output_index": 0,
+          "sequence_number": 6
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-2",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 1,
+          "sequence_number": 8
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-3",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [
+                  {
+                    "type": "url_citation",
+                    "end_index": 139,
+                    "start_index": 115,
+                    "title": "read_to_string in std::fs - Rust",
+                    "url": "https://doc.rust-lang.org/std/fs/fn.read_to_string.html?utm_source=openai"
+                  }
+                ],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 2,
+          "sequence_number": 29
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-4",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-5",
+            "name": "read"
+          },
+          "output_index": 3,
+          "sequence_number": 35
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-6",
+            "status": "completed",
+            "output": [],
+            "input_transformations": []
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "id": "redacted-1",
+          "type": "web_search_call",
+          "status": "completed",
+          "action": {
+            "type": "search",
+            "queries": [
+              "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+            ],
+            "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          }
+        },
+        {
+          "type": "reasoning",
+          "id": "redacted-2",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "id": "redacted-3",
+          "type": "message",
+          "status": "completed",
+          "content": [
+            {
+              "type": "output_text",
+              "annotations": [
+                {
+                  "type": "url_citation",
+                  "end_index": 139,
+                  "start_index": 115,
+                  "title": "read_to_string in std::fs - Rust",
+                  "url": "https://doc.rust-lang.org/std/fs/fn.read_to_string.html?utm_source=openai"
+                }
+              ],
+              "logprobs": [],
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary",
+          "role": "assistant"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-5",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-5",
+          "output": "[redacted]"
+        }
+      ]
+    },
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-7",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 0,
+          "sequence_number": 3
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-8",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 1,
+          "sequence_number": 11
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-9",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-10",
+            "name": "read"
+          },
+          "output_index": 2,
+          "sequence_number": 18
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-11",
+            "status": "completed",
+            "output": [],
+            "input_transformations": []
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "type": "reasoning",
+          "id": "redacted-7",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-10",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-10",
+          "output": "[redacted]"
+        }
+      ]
+    },
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-12",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 0,
+          "sequence_number": 3
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-13",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 1,
+          "sequence_number": 11
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-14",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-15",
+            "name": "read"
+          },
+          "output_index": 2,
+          "sequence_number": 18
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-16",
+            "status": "completed",
+            "output": [],
+            "input_transformations": [
+              {
+                "id": "redacted-7",
+                "type": "reasoning",
+                "action": "removed",
+                "reason": "prefix_mismatch"
+              }
+            ]
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "type": "reasoning",
+          "id": "redacted-12",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-15",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-15",
+          "output": "[redacted]"
+        }
+      ]
+    }
+  ],
+  "uncited": [
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-1",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+              "type": "search",
+              "queries": [
+                "site:doc.rust-lang.org std::fs::read_to_string Rust standard library"
+              ],
+              "query": "site:doc.rust-lang.org std::fs::read_to_string Rust standard library"
+            }
+          },
+          "output_index": 0,
+          "sequence_number": 6
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-2",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 1,
+          "sequence_number": 8
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-3",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 2,
+          "sequence_number": 18
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-4",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-5",
+            "name": "read"
+          },
+          "output_index": 3,
+          "sequence_number": 22
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-6",
+            "status": "completed",
+            "output": [],
+            "input_transformations": []
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "id": "redacted-1",
+          "type": "web_search_call",
+          "status": "completed",
+          "action": {
+            "type": "search",
+            "queries": [
+              "site:doc.rust-lang.org std::fs::read_to_string Rust standard library"
+            ],
+            "query": "site:doc.rust-lang.org std::fs::read_to_string Rust standard library"
+          }
+        },
+        {
+          "type": "reasoning",
+          "id": "redacted-2",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-5",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-5",
+          "output": "[redacted]"
+        }
+      ]
+    },
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-7",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 0,
+          "sequence_number": 3
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-8",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 1,
+          "sequence_number": 12
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-9",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-10",
+            "name": "read"
+          },
+          "output_index": 2,
+          "sequence_number": 19
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-11",
+            "status": "completed",
+            "output": [],
+            "input_transformations": []
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "type": "reasoning",
+          "id": "redacted-7",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-10",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-10",
+          "output": "[redacted]"
+        }
+      ]
+    },
+    {
+      "events": [
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-12",
+            "type": "reasoning",
+            "content": [],
+            "encrypted_content": "redacted-sealed-state",
+            "summary": []
+          },
+          "output_index": 0,
+          "sequence_number": 3
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-13",
+            "type": "message",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "[redacted]"
+              }
+            ],
+            "phase": "commentary",
+            "role": "assistant"
+          },
+          "output_index": 1,
+          "sequence_number": 12
+        },
+        {
+          "type": "response.output_item.done",
+          "item": {
+            "id": "redacted-14",
+            "type": "function_call",
+            "status": "completed",
+            "arguments": "{}",
+            "call_id": "redacted-15",
+            "name": "read"
+          },
+          "output_index": 2,
+          "sequence_number": 17
+        },
+        {
+          "type": "response.completed",
+          "response": {
+            "id": "redacted-16",
+            "status": "completed",
+            "output": [],
+            "input_transformations": []
+          }
+        }
+      ],
+      "next_input_suffix": [
+        {
+          "type": "reasoning",
+          "id": "redacted-12",
+          "encrypted_content": "redacted-sealed-state",
+          "summary": []
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "[redacted]"
+            }
+          ],
+          "phase": "commentary"
+        },
+        {
+          "type": "function_call",
+          "call_id": "redacted-15",
+          "name": "read",
+          "arguments": "{}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "redacted-15",
+          "output": "[redacted]"
+        }
+      ]
+    }
+  ]
+}

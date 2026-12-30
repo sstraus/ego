@@ -102,7 +102,10 @@ impl WireFormat for PartnerMessages {
             }
             Route::RawPredict => {
                 let path = raw_predict_path(&req.model)?;
-                let bytes = anthropic_messages::request_body(&projected)?;
+                let bytes = anthropic_messages::request_body_with_binding(
+                    &projected,
+                    target.supports_thinking_block_binding,
+                )?;
                 let mut body: serde_json::Value = serde_json::from_slice(&bytes)
                     .expect("the Messages request serialises a JSON object");
                 let object = body
@@ -110,10 +113,12 @@ impl WireFormat for PartnerMessages {
                     .expect("the Messages request serialises a JSON object");
                 object.remove("model");
                 object.insert("anthropic_version".to_string(), VERTEX_VERSION.into());
-                Ok(target.post_json(
+                let mut request = target.post_json(
                     &path,
                     serde_json::to_vec(&body).expect("a JSON value serialises"),
-                ))
+                );
+                anthropic_messages::add_thinking_binding_beta(&mut request, &projected, target);
+                Ok(request)
             }
         }
     }

@@ -7,8 +7,8 @@ name: website
 
 on:
   push:
+    # The deployment environment permits main, not stable tags.
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -68,6 +68,7 @@ jobs:
           path: _site
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

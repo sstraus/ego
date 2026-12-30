@@ -130,6 +130,7 @@ fn caps() -> ModelCapabilities {
         max_output_tokens: Some(64_000),
         max_tools: Some(128),
         supports_parallel_tool_calls: false,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Unsupported,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,
@@ -895,7 +896,7 @@ async fn a_stranger_protocols_own_error_shape_ends_the_turn() {
     let (exit, state) = one_turn("openai/lighthouse", beacon_row(), &Beacon, transcript).await;
 
     assert_eq!(exit, ExitReason::Provider);
-    assert_eq!(answer(&state), "Due ");
+    assert_eq!(answer(&state), "Due \n\n[interrupted]");
     assert_eq!(state.usage.output_tokens, 1);
     assert_eq!(state.usage.cache_read_tokens, 400);
 }
@@ -919,7 +920,7 @@ async fn a_cut_stream_settles_against_the_last_report_the_mapping_held() {
     let (exit, state) = one_turn("openai/lighthouse", beacon_row(), &Beacon, transcript).await;
 
     assert_eq!(exit, ExitReason::Provider);
-    assert_eq!(answer(&state), "Due file — perché no? 😀");
+    assert_eq!(answer(&state), "Due file — perché no? 😀\n\n[interrupted]");
     assert_eq!(
         state.usage,
         Usage {
@@ -1119,28 +1120,29 @@ async fn codex_dropped_body_before_output_retries_without_changing_cache_identit
 }
 
 #[tokio::test]
-async fn codex_dropped_body_after_text_does_not_replay_and_has_uncertain_notice() {
-    // Catches: partial output is retried or loses its distinct uncertain failure notice.
+async fn codex_dropped_body_after_text_does_not_replay_and_settles_as_provider_failure() {
+    // Catches: a cut answer fails instead of continuing from its partial history.
     let prefix = CODEX_TEXT
         .split("data: {\"type\":\"response.completed\"")
         .next()
         .unwrap();
     let (outcome, state, requests, delays) = dropped_codex_turn(prefix, 6, false).await;
     assert_eq!(answer(&state), "ok");
-    assert_eq!(requests.len(), 1);
-    assert!(delays.is_empty());
-    assert!(!outcome.provider_failure.as_ref().unwrap().effect_known);
-    match ego_core::run::RunTermination::after_outcome(&outcome) {
-        Some(ego_core::run::RunTermination::ProviderUncertain { message }) => {
-            assert!(message.contains("automatic retry was suppressed"))
-        }
-        other => panic!("expected distinct uncertain failure, got {other:?}"),
-    }
+    assert_eq!(outcome.exit_reason, ExitReason::Completed);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(delays, [std::time::Duration::from_secs(1)]);
+    assert_eq!(ego_core::run::RunTermination::after_outcome(&outcome), None);
+    assert!(
+        state
+            .items
+            .values()
+            .any(|item| item.kind == ItemKind::Assistant && item.text == "ok\n\n[interrupted]")
+    );
 }
 
 #[tokio::test]
 async fn codex_dropped_body_after_interactive_text_retries_identical_request_once() {
-    // Catches: the real decoder's partial text blocks recovery or changes the replayed request.
+    // Catches: recovery replays the original request instead of preserving partial output.
     let prefix = CODEX_TEXT
         .split("data: {\"type\":\"response.completed\"")
         .next()
@@ -1157,10 +1159,26 @@ async fn codex_dropped_body_after_interactive_text_retries_identical_request_onc
             serde_json::from_slice::<serde_json::Value>(&request[end + 4..]).unwrap()
         })
         .collect();
+    let first = bodies[0]["input"].as_array().unwrap();
+    let continued = bodies[1]["input"].as_array().unwrap();
+    assert_eq!(&continued[..first.len()], first);
+    assert_eq!(continued.len(), first.len() + 2);
     assert_eq!(
-        bodies[0], bodies[1],
-        "partial text is not input to recovery"
+        continued[first.len()],
+        serde_json::json!({
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok\n\n[interrupted]"}]
+        })
     );
+    assert_eq!(continued[first.len() + 1]["role"], "user");
+    assert!(continued[first.len() + 1]["content"].as_str().unwrap()
+        .starts_with("Runtime notice: The preceding provider response was interrupted. Continue from the partial output"));
+    let without_input = |body: &serde_json::Value| {
+        let mut body = body.clone();
+        body.as_object_mut().unwrap().remove("input");
+        body
+    };
+    assert_eq!(without_input(&bodies[0]), without_input(&bodies[1]));
     assert!(
         state
             .items
@@ -1197,7 +1215,6 @@ async fn codex_dropped_body_respects_zero_retry_and_settles_known_without_output
     assert_eq!(outcome.exit_reason, ExitReason::Provider);
     assert_eq!(requests.len(), 1);
     assert!(delays.is_empty());
-    assert!(outcome.provider_failure.unwrap().effect_known);
 }
 
 struct NeverRunTool;
@@ -1569,4 +1586,206 @@ async fn cache_lifetime_turn_owner_records_encoded_identity() {
         state.prompt_cache.is_none(),
         "one request cannot establish a lifetime"
     );
+}
+
+// Own-port failures, not a recording or a claimed provider response.
+mod exchange_diagnostics {
+    use super::*;
+    use ego_ai::http::HttpWebSocket;
+    use ego_core::generator::exchange::*;
+    use ego_core::generator::port::Generator;
+    use serde_json::json;
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        HttpSend,
+        SocketSend,
+        SocketIncremental,
+        SocketReceive,
+        SocketClose,
+        HttpStatus,
+        HttpStatusBody,
+    }
+
+    #[derive(Debug)]
+    struct DiagnosticWire(bool, bool);
+    impl WireFormat for DiagnosticWire {
+        fn websocket(&self) -> bool {
+            self.0
+        }
+        fn build_request(
+            &self,
+            target: &RequestTarget<'_>,
+            req: &GenRequest,
+        ) -> Result<HttpRequest, RequestRefused> {
+            let mut request = OpenAiCompletions.build_request(target, req)?;
+            request.body = Some(br#"{"input":[{"type":"input_image","image_url":"data:image/png;base64,AAE="}],"text":"private-body"}"#.to_vec());
+            if self.1 {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                value["previous_response_id"] = json!("prev");
+                request.body = Some(serde_json::to_vec(&value).unwrap());
+            }
+            Ok(request)
+        }
+        fn decode(
+            &self,
+            response: Result<HttpResponse, HttpError>,
+            cost: Option<Arc<dyn ProviderCost>>,
+        ) -> BoxStream<'static, AiEvent> {
+            if self.0 {
+                ego_ai::wire::openai_codex_responses::OpenAiCodexResponses.decode(response, cost)
+            } else {
+                OpenAiCompletions.decode(response, cost)
+            }
+        }
+    }
+
+    fn failure(transport: ExchangeTransport, phase: ExchangePhase) -> TransportError {
+        TransportError::possibly_sent(TransportFailure::Exchange(
+            "private-body ?token=private-query Bearer sk-not-a-real-key".into(),
+        ))
+        .with_diagnostic(TransportDiagnostic {
+            transport,
+            phase,
+            error: ExchangeError {
+                class: ExchangeErrorClass::Io,
+                io_kind: Some(IoErrorKind::ConnectionReset),
+                os_code: Some(54),
+                http_status: None,
+                close_code: None,
+            },
+        })
+    }
+
+    struct Port(Failure);
+    impl Http for Port {
+        fn begin_call(&self) -> Box<dyn HttpCall> {
+            Box::new(Port(self.0))
+        }
+        fn open_websocket(
+            &self,
+            _call: PreparedHttpCall,
+        ) -> BoxFuture<'static, Result<Box<dyn HttpWebSocket>, TransportError>> {
+            let socket = Port(self.0);
+            Box::pin(async move { Ok(Box::new(socket) as Box<dyn HttpWebSocket>) })
+        }
+    }
+    impl HttpCall for Port {
+        fn execute(
+            &mut self,
+            _call: PreparedHttpCall,
+        ) -> BoxFuture<'static, Result<OneHopResponse, TransportError>> {
+            let status = matches!(self.0, Failure::HttpStatus | Failure::HttpStatusBody);
+            let failed_body = matches!(self.0, Failure::HttpStatusBody);
+            Box::pin(async move {
+                if status {
+                    Ok(OneHopResponse::streaming_response(
+                        413,
+                        vec![],
+                        if failed_body {
+                            futures::stream::once(async {
+                                Err(failure(ExchangeTransport::Http, ExchangePhase::Receive))
+                            })
+                            .boxed()
+                        } else {
+                            futures::stream::empty().boxed()
+                        },
+                    ))
+                } else {
+                    Err(failure(ExchangeTransport::Http, ExchangePhase::Send))
+                }
+            })
+        }
+    }
+    impl HttpWebSocket for Port {
+        fn close_code(&self) -> Option<u16> {
+            Some(1009)
+        }
+        fn send(&mut self, _call: PreparedHttpCall) -> BoxFuture<'_, Result<(), TransportError>> {
+            let result = if matches!(self.0, Failure::SocketSend | Failure::SocketIncremental) {
+                Err(failure(ExchangeTransport::WebSocket, ExchangePhase::Send))
+            } else {
+                Ok(())
+            };
+            Box::pin(async move { result })
+        }
+        fn receive(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+            let result = if matches!(self.0, Failure::SocketClose) {
+                Ok(None)
+            } else {
+                Err(failure(
+                    ExchangeTransport::WebSocket,
+                    ExchangePhase::Receive,
+                ))
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    async fn receipt(mode: Failure) -> serde_json::Value {
+        static HTTP: DiagnosticWire = DiagnosticWire(false, false);
+        static SOCKET: DiagnosticWire = DiagnosticWire(true, false);
+        static INCREMENTAL: DiagnosticWire = DiagnosticWire(true, true);
+        let websocket = matches!(
+            mode,
+            Failure::SocketSend
+                | Failure::SocketIncremental
+                | Failure::SocketReceive
+                | Failure::SocketClose
+        );
+        let row = ProviderRow::openai_at(Url::parse("https://fixture.invalid/v1/").unwrap());
+        let credential = row
+            .credential
+            .resolve(&FakeCredentials::holding(KEY))
+            .unwrap();
+        let generator = WireGenerator::new(
+            row,
+            if matches!(mode, Failure::SocketIncremental) {
+                &INCREMENTAL
+            } else if websocket {
+                &SOCKET
+            } else {
+                &HTTP
+            },
+            Arc::new(Port(mode)),
+            credential,
+        );
+        let mut gate = BudgetGate::new(usd("10"));
+        let request = crate::generator::request();
+        let attempt = crate::generator::attempt_for(&mut gate, &request);
+        let mut stream = generator.generate(request, attempt);
+        while stream.next().await.is_some() {}
+        serde_json::to_value(stream.settle(&mut gate).unwrap().outcome).unwrap()
+    }
+
+    #[tokio::test]
+    async fn provider_exchange_diagnostics_reach_settlement() {
+        // catches: typed transport causes (including failed error bodies) and final payload sizes disappear before the durable receipt.
+        // The shared standard service tier adds 25 bytes before either transport.
+        let mut actual = Vec::new();
+        for mode in [
+            Failure::HttpSend,
+            Failure::SocketSend,
+            Failure::SocketReceive,
+            Failure::SocketClose,
+            Failure::HttpStatus,
+            Failure::SocketIncremental,
+            Failure::HttpStatusBody,
+        ] {
+            actual.push(receipt(mode).await["exchange_failure"].clone());
+        }
+        assert_eq!(
+            actual,
+            vec![
+                json!({"transport":"http","phase":"send","error":{"class":"io","io_kind":"connection_reset","os_code":54},"request":{"wire_bytes":122,"image_count":1,"image_bytes":2,"history":"full"}}),
+                json!({"transport":"web_socket","phase":"send","error":{"class":"io","io_kind":"connection_reset","os_code":54},"request":{"wire_bytes":147,"image_count":1,"image_bytes":2,"history":"full"}}),
+                json!({"transport":"web_socket","phase":"receive","error":{"class":"io","io_kind":"connection_reset","os_code":54},"request":{"wire_bytes":147,"image_count":1,"image_bytes":2,"history":"full"}}),
+                json!({"transport":"web_socket","phase":"receive","error":{"class":"closed","close_code":1009},"request":{"wire_bytes":147,"image_count":1,"image_bytes":2,"history":"full"}}),
+                json!({"transport":"http","phase":"receive","error":{"class":"http","http_status":413},"request":{"wire_bytes":122,"image_count":1,"image_bytes":2,"history":"full"}}),
+                json!({"transport":"web_socket","phase":"send","error":{"class":"io","io_kind":"connection_reset","os_code":54},"request":{"wire_bytes":177,"image_count":1,"image_bytes":2,"history":"incremental"}}),
+                json!({"transport":"http","phase":"receive","error":{"class":"io","io_kind":"connection_reset","os_code":54,"http_status":413},"request":{"wire_bytes":122,"image_count":1,"image_bytes":2,"history":"full"}}),
+            ]
+        );
+    }
 }

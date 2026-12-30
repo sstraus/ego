@@ -528,6 +528,13 @@ impl<'a> Tools<'a> {
         self.source.context_notes()
     }
 
+    /// Whether a tool missing from the live catalogue stays announced, with
+    /// its calls refused, because an MCP server did not connect. A tool scope
+    /// still withdraws what it excludes, and a missing ego tool was withdrawn.
+    pub(super) fn keeps_unconnected(&self, name: &str, scoped: bool) -> bool {
+        !scoped && !crate::tool_catalogue::is_own(name) && self.source.has_unconnected_server()
+    }
+
     pub fn new(
         registry: &[std::sync::Arc<dyn Tool>],
         effects: ToolEffectPorts<'a>,

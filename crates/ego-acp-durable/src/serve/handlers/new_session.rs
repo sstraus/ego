@@ -95,7 +95,7 @@ where
         cx: &ConnectionTo<Client>,
     ) -> Result<Created, Error> {
         // Preserve the wire versions' order of validation and id allocation.
-        let (target, profiles, prompt, servers, meta, v1) = match request {
+        let (target, mut profiles, prompt, servers, meta, v1) = match request {
             NewSession::V1(request) => {
                 if !request.additional_directories.is_empty() && self.confinement.is_none() {
                     return Err(Error::invalid_params()
@@ -141,6 +141,38 @@ where
             start,
             session,
         } = target;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ScopeInput {
+            root: PathBuf,
+        }
+        let requested = ego_acp::ns::get(meta.as_ref(), "writeScope")
+            .map(|value| {
+                let scope: ScopeInput = serde_json::from_value(value.clone()).map_err(|error| {
+                    Error::invalid_params().data(format!(
+                        "writeScope must be {{root: absolute_directory}}: {error}"
+                    ))
+                })?;
+                if !scope.root.is_absolute() {
+                    return Err(Error::invalid_params().data("writeScope.root must be absolute"));
+                }
+                Ok(scope.root)
+            })
+            .transpose()?;
+        let scope = match &self.confinement {
+            Some(port) => port
+                .configure_write_scope(session, &root, requested.as_deref())
+                .map_err(|error| control_error(&error))?,
+            None if requested.is_some() => {
+                return Err(Error::invalid_params().data("writeScope is not supported"));
+            }
+            None => None,
+        };
+        if let Some(scope) = &scope {
+            profiles
+                .get_or_insert_with(SessionProfiles::default)
+                .write_scope = Some(scope.clone());
+        }
         let wire = v1::SessionId::new(session.to_string());
         self.configure_open_prompt(
             session,
@@ -157,6 +189,13 @@ where
             session,
             &root,
         )?;
+        if let Some(scope) = &scope {
+            ego_acp::ns::set(
+                profile_meta.get_or_insert_with(serde_json::Map::new),
+                "writeScope",
+                serde_json::json!({"root": scope}),
+            );
+        }
         self.configure_open_directory(session, &root, read_only_dir.as_deref())?;
         if let Some(directory) = &read_only_dir
             && v1

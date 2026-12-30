@@ -23,22 +23,41 @@ use crate::state::Usage;
 /// not a design choice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AiEvent {
+    /// Local, content-free exchange evidence, folded into the attempt receipt.
+    ExchangeFailed(super::exchange::ExchangeFailure),
     /// Sanitized local policy diagnostic. Never assistant content or history.
     FilterNotice { text: String },
+    /// A provider reported removing retained reasoning from this request.
+    /// Diagnostic only: never assistant content or durable conversation state.
+    ReasoningDropped { count: usize, reason: String },
     /// Local preparation must be acknowledged by the session owner before send.
     #[serde(skip)]
     FilterState(super::filter_state::FilterStateExchange),
     /// Provider-owned block; visible blocks replace the matching assistant history item.
+    ///
+    /// It can record work the provider already executed, such as a search or an
+    /// answer that cites one, so a generation that emitted it is never retried.
+    /// `visible` says only that the block showed text.
     ProviderContent {
         state: ReasoningState,
         visible: bool,
     },
+    /// The provider's own form of an assistant message that holds only text,
+    /// recorded as visible provider content. It proves no provider-executed
+    /// work, so an interrupted one is retried under the rules of
+    /// [`TextDelta`](Self::TextDelta). An adapter emits it only when the item
+    /// itself shows that; every other item is
+    /// [`ProviderContent`](Self::ProviderContent).
+    ProviderMessage { state: ReasoningState },
     /// An observed provider-executed search, never a local tool request.
     WebSearch { call_id: String, query: String },
     /// A provider citation displayed with the assistant answer.
     Citation { url: String, title: String },
     /// A streamed increment of the assistant's visible text.
     TextDelta { text: String },
+    /// The provider closed one visible text block. The next delta opens a new
+    /// durable message item, even when no reasoning or call separates them.
+    TextBlockEnd,
     /// A streamed increment of the model's reasoning/thinking.
     ///
     /// What a human reads. Not the same value as
@@ -197,6 +216,12 @@ impl std::error::Error for RequestExpressibilityError {}
 /// `Http`, credentials and the provider table. The dependency arrow is
 /// `ego-ai -> ego-core`, never the reverse.
 pub trait Generator: Send + Sync {
+    /// Whether this route permits an independent side request without losing
+    /// the main conversation parent. This does not claim native branching.
+    fn allows_side_questions(&self) -> bool {
+        true
+    }
+
     /// Whether a changed top-level tool catalogue invalidates an otherwise
     /// reusable message prefix on this route.
     fn tool_catalogue_precedes_cached_history(&self) -> bool {

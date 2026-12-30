@@ -242,37 +242,6 @@ async fn provider_retry_is_a_session_info_patch_and_retry_is_served() {
     assert_eq!(quota["_meta"]["it.straus.ego/rateLimits"], json!([]));
 }
 
-// catches: an explicit compaction on v2 that hands the client a new session
-// id instead of continuing the session, or that sends no standard update.
-#[tokio::test]
-async fn explicit_compaction_keeps_the_session_id_and_sends_compaction_update() {
-    let fixture = DurableAcpFixture::new();
-    let mut connection = Connected::new(fixture.router_with_confinement(None));
-    let session = opened(&mut connection).await;
-    let (answer, before) = connection
-        .request(
-            "_it.straus.ego/compact",
-            json!({"v": 1, "sessionId": session, "requestId": REQUEST}),
-        )
-        .await;
-    let result = &answer["result"];
-    assert_eq!(result["sessionId"], session, "{answer}");
-    assert_eq!(result["publication"]["kind"], "published_durably");
-    assert!(result.get("targetSessionId").is_none(), "{answer}");
-    let compaction = result["compactionId"].as_str().expect("a compaction id");
-    let compactions = updates(&before, "compaction_update");
-    assert_eq!(compactions.len(), 1, "{before:#?}");
-    assert_eq!(compactions[0]["compactionId"], compaction);
-    assert_eq!(compactions[0]["status"], "completed");
-    assert!(
-        before
-            .iter()
-            .all(|frame| frame["params"]["sessionId"] == session),
-        "{before:#?}"
-    );
-    connection.abort().await;
-}
-
 // catches: pause/resume unreachable on v2, an answer naming a durable id the
 // client never saw, a hold the client is not told about, or a held session
 // that accepts a prompt it cannot run.

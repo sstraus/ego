@@ -163,6 +163,87 @@ fn canonical_waiting_goal_seed_publishes_and_reopens_with_its_wait() {
     }
 }
 
+// Catches: the store refuses a fork or provider switch because its seed holds PinsChanged.
+#[test]
+fn pinned_fork_seeds_publish_and_reopen_with_their_pins() {
+    use ego_core::plan::{PlanStep, PlanUpdate, StepStatus};
+    use ego_core::session::PreparedFork;
+
+    let pins = |next_id: u64| -> ego_core::compact::ConstraintLedger {
+        serde_json::from_value(serde_json::json!({
+            "next_id": next_id,
+            "entries": {"1": "Never edit generated files"},
+        }))
+        .unwrap()
+    };
+    let source = |constraints| {
+        ego_core::state::SessionState::replay([
+            event(EventKind::SessionTitleChanged {
+                title: Some("Pinned".into()),
+            }),
+            event(EventKind::PlanUpdated {
+                update: PlanUpdate::Replace {
+                    steps: vec![PlanStep {
+                        id: "check".into(),
+                        text: "Check result".into(),
+                        status: StepStatus::Pending,
+                        reason: None,
+                    }],
+                },
+            }),
+            event(EventKind::WorklistContinuation {
+                completed: Vec::new(),
+                text: "Continue".into(),
+            }),
+            event(EventKind::PinsChanged { constraints }),
+        ])
+    };
+    let publish = |fork: &PreparedFork| {
+        let root = tempdir().unwrap();
+        let store = JsonlStore::new(root.path(), "/ws", Box::new(OsIo));
+        let target = SessionId::new();
+        let open = store.open_writer(&target, lease_inputs()).unwrap();
+        let publication = open.writer.publish_target(fork.seed());
+        drop(open);
+        let listing = publication
+            .switch_target()
+            .then(|| store.resume(&target).unwrap().0.constraints.listing());
+        (publication, listing)
+    };
+    let at = Timestamp::EPOCH;
+    let pinned = source(pins(1));
+    let selections = ego_core::run::RunSelections::empty().with_model_and_thinking(
+        ego_core::config::ModelRef("openai/gpt-6.2-sol".into()),
+        ego_core::generator::types::ThinkingLevel::Low,
+    );
+    for fork in [
+        PreparedFork::new(SessionId::new(), &pinned, at).unwrap(),
+        PreparedFork::neutral(SessionId::new(), &pinned, at, selections).unwrap(),
+    ] {
+        assert_eq!(
+            publish(&fork),
+            (
+                TargetPublication::PublishedDurably { diagnostic: None },
+                Some("1: Never edit generated files".to_owned()),
+            )
+        );
+    }
+
+    // A ledger whose entry id was never allocated is not one a producer writes.
+    let mut malformed = source(pins(1));
+    malformed.constraints = pins(0);
+    let fork = PreparedFork::new(SessionId::new(), &malformed, at).unwrap();
+    assert_eq!(
+        publish(&fork),
+        (
+            TargetPublication::NotPublished {
+                diagnostic: "a target requires one canonical typed sequence-1 seed event".into(),
+            },
+            None,
+        )
+    );
+}
+
 // Catches: the durable publisher rejects the canonical account suffix, or copies source policy.
 #[test]
 fn named_connections_target_seeds_publish_account_before_reopen_with_other_metadata() {

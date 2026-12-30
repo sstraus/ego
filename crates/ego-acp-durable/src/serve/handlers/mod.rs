@@ -6,6 +6,7 @@ mod attach_v1;
 mod auth;
 mod close_delete;
 mod controls;
+pub(in crate::serve) use controls::config_option_update_v2;
 mod extensions_v2;
 mod fork;
 mod new_session;
@@ -149,12 +150,24 @@ where
             .expect("initialize capability lock poisoned")
             .session_fork;
         let audio = self.prompt_audio_advertised();
-        capabilities(
+        let mut caps = capabilities(
             self.advertises_compaction,
             self.advertises_lifecycle,
             fork,
             audio,
-        )
+        );
+        if self
+            .confinement
+            .as_ref()
+            .is_some_and(|port| port.supports_write_scope())
+        {
+            ego_acp::ns::set(
+                caps.meta.get_or_insert_with(Default::default),
+                "writeScope",
+                serde_json::json!({"version": 1, "acknowledgement": "session/new"}),
+            );
+        }
+        caps
     }
 
     fn agent_info(&self) -> v1::Implementation {
@@ -192,6 +205,10 @@ where
                 compaction: self.advertises_compaction,
                 lifecycle: self.advertises_lifecycle,
                 profiles: self.confinement.is_some(),
+                write_scope: self
+                    .confinement
+                    .as_ref()
+                    .is_some_and(|port| port.supports_write_scope()),
                 trust: self.trust.is_some(),
                 rate_limits: self.bindings_builder.rate_limits().is_some(),
             }))
@@ -227,7 +244,17 @@ where
         notification: agent_client_protocol_schema::v2::CancelSessionNotification,
         connection: ConnectionTo<Client>,
     ) -> BackendFuture {
+        use agent_client_protocol_schema::v2;
         let session = v1::SessionId::new(notification.session_id.0.clone());
+        // Nothing is in flight, so no turn of this cancel will report `idle`. The
+        // client can still wait for one, for example after a retried prompt.
+        self.sessions.while_v2_idle(&session, None, || {
+            self.v2_turns.send_state(
+                &connection,
+                &session,
+                v2::StateUpdate::Idle(v2::IdleStateUpdate::new()),
+            );
+        });
         self.sessions.cancel_queued_v2(&session, false);
         self.cancel_v1(v1::CancelNotification::new(session), connection)
     }

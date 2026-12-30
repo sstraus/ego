@@ -1,5 +1,8 @@
 //! Run-owned DNS and exactly-one-hop HTTP adapters.
 
+use ego_core::generator::exchange::{
+    ExchangeError, ExchangeErrorClass, ExchangePhase, ExchangeTransport, TransportDiagnostic,
+};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -421,8 +424,13 @@ async fn execute_one_hop(
         ));
     }
     let body = response.bytes_stream().map(|item| {
-        item.map(|bytes| bytes.to_vec())
-            .map_err(|error| error_chain(error.without_url()))
+        item.map(|bytes| bytes.to_vec()).map_err(|error| {
+            let diagnostic = http_diagnostic(&error, ExchangePhase::Receive);
+            possibly_sent(TransportFailure::ResponseBody(error_chain(
+                error.without_url(),
+            )))
+            .with_diagnostic(diagnostic)
+        })
     });
     Ok(stream_response(
         status, headers, body, cancel, deadline, idle_limit,
@@ -483,7 +491,7 @@ async fn wait_for_headers<T>(
 fn stream_response(
     status: u16,
     headers: Vec<HttpHeader>,
-    body: impl Stream<Item = Result<Vec<u8>, String>> + Send + 'static,
+    body: impl Stream<Item = Result<Vec<u8>, TransportError>> + Send + 'static,
     cancel: CancelToken,
     deadline: Instant,
     idle_limit: Duration,
@@ -526,9 +534,7 @@ fn stream_response(
                         .reset(tokio::time::Instant::now() + idle_limit);
                 }
                 Some(Err(detail)) => {
-                    let _ = sender
-                        .send(Err(possibly_sent(TransportFailure::ResponseBody(detail))))
-                        .await;
+                    let _ = sender.send(Err(detail)).await;
                     return;
                 }
                 None => return,
@@ -595,7 +601,46 @@ impl std::fmt::Display for DialledRoute {
 fn exchange_error(error: reqwest::Error, dialled: DialledRoute) -> TransportError {
     let builder = error.is_builder();
     let connect = error.is_connect();
+    let diagnostic = http_diagnostic(
+        &error,
+        if connect {
+            ExchangePhase::Connect
+        } else {
+            ExchangePhase::Send
+        },
+    );
     exchange_failure(error_chain(error.without_url()), connect, builder, dialled)
+        .with_diagnostic(diagnostic)
+}
+
+fn http_diagnostic(error: &reqwest::Error, phase: ExchangePhase) -> TransportDiagnostic {
+    let mut detail = ExchangeError::new(if error.is_timeout() {
+        ExchangeErrorClass::Timeout
+    } else {
+        ExchangeErrorClass::Http
+    });
+    detail.http_status = error.status().map(|status| status.as_u16());
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(io) = source.downcast_ref::<io::Error>() {
+            detail.io_kind = Some(io.kind().into());
+            detail.os_code = io.raw_os_error();
+            detail.class = ExchangeErrorClass::Io;
+        }
+        if source.downcast_ref::<rustls::Error>().is_some() {
+            detail.class = ExchangeErrorClass::Tls;
+        }
+        if let Some(next) = source.source() {
+            source = next;
+        } else {
+            break;
+        }
+    }
+    TransportDiagnostic {
+        transport: ExchangeTransport::Http,
+        phase,
+        error: detail,
+    }
 }
 
 fn exchange_failure(

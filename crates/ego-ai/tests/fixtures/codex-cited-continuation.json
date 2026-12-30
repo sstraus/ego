@@ -1,0 +1,241 @@
+{
+  "provenance": {
+    "kind": "RedactedCapture",
+    "date": "2026-12-28",
+    "provider": "openai-codex",
+    "model": "gpt-6.2-sol",
+    "source": "Native WebSocket search, cited commentary and two read calls; complete-history control. Identifiers and encrypted reasoning redacted. The unit test substitutes its initial user prompt; returned provider items and replay projection are captured."
+  },
+  "replies": [
+    [
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "id": "rs_1",
+        "type": "reasoning",
+        "content": [],
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [
+              {
+                "type": "url_citation",
+                "end_index": 139,
+                "start_index": 115,
+                "title": "read_to_string in std::fs - Rust",
+                "url": "https://doc.rust-lang.org/std/fs/fn.read_to_string.html?utm_source=openai"
+              }
+            ],
+            "logprobs": [],
+            "text": "Official Rust documentation for `std::fs::read_to_string`: https://doc.rust-lang.org/std/fs/fn.read_to_string.html citeturn419696search0\n\nStep 1: Reading `p-4763000.txt`."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "id": "fc_1",
+        "type": "function_call",
+        "status": "completed",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}",
+        "call_id": "call_1",
+        "name": "read"
+      }
+    ],
+    [
+      {
+        "id": "rs_2",
+        "type": "reasoning",
+        "content": [],
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_2",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [],
+            "logprobs": [],
+            "text": "Step 2: Reading `p-20684590.txt`."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "id": "fc_2",
+        "type": "function_call",
+        "status": "completed",
+        "arguments": "{\"files\":[{\"path\":\"p-20684590.txt\"}]}",
+        "call_id": "call_2",
+        "name": "read"
+      }
+    ]
+  ],
+  "expected_inputs": [
+    [
+      {
+        "role": "user",
+        "content": "list the files"
+      },
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [
+              {
+                "type": "url_citation",
+                "end_index": 139,
+                "start_index": 115,
+                "title": "read_to_string in std::fs - Rust",
+                "url": "https://doc.rust-lang.org/std/fs/fn.read_to_string.html?utm_source=openai"
+              }
+            ],
+            "logprobs": [],
+            "text": "Official Rust documentation for `std::fs::read_to_string`: https://doc.rust-lang.org/std/fs/fn.read_to_string.html citeturn419696search0\n\nStep 1: Reading `p-4763000.txt`."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-4763000.txt\",\"status\":\"ok\",\"content\":\"Step 1, token: token-1.\\nNext filename is p-N.txt, where N = 8317*2473 + 117*997. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      }
+    ],
+    [
+      {
+        "role": "user",
+        "content": "list the files"
+      },
+      {
+        "id": "ws_1",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "queries": [
+            "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+          ],
+          "query": "site:doc.rust-lang.org std::fs::read_to_string Rust official documentation"
+        }
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "annotations": [
+              {
+                "type": "url_citation",
+                "end_index": 139,
+                "start_index": 115,
+                "title": "read_to_string in std::fs - Rust",
+                "url": "https://doc.rust-lang.org/std/fs/fn.read_to_string.html?utm_source=openai"
+              }
+            ],
+            "logprobs": [],
+            "text": "Official Rust documentation for `std::fs::read_to_string`: https://doc.rust-lang.org/std/fs/fn.read_to_string.html citeturn419696search0\n\nStep 1: Reading `p-4763000.txt`."
+          }
+        ],
+        "phase": "commentary",
+        "role": "assistant"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-4763000.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-4763000.txt\",\"status\":\"ok\",\"content\":\"Step 1, token: token-1.\\nNext filename is p-N.txt, where N = 8317*2473 + 117*997. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_2",
+        "encrypted_content": "redacted encrypted reasoning",
+        "summary": []
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Step 2: Reading `p-20684590.txt`."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_2",
+        "name": "read",
+        "arguments": "{\"files\":[{\"path\":\"p-20684590.txt\"}]}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_2",
+        "output": "{\"files\":[{\"index\":0,\"path\":\"p-20684590.txt\",\"status\":\"ok\",\"content\":\"Step 2, token: token-2.\\nNext filename is p-N.txt, where N = 6839*9187 + 593*761. Solve it yourself; do not run code.\\n\",\"next_offset\":null}]}"
+      }
+    ]
+  ]
+}

@@ -57,11 +57,11 @@ where
 }
 
 impl ConstraintLedger {
-    pub(crate) fn is_default(&self) -> bool {
+    pub fn is_default(&self) -> bool {
         self.next_id == 0 && self.entries.is_empty()
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.entries.len() > MAX_ENTRIES
             || self.entries.values().map(String::len).sum::<usize>() > MAX_TOTAL_BYTES
         {

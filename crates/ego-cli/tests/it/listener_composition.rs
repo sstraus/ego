@@ -95,24 +95,53 @@ fn acp_refusal<const N: usize>(args: [&str; N]) -> support::Finished {
 }
 
 #[cfg(unix)]
-fn wait_for_path(child: &mut ChildGuard, path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if path.exists() {
-            return;
+fn wait_for_listener(child: &mut ChildGuard, path: &Path) {
+    use std::io::{BufRead as _, BufReader};
+
+    let stderr = child
+        .running()
+        .child
+        .stderr
+        .take()
+        .expect("stderr was piped");
+    let (send, notice) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut stderr = BufReader::new(stderr);
+        let mut output = String::new();
+        loop {
+            let mut line = String::new();
+            match stderr.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    output.push_str(&line);
+                    if line.starts_with("ego acp: listening on ") {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    output.push_str(&format!("stderr read failed: {error}"));
+                    break;
+                }
+            }
         }
-        assert!(
-            child.running().is_running(),
-            "the ACP process exited before creating its local endpoint {}",
-            path.display()
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the ACP process did not create its local endpoint {}",
-            path.display()
-        );
-        thread::sleep(Duration::from_millis(10));
+        let _ = send.send(output);
+        stderr.into_inner()
+    });
+    // The pathname appears during bind, before the listener is ready.
+    let output = notice.recv_timeout(Duration::from_secs(5));
+    if output.is_err() {
+        let _ = child.running().child.kill();
+        let _ = child.running().child.wait();
     }
+    child.running().child.stderr = Some(reader.join().expect("the stderr reader finished"));
+    let output = output.expect("the ACP listener did not report its address within five seconds");
+    assert!(
+        output
+            .lines()
+            .any(|line| line == format!("ego acp: listening on {}", path.display())),
+        "the ACP listener did not advertise {}: {output:?}",
+        path.display()
+    );
 }
 
 async fn wait_for_tcp(child: &mut ChildGuard, address: SocketAddr) {
@@ -202,7 +231,7 @@ async fn a_local_endpoint_starts_and_answers_acp_without_reading_a_bearer_token(
         ego.subcommand("acp")
             .args(["--listen", socket_name.as_str()]),
     );
-    wait_for_path(&mut child, &socket);
+    wait_for_listener(&mut child, &socket);
 
     let stream = UnixStream::connect(&socket)
         .await
@@ -238,7 +267,6 @@ async fn a_local_endpoint_starts_and_answers_acp_without_reading_a_bearer_token(
 #[cfg(unix)]
 #[test]
 fn a_local_endpoint_in_an_ordinary_directory_names_the_socket_it_really_bound() {
-    use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::PermissionsExt as _;
 
     let ego = Ego::nowhere();
@@ -251,48 +279,10 @@ fn a_local_endpoint_in_an_ordinary_directory_names_the_socket_it_really_bound() 
         ego.subcommand("acp")
             .args(["--listen", requested_name.as_str()]),
     );
-    let stderr = child
-        .running()
-        .child
-        .stderr
-        .take()
-        .expect("stderr was piped");
-    let (send, notice) = std::sync::mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut stderr = BufReader::new(stderr);
-        let mut output = String::new();
-        loop {
-            let mut line = String::new();
-            match stderr.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    output.push_str(&line);
-                    if line.starts_with("ego acp: listening on ") {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    output.push_str(&format!("stderr read failed: {error}"));
-                    break;
-                }
-            }
-        }
-        let _ = send.send(output);
-    });
-    // bind makes the pathname visible before the CLI writes its notice.
-    let output = notice.recv_timeout(Duration::from_secs(5));
+    wait_for_listener(&mut child, &actual);
     let bound = actual.exists();
     child.finish();
-    reader.join().expect("the stderr reader finished");
-    let output = output.expect("the ACP listener did not report its address within five seconds");
     assert!(bound, "the ACP listener did not bind {}", actual.display());
-    assert!(
-        output
-            .lines()
-            .any(|line| line == format!("ego acp: listening on {}", actual.display())),
-        "the ACP listener did not advertise {}: {output:?}",
-        actual.display()
-    );
 }
 
 #[cfg(unix)]

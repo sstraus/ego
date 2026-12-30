@@ -204,6 +204,7 @@ impl SessionControls for Seat {
     fn state(&self, _session: SessionId) -> Result<SessionControlState, ControlError> {
         let chosen = *self.chosen.lock().expect("seat choice lock");
         Ok(SessionControlState {
+            auto_unavailable_reason: None,
             model_labels: Default::default(),
             model: ControlSelect {
                 current: Some(ModelRef("model/test".to_owned())),

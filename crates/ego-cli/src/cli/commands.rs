@@ -130,6 +130,7 @@ pub(super) struct UsageCommand {
 #[command(
     name = "ego fork",
     about = "Fork a session at its tip or after the completed turn containing a message.",
+    long_about = "Fork an inactive session at its tip. If the source is still open, copy through its last successfully completed turn without waiting for or copying incomplete work. An open source with no completed turn is refused. Use --at to select the completed turn containing a message.",
     disable_help_subcommand = true
 )]
 pub(super) struct ForkCommand {
@@ -331,6 +332,10 @@ pub(super) struct Shape {
     #[arg(long, value_name = "DIR")]
     pub(super) read_only_dir: Option<PathBuf>,
 
+    /// Limit source writes to DIR; requires an enforcing sandbox.
+    #[arg(long, value_name = "DIR")]
+    pub(super) write_scope: Option<PathBuf>,
+
     /// Replace the system prompt. `@file` reads it from a file.
     #[arg(long)]
     pub(super) system: Option<String>,
@@ -477,6 +482,7 @@ pub(super) struct McpServerCommand {
 /// Arguments shared by the three auth operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthArgs {
+    pub name: Option<String>,
     pub connection: Option<String>,
     pub account: Option<std::num::NonZeroU32>,
     pub renew: bool,
@@ -487,6 +493,12 @@ pub struct AuthArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AuthImportKind {
+    ApiKey,
+    OauthToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum AuthLoginMethod {
     ApiKey,
     Oauth,
@@ -494,10 +506,25 @@ pub enum AuthLoginMethod {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthAction {
-    Usage { json: bool },
+    ProvidersJson,
+    Usage {
+        json: bool,
+    },
     Login,
+    LoginJson,
     Logout,
+    LogoutJson,
+    Token,
+    Import {
+        kind: AuthImportKind,
+        expires_at: Option<u64>,
+        json: bool,
+    },
+    Rename {
+        json: bool,
+    },
     Remove,
+    RemoveJson,
     Status,
     StatusJson,
 }
@@ -517,6 +544,12 @@ pub(super) struct AuthCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum AuthSubcommand {
+    /// List built-in provider sign-in and import capabilities without account access.
+    Providers {
+        /// Emit the versioned supported-provider catalogue as JSON.
+        #[arg(long, required = true)]
+        json: bool,
+    },
     /// Read subscription quota without generating a model response.
     Usage {
         /// Limit the read to one stored provider.
@@ -538,18 +571,61 @@ pub(super) enum AuthSubcommand {
         /// Choose API-key registration or OAuth for a provider offering both.
         #[arg(long, value_enum)]
         method: Option<AuthLoginMethod>,
+        /// Emit authorization progress and results as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a key or static OAuth token from bounded piped stdin.
+    Import {
+        /// Provider whose credential to import.
+        provider: String,
+        /// Credential kind supplied through piped stdin.
+        #[arg(long, value_enum)]
+        kind: AuthImportKind,
+        /// Display label for the imported account.
+        #[arg(long)]
+        name: Option<String>,
+        /// Known OAuth-token expiry, in Unix seconds.
+        #[arg(long)]
+        expires_at: Option<u64>,
+        /// Emit a secret-free credential import result.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change only the selected account's display label.
+    Rename {
+        /// Provider whose saved account to rename.
+        provider: String,
+        /// New display label for the selected account.
+        #[arg(long)]
+        name: String,
+        /// Emit a secret-free account rename result.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export the current credential for one explicitly selected account to a pipe.
+    Token {
+        /// Provider whose selected account to export.
+        provider: Option<String>,
     },
     /// Remove a stored provider credential.
     Logout {
         /// Provider whose credential to remove.
         provider: Option<String>,
+        /// Emit a secret-free JSON result.
+        #[arg(long)]
+        json: bool,
     },
     /// Delete a saved account and its local credential without reusing its number.
     Remove {
         /// Provider whose saved account to delete.
         provider: String,
+        /// Emit a secret-free account deletion result.
+        #[arg(long)]
+        json: bool,
     },
     /// Show credential type and expiry, never token values.
+    #[command(alias = "list")]
     Status {
         /// Provider whose credential status to show.
         provider: Option<String>,

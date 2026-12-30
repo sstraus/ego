@@ -55,7 +55,7 @@
 # test holds that. The revision is what a retirement error names, so a stale
 # constant would send an operator to the wrong catalogue.
 #
-# revision = 2026-11-19
+# revision = 2026-12-23
 
 # First-run policy refreshed on 2026-09-29 for gpt-6.1-sol, released that day;
 # availability is still observed.
@@ -63,10 +63,10 @@
 [default_model]
 openai = "openai/gpt-6.1-sol"
 openai-codex = "openai-codex/gpt-6.1-sol"
-anthropic = "anthropic/claude-opus-5-5"
+anthropic = "anthropic/claude-opus-5-6"
 gemini = "gemini/gemini-3.8-flash"
 bedrock = "bedrock/anthropic.claude-opus-5-5"
-vertex = "vertex/claude-opus-5-5"
+vertex = "vertex/claude-opus-5-6"
 
 # ---------------------------------------------------------------------------
 # Tombstones.
@@ -103,23 +103,23 @@ replacement = "openai/gpt-6-luna"
 retired = "2026-09-26"
 
 [retired."anthropic/claude-opus-5"]
-replacement = "anthropic/claude-opus-5-5"
+replacement = "anthropic/claude-opus-5-6"
 retired = "2026-09-26"
 
 [retired."anthropic/claude-opus-4-1-20250805"]
-replacement = "anthropic/claude-opus-5-5"
+replacement = "anthropic/claude-opus-5-6"
 retired = "2026-08-05"
 
 [retired."anthropic/claude-opus-4-20250514"]
-replacement = "anthropic/claude-opus-5-5"
+replacement = "anthropic/claude-opus-5-6"
 retired = "2026-06-15"
 
 [retired."anthropic/claude-sonnet-4-20250514"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2026-06-15"
 
 [retired."anthropic/claude-3-7-sonnet-20250219"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2026-02-19"
 
 [retired."anthropic/claude-3-5-haiku-20241022"]
@@ -131,25 +131,25 @@ replacement = "anthropic/claude-haiku-5-5"
 retired = "2026-04-20"
 
 [retired."anthropic/claude-3-5-sonnet-20240620"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2025-10-28"
 
 [retired."anthropic/claude-3-5-sonnet-20241022"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2025-10-28"
 
 [retired."anthropic/claude-3-opus-20240229"]
-replacement = "anthropic/claude-opus-5-5"
+replacement = "anthropic/claude-opus-5-6"
 retired = "2026-01-05"
 
 [retired."anthropic/claude-3-sonnet-20240229"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2025-07-21"
 
 # These slugs left the builtin catalogue on 2026-10-11 under the current-generation
 # rule (story 344-781d): a newer model of the same tier replaced each.
 [retired."anthropic/claude-sonnet-5"]
-replacement = "anthropic/claude-sonnet-5-5"
+replacement = "anthropic/claude-sonnet-5-6"
 retired = "2026-10-11"
 
 [retired."anthropic/claude-haiku-4-5"]

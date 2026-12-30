@@ -465,6 +465,7 @@ Source: [facts.rs](../../crates/ego-cli/src/facts.rs),
 | `...max_context_tokens`, `...max_output_tokens` | Optional positive ceilings; absent stays unknown |
 | `...max_tools` | Optional tool-count ceiling |
 | `...supports_parallel_tool_calls` | Boolean contract fact |
+| `...supports_thinking_block_binding` | Optional boolean; defaults to `false`. Enables explicit thinking-prefix binding controls on supported models |
 | `...reasoning_carryover` | `unsupported`, `same_provider_only`, `portable` |
 | `...reasoning_state_dialect` | Optional named dialect for same-provider state |
 | `...reasoning_efforts` | `"unknown"`, `"any"`, or `{only=[...]}` |
@@ -495,7 +496,8 @@ its transport. A capability declaration is not a switch that changes another
 provider's wire contract.
 
 A supported image table has `kind="supported"`, `accepted_media_types` from
-`png`, `jpeg`, `webp`, `gif`, and optional `max_images`, `max_bytes_per_image`,
+`png`, `jpeg`, `webp`, `gif`, and optional `max_images`, `max_bytes_per_image` (raw),
+`max_base64_bytes_per_image` (encoded, including padding),
 `max_total_bytes`, `max_width`, `max_height`, `max_pixels`. Omitted limits stay
 unknown; product ceilings still bind. Do not invent limits to make a request fit.
 

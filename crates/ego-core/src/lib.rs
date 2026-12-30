@@ -23,6 +23,7 @@ pub mod credentials;
 pub mod digest;
 pub mod egress;
 pub mod endpoint;
+pub mod environment;
 pub mod event;
 pub mod evidence;
 pub mod exec_output;

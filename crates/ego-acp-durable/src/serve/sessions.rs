@@ -9,6 +9,9 @@ pub(crate) struct Registered {
     pub(crate) answered: VecDeque<AnsweredCommand>,
     pub(crate) run: Option<(ego_core::run::RunId, ego_core::run::RunRevision)>,
     pub(crate) busy: bool,
+    pub(crate) tasks: Arc<ego_core::subagent::SessionBackgroundTasks>,
+    background_scheduler: bool,
+    background_wake: Arc<tokio::sync::Notify>,
     v2_queue: VecDeque<RegistrationGeneration>,
     /// Wakes only this session's queued prompts and idle waiters.
     wake: Arc<tokio::sync::Notify>,
@@ -222,6 +225,54 @@ impl Drop for QueuedV2Prompt {
 }
 
 impl Sessions {
+    pub(crate) fn tasks(
+        &self,
+        id: &v1::SessionId,
+    ) -> Option<Arc<ego_core::subagent::SessionBackgroundTasks>> {
+        self.lock()
+            .sessions
+            .get(id)
+            .map(|session| Arc::clone(&session.tasks))
+    }
+
+    pub(crate) fn install_tasks(
+        &self,
+        id: &v1::SessionId,
+        generation: RegistrationGeneration,
+        tasks: Arc<ego_core::subagent::SessionBackgroundTasks>,
+    ) {
+        self.with_current(id, generation, |session| {
+            let wake = Arc::clone(&session.background_wake);
+            tasks.set_waker(Arc::new(move || wake.notify_one()));
+            session.tasks = tasks;
+        });
+    }
+
+    pub(crate) fn start_background_scheduler(
+        &self,
+        id: &v1::SessionId,
+    ) -> Option<(
+        Arc<ego_core::subagent::SessionBackgroundTasks>,
+        Arc<tokio::sync::Notify>,
+    )> {
+        let mut registrations = self.lock();
+        let session = registrations.sessions.get_mut(id)?;
+        if session.background_scheduler {
+            return None;
+        }
+        session.background_scheduler = true;
+        Some((
+            Arc::clone(&session.tasks),
+            Arc::clone(&session.background_wake),
+        ))
+    }
+
+    pub(crate) fn owns_tasks(&self, id: &v1::SessionId, wake: &Arc<tokio::sync::Notify>) -> bool {
+        self.lock().sessions.get(id).is_some_and(|session| {
+            !session.v2_closing && Arc::ptr_eq(&session.background_wake, wake)
+        })
+    }
+
     pub(crate) fn new(remembered: NonZeroUsize) -> Self {
         Self(Arc::new(Mutex::new(SessionRegistrations {
             next_generation: 0,
@@ -264,6 +315,20 @@ impl Sessions {
         {
             return None;
         }
+        let tasks = sessions
+            .sessions
+            .get(&id)
+            .filter(|session| !session.tasks.is_closed())
+            .map(|session| Arc::clone(&session.tasks))
+            .unwrap_or_default();
+        if let Some(previous) = sessions.sessions.get(&id) {
+            previous.wake.notify_waiters();
+            previous.background_wake.notify_one();
+        }
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let background_wake = Arc::new(tokio::sync::Notify::new());
+        let task_wake = Arc::clone(&background_wake);
+        tasks.set_waker(Arc::new(move || task_wake.notify_one()));
         let generation = sessions.mint_generation();
         sessions.sessions.insert(
             id,
@@ -274,8 +339,11 @@ impl Sessions {
                 answered: VecDeque::new(),
                 run,
                 busy: false,
+                tasks,
+                background_scheduler: false,
+                background_wake,
                 v2_queue: VecDeque::new(),
-                wake: Arc::default(),
+                wake,
                 v2_active: None,
                 v2_closing: false,
                 steering: None,
@@ -384,6 +452,26 @@ impl Sessions {
             ticket,
             wake: Arc::clone(&session.wake),
         })
+    }
+
+    /// Run `report` if the session runs no prompt and holds none but `own`. The
+    /// lock is held meanwhile, so no prompt can begin, and report `running`,
+    /// before the report.
+    pub(crate) fn while_v2_idle(
+        &self,
+        id: &v1::SessionId,
+        own: Option<&QueuedV2Prompt>,
+        report: impl FnOnce(),
+    ) {
+        let own = own.map(|queued| queued.ticket);
+        let registrations = self.lock();
+        if !registrations.resuming.contains(id)
+            && registrations.sessions.get(id).is_some_and(|session| {
+                !session.busy && session.v2_queue.iter().all(|held| Some(*held) == own)
+            })
+        {
+            report();
+        }
     }
 
     pub(crate) fn cancel_queued_v2(&self, id: &v1::SessionId, closing: bool) {
@@ -702,6 +790,10 @@ impl Sessions {
             .is_some_and(|session| session.busy)
     }
 
+    pub(crate) fn mcp(&self, id: &v1::SessionId) -> Option<Arc<dyn SessionMcpAdmission>> {
+        self.lock().sessions.get(id)?.mcp.clone()
+    }
+
     pub(crate) fn close(&self, id: &v1::SessionId) -> Option<Arc<dyn SessionMcpAdmission>> {
         let removed = self.lock().sessions.remove(id)?;
         removed.wake.notify_waiters();
@@ -798,7 +890,7 @@ mod queue_tests {
         let b = open(&sessions, "b");
         let ticket_a = sessions.queue_v2_prompt(&a).ok().unwrap();
         let ticket_b = sessions.queue_v2_prompt(&b).ok().unwrap();
-        let mut woken = Box::pin(ticket_b.wake.notified());
+        let mut woken = std::pin::pin!(ticket_b.wake.notified());
         woken.as_mut().enable();
         drop(ticket_a);
         assert!(futures::FutureExt::now_or_never(woken.as_mut()).is_none());

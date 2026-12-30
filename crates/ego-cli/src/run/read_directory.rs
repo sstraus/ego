@@ -49,7 +49,9 @@ fn admit_directory(
     }
     let canonical = std::fs::canonicalize(directory)
         .map_err(|error| refuse(&format!("cannot resolve {}: {error}", directory.display())))?;
-    if canonical != directory || !canonical.is_dir() {
+    let exact = canonical == directory
+        || crate::worktree::ordinary_path(&canonical).is_ok_and(|ordinary| ordinary == directory);
+    if !exact || !canonical.is_dir() {
         return Err(refuse(
             "requires an existing canonical directory, without symlink aliases",
         ));

@@ -101,6 +101,9 @@ fn describe(key: &ManagedConfigKey) -> &'static str {
         Key::ArtifactDir => "Choose where CI artifacts are saved.",
         Key::AuthHeaders(_) => "Set identity headers for this provider.",
         Key::AuthCredentialCommand(_) => "Set the command that supplies provider credentials.",
+        Key::AuthOAuthLoginEnabled(_) => {
+            "Explicitly enable or disable browser authorization for this provider."
+        }
     }
 }
 
@@ -128,7 +131,8 @@ fn category(key: &ManagedConfigKey) -> &'static str {
         | Key::Bare
         | Key::Tools
         | Key::AuthHeaders(_)
-        | Key::AuthCredentialCommand(_) => "Access and security",
+        | Key::AuthCredentialCommand(_)
+        | Key::AuthOAuthLoginEnabled(_) => "Access and security",
         Key::StatuslineTemplate
         | Key::Keybindings
         | Key::Vim
@@ -390,6 +394,10 @@ fn effective_value(
                 .as_ref()
                 .map(|_| "<redacted>".into())
         }),
+        Key::AuthOAuthLoginEnabled(provider) => effective
+            .auth
+            .get(provider)
+            .and_then(|auth| auth.oauth_login_enabled.map(|enabled| enabled.to_string())),
     }
 }
 
@@ -671,6 +679,7 @@ fn security_sensitive(key: &ManagedConfigKey) -> bool {
             | Key::Bare
             | Key::AuthHeaders(_)
             | Key::AuthCredentialCommand(_)
+            | Key::AuthOAuthLoginEnabled(_)
     )
 }
 

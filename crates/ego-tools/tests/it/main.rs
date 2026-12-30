@@ -74,6 +74,8 @@ mod private_log_owner;
 mod probe_cleanup;
 mod prompt_image_replay;
 mod protocol_session;
+#[cfg(windows)]
+mod protocol_session_windows;
 mod quarantine_critic;
 mod read_tool_result_contract;
 mod reexec_tests;

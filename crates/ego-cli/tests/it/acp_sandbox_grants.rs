@@ -487,3 +487,181 @@ fn the_question_shows_exact_refused_command_and_no_replay() {
     select(&mut host, &question, "sandbox-deny");
     finish(&mut host, first);
 }
+
+// N2/N3: capability acknowledgement and an empty-session fork must retain the ceiling.
+#[test]
+fn folder_write_scope_acp_acknowledges_and_survives_fork_before_first_prompt() {
+    let places = Places::new();
+    configure(&places);
+    let root = places.workspace_path().canonicalize().unwrap();
+    let scope = root.join("scope");
+    std::fs::create_dir(&scope).unwrap();
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call(
+                "outside",
+                "write",
+                &serde_json::json!({"files":[{"path":root.join("blocked"),"contents":"BAD"}]})
+                    .to_string(),
+            )),
+            Reply::Sse(text("Done.")),
+        ],
+        ..Plan::default()
+    });
+    let mut host = host(&places, &stub);
+    let initialized = host.initialize();
+    assert_eq!(
+        initialized["result"]["agentCapabilities"]["_meta"]["it.straus.ego/writeScope"]["version"],
+        1
+    );
+    for input in [
+        serde_json::json!(null),
+        serde_json::json!({"root":"relative"}),
+        serde_json::json!({"root":root,"unknown":true}),
+        serde_json::json!({"root":root.join("absent")}),
+    ] {
+        let refused = host.request("session/new", serde_json::json!({"cwd":root,"mcpServers":[],"_meta":{"it.straus.ego/writeScope":input}}));
+        assert!(refused["error"].is_object(), "{refused}");
+    }
+    assert_eq!(stub.generations().len(), 0);
+    let opened = host.request(
+        "session/new",
+        serde_json::json!({"cwd":root,"mcpServers":[],
+        "_meta":{"it.straus.ego/writeScope":{"root":scope}}}),
+    );
+    assert_eq!(
+        opened["result"]["_meta"]["it.straus.ego/writeScope"]["root"],
+        serde_json::json!(scope),
+        "{opened}"
+    );
+    let session = opened["result"]["sessionId"].as_str().unwrap();
+    let forked = host.request(
+        "session/fork",
+        serde_json::json!({"sessionId":session,"cwd":root,"mcpServers":[]}),
+    );
+    let fork = forked["result"]["sessionId"]
+        .as_str()
+        .expect("forked session id");
+    let prompt = send_prompt(&mut host, fork);
+    let result = settle_without_sandbox_question(&mut host, prompt);
+    assert!(result["result"].is_object(), "{result}");
+    host.finish();
+    assert!(!root.join("blocked").exists());
+    assert_eq!(stub.generations().len(), 2);
+}
+
+// N3: creation metadata must enforce the ceiling after a fresh host process,
+// even before any source run has written SessionSelectionsSelected.
+#[test]
+fn folder_write_scope_acp_empty_session_survives_process_load() {
+    let places = Places::new();
+    configure(&places);
+    let root = places.workspace_path().canonicalize().unwrap();
+    let scope = root.join("scope");
+    std::fs::create_dir(&scope).unwrap();
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Scope",
+        "-c",
+        "user.email=scope@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "seed",
+    ]);
+    let late_owner = tempfile::tempdir().unwrap();
+    let late = late_owner.path().canonicalize().unwrap().join("late");
+    let stub = Stub::start(Plan {
+        completions: vec![
+            Reply::Sse(tool_call("outside", "write", &serde_json::json!({"files":[{"path":root.join("blocked-resume"),"contents":"BAD"}]}).to_string())),
+            Reply::Sse(tool_call("late-write", "exec", &serde_json::json!({"argv":["/bin/sh","-c","printf BAD > \"$1\"; cat \"$2\"","scope-test",late.join("blocked-late"),late.join("public")]}).to_string())),
+            Reply::Sse(text("Done.")),
+        ],
+        ..Plan::default()
+    });
+    let mut first = host(&places, &stub);
+    first.initialize();
+    let created = first.request("session/new", serde_json::json!({"cwd":root,"mcpServers":[],"_meta":{"it.straus.ego/writeScope":{"root":scope}}}));
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .expect("created session")
+        .to_owned();
+    first.finish();
+    // Created by the owner after scoped admission, not by a forbidden agent write.
+    git(&["worktree", "add", "--detach", late.to_str().unwrap()]);
+    std::fs::write(late.join("public"), "LATE-READ").unwrap();
+    let mut second = host(&places, &stub);
+    second.initialize();
+    let loaded = second.request(
+        "session/load",
+        serde_json::json!({"sessionId":session,"cwd":root,"mcpServers":[]}),
+    );
+    assert!(loaded["result"].is_object(), "{loaded}");
+    let prompt = send_prompt(&mut second, &session);
+    let result = settle_without_sandbox_question(&mut second, prompt);
+    assert!(result["result"].is_object(), "{result}");
+    second.finish();
+    assert!(!root.join("blocked-resume").exists());
+    assert!(!late.join("blocked-late").exists());
+    assert!(stub.generations()[2].to_string().contains("LATE-READ"));
+    assert_eq!(stub.generations().len(), 3);
+}
+
+// N2/N3: v2 hosts must negotiate and acknowledge the narrower session input,
+// even when the process itself launched with a broader ceiling.
+#[test]
+fn folder_write_scope_acp_v2_negotiates_process_and_session_intersection() {
+    let places = Places::new();
+    configure(&places);
+    let root = places.workspace_path().canonicalize().unwrap();
+    let scope = root.join("scope");
+    std::fs::create_dir(&scope).unwrap();
+    let stub = Stub::start(Plan::default());
+    let mut host = AcpHost::adopt(
+        support::Ego::at(places.home_path(), places.workspace_path(), Some(&stub))
+            .subcommand("acp")
+            .args(["--profile", "acp", "--write-scope", root.to_str().unwrap()])
+            .spawn_conversing(),
+    );
+    let initialized = host.request("initialize", serde_json::json!({"protocolVersion":2,"info":{"name":"scope-test","version":"1"},"capabilities":{}}));
+    assert_eq!(initialized["result"]["protocolVersion"], 2, "{initialized}");
+    assert_eq!(
+        initialized["result"]["capabilities"]["_meta"]["it.straus.ego/writeScope"],
+        serde_json::json!({"version":1,"acknowledgement":"session/new"})
+    );
+    let refused = host.request(
+        "session/new",
+        serde_json::json!({"cwd":root,"_meta":{"it.straus.ego/writeScope":{"root":"relative"}}}),
+    );
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let created = host.request(
+        "session/new",
+        serde_json::json!({"cwd":root,"_meta":{"it.straus.ego/writeScope":{"root":scope}}}),
+    );
+    assert_eq!(
+        created["result"]["_meta"]["it.straus.ego/writeScope"],
+        serde_json::json!({"root":scope}),
+        "{created}"
+    );
+    let closed = host.request(
+        "session/close",
+        serde_json::json!({"sessionId":created["result"]["sessionId"]}),
+    );
+    assert!(closed["result"].is_object(), "{closed}");
+    host.finish();
+    assert_eq!(stub.generations().len(), 0);
+}

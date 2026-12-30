@@ -1,12 +1,22 @@
 {
- "overlay": {
-  "note": "Applied on top of the pinned revision: every row's `name`, and the whole row listed in `rows`. Verified identical to this models.dev revision; every other field keeps the pinned revision's value. A full `fetch` replaces the snapshot and drops this overlay.",
-  "read": "2026-12-12",
-  "revision": "684c6c62f511b68b4af3f65ce3f0d37503f84a64",
-  "rows": [
-   "openai/gpt-6.3-astra"
-  ]
- },
+ "overlays": [
+  {
+   "note": "Applied on top of the pinned revision: every row's `name`, and the whole row listed in `rows`. Verified identical to this models.dev revision; every other field keeps the pinned revision's value. A full `fetch` replaces the snapshot and drops this overlay.",
+   "read": "2026-12-12",
+   "revision": "684c6c62f511b68b4af3f65ce3f0d37503f84a64",
+   "rows": [
+    "openai/gpt-6.3-astra"
+   ]
+  },
+  {
+   "read": "2026-12-23",
+   "revision": "aaad62a0bb0c8ad8452d0ba36241ab5a24df2ff9",
+   "rows": [
+    "anthropic/claude-opus-5-6",
+    "anthropic/claude-sonnet-5-6"
+   ]
+  }
+ ],
  "providers": {
   "anthropic": {
    "claude-fable-5": {
@@ -436,6 +446,39 @@
     "release_date": "2026-09-22",
     "tool_call": true
    },
+   "claude-opus-5-6": {
+    "id": "claude-opus-5-6",
+    "limit": {
+     "context": 1000000,
+     "output": 128000
+    },
+    "modalities": {
+     "input": [
+      "text",
+      "image",
+      "pdf"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "name": "Claude Opus 5.6",
+    "reasoning": true,
+    "reasoning_options": [
+     {
+      "type": "effort",
+      "values": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     }
+    ],
+    "release_date": "2026-12-21",
+    "tool_call": true
+   },
    "claude-sonnet-4-5": {
     "id": "claude-sonnet-4-5",
     "limit": {
@@ -593,6 +636,39 @@
      }
     ],
     "release_date": "2026-09-28",
+    "tool_call": true
+   },
+   "claude-sonnet-5-6": {
+    "id": "claude-sonnet-5-6",
+    "limit": {
+     "context": 1000000,
+     "output": 128000
+    },
+    "modalities": {
+     "input": [
+      "text",
+      "image",
+      "pdf"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "name": "Claude Sonnet 5.6",
+    "reasoning": true,
+    "reasoning_options": [
+     {
+      "type": "effort",
+      "values": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     }
+    ],
+    "release_date": "2026-12-21",
     "tool_call": true
    }
   },

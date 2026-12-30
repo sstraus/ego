@@ -69,7 +69,6 @@ pub fn stop_reason_v1(termination: &RunTermination) -> Result<v1::StopReason, St
         RunTermination::UsageError { message }
         | RunTermination::Guard { message }
         | RunTermination::Provider { message }
-        | RunTermination::ProviderUncertain { message }
         | RunTermination::ContextOverflow { message }
         | RunTermination::Failed { message } => Err(message.clone()),
     }
@@ -231,6 +230,8 @@ pub(crate) fn project_v1_with_root(
     root: Option<&std::path::Path>,
 ) -> Option<v1::SessionUpdate> {
     match event {
+        PublicEvent::ReasoningDropped { .. } => None,
+
         PublicEvent::CostAnomaly {
             turn,
             model,

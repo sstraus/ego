@@ -131,12 +131,15 @@ def toml_list(values):
 def origin(snapshot, key):
     """The provenance comment of one snapshot row, honest about its overlay."""
     pin = f"{snapshot['source']} {snapshot['revision'][:8]} read {snapshot['read']}"
-    overlay = snapshot.get("overlay")
-    if not overlay:
+    overlays = snapshot.get("overlays", [])
+    for overlay in reversed(overlays):
+        if key in overlay["rows"]:
+            late = f"{snapshot['source']} {overlay['revision'][:8]} read {overlay['read']}"
+            return f"# {late} (row added after the pinned revision): {key}"
+    if not overlays:
         return f"# {pin}: {key}"
-    late = f"{snapshot['source']} {overlay['revision'][:8]} read {overlay['read']}"
-    if key in overlay["rows"]:
-        return f"# {late} (row added after the pinned revision): {key}"
+    names = overlays[0]
+    late = f"{snapshot['source']} {names['revision'][:8]} read {names['read']}"
     return f"# {pin}, name from {late}: {key}"
 
 
@@ -164,6 +167,8 @@ def row(name, provider, wire, model_id, model, snapshot, provenance=None):
         f"supports_parallel_tool_calls = {str(wire['supports_parallel_tool_calls']).lower()}",
         f'reasoning_carryover = "{wire["reasoning_carryover"]}"',
     ]
+    if model_id in provider.get("thinking_block_binding", []):
+        lines.append("supports_thinking_block_binding = true")
     if "reasoning_state_dialect" in wire:
         lines.append(f'reasoning_state_dialect = "{wire["reasoning_state_dialect"]}"')
     lines.append('reasoning_efforts = "unknown"' if levels is None else
@@ -179,7 +184,7 @@ def row(name, provider, wire, model_id, model, snapshot, provenance=None):
         lines.append(f'[model."{slug}".capabilities.image_input]')
         lines.append('kind = "supported"')
         lines.append(f"accepted_media_types = {toml_list(image['accepted_media_types'])}")
-        for key in ("max_images", "max_bytes_per_image", "max_width", "max_height"):
+        for key in ("max_images", "max_bytes_per_image", "max_base64_bytes_per_image", "max_width", "max_height"):
             if key in image:
                 lines.append(f"{key} = {image[key]}")
         lines.append("")
@@ -196,10 +201,11 @@ def generate():
         f"# repository = {snapshot['repository']}",
         f"# revision = {snapshot['revision']}",
         f"# read = {snapshot['read']}",
-        *([f"# overlay revision = {snapshot['overlay']['revision']}",
-           f"# overlay read = {snapshot['overlay']['read']}",
-           "# overlay = every row's display name and the rows listed in the snapshot's overlay.rows",
-           ] if snapshot.get("overlay") else []),
+        *(line for overlay in snapshot.get("overlays", []) for line in (
+            f"# overlay revision = {overlay['revision']}",
+            f"# overlay read = {overlay['read']}",
+            "# overlay rows = " + ", ".join(overlay["rows"]),
+        )),
         "",
     ]
     for name in sorted(policy["provider"]):

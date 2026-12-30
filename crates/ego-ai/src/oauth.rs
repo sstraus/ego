@@ -652,18 +652,11 @@ impl BuiltInFlow {
         } else {
             return None;
         };
-        // The whole answer, for the operator debugging a real outage. `warn`
-        // rather than `error` because a rate limit is routine, and the body is
-        // a field rather than part of the message so a structured subscriber
-        // can drop it without losing the classification beside it. A login
-        // answer is the likeliest of all of them to quote a credential back,
-        // so it carries the `ego::body` target that keeps it out of every
-        // filter an operator did not write by hand — see `http::refusal`.
+        // Authentication responses can echo access or refresh credentials.
+        // Log only provider and status, including with body logging enabled.
         tracing::warn!(
-            target: "ego::body",
             provider = self.id(),
             status = response.status,
-            body = %body_text,
             "a login request was refused"
         );
         Some(refusal)
@@ -719,7 +712,23 @@ pub struct TokenStatus {
     body: Vec<u8>,
 }
 
+/// Terminal device-authorization refusal, without endpoint-controlled prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceLoginRefusal {
+    Expired,
+    Denied,
+}
+
 impl TokenStatus {
+    pub fn device_login_refusal(&self) -> Option<DeviceLoginRefusal> {
+        let body: Value = serde_json::from_slice(&self.body).ok()?;
+        match body.get("error").and_then(Value::as_str) {
+            Some("expired_token" | "expired_device_code") => Some(DeviceLoginRefusal::Expired),
+            Some("access_denied" | "authorization_declined") => Some(DeviceLoginRefusal::Denied),
+            _ => None,
+        }
+    }
+
     pub fn new(status: u16, body: &[u8]) -> Self {
         Self {
             status,
@@ -865,7 +874,13 @@ pub async fn execute(
         .map_err(|err| FlowError::Temporary {
             provider: "OAuth transport".to_string(),
             status: 0,
-            cause: TokenRefusal::Transport(err.to_string()),
+            cause: if err.delivery()
+                == ego_core::generator::attempt::DeliveryCertainty::DefinitelyUnsent
+            {
+                TokenRefusal::TransportUnsent(err.to_string())
+            } else {
+                TokenRefusal::Transport(err.to_string())
+            },
         })?;
     let status = response.status;
     let chunks: Vec<_> = response.body.collect().await;
@@ -993,18 +1008,19 @@ pub enum FlowError {
 ///
 /// `RunTermination::after_turn` already collapses the *mid*-turn provider
 /// failure to a fixed string for the same reason; this is that rule applied to
-/// the pre-turn half. The body is not discarded — `BuiltInFlow::classify`
-/// logs it at `warn` before returning, which is the destination this
-/// repository already documents for upstream diagnostics.
+/// the pre-turn half. Refusal logs carry only provider and status because an
+/// authentication response body can echo credential material.
 ///
 /// The classification is a type rather than a sentence because callers branch
-/// on it: `ego-cli`'s store deletes the entry for a relogin and keeps it for a
+/// on it: `ego-cli`'s store expires the entry for a relogin and keeps it for a
 /// rate limit, and it must not have to match on prose to tell them apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRefusal {
     /// No answer arrived. The text is ego's own `TransportError`, not
     /// anything an endpoint said, so it is safe to render.
     Transport(String),
+    /// The transport proves no request bytes were sent; retrying is safe.
+    TransportUnsent(String),
     /// HTTP 429.
     RateLimited,
     /// HTTP 401: the endpoint rejected the credential presented.
@@ -1020,12 +1036,14 @@ pub enum TokenRefusal {
 impl fmt::Display for TokenRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transport(detail) => write!(f, "the transport failed: {detail}"),
+            Self::Transport(detail) | Self::TransportUnsent(detail) => {
+                write!(f, "the transport failed: {detail}")
+            }
             Self::RateLimited => f.write_str("it rate-limited the request"),
             Self::CredentialRejected => f.write_str("it rejected the credential presented"),
             Self::GrantInvalidated => f.write_str("it reported the grant no longer valid"),
             Self::Unanticipated => f.write_str(
-                "it refused, in terms ego does not classify; see the log for its answer",
+                "it returned an unclassified refusal; the log records its provider and status",
             ),
         }
     }

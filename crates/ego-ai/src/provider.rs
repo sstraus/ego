@@ -51,8 +51,7 @@ pub use reasoning_chat::{KIMI_API, KIMI_API_BASE, KIMI_API_KEY_VAR, ZAI, ZAI_BAS
 /// redacts its formatter.
 pub type Secret = ProviderSecret;
 
-/// A host-supplied Codex access token. Its owner, not ego, controls renewal.
-pub const OPENAI_CODEX_ACCESS_TOKEN_ENV: &str = "OPENAI_CODEX_ACCESS_TOKEN";
+pub use ego_core::credentials::OPENAI_CODEX_ACCESS_TOKEN_ENV;
 
 /// How a provider presents a credential, and where the credential is read
 /// from — the *strategy*, never the value.

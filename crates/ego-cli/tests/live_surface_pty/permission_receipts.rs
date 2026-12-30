@@ -157,7 +157,7 @@ fn every_answer_settles_into_its_own_receipt() {
         ),
         (
             "escape",
-            &[(b"\x1b", "permission was refused")],
+            &[(b"\x1b", "Permission to run seq 1 3 was refused.")],
             &["Denied run seq 1 3 · Interrupted by user"],
             "",
         ),

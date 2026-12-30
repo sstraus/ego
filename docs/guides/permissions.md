@@ -142,10 +142,14 @@ mean the command is known to be harmful. An exec can report `runs a program`,
 `program not fully identified`, or `runs code from its arguments`, even for a
 read-only shell script. `default` mode can ask for each such call. In `auto`,
 deterministic analysis runs first, then a configured `permissions.judge`, then
-ordinary escalation. Without an explicit judge selection, auto mode uses the
-active main model as the judge, at low reasoning effort. It does not mean that no
-judge runs.
-`permissions.judge="none"` disables that role.
+ordinary escalation. Terminal and ACP sessions use the same rule: without an
+explicit judge selection, auto mode uses the active main model as the judge,
+at low reasoning effort. It does not mean that no judge runs.
+`permissions.judge="none"` disables that role and removes auto from ACP's mode
+choices; a session `max_mode` that disallows auto also removes it. ACP describes
+the actual restriction. Offering auto does not select it: the host must choose
+the mode explicitly. If the fallback model cannot serve as judge, the run fails
+as it does in the terminal rather than requiring a separate ACP setting.
 The judge receives bounded task context and action evidence (see
 [Judge action evidence](#judge-action-evidence)); it cannot classify a shell
 script from content it is not shown. A configured
@@ -590,8 +594,9 @@ route. Current runtime facts separately report the selected mode and sandbox;
 they also name the current durable ego session ID. This ID belongs to ego,
 not a host PTY or TUICommander session. The facts do not expose a full
 effective-root list.
-This guidance is captured in the session's prompt epoch; existing sessions can
-retain the previous identity until an idle `/refresh` opens a new epoch.
+This guidance is captured in the session's prompt epoch; existing sessions retain
+that identity until a new epoch, such as compaction. `/refresh` appends re-read
+session instructions; it does not replace the stable identity.
 
 The model learns about an owner or judge grant from the failed command's result.
 The result identifies the approved access for later calls and reports that Ego
@@ -671,5 +676,18 @@ or when it is `AWS_ACCESS_KEY_ID` or
 `GOOGLE_APPLICATION_CREDENTIALS`. `MY_KEYBOARD` and `TOKENIZER` do not qualify.
 A qualifying value shorter than 8 bytes is not masked (7 bytes stays visible, 8 is
 masked), so a short value such as `it` cannot corrupt ordinary output. Qualifying
-values are still masked across output chunk boundaries. Child environment
-inheritance is unchanged. To mask a short value, use a value of 8 or more bytes.
+values are still masked across output chunk boundaries. To mask a short value,
+use a value of 8 or more bytes.
+
+Command environments derived from ego's environment omit exactly
+`OPENAI_CODEX_ACCESS_TOKEN`, the externally managed Codex credential that ego
+uses for its own provider requests. Other inherited variables are unchanged;
+this is not a general secret scrub. Explicitly supplied exact environments,
+including admitted MCP stdio bindings, are unchanged. A nested `ego` command
+therefore does not receive this credential through inheritance and needs its
+own authentication.
+
+This exception does not remove the token from the parent ego process. On Linux,
+a process that can read `/proc/<pid>/environ` for that parent may still obtain
+it, subject to OS access controls and confinement. Output masking and child
+environment filtering do not replace process isolation.

@@ -1,5 +1,6 @@
 //! Shared ACP prompt validation, admission, execution and settlement.
 use super::*;
+use agent_client_protocol_schema::v2;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prompt_handler<S, E, C, I>(
@@ -59,7 +60,9 @@ where
                 if let PromptReply::V2(reply) = &responder
                     && let Some(message) = reply.known()
                 {
-                    return reply.inserted(&message);
+                    reply.inserted(&message)?;
+                    reply.end_repeat(&sessions);
+                    return Ok(());
                 }
                 // Read the durable run even if a failed load left no local
                 // attachment. Retrying an uncertain effect cannot recover it.
@@ -164,6 +167,33 @@ where
                         return responder.respond_with_error(session_not_open(&id));
                     }
                 };
+                // Recheck after FIFO admission: a preceding turn may have
+                // consumed the completion, or cancellation may have stopped it.
+                let background =
+                    matches!(&responder, PromptReply::V2(reply) if reply.is_background());
+                if background {
+                    let ready = match sessions.tasks(&id) {
+                        Some(tasks) => match controller.session_state(durable_session).await {
+                            Ok(state) => tasks.ready(&state),
+                            Err(error) => Err(error.to_string()),
+                        },
+                        None => Ok(false),
+                    };
+                    let ready =
+                        match ready {
+                            Ok(ready) => ready,
+                            Err(error) => {
+                                sessions.refuse(&id, correlation.generation);
+                                return responder.respond_with_error(Error::internal_error().data(
+                                    format!("background completion admission failed: {error}"),
+                                ));
+                            }
+                        };
+                    if !ready {
+                        sessions.refuse(&id, correlation.generation);
+                        return Ok(());
+                    }
+                }
                 if let Some(lifecycle) = &lifecycle {
                     match lifecycle.hold(durable_session) {
                         Ok(HoldState::Paused) => {
@@ -185,7 +215,11 @@ where
                         }
                     }
                 }
-                let prompt = match prompt_content(&request.prompt) {
+                let prompt = match if background {
+                    Ok(RunPrompt::default())
+                } else {
+                    prompt_content(&request.prompt)
+                } {
                     Ok(prompt) => prompt,
                     Err(refusal) => {
                         sessions.refuse(&id, correlation.generation);
@@ -218,6 +252,12 @@ where
                 );
                 let mut bindings = bindings;
                 if let PromptReply::V2(reply) = &responder {
+                    if let Some(tasks) = sessions.tasks(&id) {
+                        bindings = bindings.with_session_tasks(tasks);
+                    }
+                    if background {
+                        bindings = bindings.with_owned_wake();
+                    }
                     bindings = reply.bind(
                         bindings,
                         &correlation.root,
@@ -276,6 +316,7 @@ where
                             ..
                         } = correlation;
                         let command_request = request_id;
+                        let first_admission = run.is_none();
                         let outcome = match run {
                             None => {
                                 // Closing or cancelling a session is effective
@@ -448,7 +489,7 @@ where
                                             command_request,
                                         ),
                                     };
-                                    reply.replayed(&message)?;
+                                    reply.inserted(&message)?;
                                 }
                                 (observation.subscription(), None, None)
                             }
@@ -466,6 +507,33 @@ where
                         // same request.
                         let (diagnostic_tx, diagnostic_rx) = oneshot::channel();
                         let admitted = execution.is_some();
+                        // Admission binds the session's account. Replace the setup
+                        // offer before generation, not after a long first turn.
+                        if first_admission && admitted
+                            && let Some(update) = configuration_update(
+                                controls.as_ref(),
+                                confinement.as_ref(),
+                                durable_session,
+                            )
+                        {
+                            let sent = if responder.is_v2() {
+                                connection.send_notification(v2::UpdateSessionNotification::new(
+                                    v2::SessionId::new(id.0.clone()),
+                                    v2::SessionUpdate::ConfigOptionUpdate(
+                                        super::handlers::config_option_update_v2(update),
+                                    ),
+                                ))
+                            } else {
+                                connection.send_notification(v1::SessionNotification::new(
+                                    id.clone(),
+                                    v1::SessionUpdate::ConfigOptionUpdate(update),
+                                ))
+                            };
+                            if let Err(error) = sent {
+                                // An admitted run still needs execution/settlement.
+                                tracing::warn!(%error, "the bound session model offer could not be sent");
+                            }
+                        }
                         match execution {
                             Some(execution) => {
                                 let controller = Arc::clone(&controller);
@@ -523,8 +591,9 @@ where
                         let cancel_requested = sessions.finish(&id, generation, &snapshot, successor);
                         let responder = match responder {
                             PromptReply::V2(reply) => {
-                            // A replay starts no turn, so it ends none either.
+                            // A replay starts no turn, and the turn it repeats is over.
                             if !admitted {
+                                reply.end_repeat(&sessions);
                                 return Ok(());
                             }
                             let message = match prompt_result(&snapshot) {

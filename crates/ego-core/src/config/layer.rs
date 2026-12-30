@@ -1579,6 +1579,11 @@ impl ConfigLayer {
                     .credential_command
                     .clone()
                     .map(ManagedConfigValue::AuthCredentialCommand),
+                ManagedConfigKey::AuthOAuthLoginEnabled(provider) => self
+                    .auth
+                    .get(provider)?
+                    .oauth_login_enabled
+                    .map(ManagedConfigValue::AuthOAuthLoginEnabled),
                 ManagedConfigKey::Roots => self.roots.clone().map(ManagedConfigValue::Roots),
                 ManagedConfigKey::Model => self.model.clone().map(ManagedConfigValue::Model),
                 ManagedConfigKey::Thinking => self.thinking.map(ManagedConfigValue::Thinking),
@@ -1680,7 +1685,8 @@ impl ConfigLayer {
                         .clone()
                         .map(ManagedConfigValue::ExecPaths),
                     ManagedConfigKey::AuthHeaders(_)
-                    | ManagedConfigKey::AuthCredentialCommand(_) => None,
+                    | ManagedConfigKey::AuthCredentialCommand(_)
+                    | ManagedConfigKey::AuthOAuthLoginEnabled(_) => None,
                     ManagedConfigKey::Roots => profile.roots.clone().map(ManagedConfigValue::Roots),
                     ManagedConfigKey::Model => profile.model.clone().map(ManagedConfigValue::Model),
                     ManagedConfigKey::Thinking => {

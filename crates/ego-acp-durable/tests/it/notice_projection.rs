@@ -7,6 +7,7 @@ fn caps() -> ego_core::generator::capabilities::ModelCapabilities {
         max_output_tokens: None,
         max_tools: None,
         supports_parallel_tool_calls: true,
+        supports_thinking_block_binding: false,
         reasoning_carryover: ReasoningCarryover::Portable,
         reasoning_efforts: ReasoningEffortSupport::Any,
         reasoning_state_dialect: None,

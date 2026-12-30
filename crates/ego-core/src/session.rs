@@ -274,6 +274,20 @@ pub struct PromptSnapshot {
     /// skill catalogue does not change the cached tool block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<serde_json::Value>>,
+    /// Original tool definitions for each reasoning dialect in this epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<PromptTools>>,
+    /// Rendered role prose; an empty string records the plain role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_text: Option<String>,
+}
+
+/// The provider-visible tool definitions retained across requests to a dialect,
+/// including tools first offered later in the current epoch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PromptTools {
+    pub dialect: Option<String>,
+    pub descriptors: Vec<crate::generator::types::ToolDescriptor>,
 }
 
 /// The ancestor-only result of a lineage replay.
@@ -285,7 +299,6 @@ pub struct ReplayedContext {
     session_pins: Vec<SessionId>,
     blob_pins: Vec<BlobRef>,
     state: SessionState,
-    verified_blobs: HashMap<BlobRef, Vec<u8>>,
 }
 
 impl ReplayedContext {
@@ -298,25 +311,6 @@ impl ReplayedContext {
 
     pub fn conversation(&self) -> &Conversation {
         &self.conversation
-    }
-
-    pub(crate) fn conversation_with_constraints(
-        &self,
-        constraints: &crate::compact::ConstraintLedger,
-    ) -> Result<Conversation, crate::generator::types::HistoryError> {
-        crate::generator::history::conversation_from_with_constraints(
-            &self.state,
-            &|reference| {
-                self.verified_blobs
-                    .get(reference)
-                    .cloned()
-                    .ok_or_else(|| BlobError::NotFound {
-                        reference: reference.id.clone(),
-                    })
-            },
-            constraints,
-        )
-        .map(|(conversation, _)| conversation)
     }
 
     pub(crate) fn recent_user_requests(&self) -> Vec<&str> {
@@ -353,7 +347,6 @@ impl<'a> ReplayContext<'a> {
                 session_pins: Vec::new(),
                 blob_pins: Vec::new(),
                 state: SessionState::default(),
-                verified_blobs: HashMap::new(),
             });
         };
 
@@ -419,12 +412,15 @@ impl<'a> ReplayContext<'a> {
                 }
 
                 if strip_opaque
-                    && matches!(
-                        event.kind,
+                    && match &event.kind {
                         EventKind::ReasoningDelta { .. }
-                            | EventKind::ReasoningState { .. }
-                            | EventKind::ProviderContent { .. }
-                    )
+                        | EventKind::ReasoningState { .. }
+                        | EventKind::ProviderContent { .. } => true,
+                        EventKind::HostContextAppended { text, .. } => {
+                            text.starts_with(crate::model_prompts::INSTRUCTION_CONTEXT_HEADER)
+                        }
+                        _ => false,
+                    }
                 {
                     continue;
                 }
@@ -499,7 +495,6 @@ impl<'a> ReplayContext<'a> {
             session_pins,
             blob_pins,
             state,
-            verified_blobs,
         })
     }
 }
@@ -768,6 +763,34 @@ impl TargetSeed {
         self
     }
 
+    pub(crate) fn with_write_scope(mut self, scope: Option<&std::path::Path>) -> Self {
+        let Some(scope) = scope else {
+            return self;
+        };
+        if let Some(selections) =
+            self.trailing_events
+                .iter_mut()
+                .rev()
+                .find_map(|event| match &mut event.kind {
+                    EventKind::SessionSelectionsSelected { selections } => Some(selections),
+                    _ => None,
+                })
+        {
+            if selections
+                .write_scope()
+                .is_none_or(|path| !path.starts_with(scope))
+            {
+                *selections = selections.clone().with_write_scope(scope.to_path_buf());
+            }
+        } else {
+            self.push_trailing(EventKind::SessionSelectionsSelected {
+                selections: crate::run::RunSelections::empty()
+                    .with_write_scope(scope.to_path_buf()),
+            });
+        }
+        self
+    }
+
     fn push_trailing(&mut self, kind: EventKind) {
         let previous = self.trailing_events.last().unwrap_or(&self.event);
         let mut seq = previous.env.seq;
@@ -846,6 +869,7 @@ pub enum ForkError {
     UnknownItem,
     NotMessage,
     UnsettledTurn,
+    NoCompletedTurn,
     CompactionBoundary,
 }
 
@@ -859,6 +883,9 @@ impl fmt::Display for ForkError {
             Self::UnknownItem => "the message id is not in the visible source conversation",
             Self::NotMessage => "the item id does not identify a user or assistant message",
             Self::UnsettledTurn => "the message belongs to an incomplete or failed turn",
+            Self::NoCompletedTurn => {
+                "the source session has no successfully completed turn to fork"
+            }
             Self::CompactionBoundary => "a compaction checkpoint is not a message fork point",
         })
     }
@@ -923,6 +950,12 @@ impl PreparedFork {
     fn with_tip_metadata(seed: TargetSeed, state: &SessionState) -> Self {
         Self {
             seed: seed
+                .with_write_scope(
+                    state
+                        .session_selections
+                        .as_ref()
+                        .and_then(|s| s.write_scope()),
+                )
                 .with_session_roots(&state.session_roots)
                 .with_title(state.title.clone())
                 .with_goal(state.goal.as_ref())
@@ -992,6 +1025,12 @@ impl PreparedFork {
                 )
                 .with_prompt_snapshot(prefix.prompt_snapshot.clone())
                 // Authority is the source's current grants, not the prefix's.
+                .with_write_scope(
+                    state
+                        .session_selections
+                        .as_ref()
+                        .and_then(|s| s.write_scope()),
+                )
                 .with_session_roots(&state.session_roots)
                 .with_title(prefix.title.clone())
                 .with_goal(prefix.goal.as_ref())

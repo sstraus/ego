@@ -278,6 +278,7 @@ fn policy_digest_is_exactly_lowercase_sha256_hex_and_rejects_other_spellings() {
     let digest: PolicyDigest = valid.try_into().expect("valid digest");
     assert_eq!(serde_json::to_value(&digest).unwrap(), valid);
     assert_eq!(digest.as_str(), valid);
+    assert_eq!(valid.parse::<PolicyDigest>().unwrap().as_str(), valid);
 
     for invalid in [
         "",
@@ -289,6 +290,10 @@ fn policy_digest_is_exactly_lowercase_sha256_hex_and_rejects_other_spellings() {
         assert!(
             PolicyDigest::try_from(invalid).is_err(),
             "accepted invalid policy digest {invalid:?}"
+        );
+        assert!(
+            invalid.parse::<PolicyDigest>().is_err(),
+            "FromStr accepted invalid policy digest {invalid:?}"
         );
         assert!(
             serde_json::from_value::<PolicyDigest>(serde_json::json!(invalid)).is_err(),
@@ -713,6 +718,7 @@ mod turn_execution_observation {
                     max_output_tokens: Some(1_000),
                     max_tools: Some(16),
                     supports_parallel_tool_calls: false,
+                    supports_thinking_block_binding: false,
                     reasoning_carryover: ReasoningCarryover::Unsupported,
                     reasoning_efforts: ReasoningEffortSupport::Any,
                     reasoning_state_dialect: None,

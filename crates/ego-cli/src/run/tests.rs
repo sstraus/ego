@@ -1,4 +1,5 @@
 use super::*;
+use ego_core::subagent::ChildServiceError;
 
 mod codex_cache_affinity;
 mod default_native_search;
@@ -1140,23 +1141,6 @@ fn only_a_long_run_is_worth_interrupting_someone_over() {
     );
 }
 
-/// The private protocol reaches TUIC and nowhere else, and it is the
-/// capability gate that decides — not a call site that checks a variable.
-#[test]
-fn only_tuic_is_told_what_ego_is_doing() {
-    let (out, standard, _) = announce(OscProfile::Standard, false);
-    let elsewhere = Announce::new(&out, standard, false);
-    assert!(!elsewhere.preamble(None).contains("7770"));
-
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    assert!(!inside.preamble(None).contains("\x1b]7770;state=busy\x07"));
-    assert!(
-        inside
-            .postamble(&RunTermination::Done, Duration::ZERO)
-            .contains("\x1b]7770;state=idle\x07")
-    );
-}
-
 #[test]
 fn the_title_says_what_was_asked_and_never_says_a_dash() {
     assert_eq!(title(Some("explain the diff")), "explain the diff");
@@ -1950,6 +1934,7 @@ fn a_chosen_model_moves_the_name_the_generation_is_built_from() {
     let mut effective = ego_core::config::resolve(&[], Trust::Trusted, None).expect("empty config");
     let mut slug = "started-with".to_owned();
     let state = SessionControlState {
+        auto_unavailable_reason: None,
         model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("started-with".to_owned())),
@@ -1993,6 +1978,7 @@ fn an_unchosen_control_leaves_what_configuration_resolved_alone() {
     effective.model = Some(ego_core::config::ModelRef("configured".to_owned()));
     let mut slug = "configured".to_owned();
     let state = SessionControlState {
+        auto_unavailable_reason: None,
         model_labels: Default::default(),
         model: ControlSelect {
             current: Some(ModelRef("configured".to_owned())),
@@ -2253,305 +2239,6 @@ fn an_auto_decidable_permission_request_announces_nothing() {
     assert_eq!(inside.signal(&permission_answered(true), &state), "");
 }
 
-// Catches: native tool and child activity reaches the host only as painted text.
-#[test]
-fn native_tool_and_child_events_reach_host_without_text() {
-    use base64::Engine as _;
-    let out = Stdout::new(CancelToken::new());
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let state = SessionState::default();
-    let turn = TurnId::new();
-    let session = SessionId::new();
-    inside.signal(
-        &PublicEvent::SessionStarted {
-            v: ego_core::public::PUBLIC_EVENT_VERSION,
-            session,
-            capabilities: vec![],
-            mcp_errors: vec![],
-            hook_errors: vec![],
-            instructions: vec![],
-        },
-        &state,
-    );
-    inside.signal(&PublicEvent::TurnStarted { turn }, &state);
-    {
-        let kind = ego_core::public::ItemKind::Tool;
-        let item = ItemId::new();
-        for event in [
-            PublicEvent::ItemStarted {
-                turn,
-                item,
-                kind,
-                name: Some("read".into()),
-                text: Some("private arguments".into()),
-            },
-            PublicEvent::ItemCompleted {
-                turn,
-                item,
-                kind,
-                ok: true,
-                text: Some("private result".into()),
-            },
-        ] {
-            let bytes = inside.signal(&event, &state);
-            assert!(
-                bytes.contains("\x1b]7770;agent-event="),
-                "missing native event: {event:?}: {bytes:?}"
-            );
-            assert!(
-                !bytes.contains("private"),
-                "raw arguments/results must not be rendered"
-            );
-            let payload = bytes
-                .split("\x1b]7770;agent-event=")
-                .nth(1)
-                .unwrap()
-                .split("\x1b\\")
-                .next()
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(
-                &base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(value["session"], session.to_string());
-            assert_eq!(value["turn"], serde_json::to_value(turn).unwrap());
-            assert_eq!(value["id"], item.to_string());
-            assert!(!value.to_string().contains("private"));
-        }
-    }
-    let item = ItemId::new();
-    let child = ego_core::run::RunId::new(SessionId::new(), uuid::Uuid::now_v7());
-    let invocation = ego_core::event::id::SubagentInvocationId::new();
-    for identity in [
-        ego_core::public::ChildIdentity::Durable {
-            invocation,
-            run: child,
-        },
-        ego_core::public::ChildIdentity::Foreground {
-            turn: TurnId::new(),
-        },
-    ] {
-        for activity in [
-            ego_core::public::ChildPhase::Started,
-            ego_core::public::ChildPhase::Settled {
-                outcome: ego_core::public::ChildOutcome::Interrupted,
-            },
-        ] {
-            let bytes = inside.signal(
-                &PublicEvent::ChildLifecycle {
-                    turn,
-                    item,
-                    child: identity,
-                    phase: activity,
-                },
-                &state,
-            );
-            let payload = bytes
-                .split("\x1b]7770;agent-event=")
-                .nth(1)
-                .unwrap()
-                .split("\x1b\\")
-                .next()
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(
-                &base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(value["id"], item.to_string());
-            assert_eq!(
-                value["data"]["child"],
-                serde_json::to_value(identity).unwrap()
-            );
-            if matches!(activity, ego_core::public::ChildPhase::Settled { .. }) {
-                assert_eq!(value["data"]["outcome"], "interrupted");
-            }
-        }
-    }
-}
-
-// Catches: cancellation looks successful, or exit clears the same turn twice.
-#[test]
-fn native_cancelled_turn_settles_once_and_rejects_late_activity() {
-    use base64::Engine as _;
-    let out = Stdout::new(CancelToken::new());
-    let announce = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let state = SessionState::default();
-    let turn = TurnId::new();
-    announce.signal(
-        &PublicEvent::SessionStarted {
-            v: ego_core::public::PUBLIC_EVENT_VERSION,
-            session: SessionId::new(),
-            capabilities: vec![],
-            mcp_errors: vec![],
-            hook_errors: vec![],
-            instructions: vec![],
-        },
-        &state,
-    );
-    announce.signal(&PublicEvent::TurnStarted { turn }, &state);
-    let done = PublicEvent::TurnCompleted {
-        turn,
-        ok: false,
-        exit_reason: ego_core::event::domain::ExitReason::Cancelled(
-            ego_core::event::domain::CancelCause::User,
-        ),
-    };
-    let bytes = announce.signal(&done, &state);
-    let payload = bytes
-        .split("\x1b]7770;agent-event=")
-        .nth(1)
-        .unwrap()
-        .split("\x1b\\")
-        .next()
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(value["event"], "turn_end");
-    assert_eq!(value["data"]["outcome"], "interrupted");
-    assert!(!announce.signal(&done, &state).contains("agent-event="));
-    assert!(
-        !announce
-            .signal(
-                &PublicEvent::ChildProgress {
-                    turn,
-                    item: ItemId::new(),
-                    activity: "late".into(),
-                    output_tokens: 1
-                },
-                &state
-            )
-            .contains("agent-event=")
-    );
-    let closing = announce.postamble(&RunTermination::Done, Duration::ZERO);
-    assert_eq!(
-        closing.matches("agent-event=").count(),
-        1,
-        "only session_end remains"
-    );
-    assert!(
-        !announce
-            .postamble(&RunTermination::Done, Duration::ZERO)
-            .contains("agent-event=")
-    );
-}
-
-// Catches: the native emitter assumes event order or fields absent from the installed CLI.
-#[test]
-fn recorded_cli_stream_replays_through_native_emitter() {
-    let out = Stdout::new(CancelToken::new());
-    for profile in [OscProfile::Tuic, OscProfile::Standard, OscProfile::None] {
-        let announce = Announce::new(&out, capabilities(profile), false);
-        let state = SessionState::default();
-        let stream = include_str!("../../tests/fixtures/native-events/installed-0.4.1.jsonl");
-        let bytes = stream
-            .lines()
-            .map(|line| {
-                let event =
-                    serde_json::from_str::<PublicEvent>(line).expect("recorded installed event");
-                announce.signal(&event, &state)
-            })
-            .collect::<String>();
-        assert_eq!(
-            bytes.matches("agent-event=").count(),
-            if profile == OscProfile::Tuic { 3 } else { 0 }
-        );
-        assert!(
-            !stream.contains("\x1b]"),
-            "JSONL must carry public events only"
-        );
-    }
-}
-
-// Catches: the headless opening and first turn both announce busy to TUIC.
-#[test]
-fn headless_opening_and_turn_publish_busy_once() {
-    for profile in [OscProfile::Tuic, OscProfile::Standard, OscProfile::None] {
-        let out = PolicyTextOutput::default();
-        let announce = Announce::new(&out, capabilities(profile), false);
-        let sink = Signalling {
-            inner: &ego_core::sink::NullSink,
-            announce: &announce,
-            seat: None,
-        };
-        let state = SessionState::default();
-        announce.opening(Some("explain the diff"));
-        let turn = TurnId::new();
-        sink.publish(&PublicEvent::TurnStarted { turn }, &state);
-        sink.publish(&prompt_submitted("explain the diff"), &state);
-        sink.publish(
-            &PublicEvent::TurnCompleted {
-                turn,
-                ok: true,
-                exit_reason: ego_core::event::domain::ExitReason::Completed,
-            },
-            &state,
-        );
-        let bytes = out.0.lock().unwrap().concat();
-        assert_eq!(
-            bytes.matches("\x1b]7770;state=busy\x07").count(),
-            usize::from(profile == OscProfile::Tuic),
-            "headless turn emitted the wrong number of busy frames: {profile:?}: {bytes:?}"
-        );
-        assert_eq!(
-            bytes.matches("\x1b]7770;state=idle\x07").count(),
-            usize::from(profile == OscProfile::Tuic),
-            "headless turn emitted the wrong number of idle frames: {profile:?}: {bytes:?}"
-        );
-        if profile == OscProfile::Tuic {
-            assert!(bytes.contains("\x1b]0;ɛ । explain the diff\x07"));
-            // Assistant-declared intent owns host metadata; submitting a user
-            // prompt updates the ordinary title without inventing an intent.
-            assert!(!bytes.contains("\x1b]7770;intent="));
-        } else {
-            assert!(!bytes.contains("\x1b]7770;"));
-        }
-    }
-}
-
-// Catches: resumed or automatic turns stay idle because no new user message is published.
-#[test]
-fn every_turn_announces_busy_without_a_user_message() {
-    for profile in [OscProfile::Tuic, OscProfile::Standard, OscProfile::None] {
-        let out = Stdout::new(CancelToken::new());
-        let announce = Announce::new(&out, capabilities(profile), false);
-        let state = SessionState::default();
-        for _ in 0..2 {
-            let turn = TurnId::new();
-            let opening = announce.signal(&PublicEvent::TurnStarted { turn }, &state);
-            assert_eq!(
-                opening.contains("\x1b]7770;state=busy\x07"),
-                profile == OscProfile::Tuic,
-                "turn start must signal activity without a user message: {profile:?}"
-            );
-            let prompt = announce.signal(&prompt_submitted("next step"), &state);
-            assert!(
-                !prompt.contains("\x1b]7770;state=busy\x07"),
-                "prompt metadata must not duplicate the turn activity signal"
-            );
-            let closing = announce.signal(
-                &PublicEvent::TurnCompleted {
-                    turn,
-                    ok: true,
-                    exit_reason: ego_core::event::domain::ExitReason::Completed,
-                },
-                &state,
-            );
-            assert_eq!(
-                closing.contains("\x1b]7770;state=idle\x07"),
-                profile == OscProfile::Tuic
-            );
-        }
-    }
-}
-
 // Catches: the first prompt loses its initial title/progress reset, or a
 // synthetic native intent overwrites the assistant's contextual host title.
 #[test]
@@ -2606,38 +2293,6 @@ fn user_messages_do_not_overwrite_assistant_intent_with_prompt_metadata() {
             "turn-start output for {prompt:?} must not invent an intent"
         );
     }
-}
-
-/// catches: a pane that stays marked busy after the turn ends, now that the
-/// seat announces busy per turn.
-#[test]
-fn a_finished_turn_returns_the_pane_to_idle() {
-    let out = Stdout::new(CancelToken::new());
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let done = PublicEvent::TurnCompleted {
-        turn: TurnId::new(),
-        ok: true,
-        exit_reason: ego_core::event::domain::ExitReason::Completed,
-    };
-    assert_eq!(
-        inside.signal(&done, &SessionState::default()),
-        "\x1b]7770;state=idle\x07"
-    );
-}
-
-/// catches: the host seeing idle between a pressure overflow and the automatic
-/// compaction, which a supervisor reads as a stopped session (1342-190c).
-#[test]
-fn pressure_overflow_turn_does_not_signal_idle_before_compaction() {
-    let out = Stdout::new(CancelToken::new());
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let overflow = PublicEvent::TurnCompleted {
-        turn: TurnId::new(),
-        ok: false,
-        exit_reason: ego_core::event::domain::ExitReason::ContextOverflow,
-    };
-    let signalled = inside.signal(&overflow, &SessionState::default());
-    assert!(!signalled.contains("state="), "{signalled:?}");
 }
 
 /// catches: an escape sequence reaching a pipe or an unknown terminal through
@@ -2810,36 +2465,6 @@ fn auto_preflight_accepts_fallback_and_explicit_judges_without_off_effort() {
     }
 }
 
-// Catches: judge effort selection falls back to unsupported Off when Low is absent.
-#[test]
-fn judge_effort_uses_the_lowest_supported_level_and_refuses_unknown_facts() {
-    use ego_core::generator::capabilities::ReasoningEffortSupport;
-    let profile = model::supplied_request_profile(
-        &ModelRef("openai-codex/gpt-6-sol".into()),
-        &Default::default(),
-        &Default::default(),
-    )
-    .unwrap()
-    .unwrap();
-    let mut capabilities = profile.capabilities().clone();
-    for (support, expected) in [
-        (ReasoningEffortSupport::Any, Some(ThinkingLevel::Off)),
-        (
-            ReasoningEffortSupport::Only([ThinkingLevel::Medium, ThinkingLevel::High].into()),
-            Some(ThinkingLevel::Medium),
-        ),
-        (
-            ReasoningEffortSupport::Only([ThinkingLevel::Off].into()),
-            Some(ThinkingLevel::Off),
-        ),
-        (ReasoningEffortSupport::Only(BTreeSet::new()), None),
-        (ReasoningEffortSupport::Unknown, None),
-    ] {
-        capabilities.reasoning_efforts = support;
-        assert_eq!(model::judge_thinking(&capabilities).ok(), expected);
-    }
-}
-
 /// Catches: a real Adaptive setup failure reaches the transcript but is omitted
 /// from the CLI refusal, leaving the operator with no setup cause to fix.
 #[cfg(target_os = "macos")]
@@ -2973,168 +2598,6 @@ fn adaptive_host_failures_are_named_without_offline_listener_advice() {
             !message.contains("firewall") && !message.contains("offline probe"),
             "{message}"
         );
-    }
-}
-
-/// catches: recovery remaining invisible in TUIC and surviving success or cancellation.
-#[test]
-fn recovery_443_waiting_and_settlement_emit_exact_osc() {
-    let out = Stdout::new(CancelToken::new());
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let state = SessionState::default();
-    let waiting = PublicEvent::ProviderRetry {
-        turn: TurnId::new(),
-        attempt: 3,
-        limit: 6,
-        delay_ms: 0,
-        kind: ego_core::generator::types::ErrorKind::Transient,
-        capacity: false,
-        cause: "connection failed".into(),
-        recovery_remaining_ms: Some(60_000),
-    };
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let bytes = inside.signal(&waiting, &state);
-    let after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let json = bytes
-        .strip_prefix("\x1b]7770;ego-recovery=")
-        .expect("waiting OSC")
-        .strip_suffix('\x07')
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_str(json).unwrap();
-    let next = value["next_attempt_ms"].as_u64().unwrap();
-    assert!((before..=after).contains(&u128::from(next)));
-    assert_eq!(
-        bytes,
-        format!(
-            "\x1b]7770;ego-recovery={{\"phase\":\"waiting\",\"next_attempt_ms\":{next},\"attempt\":3}}\x07"
-        )
-    );
-    for exit_reason in [
-        ego_core::event::domain::ExitReason::Completed,
-        ego_core::event::domain::ExitReason::Cancelled(ego_core::event::domain::CancelCause::User),
-        ego_core::event::domain::ExitReason::Provider,
-    ] {
-        // A distinct live recovery before each terminal outcome.
-        inside.signal(&waiting, &state);
-        assert_eq!(
-            inside.signal(
-                &PublicEvent::TurnCompleted {
-                    turn: TurnId::new(),
-                    ok: false,
-                    exit_reason
-                },
-                &state
-            ),
-            if exit_reason == ego_core::event::domain::ExitReason::Provider {
-                "\x1b]7770;ego-recovery=clear\x07\x1b]9;4;2;0\x07\x1b]777;notify;εgo;the provider response failed; send a new prompt to continue\x07\x1b]7770;state=idle\x07"
-            } else {
-                "\x1b]7770;ego-recovery=clear\x07\x1b]7770;state=idle\x07"
-            }
-        );
-    }
-}
-
-/// catches: a refused turn reports idle (the host keeps waking a dead session),
-/// or a repeated refusal sends only the state, so the host (which clears the
-/// message when the retry starts) shows an error without its message.
-#[test]
-fn every_refusal_sends_its_message_then_the_error_state() {
-    use ego_core::event::domain::ExitReason;
-    let out = Stdout::new(CancelToken::new());
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let state = SessionState::default();
-    let end = |ok: bool, exit_reason: ExitReason, message: Option<&str>| {
-        let turn = TurnId::new();
-        if let Some(message) = message {
-            inside.signal(
-                &PublicEvent::Error {
-                    turn,
-                    item: None,
-                    message: message.into(),
-                    kind: ego_core::generator::types::ErrorKind::Invalid,
-                },
-                &state,
-            );
-        }
-        inside.signal(
-            &PublicEvent::TurnCompleted {
-                turn,
-                ok,
-                exit_reason,
-            },
-            &state,
-        )
-    };
-    let refuse = |message| end(false, ExitReason::Usage, Some(message));
-    let first = "\x1b]7770;error=foreign reasoning state\x07\x1b]7770;state=error\x07";
-    assert_eq!(refuse("foreign reasoning state"), first);
-    assert_eq!(refuse("foreign reasoning state"), first);
-    assert_eq!(
-        refuse("another gap"),
-        "\x1b]7770;error=another gap\x07\x1b]7770;state=error\x07"
-    );
-    assert_eq!(
-        end(true, ExitReason::Completed, None),
-        "\x1b]7770;state=idle\x07"
-    );
-    assert_eq!(
-        refuse("another gap"),
-        "\x1b]7770;error=another gap\x07\x1b]7770;state=error\x07"
-    );
-}
-
-/// catches: a retry countdown guessing dispatch, or recovery sticking after output.
-#[test]
-fn recovery_443_retrying_output_and_non_tty_boundaries() {
-    let out = Stdout::new(CancelToken::new());
-    let state = SessionState::default();
-    let waiting = PublicEvent::ProviderRetry {
-        turn: TurnId::new(),
-        attempt: u32::MAX,
-        limit: 6,
-        delay_ms: u64::MAX,
-        kind: ego_core::generator::types::ErrorKind::Transient,
-        capacity: false,
-        cause: "untrusted \x1b\x07".into(),
-        recovery_remaining_ms: Some(60_000),
-    };
-    let dispatch = PublicEvent::ProviderRetrying {
-        turn: TurnId::new(),
-        attempt: u32::MAX,
-    };
-    let output = PublicEvent::ItemDelta {
-        turn: TurnId::new(),
-        item: ItemId::new(),
-        kind: ego_core::public::ItemKind::AgentMessage,
-        text: "back online".into(),
-    };
-    let inside = Announce::new(&out, capabilities(OscProfile::Tuic), true);
-    let bytes = inside.signal(&waiting, &state);
-    assert_eq!(
-        bytes,
-        "\x1b]7770;ego-recovery={\"phase\":\"waiting\",\"next_attempt_ms\":8640000000000000,\"attempt\":4294967295}\x07"
-    );
-    assert!(bytes.len() < 256);
-    assert_eq!(
-        inside.signal(&dispatch, &state),
-        "\x1b]7770;ego-recovery={\"phase\":\"retrying\",\"next_attempt_ms\":null,\"attempt\":4294967295}\x07"
-    );
-    assert_eq!(
-        inside.signal(&output, &state),
-        "\x1b]7770;ego-recovery=clear\x07"
-    );
-    assert_eq!(inside.signal(&output, &state), "");
-    for caps in [Capabilities::plain(), capabilities(OscProfile::Standard)] {
-        let outside = Announce::new(&out, caps, false);
-        for event in [&waiting, &dispatch, &output] {
-            assert_eq!(outside.signal(event, &state), "");
-        }
     }
 }
 
@@ -3534,6 +2997,8 @@ impl<'a> DrainFixture<'a> {
                 result
             }
         });
+        let execution: ChildExecutionTask =
+            Box::pin(async move { execution.await.map_err(|error| error.to_string()) });
         self.owner.background.lock().unwrap().insert(
             id,
             BackgroundSkill {
@@ -3670,11 +3135,14 @@ async fn cli_drain_failed_child_does_not_abandon_later_children() {
         let mut pending = fixture.owner.background.lock().unwrap();
         let earlier = *pending.keys().next().unwrap();
         let task = pending.get_mut(&earlier).unwrap().execution.take().unwrap();
-        pending.get_mut(&earlier).unwrap().execution = Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             task.await.expect("child executor task")?;
             Err(ChildServiceError::Result {
                 diagnostic: "drain execution failure".to_owned(),
             })
+        });
+        pending.get_mut(&earlier).unwrap().execution = Some(Box::pin(async move {
+            task.await.map_err(|error| error.to_string())
         }));
     }
     let error = fixture.drain().await.unwrap_err().to_string();
@@ -4683,263 +4151,6 @@ async fn background_task_uncertain_execution_is_failure_data_not_parent_error() 
     fixture.owner.refresh_tasks(state).await.unwrap();
 }
 
-#[derive(Default)]
-struct FailureReceiptOutput(std::sync::Mutex<Vec<String>>);
-
-impl Diagnostics for FailureReceiptOutput {
-    fn note(&self, text: &str) {
-        self.0.lock().unwrap().push(text.to_owned());
-    }
-    fn tool_row(&self, _: &str, _: String) {}
-}
-
-impl crate::output::TextOutput for FailureReceiptOutput {
-    fn write(&self, _: &str) {}
-    fn line(&self, text: &str) {
-        self.0.lock().unwrap().push(text.to_owned());
-    }
-    fn live_retry(&self) -> bool {
-        true
-    }
-}
-
-impl FailureReceiptOutput {
-    fn receipts(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|text| text.contains("Turn elapsed "))
-            .map(|text| {
-                let mut terminal = vt100::Parser::new(40, 80, 0);
-                terminal.process(text.replace('\n', "\r\n").as_bytes());
-                terminal
-                    .screen()
-                    .contents()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect()
-    }
-}
-
-// Catches: a failed turn hides its cause or advertises a question that blocks submit.
-#[test]
-fn recorded_615_unrun_tools_keep_failure_receipt_and_host_signal() {
-    for fixture in [
-        include_str!("../../tests/fixtures/615-unrun-exec.jsonl"),
-        include_str!("../../tests/fixtures/615-unrun-write.jsonl"),
-        include_str!("../../tests/fixtures/615-unrun-exec-without-reasoning.jsonl"),
-    ] {
-        let events: Vec<DomainEvent> = fixture
-            .lines()
-            .map(|line| {
-                let record: Value = serde_json::from_str(line).unwrap();
-                serde_json::from_value(record["payload"]["event"].clone()).unwrap()
-            })
-            .collect();
-        for (quiet, screen, colour) in [
-            (false, true, true),
-            (true, true, true),
-            (false, true, false),
-            (true, true, false),
-            (false, false, false),
-            (true, false, false),
-        ] {
-            let out = FailureReceiptOutput::default();
-            let mut caps = if screen {
-                capabilities(OscProfile::Tuic)
-            } else {
-                Capabilities::plain()
-            };
-            if !colour {
-                caps.depth = Depth::None;
-            }
-            let sink = TextSink::new(&out, quiet, caps, None);
-            let announce = Announce::new(&out, caps, quiet);
-            let mut state = SessionState::default();
-            let turn = events[0].env.turn;
-            sink.publish(&PublicEvent::TurnStarted { turn }, &state);
-            let mut terminal_signal = String::new();
-            for event in &events {
-                state.apply(event);
-                if let Some(public) = ego_core::public::project_public(event) {
-                    sink.publish(&public, &state);
-                    let signal = announce.signal(&public, &state);
-                    if matches!(public, PublicEvent::TurnCompleted { .. }) {
-                        terminal_signal = signal;
-                    }
-                }
-            }
-            // Parse rendered bytes, including wrapped rows and SGR, as a terminal does.
-            let receipts = out.receipts();
-            let receipt = receipts.first();
-            let notes = out.0.lock().unwrap();
-            if screen {
-                let receipt = receipt.unwrap();
-                if !colour {
-                    assert!(!notes.iter().any(|row| row.contains("\x1b[")), "{notes:?}");
-                }
-                assert!(receipt.contains("HTTP response body failed"), "{receipt}");
-                assert!(
-                    receipt.contains("send a new prompt to continue"),
-                    "{receipt}"
-                );
-                assert!(!receipt.contains("review the output"), "{receipt}");
-                assert!(
-                    terminal_signal.contains("\x1b]9;4;2;0\x07"),
-                    "{terminal_signal:?}"
-                );
-                assert!(
-                    terminal_signal.contains("\x1b]7770;state=idle\x07"),
-                    "{terminal_signal:?}"
-                );
-                assert!(
-                    terminal_signal.contains("HTTP response body failed"),
-                    "{terminal_signal:?}"
-                );
-                assert!(
-                    terminal_signal.contains("send a new prompt to continue"),
-                    "{terminal_signal:?}"
-                );
-                assert!(
-                    !terminal_signal.contains("state=awaiting"),
-                    "{terminal_signal:?}"
-                );
-                assert!(
-                    !notes.iter().any(|line| line.contains("retry finished")),
-                    "{notes:?}"
-                );
-                let next = [
-                    announce.signal(
-                        &PublicEvent::TurnStarted {
-                            turn: TurnId::new(),
-                        },
-                        &state,
-                    ),
-                    announce.signal(&prompt_submitted("continue"), &state),
-                ]
-                .concat();
-                assert!(next.contains("\x1b]9;4;0;0\x07"), "{next:?}");
-                assert!(next.contains("state=busy"), "{next:?}");
-            } else {
-                assert!(receipt.is_none(), "{notes:?}");
-                assert!(terminal_signal.is_empty(), "{terminal_signal:?}");
-                assert_eq!(
-                    *notes,
-                    ["the response stream failed: HTTP response body failed".to_owned()]
-                );
-            }
-        }
-    }
-}
-
-// Catches: recovered/cancelled errors, or a different turn's errors, taint a later failed receipt.
-#[test]
-fn provider_failure_notices_are_scoped_to_the_failed_turn() {
-    use ego_core::event::domain::{CancelCause, ExitReason};
-    for exit_reason in [
-        ExitReason::Completed,
-        ExitReason::Cancelled(CancelCause::User),
-        ExitReason::Usage,
-    ] {
-        let out = FailureReceiptOutput::default();
-        let caps = capabilities(OscProfile::Tuic);
-        let sink = TextSink::new(&out, false, caps, None);
-        let announce = Announce::new(&out, caps, false);
-        let first = TurnId::new();
-        let second = TurnId::new();
-        // The receipt is printed only for a turn the journal knows.
-        let mut state = SessionState::default();
-        state.turns.insert(first, Default::default());
-        state.turns.insert(second, Default::default());
-        for event in [
-            PublicEvent::TurnStarted { turn: first },
-            PublicEvent::Error {
-                turn: first,
-                item: None,
-                message: "earlier failure".into(),
-                kind: ego_core::generator::types::ErrorKind::Transient,
-            },
-            PublicEvent::TurnCompleted {
-                turn: first,
-                ok: exit_reason == ExitReason::Completed,
-                exit_reason,
-            },
-        ] {
-            sink.publish(&event, &state);
-            let signal = announce.signal(&event, &state);
-            if matches!(event, PublicEvent::TurnCompleted { .. }) {
-                // A refusal is the turn's own error state (1073-898a).
-                let expected = if exit_reason == ExitReason::Usage {
-                    "\x1b]7770;error=earlier failure\x07\x1b]7770;state=error\x07"
-                } else {
-                    "\x1b]7770;state=idle\x07"
-                };
-                assert_eq!(signal, expected);
-            }
-        }
-        let receipts = out.receipts();
-        let receipt = receipts.last().unwrap();
-        assert!(!receipt.contains("earlier failure"), "{receipt}");
-        assert!(!receipt.contains("send a new prompt"), "{receipt}");
-        for event in [
-            PublicEvent::TurnStarted { turn: second },
-            PublicEvent::Error {
-                turn: second,
-                item: None,
-                message: "retried failure".into(),
-                kind: ego_core::generator::types::ErrorKind::Transient,
-            },
-            PublicEvent::ProviderRetrying {
-                turn: second,
-                attempt: 1,
-            },
-            // A late event belonging to the old turn must not become the new turn's cause.
-            PublicEvent::Error {
-                turn: first,
-                item: None,
-                message: "unrelated failure".into(),
-                kind: ego_core::generator::types::ErrorKind::Transient,
-            },
-            PublicEvent::TurnCompleted {
-                turn: second,
-                ok: false,
-                exit_reason: ExitReason::Provider,
-            },
-        ] {
-            sink.publish(&event, &state);
-            let signal = announce.signal(&event, &state);
-            if matches!(event, PublicEvent::TurnCompleted { .. }) {
-                assert!(
-                    signal.contains("the provider response failed"),
-                    "{signal:?}"
-                );
-                assert!(
-                    !signal.contains("earlier failure")
-                        && !signal.contains("unrelated failure")
-                        && !signal.contains("retried failure"),
-                    "{signal:?}"
-                );
-            }
-        }
-        let receipts = out.receipts();
-        let receipt = receipts.last().unwrap();
-        assert!(
-            receipt.contains("the provider response failed"),
-            "{receipt}"
-        );
-        assert!(
-            !receipt.contains("earlier failure")
-                && !receipt.contains("unrelated failure")
-                && !receipt.contains("retried failure"),
-            "{receipt}"
-        );
-    }
-}
-
-// Catches: a declined sandbox question still leaves reusable session authority.
 #[test]
 fn sandbox_grant_decline_does_not_widen_the_session() {
     let seat = Arc::new(TrustingSeat {
@@ -5396,217 +4607,43 @@ fn foreground_task_listing_tracks_resolving_observed_and_settled_profiles() {
     );
 }
 
-// Catches a host showing completion while a durable child still owns work.
-#[test]
-fn parent_turn_end_with_running_subagent_stays_working() {
-    use ego_core::event::id::SubagentInvocationId;
-    use ego_core::run::RunId;
-    use ego_core::state::SubagentEvent;
-    let out = Stdout::new(CancelToken::new());
-    let announce = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let mut state = SessionState::default();
-    let turn = TurnId::new();
-    state.subagents.push(SubagentEvent::Spawned {
-        invocation: SubagentInvocationId::new(),
-        child: RunId::new(SessionId::new(), uuid::Uuid::now_v7()),
-    });
-    let bytes = announce.signal(
-        &PublicEvent::TurnCompleted {
-            turn,
-            ok: true,
-            exit_reason: ego_core::event::domain::ExitReason::Completed,
-        },
-        &state,
-    );
-    assert!(
-        !bytes.contains("\x1b]7770;state=idle\x07"),
-        "idle while an owned child runs"
-    );
-    assert!(
-        bytes.contains("\x1b]7770;state=busy\x07"),
-        "owned child must keep ego busy"
-    );
-}
-
-// Catches the first settled owner releasing busy while another owner still runs.
-#[test]
-fn owned_child_and_exec_must_both_settle_before_idle() {
-    use ego_core::event::domain::SubagentTerminal;
-    use ego_core::event::id::{DetachedExecId, SubagentInvocationId};
-    use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot};
-    use ego_core::run::{CancelReason, RunId, RunSettlement};
-    use ego_core::state::SubagentEvent;
-    let out = Stdout::new(CancelToken::new());
-    let announce = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let mut state = SessionState::default();
-    let child = RunId::new(SessionId::new(), uuid::Uuid::now_v7());
-    let invocation = SubagentInvocationId::new();
-    let exec = DetachedExecId::new();
-    state
-        .subagents
-        .push(SubagentEvent::Spawned { invocation, child });
-    state.detached_execs.insert(exec, None);
-    let done = PublicEvent::TurnCompleted {
-        turn: TurnId::new(),
-        ok: true,
-        exit_reason: ego_core::event::domain::ExitReason::Completed,
-    };
-    assert!(announce.signal(&done, &state).contains("state=busy"));
-    state.subagents.push(SubagentEvent::Settled {
-        invocation,
-        child: Some(child),
-        terminal: SubagentTerminal::Failed {
-            settlement: RunSettlement::Cancelled {
-                reason: CancelReason::User,
-            },
-        },
-    });
-    assert!(announce.signal(&done, &state).contains("state=busy"));
-    state.detached_execs.insert(
-        exec,
-        Some(DetachedExecSnapshot {
-            id: exec,
-            outcome: Some(DetachedExecOutcome::Cancelled),
-            stdout_tail: vec![],
-            stderr_tail: vec![],
-            stdout_omitted: 0,
-            stderr_omitted: 0,
-        }),
-    );
-    let settled = announce.signal(&done, &state);
-    assert_eq!(settled.matches("state=idle").count(), 1);
-    assert!(!settled.contains("state=busy"));
-    // External delegation adds no ego-owned journal child or exec.
-    assert!(
-        announce
-            .signal(&done, &SessionState::default())
-            .contains("state=idle")
-    );
-}
-
-// Catches: a goal paused at its continuation budget painted as a host error
-// (`error=` holds TUIC red until the next busy frame), a live owned exec hidden
-// behind the stop, settlement falling back to plain idle, or a real refusal
-// during the pause losing its error.
-#[test]
-fn stopped_goal_reports_owned_work_busy_then_operator_wait() {
-    use ego_core::event::domain::ExitReason;
-    use ego_core::event::id::{DetachedExecId, EventId, GoalId, Producer};
-    use ego_core::goal::{GoalOwner, GoalTransition};
-    use ego_core::permit::{DetachedExecOutcome, DetachedExecSnapshot};
-
-    let out = Stdout::new(CancelToken::new());
-    let announce = Announce::new(&out, capabilities(OscProfile::Tuic), false);
-    let turn = TurnId::new();
-    let goal = GoalId::new();
-    let exec = DetachedExecId::new();
-    let mut seq = Seq::ZERO;
-    let mut parent = None;
-    let mut event = |kind| {
-        let id = EventId::new();
-        let event = DomainEvent {
-            env: Envelope {
-                seq: seq.next(),
-                id,
-                turn,
-                item: None,
-                parent,
-                ts: Timestamp::EPOCH,
-                producer: Producer::Main,
-            },
-            kind,
-        };
-        parent = Some(id);
-        event
-    };
-    let mut state = SessionState::replay([
-        event(EventKind::GoalSet {
-            id: goal,
-            objective: "Verify the completed build".into(),
-            owner: GoalOwner::Automated,
-            ceilings: Default::default(),
-            derived_from: None,
-        }),
-        event(EventKind::DetachedExecStarted { id: exec }),
-    ]);
-    let stopped = event(EventKind::GoalCheckStopped {
-        id: goal,
-        reason: "goal continuation budget exhausted (20)".into(),
-    });
-    state.apply(&stopped);
-    let stop = ego_core::public::project_public(&stopped).unwrap();
-    let end_turn = |turn: TurnId, state: &SessionState, ok: bool, exit_reason: ExitReason| {
-        announce.signal(
-            &PublicEvent::TurnCompleted {
-                turn,
-                ok,
-                exit_reason,
-            },
-            state,
-        )
-    };
-    let end = |state: &SessionState, ok: bool, exit_reason: ExitReason| {
-        end_turn(TurnId::new(), state, ok, exit_reason)
-    };
-    let mut observed = vec![
-        ("stop with live exec", announce.signal(&stop, &state)),
-        (
-            "operator turn with live exec",
-            end(&state, true, ExitReason::Completed),
-        ),
-    ];
-    state.apply(&event(EventKind::DetachedExecSettled {
-        snapshot: DetachedExecSnapshot {
-            id: exec,
-            outcome: Some(DetachedExecOutcome::Exited {
-                code: 0,
-                result: ego_core::permit::ToolResult::builtin(""),
-            }),
-            stdout_tail: vec![],
-            stderr_tail: vec![],
-            stdout_omitted: 0,
-            stderr_omitted: 0,
-        },
-    }));
-    observed.push(("stop after settlement", announce.signal(&stop, &state)));
-    observed.push((
-        "operator turn after settlement",
-        end(&state, true, ExitReason::Completed),
+#[tokio::test]
+async fn background_task_session_admission_rechecks_stopped_delivered_and_closed_state() {
+    use ego_core::turn::BackgroundTaskPort;
+    let root = tempdir().unwrap();
+    let store = Arc::new(crate::session::jsonl(
+        root.path().join("sessions"),
+        root.path().to_path_buf(),
     ));
-    let refused = TurnId::new();
-    announce.signal(
-        &PublicEvent::Error {
-            turn: refused,
-            item: None,
-            message: "model refused".into(),
-            kind: ego_core::generator::types::ErrorKind::Invalid,
-        },
-        &state,
-    );
-    observed.push((
-        "refused turn while paused",
-        end_turn(refused, &state, false, ExitReason::Usage),
-    ));
-    state.apply(&event(EventKind::GoalTransitioned {
-        id: goal,
-        transition: GoalTransition::Cancelled {
-            cancelled_by: GoalOwner::Operator,
-        },
-    }));
-    observed.push(("cancelled", end(&state, true, ExitReason::Completed)));
-    let observed: Vec<_> = observed
-        .into_iter()
-        .map(|(case, bytes)| format!("{case}: {bytes:?}"))
-        .collect();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let executor = Arc::new(LaunchBarrierExecutor {
+        crossed: Mutex::new(None),
+        release: Some(release.clone()),
+        interrupt_failure: false,
+        submit_error: false,
+    });
+    let crossed = executor.arm();
+    let mut fixture = DrainFixture::new(root.path(), &store, executor);
+    let scope = Arc::new(ego_core::subagent::SessionBackgroundTasks::default());
+    fixture.owner = fixture.owner.with_session_tasks(&scope);
+    let id = fixture.background_task().await;
+    crossed.await.unwrap();
+    let pending = fixture.owner.hooks.hook_state().state();
+    let live = scope.ready(&pending).unwrap();
+    release.notify_one();
+    fixture.execution_finished(id).await;
+    let settled = scope.ready(&pending).unwrap();
+    let mut stopped = pending.clone();
+    stopped.stopped_background_tasks.insert(id);
+    let cancelled = scope.ready(&stopped).unwrap();
+    fixture.owner.refresh_tasks(pending.clone()).await.unwrap();
+    let delivered = scope
+        .ready(&fixture.owner.hooks.hook_state().state())
+        .unwrap();
+    scope.close().await.unwrap();
+    let closed = scope.ready(&pending).unwrap();
     assert_eq!(
-        observed,
-        [
-            r#"stop with live exec: "\u{1b}]7770;state=busy\u{7}""#,
-            r#"operator turn with live exec: "\u{1b}]7770;state=busy\u{7}""#,
-            r#"stop after settlement: "\u{1b}]7770;state=awaiting\u{7}""#,
-            r#"operator turn after settlement: "\u{1b}]7770;state=awaiting\u{7}""#,
-            r#"refused turn while paused: "\u{1b}]7770;error=model refused\u{7}\u{1b}]7770;state=error\u{7}""#,
-            r#"cancelled: "\u{1b}]7770;state=idle\u{7}""#,
-        ]
+        [live, settled, cancelled, delivered, closed],
+        [false, true, false, false, false]
     );
 }

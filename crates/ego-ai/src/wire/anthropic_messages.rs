@@ -148,6 +148,8 @@ pub const VERSION_HEADER: &str = "anthropic-version";
 /// every current model serves.
 pub const VERSION: &str = "2023-06-01";
 
+pub(super) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 /// Which dialect this mapping's [`ReasoningState`] blobs are written in.
 ///
 /// Compared for equality against a target model's own tag and never matched
@@ -310,6 +312,13 @@ struct Thinking {
     /// present the caller with a long silence instead of visible progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     display: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_binding: Option<BlockBinding>,
+}
+
+#[derive(Debug, Serialize)]
+struct BlockBinding {
+    prefix_mismatch_behavior: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,7 +415,9 @@ fn effort(level: ThinkingLevel) -> Result<Option<&'static str>, Inexpressible> {
         // The fourth time the three-state `ReasoningEffortSupport` design has
         // paid for itself, after xAI's per-model subset, Ollama's silent clamp
         // and Gemini's missing `off`.
-        ThinkingLevel::Minimal => Err(Inexpressible::ThinkingLevelUnavailable { level }),
+        ThinkingLevel::Minimal | ThinkingLevel::ProviderDefault => {
+            Err(Inexpressible::ThinkingLevelUnavailable { level })
+        }
         ThinkingLevel::Low => Ok(Some("low")),
         ThinkingLevel::Medium => Ok(Some("medium")),
         ThinkingLevel::High => Ok(Some("high")),
@@ -437,10 +448,10 @@ fn project(messages: &[Message]) -> Result<(Option<String>, Vec<WireMessage<'_>>
             continue;
         }
         let role = match message.role {
-            Role::User => "user",
+            Role::User | Role::HostInstruction => "user",
             Role::Assistant => "assistant",
             // Handled above; matching exhaustively rather than with a
-            // catch-all so a fourth role would fail to compile here.
+            // catch-all so an unhandled role fails to compile here.
             Role::System => unreachable!("a system turn was consumed above"),
         };
         let mut content = Vec::with_capacity(message.content.len());
@@ -514,6 +525,13 @@ fn wire_block(block: &ContentBlock) -> Result<WireBlock<'_>, Inexpressible> {
 /// or a credential in it — the body is the contract with the provider; the
 /// endpoint and the auth header are the provider row's business.
 pub fn request_body(req: &GenRequest) -> Result<Vec<u8>, Inexpressible> {
+    request_body_with_binding(req, false)
+}
+
+pub(super) fn request_body_with_binding(
+    req: &GenRequest,
+    supports_thinking_block_binding: bool,
+) -> Result<Vec<u8>, Inexpressible> {
     if super::request_has_audio(req) {
         return Err(Inexpressible::AudioNotSupported);
     }
@@ -559,10 +577,17 @@ pub fn request_body(req: &GenRequest) -> Result<Vec<u8>, Inexpressible> {
             Some(_) => Thinking {
                 kind: "adaptive",
                 display: Some("summarized"),
+                // Ego can change earlier instructions or tools. Make the
+                // mismatch outcome explicit instead of inheriting an
+                // account-dependent 400. This does not preserve dropped reasoning.
+                block_binding: supports_thinking_block_binding.then_some(BlockBinding {
+                    prefix_mismatch_behavior: "drop_block",
+                }),
             },
             None => Thinking {
                 kind: "disabled",
                 display: None,
+                block_binding: None,
             },
         },
         output_config: effort.map(|effort| OutputConfig { effort }),
@@ -690,12 +715,50 @@ pub fn build_request(
     target: &RequestTarget<'_>,
     req: &GenRequest,
 ) -> Result<HttpRequest, Inexpressible> {
-    let mut request = target.post_json(PATH, request_body(req)?);
+    let mut request = target.post_json(
+        PATH,
+        request_body_with_binding(req, target.supports_thinking_block_binding)?,
+    );
+    add_thinking_binding_beta(&mut request, req, target);
     request.headers.push(crate::http::public_header(
         VERSION_HEADER,
         VERSION.as_bytes().to_vec(),
     ));
     Ok(request)
+}
+
+/// The controls require this beta, including when another beta (such as
+/// subscription authentication) already occupies the header.
+pub(super) fn add_thinking_binding_beta(
+    request: &mut HttpRequest,
+    req: &GenRequest,
+    target: &RequestTarget<'_>,
+) {
+    if !target.supports_thinking_block_binding || req.thinking == ThinkingLevel::Off {
+        return;
+    }
+    let mut betas: Vec<String> = request
+        .headers
+        .iter()
+        .filter(|header| header.name().eq_ignore_ascii_case("anthropic-beta"))
+        .flat_map(|header| {
+            String::from_utf8_lossy(header.value())
+                .split(',')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !betas.iter().any(|beta| beta == THINKING_BINDING_BETA) {
+        betas.push(THINKING_BINDING_BETA.to_owned());
+    }
+    request
+        .headers
+        .retain(|header| !header.name().eq_ignore_ascii_case("anthropic-beta"));
+    request.headers.push(crate::http::public_header(
+        "anthropic-beta",
+        betas.join(",").into_bytes(),
+    ));
 }
 
 // --- response ---
@@ -745,6 +808,8 @@ enum Frame {
 
 #[derive(Debug, Deserialize)]
 struct StartMessage {
+    #[serde(default)]
+    input_transformations: serde_json::Value,
     #[serde(default)]
     usage: Option<StartUsage>,
 }
@@ -815,6 +880,9 @@ struct WireError {
 enum StartBlock {
     Text,
     Thinking,
+    RedactedThinking {
+        data: String,
+    },
     ToolUse {
         id: String,
         #[serde(default)]
@@ -852,6 +920,9 @@ enum BlockDelta {
 #[derive(Debug)]
 enum Block {
     Text,
+    RedactedThinking {
+        data: String,
+    },
     Thinking {
         thinking: String,
         signature: String,
@@ -942,6 +1013,14 @@ pub struct StreamDecoder {
 }
 
 impl super::StreamSink for StreamDecoder {
+    fn visit_tool_arguments(&self, visit: &mut dyn FnMut(&str, &str, &str)) {
+        for (index, block) in &self.blocks {
+            if let Block::ToolUse { name, args, .. } = block {
+                visit(&index.to_string(), name, args);
+            }
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<AiEvent> {
         StreamDecoder::push(self, chunk)
     }
@@ -1130,7 +1209,19 @@ impl StreamDecoder {
         };
         self.capture_provider_frame(frame, out);
         match decoded {
-            Frame::MessageStart { message } => self.consume_start(message),
+            Frame::MessageStart { message } => {
+                if let Some(notice) = super::reasoning_dropped(
+                    message
+                        .input_transformations
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|entry| entry["type"] == "thinking_dropped"),
+                ) {
+                    out.push(notice);
+                }
+                self.consume_start(message);
+            }
             Frame::ContentBlockStart {
                 index,
                 content_block,
@@ -1320,7 +1411,20 @@ impl StreamDecoder {
             return;
         };
         match block {
-            Block::Text | Block::Other => {}
+            Block::Text => {
+                if !self.hosted {
+                    out.push(AiEvent::TextBlockEnd);
+                }
+            }
+            Block::Other => {}
+            Block::RedactedThinking { data } => {
+                out.push(AiEvent::ReasoningState(ReasoningState {
+                    connection: None,
+                    blob: serde_json::json!({"type": "redacted_thinking", "data": data})
+                        .to_string(),
+                    dialect: DIALECT.to_string(),
+                }));
+            }
             Block::Thinking {
                 thinking,
                 signature,
@@ -1349,6 +1453,7 @@ impl StreamDecoder {
 fn open(block: StartBlock) -> Block {
     match block {
         StartBlock::Text => Block::Text,
+        StartBlock::RedactedThinking { data } => Block::RedactedThinking { data },
         StartBlock::Thinking => Block::Thinking {
             thinking: String::new(),
             signature: String::new(),

@@ -203,6 +203,17 @@ pub fn install_from_environment(paints: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordedNotes(pub(crate) Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl crate::output::Diagnostics for RecordedNotes {
+    fn note(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_owned());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -312,16 +323,5 @@ mod tests {
             "an operator who names the target by hand has asked for it and \
              must get it: {asked}"
         );
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct RecordedNotes(pub(crate) Mutex<Vec<String>>);
-
-#[cfg(test)]
-impl crate::output::Diagnostics for RecordedNotes {
-    fn note(&self, message: &str) {
-        self.0.lock().unwrap().push(message.to_owned());
     }
 }

@@ -348,6 +348,60 @@ async fn acp_cancel_214_a_prompt_held_when_session_cancel_arrives_is_request_can
     connection.abort().await;
 }
 
+// Catches: a client that believes a turn runs waits for ever after Stop, because a
+// cancel with nothing in flight reports no state.
+#[tokio::test]
+async fn session_cancel_on_an_idle_session_reports_the_idle_state() {
+    let fixture = DurableAcpFixture::new();
+    let mut connection = Connected::new(fixture.router());
+    let session = opened(&mut connection).await;
+    connection
+        .send_request("session/prompt", prompt(&session, "once", Some("k-1")))
+        .await;
+    until_idle(&mut connection).await;
+    connection
+        .notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    let frames = until_idle(&mut connection).await;
+    assert_eq!(states(&frames), ["idle"], "{frames:#?}");
+    let idle = frames.last().and_then(state).expect("the idle state");
+    // The state is a snapshot: this cancel stopped nothing.
+    assert_eq!(idle.get("stopReason"), None, "{idle}");
+    connection.abort().await;
+}
+
+// Catches: a cancel during a turn, with a prompt held behind it, reports a second idle.
+#[tokio::test]
+async fn session_cancel_during_a_turn_reports_one_idle() {
+    let fixture = DurableAcpFixture::new();
+    fixture.block_next_turn();
+    let mut connection = Connected::new(fixture.router());
+    let session = opened(&mut connection).await;
+    connection
+        .send_request("session/prompt", prompt(&session, "first", Some("k-1")))
+        .await;
+    fixture.turn_began().await;
+    connection
+        .send_request("session/prompt", prompt(&session, "held", Some("k-2")))
+        .await;
+    connection
+        .notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    // Its answer proves that the cancel before it was read while the turn still ran.
+    let (listed, during) = connection.request("session/list", json!({})).await;
+    assert!(listed["result"]["sessions"].is_array(), "{listed}");
+    assert!(
+        !states(&during).iter().any(|state| state == "idle"),
+        "{during:#?}"
+    );
+    fixture.release_turn();
+    until_idle(&mut connection).await;
+    let (listed, after) = connection.request("session/list", json!({})).await;
+    assert!(listed["result"]["sessions"].is_array(), "{listed}");
+    assert!(states(&after).is_empty(), "{after:#?}");
+    connection.abort().await;
+}
+
 // Catches: closing a session lets a held prompt reach durable admission.
 #[tokio::test]
 async fn closing_a_running_session_drops_held_prompts_before_admission() {
@@ -399,6 +453,52 @@ async fn the_same_idempotency_key_answers_the_same_message_without_a_second_turn
         states(&between).is_empty(),
         "a retry starts no turn: {between:#?}"
     );
+    assert_eq!(fixture.executor_effect_counts().1, 1);
+    connection.abort().await;
+}
+
+// catches: a client that lost the first answer opened a turn for its retry, and no
+// `idle` ever ends that turn.
+#[tokio::test]
+async fn a_repeated_key_with_nothing_in_flight_is_answered_and_then_reports_idle() {
+    let fixture = DurableAcpFixture::new();
+    let mut connection = Connected::new(fixture.router());
+    let session = opened(&mut connection).await;
+    connection
+        .send_request("session/prompt", prompt(&session, "once", Some("k-1")))
+        .await;
+    until_idle(&mut connection).await;
+    let retry = connection
+        .send_request("session/prompt", prompt(&session, "once", Some("k-1")))
+        .await;
+    let frames = until_idle(&mut connection).await;
+    // `response` panics when the answer did not come before the idle.
+    let (_, answer) = response(&frames, retry);
+    assert!(answer["result"]["messageId"].is_string(), "{answer}");
+    assert_eq!(states(&frames), ["idle"], "{frames:#?}");
+    let idle = frames.last().and_then(state).expect("the idle state");
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+    connection.abort().await;
+}
+
+// catches: a repeated key reports the session idle while its original turn still runs.
+#[tokio::test]
+async fn a_repeated_key_reports_no_idle_while_its_original_turn_runs() {
+    let fixture = DurableAcpFixture::new();
+    fixture.block_next_turn();
+    let mut connection = Connected::new(fixture.router());
+    let session = opened(&mut connection).await;
+    connection
+        .send_request("session/prompt", prompt(&session, "once", Some("k-1")))
+        .await;
+    fixture.turn_began().await;
+    connection
+        .send_request("session/prompt", prompt(&session, "once", Some("k-1")))
+        .await;
+    let (_, before) = connection.request("session/list", json!({})).await;
+    assert!(!states(&before).contains(&"idle".to_owned()), "{before:#?}");
+    fixture.release_turn();
+    until_idle(&mut connection).await;
     assert_eq!(fixture.executor_effect_counts().1, 1);
     connection.abort().await;
 }

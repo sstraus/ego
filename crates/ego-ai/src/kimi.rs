@@ -276,6 +276,7 @@ fn project(row: &ProviderRow, url: &url::Url, model: Model) -> Result<CurrentMod
             max_output_tokens: None,
             max_tools: (!model.supports_tool_use).then_some(0),
             supports_parallel_tool_calls: false,
+            supports_thinking_block_binding: false,
             image_input: if model.supports_image_in {
                 ImageInputSupport::Supported(
                     ImageLimits::new(

@@ -137,7 +137,7 @@ async fn measure_cached(
 ) -> Result<Measurement, ProcessError> {
     // Sweep even on cache hits: another process may have died since the last
     // measurement. Only a code-marked fixture with no active owner is eligible.
-    sweep_stale_fixtures(policy.workspace()).map_err(|error| {
+    sweep_stale_fixtures(policy.write_workspace()).map_err(|error| {
         ProcessError::Backend(format!("cannot remove stale workspace probe: {error}"))
     })?;
     let cache_key =
@@ -1078,7 +1078,7 @@ async fn measure(
             ExecCaps::empty()
         };
     }
-    let Some(fixture) = ProbeFixture::new(policy.workspace(), scratch) else {
+    let Some(fixture) = ProbeFixture::new(policy.write_workspace(), scratch) else {
         return ExecCaps::empty();
     };
     let mut measured = ExecCaps::empty();

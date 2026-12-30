@@ -19,7 +19,7 @@ use ego_core::event::id::{ItemId, Producer, Seq, SessionId};
 use ego_core::event::time::Timestamp;
 use ego_core::evidence::{
     ConfigProvenance, EvidenceError, EvidenceKey, EvidenceLogSource, EvidenceRecord, EvidenceWrite,
-    ManifestEvidence, ManifestEvidenceError, RunInvocationId,
+    ManifestEvidence, ManifestEvidenceError, RunContextEvidence, RunInvocationId,
 };
 use ego_core::generator::attempt::AttemptRef;
 use ego_core::permit::ExecObservation;
@@ -137,20 +137,57 @@ struct CatalogueLog {
 }
 
 impl RunManifest {
-    fn omit_ci_prose(&mut self, log_evidence: Option<&ManifestEvidence>) {
-        fn contains_ci(evidence: &ManifestEvidence) -> bool {
-            evidence.run_contexts().iter().any(|context| {
-                matches!(
-                    context.config(),
-                    ConfigProvenance::Resolved { profile: Some(profile) } if ego_core::config::is_ci(Some(&profile.name))
-                )
-            })
-        }
+    fn ci_context(evidence: &ManifestEvidence) -> Option<&RunContextEvidence> {
+        evidence.run_contexts().iter().find(|context| {
+            matches!(
+                context.config(),
+                ConfigProvenance::Resolved { profile: Some(profile) } if ego_core::config::is_ci(Some(&profile.name))
+            )
+        })
+    }
 
-        if contains_ci(&self.evidence) || log_evidence.is_some_and(contains_ci) {
+    fn omit_ci_prose(&mut self, log_evidence: Option<&ManifestEvidence>) {
+        if Self::ci_context(&self.evidence).is_some()
+            || log_evidence.is_some_and(|evidence| Self::ci_context(evidence).is_some())
+        {
             self.meta.title = None;
             self.meta.summary = None;
         }
+    }
+
+    /// History belongs to events.jsonl. Keep the latest admission and Main
+    /// admission, current context, and one sticky CI provenance receipt so
+    /// later non-CI activity cannot expose prose from a formerly CI session.
+    fn bound_evidence(&mut self) -> Result<(), StoreError> {
+        let latest_context = self.evidence.run_contexts().last();
+        let latest_generation = self.evidence.generations().last();
+        let latest_main = self
+            .evidence
+            .generations()
+            .iter()
+            .rfind(|admission| admission.role() == GenerationRole::Main);
+        let ci = Self::ci_context(&self.evidence);
+        let records = self
+            .evidence
+            .run_contexts()
+            .iter()
+            .filter(|context| Some(*context) == latest_context || Some(*context) == ci)
+            .cloned()
+            .map(EvidenceRecord::RunContext)
+            .chain(
+                self.evidence
+                    .generations()
+                    .iter()
+                    .filter(|admission| {
+                        Some(*admission) == latest_generation || Some(*admission) == latest_main
+                    })
+                    .cloned()
+                    .map(EvidenceRecord::GenerationAdmission),
+            )
+            .collect::<Vec<_>>();
+        self.evidence = ManifestEvidence::from_records(&records)
+            .map_err(|error| invalid_log(error.to_string()))?;
+        Ok(())
     }
 }
 
@@ -833,6 +870,7 @@ pub struct JsonlStore {
     workspace: PathBuf,
     pid_index_home: Option<PathBuf>,
     appenders: Mutex<HashMap<SessionId, Weak<Mutex<AppendState>>>>,
+    pub(super) retained_owners: Mutex<HashMap<SessionId, Weak<super::writer::SessionOwner>>>,
     writer_cache: Mutex<Option<CachedWriter>>,
     catalogue_logs: Mutex<HashMap<SessionId, Arc<CatalogueLog>>>,
     pub(super) io: Arc<dyn StoreIo>,
@@ -931,6 +969,7 @@ impl JsonlStore {
             workspace: workspace.into(),
             pid_index_home: None,
             appenders: Mutex::new(HashMap::new()),
+            retained_owners: Mutex::new(HashMap::new()),
             writer_cache: Mutex::new(None),
             catalogue_logs: Mutex::new(HashMap::new()),
             io: Arc::from(io),
@@ -1773,6 +1812,23 @@ impl JsonlStore {
             }
             _ => false,
         };
+        // Fork pins, then the worklist continuation, end the producer's suffix.
+        // Compaction carries its pins inside the checkpoint seed instead.
+        let (metadata, valid_pins) = match metadata.last().map(|event| &event.kind) {
+            Some(EventKind::PinsChanged { constraints }) => (
+                &metadata[..metadata.len() - 1],
+                matches!(event.kind, EventKind::Forked { .. })
+                    && !constraints.is_default()
+                    && constraints.validate().is_ok(),
+            ),
+            _ => (metadata, true),
+        };
+        let metadata = match metadata.last().map(|event| &event.kind) {
+            Some(EventKind::WorklistContinuation { text, .. }) if text.is_empty() => {
+                &metadata[..metadata.len() - 1]
+            }
+            _ => metadata,
+        };
         let (metadata, valid_plan) = match metadata.last() {
             Some(event) if matches!(event.kind, EventKind::PlanUpdated { .. }) => {
                 let valid = match &event.kind {
@@ -1811,6 +1867,7 @@ impl JsonlStore {
         };
         let valid_shape = valid_selection
             && valid_context
+            && valid_pins
             && valid_plan
             && valid_goal_transition
             && match metadata {
@@ -2268,6 +2325,7 @@ impl JsonlStore {
                 .and_then(|previous| previous.lineage_anchor),
         };
         manifest.omit_ci_prose(None);
+        manifest.bound_evidence()?;
         if previous.as_ref() == Some(&manifest) {
             return Ok(false);
         }
@@ -2283,8 +2341,16 @@ impl JsonlStore {
             // A manifest from before `pause` existed gains it here: not damage.
             let predates_pause = previous.pause.is_none();
             current.pause = previous.pause;
-            current == *previous
-                && (previous.meta.updated < manifest.meta.updated || predates_pause)
+            // Full-history evidence was the old cache projection, not damage.
+            let mut bounded_previous = previous.clone();
+            if bounded_previous.bound_evidence().is_err() {
+                return false;
+            }
+            let predates_bounds = bounded_previous.evidence != previous.evidence;
+            current == bounded_previous
+                && (previous.meta.updated < manifest.meta.updated
+                    || predates_pause
+                    || (predates_bounds && previous.meta.updated == manifest.meta.updated))
         });
         if !only_updated_trails {
             tracing::warn!(
@@ -2493,6 +2559,7 @@ impl JsonlStore {
             lineage_anchor,
         };
         manifest.omit_ci_prose(log_facts.as_ref().map(|facts| &facts.evidence));
+        manifest.bound_evidence()?;
         let bytes = serde_json::to_vec(&manifest).expect("RunManifest always serialises");
         self.io.replace_atomic(&self.manifest_path(id), &bytes)?;
         self.note_catalogue(
@@ -2763,8 +2830,8 @@ impl JsonlStore {
         is_new_session: bool,
     ) -> Result<(), StoreError> {
         let previous = self.read_manifest(id)?;
-        let mut manifest = match previous {
-            Some(manifest) => manifest,
+        let mut manifest = match &previous {
+            Some(manifest) => manifest.clone(),
             None if is_new_session => RunManifest {
                 meta: SessionMeta {
                     profiles: Default::default(),
@@ -2816,6 +2883,12 @@ impl JsonlStore {
             manifest.meta.model = Some(admission.target().canonical_model().0.clone());
         }
         manifest.omit_ci_prose(None);
+        manifest.bound_evidence()?;
+        // Tool catalogue evidence lives only in the log; admitting it again
+        // must not republish a byte-identical catalogue/current-context cache.
+        if previous.as_ref() == Some(&manifest) {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(&manifest).expect("RunManifest always serialises");
         self.io.replace_atomic(&self.manifest_path(id), &bytes)?;
         Ok(())
@@ -4200,14 +4273,14 @@ impl JsonlStore {
                 return Err(invalid_log("invalid lifecycle event append"));
             }
 
-            let mut image = bytes;
-            image.extend_from_slice(&encode_record(
-                physical.next(),
-                &SessionEntry::Event(event),
-            )?);
-            image.push(b'\n');
+            let mut record = encode_record(physical.next(), &SessionEntry::Event(event))?;
+            record.push(b'\n');
             self.invalidate_history(&id);
-            let publication = self.io.replace_atomic_publication(&log_path, &image)?;
+            let publication = self
+                .io
+                .replace_atomic_append_publication(&log_path, &bytes, &record)?;
+            let mut image = bytes;
+            image.extend_from_slice(&record);
             let manifest_diagnostic =
                 self.rebuild_manifest_from_log(&id, &image, None)
                     .err()
@@ -4244,6 +4317,13 @@ impl SessionLifecycleStore for JsonlStore {
         Ok(self
             .lifecycle_facts(id)?
             .map(|facts| meta_from_log_facts(id, &facts)))
+    }
+
+    fn borrow_retained_lease(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<Box<dyn InactiveSessionLease + '_>>, LifecycleAppendError> {
+        self.retained_lifecycle_lease(id)
     }
 
     fn acquire_inactive_lease(
@@ -4425,6 +4505,7 @@ impl SessionLifecycleStore for JsonlStore {
             return Ok(());
         }
         manifest.lineage_anchor = Some(anchor);
+        manifest.bound_evidence()?;
         let bytes = serde_json::to_vec(&manifest).expect("RunManifest always serialises");
         Ok(self.io.replace_atomic(&self.manifest_path(&id), &bytes)?)
     }
